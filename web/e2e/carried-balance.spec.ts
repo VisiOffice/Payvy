@@ -25,16 +25,16 @@ test('carried-balance invoice prefills current charges, shows check and notice, 
   await expect(details.getByLabel('Invoice number')).toHaveValue('190412');
   await expect(details.getByLabel('Amount')).toHaveValue('111.09');
   await expect(
-    details.getByText('Carries $111.09 from earlier invoices; this invoice is $111.09 of the $222.18 due'),
+    details.getByText('Carries $111.09 from earlier invoices; this invoice is $111.09 of the $222.18 due', { exact: true }),
   ).toBeVisible();
   await expect(
-    details.getByText('The $111.09 carried forward is bill 189900'),
+    details.getByText('The $111.09 carried forward is bill 189900', { exact: true }),
   ).toBeVisible();
 
   await details.getByRole('button', { name: 'Create bill' }).click();
   await expect(page).toHaveURL(/\/bills\/[0-9a-f-]{36}$/);
   await expect(
-    page.getByRole('main').getByText('The $111.09 carried forward is bill 189900'),
+    page.getByRole('main').getByText('The $111.09 carried forward is bill 189900', { exact: true }),
   ).toBeVisible();
   await expect(page.getByRole('main').getByText('$111.09').first()).toBeVisible();
 });
