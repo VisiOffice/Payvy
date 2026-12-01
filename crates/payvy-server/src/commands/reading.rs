@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::extract::{Checked, auto_split, check_reading, summary};
+use super::extract::{Checked, auto_split, check_reading, extraction_carried_balance, summary};
 use super::{CommandError, Cx};
 
 /// The provider recorded on an agent's reading, beside the model it names.
@@ -135,6 +135,7 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
     )
     .await?;
     let mut out = summary(&row);
+    out["carried_balance"] = json!(extraction_carried_balance(cx, &row, doc.bill_id).await?);
     auto_split(cx, &doc, arrangement_version, &invoices, false, &mut out).await?;
     Ok(out)
 }

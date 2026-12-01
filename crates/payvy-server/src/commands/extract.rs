@@ -321,6 +321,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     store::set_extraction_analysis(&mut cx.tx, row.id, &analysis).await?;
     row.analysis = Some(analysis);
     let mut out = summary(&row);
+    out["carried_balance"] = json!(extraction_carried_balance(cx, &row, doc.bill_id).await?);
     // An agent's reading (the background reader's too) splits a file of
     // several invoices straight away, one document per invoice, under the
     // agent's name; it can be undone. A person on the page gets the
@@ -517,6 +518,62 @@ pub(super) fn summary(row: &Extraction) -> Value {
         "bill_input": bill_input,
         "new_vendor": new_vendor,
     })
+}
+
+/// Derives the advisory carried-balance notice on read by comparing the
+/// draft's carried balance against the vendor's other open bills dated before
+/// this invoice. Returns `None` when nothing is carried.
+pub(super) async fn carried_balance_notice(
+    cx: &mut Cx<'_>,
+    draft: &Draft,
+    vendor_id: Uuid,
+    invoice_date: chrono::NaiveDate,
+    exclude_bill_id: Option<Uuid>,
+) -> Result<Option<rules::CarriedBalanceNotice>, CommandError> {
+    if !rules::carried_balance_cents(draft).is_some_and(|c| c > 0) {
+        return Ok(None);
+    }
+    let open =
+        store::open_vendor_bills_before(&mut cx.tx, vendor_id, invoice_date, exclude_bill_id)
+            .await?
+            .into_iter()
+            .map(|(id, invoice_number, amount_cents)| rules::OpenBillRef {
+                id: id.to_string(),
+                invoice_number,
+                amount_cents,
+            })
+            .collect();
+    Ok(rules::carried_balance_notice(draft, open))
+}
+
+/// Derives the carried-balance notice for an extraction row when its vendor
+/// matched and it has an invoice date.
+pub(super) async fn extraction_carried_balance(
+    cx: &mut Cx<'_>,
+    row: &Extraction,
+    exclude_bill_id: Option<Uuid>,
+) -> Result<Option<rules::CarriedBalanceNotice>, CommandError> {
+    if row.status != "read" {
+        return Ok(None);
+    }
+    let Some(draft) = row
+        .draft
+        .clone()
+        .and_then(|d| serde_json::from_value::<Draft>(d).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(invoice_date) = draft.invoice_date else {
+        return Ok(None);
+    };
+    let Some(VendorMatch::Matched { vendor_id, .. }) = row
+        .vendor_match
+        .clone()
+        .and_then(|m| serde_json::from_value::<VendorMatch<Uuid>>(m).ok())
+    else {
+        return Ok(None);
+    };
+    carried_balance_notice(cx, &draft, vendor_id, invoice_date, exclude_bill_id).await
 }
 
 /// What a reading found, compact enough for one row of a list: who it is

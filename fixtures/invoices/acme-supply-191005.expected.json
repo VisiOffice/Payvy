@@ -1,0 +1,19 @@
+{
+  "kind": "invoice",
+  "vendor_name": "Acme Supply",
+  "invoice_number": "191005",
+  "invoice_date": "2027-01-01",
+  "due_date": "2027-01-31",
+  "account_number": "A-7781",
+  "previous_balance_cents": 44436,
+  "payments_received_cents": -44436,
+  "total_cents": 11109,
+  "amount_due_cents": 11109,
+  "line_count": 1,
+  "lines": [
+    {
+      "description": "Monthly service, Jan 2027",
+      "amount_cents": 11109
+    }
+  ]
+}

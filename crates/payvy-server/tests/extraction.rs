@@ -402,7 +402,7 @@ async fn the_eval_scores_answers_against_the_fixtures() {
     let mut king = king_invoice();
     king["invoice_date"] = json!("2026-11-01");
     king["due_date"] = json!("2026-12-01");
-    for _ in 0..5 {
+    for _ in 0..7 {
         fake.answer(StatusCode::OK, claude_says(&king));
     }
     let extractor = Extractor::new(Config {
@@ -415,10 +415,10 @@ async fn the_eval_scores_answers_against_the_fixtures() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/invoices");
     let score = payvy_server::eval::run(&extractor, &dir).await.unwrap();
     assert_eq!(score.failed_documents, 0);
-    assert_eq!(score.total, 10 + 10 + 8 + 3 + 4);
+    assert_eq!(score.total, 12 + 12 + 10 + 10 + 8 + 3 + 4);
     // Row count alone cannot pass the full-row expectation: the fake omits
     // the service location from King's description.
-    assert_eq!(score.right, 11);
+    assert_eq!(score.right, 14);
     assert!(
         score.right >= 9 && score.right < score.total,
         "{}",

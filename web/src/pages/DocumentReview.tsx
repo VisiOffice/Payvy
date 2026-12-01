@@ -12,6 +12,7 @@ import { DateInput } from '@astryxdesign/core/DateInput';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
+import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Kbd } from '@astryxdesign/core/Kbd';
 import { typing } from '../documents/InboxViews';
@@ -518,6 +519,11 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     (c) => !c.ok && !(c.check === 'vendor' && form.vendor_id) && !(c.check === 'one_invoice' && groups.length > 1),
   );
   const passed = checks.filter((c) => c.ok);
+  const balanceCheck = checks.find((c) => c.check === 'balance_adds_up');
+  const hasBalanceAmounts =
+    x?.draft?.previous_balance_cents != null ||
+    x?.draft?.payments_received_cents != null ||
+    (x?.draft?.amount_due_cents != null && x?.draft?.amount_due_cents !== x?.draft?.total_cents);
   const missing = [
     !form.vendor_id && 'choose a vendor',
     !form.invoice_number.trim() && 'enter the invoice number',
@@ -669,6 +675,32 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   ))}
                 </ul>
               }
+            />
+          )}
+          {doc.status === 'inbox' && hasBalanceAmounts && x?.draft && (
+            <MetadataList>
+              {x.draft.previous_balance_cents != null && (
+                <MetadataListItem label="Previous balance">{money(x.draft.previous_balance_cents)}</MetadataListItem>
+              )}
+              {x.draft.payments_received_cents != null && (
+                <MetadataListItem label="Payments received">{money(x.draft.payments_received_cents)}</MetadataListItem>
+              )}
+              {x.draft.total_cents != null && (
+                <MetadataListItem label="This invoice">{money(x.draft.total_cents)}</MetadataListItem>
+              )}
+              {x.draft.amount_due_cents != null && (
+                <MetadataListItem label="Amount due">{money(x.draft.amount_due_cents)}</MetadataListItem>
+              )}
+            </MetadataList>
+          )}
+          {doc.status === 'inbox' && balanceCheck?.ok && (
+            <Banner status="info" title={CHECK.balance_adds_up} description={balanceCheck.detail} />
+          )}
+          {doc.status === 'inbox' && latest?.carried_balance && (
+            <Banner
+              status={latest.carried_balance.explained ? 'info' : 'warning'}
+              title={latest.carried_balance.explained ? 'Carried balance is in Payvy' : 'Carried balance does not match open bills'}
+              description={latest.carried_balance.detail}
             />
           )}
 

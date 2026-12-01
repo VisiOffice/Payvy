@@ -12,6 +12,10 @@ export const CHECK: Record<string, string> = {
   lines_readable: 'Line items',
   lines_add_up: 'Line items add up',
   subtotal_plus_tax: 'Subtotal plus tax is the total',
+  previous_balance_readable: 'Previous balance',
+  payments_received_readable: 'Payments received',
+  amount_due_readable: 'Amount due',
+  balance_adds_up: 'Balance adds up',
   not_a_duplicate: 'Possible duplicate',
   one_invoice: 'One invoice',
 };

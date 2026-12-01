@@ -58,6 +58,9 @@ export interface Read {
   subtotal: string | null;
   tax: string | null;
   total: string | null;
+  previous_balance?: string | null;
+  payments_received?: string | null;
+  amount_due?: string | null;
 }
 
 export interface Check {
@@ -78,6 +81,17 @@ export interface Draft {
   due_date: string | null;
   po_number: string | null;
   total_cents: number | null;
+  previous_balance_cents?: number | null;
+  payments_received_cents?: number | null;
+  amount_due_cents?: number | null;
+}
+
+export interface CarriedBalanceNotice {
+  carried_cents: number;
+  open_before_cents: number;
+  explained: boolean;
+  bills: { id: string; invoice_number: string; amount_cents: number }[];
+  detail: string;
 }
 
 export interface BillLine {
@@ -120,6 +134,8 @@ export interface ExtractionSummary {
   failed_checks: string[];
   bill_input: BillInput | null;
   new_vendor: { name: string; email: string | null } | null;
+  /** Advisory notice comparing a carried balance against open earlier bills. */
+  carried_balance?: CarriedBalanceNotice | null;
   /** Read before the pages were last rearranged. */
   out_of_date?: boolean;
 }
@@ -171,6 +187,9 @@ export const FIELDS: { key: Exclude<keyof Read, 'lines'>; label: string; isDate?
   { key: 'total', label: 'Total', isAmount: true },
   { key: 'subtotal', label: 'Subtotal', isAmount: true },
   { key: 'tax', label: 'Tax', isAmount: true },
+  { key: 'previous_balance', label: 'Previous balance', isAmount: true },
+  { key: 'payments_received', label: 'Payments received', isAmount: true },
+  { key: 'amount_due', label: 'Amount due', isAmount: true },
   { key: 'po_number', label: 'PO number' },
   { key: 'account_number', label: 'Account number' },
   { key: 'terms', label: 'Terms' },

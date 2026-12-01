@@ -26,7 +26,7 @@ import { METHOD, type Bill as BillT } from '../inbox/types';
 import { DueText } from '../Due';
 import { date, money, cents as toCents, dollars } from '../money';
 import { DocumentViewer, type PageRef } from '../viewer/DocumentViewer';
-import { highlightsOf, type DocumentDetail, type Read } from '../documents/types';
+import { highlightsOf, type CarriedBalanceNotice, type DocumentDetail, type Read } from '../documents/types';
 import { ReadFields } from '../documents/ReadFields';
 import { waitingOnOthers, type ApprovalTurn } from '../approval';
 import { usePageTitle } from '../title';
@@ -120,6 +120,7 @@ interface Detail {
     received_at: string;
     received_by: string;
   } | null;
+  carried_balance?: CarriedBalanceNotice | null;
   documents: { id: string; filename: string; content_type: string }[];
   /** The page arrangement of its document the bill pinned. */
   arrangement: { version: number; pages: PageRef[] | null } | null;
@@ -277,6 +278,14 @@ export function BillPage() {
       )}
 
       {detail.invoice_review_pages_changed && <Banner status="warning" title="Pages changed after line review" description="The source pages changed after this review was saved. The reviewed lines and bill amounts are unchanged. Check the current pages and page-change history before approving." />}
+
+      {detail.carried_balance && (
+        <Banner
+          status={detail.carried_balance.explained ? 'info' : 'warning'}
+          title={detail.carried_balance.explained ? 'Carried balance is in Payvy' : 'Carried balance does not match open bills'}
+          description={detail.carried_balance.detail}
+        />
+      )}
 
       {detail.pending_revision && isOpen && (
         <VStack gap={2}>
