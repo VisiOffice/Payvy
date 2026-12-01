@@ -199,7 +199,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     let stale =
         !current_read || current_version != arrangement_version || current.status != "inbox";
     store::finish_extraction_read(&mut cx.tx, doc.id, read_token).await?;
-    let mut analysis = json!({"schema_version":if v2 {2}else{1},"prompt_version":if v2 {evidence::PROMPT_VERSION}else{"invoice-v1"},
+    let mut analysis = json!({"schema_version":if v2 {2}else{1},"prompt_version":if v2 {evidence::PROMPT_VERSION}else{"invoice-v1-2026-12-01"},
         "prompt_hash":hex::encode(Sha256::digest(if v2 {evidence::INSTRUCTIONS}else{rules::INSTRUCTIONS})),
         "schema_hash":hex::encode(Sha256::digest(serde_json::to_vec(&if v2 {rules::schema_v2()}else{rules::schema()}).unwrap())),
         "source_sha256":doc.sha256,"selected_pages":doc_pages,"arrangement_version":arrangement_version,

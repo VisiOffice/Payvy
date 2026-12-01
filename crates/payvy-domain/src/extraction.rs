@@ -656,6 +656,24 @@ pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
                             dollars(due)
                         )
                     }
+                } else if c < 0 {
+                    if paid > 0 {
+                        format!(
+                            "Carries a {} credit from earlier invoices ({} previous less {} payments); this invoice is {} leaving {} due",
+                            dollars(c.abs()),
+                            dollars(prev),
+                            dollars(paid),
+                            dollars(t),
+                            dollars(due)
+                        )
+                    } else {
+                        format!(
+                            "Carries a {} credit from earlier invoices; this invoice is {} leaving {} due",
+                            dollars(c.abs()),
+                            dollars(t),
+                            dollars(due)
+                        )
+                    }
                 } else if paid > 0 {
                     format!(
                         "Carries {} from earlier invoices ({} previous less {} payments); this invoice is {} of the {} due",
@@ -1553,6 +1571,29 @@ mod tests {
         assert_eq!(
             mismatch.detail,
             "This invoice carries $333.27 from earlier invoices; Payvy has $111.09 open for this vendor before this date."
+        );
+    }
+
+    #[test]
+    fn payments_exceeding_previous_balance_worded_as_credit_carried_forward() {
+        let mut r = monthly_invoice();
+        r.previous_balance = s("100.00");
+        r.payments_received = s("105.00");
+        r.total = s("111.09");
+        r.amount_due = s("106.09");
+        let (draft, checks) = interpret(&r);
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert_eq!(draft.total_cents, Some(11_109));
+        assert_eq!(carried_balance_cents(&draft), Some(-500));
+        assert_eq!(carried_balance_notice(&draft, vec![]), None);
+        let bal = checks
+            .iter()
+            .find(|c| c.check == "balance_adds_up")
+            .expect("balance_adds_up check");
+        assert!(bal.ok);
+        assert_eq!(
+            bal.detail,
+            "Carries a $5.00 credit from earlier invoices ($100.00 previous less $105.00 payments); this invoice is $111.09 leaving $106.09 due"
         );
     }
 }

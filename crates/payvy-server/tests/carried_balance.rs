@@ -266,3 +266,69 @@ async fn carried_balance_notice_never_counts_another_companys_bills() {
 
     db.drop().await;
 }
+
+#[tokio::test]
+async fn bill_whose_document_reading_is_of_a_different_invoice_shows_no_notice() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let robert = person("robert");
+    let ap = agent("ap-reader");
+    let v = vendor(&db.state, &robert, "Acme Supply").await;
+    commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "189900",
+            "invoice_date": "2026-11-01",
+            "amount_cents": 11_109
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Document has a reading of invoice 190412 ($111.09 with $111.09 carried),
+    // but the bill linked to it is for a different invoice (190499).
+    let doc = document(&db, store::DEFAULT_ORG, "acme-bundle.pdf").await;
+    commit(
+        &db.state,
+        &ap,
+        "document.submit_reading",
+        json!({
+            "document_id": doc,
+            "reading": carried_reading("190412", "2026-12-01", Some("$111.09"), None, "$111.09", Some("$222.18")),
+            "model": "test"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let created = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "190499",
+            "invoice_date": "2026-12-01",
+            "amount_cents": 11_109,
+            "document_id": doc
+        }),
+    )
+    .await
+    .unwrap();
+    let bill_id = created["result"]["bill"]["id"].as_str().unwrap();
+    let fetched = commit(
+        &db.state,
+        &robert,
+        "bill.get",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetched["result"]["carried_balance"], Value::Null);
+
+    db.drop().await;
+}
