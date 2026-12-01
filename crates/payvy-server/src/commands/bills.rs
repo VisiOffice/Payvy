@@ -285,6 +285,26 @@ fn status_name(p: &Progress) -> &'static str {
     p.status.name()
 }
 
+/// Where a bill stands, as every read reports it: the evaluated status for
+/// an open bill, its closed state otherwise.
+pub(super) async fn evaluated_status_name(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+) -> Result<String, CommandError> {
+    if bill.state != State::Open {
+        return Ok(bill.state.as_str().to_owned());
+    }
+    let wf = workflow_of(cx, bill).await?;
+    let (a, s) = store::facts(&mut cx.tx, &[bill.id]).await?;
+    let a: Vec<Approval> = a.into_iter().map(|(_, a)| a).collect();
+    let s: Vec<Signal> = s.into_iter().map(|(_, s)| s).collect();
+    let limit = store::auto_pay_limits(&mut cx.tx)
+        .await?
+        .for_vendor(bill.vendor_id);
+    let p = evaluate(cx, bill, &wf, &a, &s, limit).await?;
+    Ok(p.status.name().to_owned())
+}
+
 // ── Create ──────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]

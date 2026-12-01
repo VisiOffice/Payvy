@@ -660,7 +660,12 @@ export interface PoReactivateInput {
 }
 
 export interface PoGetInput {
-  po_id: string;
+  po_id?: string;
+  /**
+   * The source system's name, with external_id: the PO's key in that system
+   */
+  external_source?: string;
+  external_id?: string;
 }
 
 export interface PoListInput {
@@ -1385,6 +1390,148 @@ export interface LedgerVoidInput {
 
 export interface EventListInput {
   entity_id?: string;
+  /**
+   * Only these event kinds
+   *
+   * @minItems 1
+   * @maxItems 20
+   */
+  kinds?:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  /**
+   * Read forward: events with a higher id, oldest first
+   */
+  after_id?: number;
   limit?: number;
 }
 
@@ -1597,7 +1744,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.cancel": { tier: "routine", personOnly: false, summary: "Cancel a draft or active purchase order, with a reason. A person passes po_id; an agent cannot. The agent key on the standing authorization passes external_source and external_id, and only for that authorization's source and one of its vendors. That path is refused while allocations are reserved so a sync leaves the PO for a person. A person's cancel leaves allocations standing; nothing is released implicitly." },
   "po.suspend": { tier: "routine", personOnly: true, summary: "Suspend an active purchase order (person only), with a reason: allocations already made stand, new ones are refused, and its bills wait (suspended_po) until po.reactivate or a scoped po.override." },
   "po.reactivate": { tier: "routine", personOnly: true, summary: "Reactivate a suspended purchase order (person only): it takes allocations again and its bills stop waiting on the suspension." },
-  "po.get": { tier: "read", personOnly: false, summary: "A purchase order: lifecycle, billing progress, authorized/reserved/consumed/available, its current lines, revisions and allocation history." },
+  "po.get": { tier: "read", personOnly: false, summary: "A purchase order, by po_id or by the source system's external_source + external_id (exactly one form): lifecycle, billing progress, authorized/reserved/consumed/available, its current lines, revisions and allocation history, plus bills: each bill standing on it with its allocated share, evaluated status and, when paid now, paid_on/method/reference/via (bank, card, declaration with declaration_id, or mark_paid); paid_cents and paid_in_full follow. po.get is the truth about payment; event.list is only the prompt to re-read it." },
   "po.list": { tier: "read", personOnly: false, summary: "Purchase orders, optionally for one vendor, each with authorized/reserved/consumed/available (none on a closed or canceled PO) and billing progress." },
   "po.upsert": { tier: "routine", personOnly: false, summary: "Create or update a purchase order by external source/id. Only the key on the standing authorization can create a PO for that source, and only for a vendor on it. Only that key can change a draft, or revise an active or suspended PO. A revision is a decrease that still covers reserved and consumed amounts, a period or address change, or an increase within the limit. Anyone else's change is left for a person. A decrease under amounts already reserved or consumed, an increase above the limit, or any change after a person has edited the PO, is refused. Vendor, number and currency cannot change. A closed or cancelled PO is refused. The same body changes nothing, including while a person hold is set, and an omitted owner leaves the stored owner. The authorization activates a new or draft PO within its per-PO limit; activated_by is the person who granted it. Over the limit, the PO stays a draft." },
   "po.source_authorize": { tier: "routine", personOnly: true, summary: "Authorize one agent key, by its key id, to create, revise, activate, and externally close or cancel purchase orders for one source and named vendors, up to a per-PO amount. The source is stored here. The owner is the person recorded on those POs when the sync names none, and activated_by is the admin who grants this. Over the limit, a PO stays a draft. Another key with the same actor name is not this grant. Revoke with po.source_revoke. An operator key cannot grant it." },
@@ -1683,6 +1830,6 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "ledger.post_bill": { tier: "routine", personOnly: false, summary: "Post one bill to the connected ledger. The same bill posted again returns the first ledger id and sends nothing. A changed bill after posting is a conflict. A rejected or void bill is refused. Preview sends nothing." },
   "ledger.post_payment": { tier: "routine", personOnly: false, summary: "Record one sent payment in the ledger, applied to its posted bill and drawn on the mapped ledger bank account. Payvy has already paid through the customer's bank. Preview sends nothing." },
   "ledger.void": { tier: "confirmed", personOnly: true, summary: "Void the ledger's copy of a bill. Every posted payment is voided first, oldest first, including one the bank later returned. If a payment void is refused the bill stays posted. This cannot be undone, so it asks for confirmation. Only a person with admin may do this. Preview sends nothing." },
-  "event.list": { tier: "read", personOnly: false, summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id." },
+  "event.list": { tier: "read", personOnly: false, summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment." },
   "usage.summary": { tier: "read", personOnly: false, summary: "Monthly AI extraction usage and estimated cost for this organization in UTC." },
 };

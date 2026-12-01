@@ -234,15 +234,17 @@ pub async fn append_event(
     entity_id: Option<Uuid>,
     actor: &str,
     payload: &serde_json::Value,
+    now: DateTime<Utc>,
 ) -> anyhow::Result<i64> {
     let row = sqlx::query(
-        "INSERT INTO events (org_id, kind, entity_id, actor, payload) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO events (org_id, kind, entity_id, actor, payload, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
     .bind(org_id)
     .bind(kind)
     .bind(entity_id)
     .bind(actor)
     .bind(payload)
+    .bind(now)
     .fetch_one(&mut **tx)
     .await?;
     Ok(row.get("id"))
@@ -258,6 +260,17 @@ pub struct Event {
     pub at: DateTime<Utc>,
 }
 
+fn event(r: &sqlx::postgres::PgRow) -> Event {
+    Event {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        entity_id: r.get("entity_id"),
+        actor: r.get("actor"),
+        payload: r.get("payload"),
+        at: r.get("created_at"),
+    }
+}
+
 /// Newest first. `entity` also matches events whose payload names it as
 /// `bill_id`, `vendor_id` or `proposal_id`.
 pub async fn list_events(
@@ -265,28 +278,60 @@ pub async fn list_events(
     entity: Option<Uuid>,
     limit: i64,
 ) -> anyhow::Result<Vec<Event>> {
+    list_events_filtered(tx, entity, &[], limit).await
+}
+
+/// Newest first, keeping only `kinds` when non-empty.
+pub async fn list_events_filtered(
+    tx: &mut Tx,
+    entity: Option<Uuid>,
+    kinds: &[String],
+    limit: i64,
+) -> anyhow::Result<Vec<Event>> {
     let rows = sqlx::query(
         "SELECT id, kind, entity_id, actor, payload, created_at FROM events
-         WHERE $1::uuid IS NULL OR entity_id = $1
+         WHERE ($1::uuid IS NULL OR entity_id = $1
             OR payload->>'bill_id' = $1::text OR payload->>'vendor_id' = $1::text
-            OR payload->>'proposal_id' = $1::text
-         ORDER BY id DESC LIMIT $2",
+            OR payload->>'proposal_id' = $1::text)
+           AND (cardinality($2::text[]) = 0 OR kind = ANY($2::text[]))
+         ORDER BY id DESC LIMIT $3",
     )
     .bind(entity)
+    .bind(kinds)
     .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| Event {
-            id: r.get("id"),
-            kind: r.get("kind"),
-            entity_id: r.get("entity_id"),
-            actor: r.get("actor"),
-            payload: r.get("payload"),
-            at: r.get("created_at"),
-        })
-        .collect())
+    Ok(rows.iter().map(event).collect())
+}
+
+/// Forward from a cursor: events with `id > after_id`, oldest first, and
+/// none created after `not_after` (the reader's safety margin, so a
+/// transaction that started earlier and commits later is not skipped).
+pub async fn list_events_after(
+    tx: &mut Tx,
+    entity: Option<Uuid>,
+    kinds: &[String],
+    after_id: i64,
+    not_after: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<Event>> {
+    let rows = sqlx::query(
+        "SELECT id, kind, entity_id, actor, payload, created_at FROM events
+         WHERE id > $1 AND created_at <= $2
+           AND ($3::uuid IS NULL OR entity_id = $3
+            OR payload->>'bill_id' = $3::text OR payload->>'vendor_id' = $3::text
+            OR payload->>'proposal_id' = $3::text)
+           AND (cardinality($4::text[]) = 0 OR kind = ANY($4::text[]))
+         ORDER BY id ASC LIMIT $5",
+    )
+    .bind(after_id)
+    .bind(not_after)
+    .bind(entity)
+    .bind(kinds)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(event).collect())
 }
 
 /// Marks a confirm token used. False if it was already used, so a retried

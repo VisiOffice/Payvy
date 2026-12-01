@@ -141,6 +141,7 @@ impl Store {
                 "from": before.as_ref().map(view),
                 "to": view(&after),
             }),
+            input.now,
         )
         .await?;
         if preview {
