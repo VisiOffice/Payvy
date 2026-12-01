@@ -1,7 +1,7 @@
 // A table of bills, for All bills and a vendor's page.
 import { Badge } from '@astryxdesign/core/Badge';
 import { Link } from '@astryxdesign/core/Link';
-import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
+import { Table, pixel, proportional, useTableSelection, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { DueText } from '../Due';
 import { date, money } from '../money';
@@ -139,8 +139,51 @@ export function rows(bills: Listed[]): BillRow[] {
   }));
 }
 
-/** Without `showVendor` (on a vendor's own page) the invoice number links to the bill. */
-export function BillsTable({ bills, showVendor = true }: { bills: Listed[]; showVendor?: boolean }) {
+/** Most bills a person can act on at once. */
+export const SELECTION_CAP = 50;
+
+/** Without `showVendor` (on a vendor's own page) the invoice number links to the bill.
+ * Selection is opt-in: pass `selectedIds` and `onSelectedIdsChange`. */
+export function BillsTable({ bills, showVendor = true, selectedIds, onSelectedIdsChange }: {
+  bills: Listed[];
+  showVendor?: boolean;
+  selectedIds?: ReadonlySet<string>;
+  onSelectedIdsChange?: (next: Set<string>) => void;
+}) {
   const columns = showVendor ? COLUMNS : COLUMNS.filter((c) => c.key !== 'vendor');
-  return <div className="payvy-table payvy-grid"><Table data={rows(bills)} columns={columns} idKey="id" hasHover /></div>;
+  const selectable = selectedIds !== undefined && onSelectedIdsChange !== undefined;
+  const selection = useTableSelection<BillRow>({
+    getIsItemSelected: (row) => selectedIds?.has(row.id) ?? false,
+    onSelectItem: ({ item, isSelected }) => {
+      if (!selectedIds || !onSelectedIdsChange) return;
+      const next = new Set(selectedIds);
+      if (isSelected) {
+        if (next.size >= SELECTION_CAP) return;
+        next.add(item.id);
+      } else next.delete(item.id);
+      onSelectedIdsChange(next);
+    },
+    onSelectAll: ({ isAllSelected }) => {
+      if (!selectedIds || !onSelectedIdsChange) return;
+      const next = new Set(selectedIds);
+      // The plugin passes the new desired state, not the current one.
+      if (isAllSelected) {
+        for (const b of bills) {
+          if (next.size >= SELECTION_CAP) break;
+          next.add(b.bill.id);
+        }
+      } else {
+        for (const b of bills) next.delete(b.bill.id);
+      }
+      onSelectedIdsChange(next);
+    },
+    getIsAllSelected: () => bills.length > 0 && bills.every((b) => selectedIds?.has(b.bill.id)),
+    getIsIndeterminate: () => bills.some((b) => selectedIds?.has(b.bill.id)) && !bills.every((b) => selectedIds?.has(b.bill.id)),
+    getRowLabel: (row) => `${row.vendor} invoice ${row.invoice}`,
+  });
+  return (
+    <div className="payvy-table payvy-grid">
+      <Table data={rows(bills)} columns={columns} idKey="id" hasHover {...(selectable ? { plugins: { selection } } : {})} />
+    </div>
+  );
 }

@@ -1,0 +1,193 @@
+// Selecting several bills on All bills and releasing or marking them
+// paid together: one preview and one token per bill, as from each bill's
+// own page. Setup is through the command API; the person's part is here.
+import { expect, test, type Page } from '@playwright/test';
+import { agent, bill, signedOut, state, vendor } from './api';
+import { BASE_URL } from './env';
+import { linkAfter, logMark } from './mail';
+
+async function personCommand(page: Page, command: string, input: object) {
+  const res = await page.request.post(`/api/commands/${command}`, {
+    headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input },
+  });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  return (await res.json()).result;
+}
+
+function selectBox(page: Page, invoice: string) {
+  return page.getByRole('checkbox', { name: new RegExp(`invoice ${invoice}$`) });
+}
+
+async function transfers(): Promise<{ amount: number }[]> {
+  return (await (await fetch(`${state().mercuryUrl}/test/posts`)).json()).transfers;
+}
+
+test('three bills release together through the fake bank', async ({ page }) => {
+  const name = 'Multi Release Vendor';
+  const v = await vendor(name);
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  try {
+    const proposal = await agent<{ proposal: { id: string } }>('vendor.propose_payee', {
+      vendor_id: v, recipient_id: 'recipient-1', method: 'ach',
+    });
+    await personCommand(page, 'vendor.accept_payee', { proposal_id: proposal.proposal.id });
+    const amounts = [10_000, 20_000, 30_000];
+    for (const [i, amount_cents] of amounts.entries()) {
+      await bill({ vendor_id: v, invoice_number: `MR-${i + 1}`, invoice_date: '2026-11-01', amount_cents });
+    }
+    const before = (await transfers()).length;
+
+    await page.goto('/bills');
+    await page.getByLabel('Search bills').fill(name);
+    for (const n of [1, 2, 3]) await selectBox(page, `MR-${n}`).check();
+    await expect(page.getByText('3 selected · $600.00')).toBeVisible();
+    await page.getByRole('button', { name: 'Release…' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText(/Fake Bank Recipient/).first()).toBeVisible();
+    await expect(dialog.getByText(/\$600\.00 will be sent through the bank to 1 payee/)).toBeVisible();
+    await dialog.getByRole('button', { name: 'Release 3 bills' }).click();
+    await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
+    await dialog.getByRole('button', { name: 'Done' }).click();
+    await expect(page.getByText('Released', { exact: true }).first()).toBeVisible();
+
+    const sent = (await transfers()).slice(before);
+    expect(sent).toHaveLength(3);
+    expect(sent.map((t) => t.amount).sort((a, b) => a - b)).toEqual([100, 200, 300]);
+  } finally {
+    await personCommand(page, 'bank.disconnect', { provider: 'mercury' });
+  }
+});
+
+test('four bills mark paid together by card with one reference', async ({ page }) => {
+  const name = 'Multi Card Vendor';
+  const v = await vendor(name);
+  const ids: string[] = [];
+  for (const n of [1, 2, 3, 4]) {
+    ids.push(await bill({ vendor_id: v, invoice_number: `MC-${n}`, invoice_date: '2026-11-01', amount_cents: 5_000 * n }));
+  }
+  await page.goto('/bills');
+  await page.getByLabel('Search bills').fill(name);
+
+  // No payee and no bank: release sends nothing, then mark them paid.
+  for (const n of [1, 2, 3, 4]) await selectBox(page, `MC-${n}`).check();
+  await page.getByRole('button', { name: 'Release…' }).click();
+  let dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Release 4 bills' }).click();
+  await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+
+  for (const n of [1, 2, 3, 4]) await selectBox(page, `MC-${n}`).check();
+  await expect(page.getByText('4 selected')).toBeVisible();
+  await page.getByRole('button', { name: 'Mark paid…' }).click();
+  dialog = page.getByRole('dialog');
+  await expect(dialog.getByText(/does not create one combined payment/)).toBeVisible();
+  await dialog.getByLabel('Reference (optional)').fill('CARD-BATCH-1');
+  await dialog.getByRole('button', { name: 'Check 4 bills' }).click();
+  await dialog.getByRole('button', { name: 'Mark 4 paid' }).click();
+  await expect(dialog.getByText(/Marked paid/).first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(page.locator('table').getByText('Paid', { exact: true }).first()).toBeVisible();
+
+  const today = new Date().toISOString().slice(0, 10);
+  for (const id of ids) {
+    const detail = await agent<{ bill: { state: string; paid_on: string; paid_method: string; paid_reference: string } }>(
+      'bill.get', { bill_id: id });
+    expect(detail.bill).toMatchObject({ state: 'paid', paid_on: today, paid_method: 'card', paid_reference: 'CARD-BATCH-1' });
+  }
+});
+
+test('a bill with a pending revision blocks release until deselected', async ({ page }) => {
+  const name = 'Multi Revision Vendor';
+  const v = await vendor(name);
+  await bill({ vendor_id: v, invoice_number: 'RV-1', invoice_date: '2026-11-01', amount_cents: 10_000 });
+  await bill({ vendor_id: v, invoice_number: 'RV-2', invoice_date: '2026-11-01', amount_cents: 20_000 });
+  // A second copy at a different amount stacks as a pending revision.
+  await agent('bill.create', { vendor_id: v, invoice_number: 'RV-2', invoice_date: '2026-11-01', amount_cents: 25_000 });
+
+  await page.goto('/bills');
+  await page.getByLabel('Search bills').fill(name);
+  await selectBox(page, 'RV-1').check();
+  await selectBox(page, 'RV-2').check();
+  await expect(page.getByRole('button', { name: 'Release…' })).toBeDisabled();
+  await expect(page.getByText(/Can't release: 1 has a pending revision/)).toBeVisible();
+
+  await selectBox(page, 'RV-2').uncheck();
+  await expect(page.getByRole('button', { name: 'Release…' })).toBeEnabled();
+  // The dialog shows the preview refusal shape too: RV-1 alone releases.
+  await page.getByRole('button', { name: 'Release…' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Release 1 bill' }).click();
+  await expect(dialog.getByText('Released', { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+});
+
+test('the header checkbox selects only the rows shown', async ({ page }) => {
+  const name = 'Multi Filter Vendor';
+  const v = await vendor(name);
+  await bill({ vendor_id: v, invoice_number: 'HF-1', invoice_date: '2026-11-01', amount_cents: 10_000 });
+  await bill({ vendor_id: v, invoice_number: 'HF-2', invoice_date: '2026-11-01', amount_cents: 20_000 });
+  const other = await vendor('Other Filter Vendor');
+  await bill({ vendor_id: other, invoice_number: 'HF-9', invoice_date: '2026-11-01', amount_cents: 90_000 });
+
+  await page.goto('/bills');
+  await page.getByLabel('Search bills').fill(name);
+  await page.locator('thead').getByRole('checkbox').check();
+  await expect(page.getByText('2 selected · $300.00')).toBeVisible();
+});
+
+test('a preview refusal is shown per bill and the rest still mark paid', async ({ page }) => {
+  const name = 'Multi Refusal Vendor';
+  const v = await vendor(name);
+  // Released first (nothing sent), so mark_paid previews can run.
+  const a = await bill({ vendor_id: v, invoice_number: 'RF-1', invoice_date: '2026-11-20', amount_cents: 10_000 });
+  await bill({ vendor_id: v, invoice_number: 'RF-2', invoice_date: '2026-11-01', amount_cents: 20_000 });
+  await page.goto('/bills');
+  await page.getByLabel('Search bills').fill(name);
+  for (const n of [1, 2]) await selectBox(page, `RF-${n}`).check();
+  await page.getByRole('button', { name: 'Release…' }).click();
+  let dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+
+  // A paid_on before RF-1's invoice date is refused for that bill only.
+  for (const n of [1, 2]) await selectBox(page, `RF-${n}`).check();
+  await page.getByRole('button', { name: 'Mark paid…' }).click();
+  dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Paid on').fill('Nov 10, 2026');
+  await dialog.getByRole('button', { name: 'Check 2 bills' }).click();
+  await expect(dialog.getByText(/Won't be included:.*paid_on is before the invoice date/)).toBeVisible();
+  await dialog.getByRole('button', { name: 'Mark 1 paid' }).click();
+  await expect(dialog.getByText(/Marked paid/).first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  const detail = await agent<{ bill: { state: string } }>('bill.get', { bill_id: a });
+  expect(detail.bill.state).toBe('open');
+});
+
+test('a person without the Pay permission sees no bulk actions', async ({ page, browser }) => {
+  test.setTimeout(60_000);
+  const name = 'Multi Roles Vendor';
+  const v = await vendor(name);
+  await bill({ vendor_id: v, invoice_number: 'RL-1', invoice_date: '2026-11-01', amount_cents: 10_000 });
+  await personCommand(page, 'person.add', {
+    email: 'multi-clerk@example.com', name: 'Multi Clerk', actor: 'multi-clerk', roles: ['ap_clerk'],
+  });
+  const ctx = await browser.newContext({ baseURL: BASE_URL, storageState: signedOut() });
+  const clerk = await ctx.newPage();
+  try {
+    const mark = logMark(state().serverLog);
+    await clerk.goto('/sign-in');
+    await clerk.getByLabel('Work email').fill('multi-clerk@example.com');
+    await clerk.getByRole('button', { name: 'Email me a link' }).click();
+    await clerk.goto(await linkAfter(state().serverLog, mark));
+    await expect(clerk.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
+    await clerk.goto('/bills');
+    await clerk.getByLabel('Search bills').fill(name);
+    await selectBox(clerk, 'RL-1').check();
+    await expect(clerk.getByText('1 selected')).toBeVisible();
+    await expect(clerk.getByRole('button', { name: 'Release…' })).toHaveCount(0);
+    await expect(clerk.getByRole('button', { name: 'Mark paid…' })).toHaveCount(0);
+  } finally {
+    await ctx.close();
+    await personCommand(page, 'person.remove', { actor: 'multi-clerk' }).catch(() => undefined);
+  }
+});

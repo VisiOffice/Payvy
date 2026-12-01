@@ -11,7 +11,7 @@ import { ApiError, preview, run } from '../api/client';
 import { money } from '../money';
 import { METHOD, type Bill } from './types';
 
-interface Plan {
+export interface Plan {
   bank: string;
   from_account: string;
   mode: string;
@@ -22,7 +22,21 @@ interface Plan {
   then: string;
 }
 
-interface OutsidePlan {
+export interface CardPlan {
+  card: string;
+  nickname: string | null;
+  then: string;
+}
+
+/** One line saying what releasing this bill will do, from its preview. */
+export function describeRelease(plan: Plan | null, outsidePlan: OutsidePlan | null, cardPlan: CardPlan | null): string {
+  if (plan) return `${money(plan.amount_cents)} to ${plan.to} · ${METHOD[plan.method] ?? plan.method} · ${plan.destination}`;
+  if (outsidePlan) return `Paid outside Payvy per declaration on ${outsidePlan.po_number}; releasing sends no payment and marks it paid`;
+  if (cardPlan) return `${cardPlan.card} charges the card on file`;
+  return "Payvy won't send this payment. Pay it however you normally do, then mark it paid.";
+}
+
+export interface OutsidePlan {
   po_number: string;
   amount_cents: number;
   method: string;
@@ -31,7 +45,7 @@ interface OutsidePlan {
   effective: boolean;
 }
 
-interface OutsideWarning {
+export interface OutsideWarning {
   po_number: string;
   count: number;
   message: string;

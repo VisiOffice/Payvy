@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
@@ -8,6 +8,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Page } from '../Page';
 import { run } from '../api/client';
 import { BillsTable, statusOf, type Listed } from '../bills/BillsTable';
+import { BulkBar } from '../bills/BulkActions';
 
 export function Bills({ mine = false }: { mine?: boolean }) {
   const [rows, setRows] = useState<Listed[] | null>(null);
@@ -15,15 +16,21 @@ export function Bills({ mine = false }: { mine?: boolean }) {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('all');
   const [sort, setSort] = useState('newest');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  useEffect(() => {
-    let active = true;
+  // Only the latest request may fill the list: a slow answer for one view
+  // must not land after the person has moved to the other.
+  const request = useRef(0);
+  const load = useCallback(() => {
+    const id = ++request.current;
     setRows(null); setError(null);
     run<{ bills: Listed[] }>('bill.list', mine ? { mine: true } : { limit: 200 })
-      .then(r => { if (active) setRows(r.result.bills); })
-      .catch(e => { if (active) setError(e.message); });
-    return () => { active = false; };
+      .then(r => { if (request.current === id) setRows(r.result.bills); })
+      .catch(e => { if (request.current === id) setError(e.message); });
   }, [mine]);
+  useEffect(() => { load(); }, [load]);
+
+  const selected = useMemo(() => (rows ?? []).filter(r => selectedIds.has(r.bill.id)), [rows, selectedIds]);
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
@@ -58,7 +65,12 @@ export function Bills({ mine = false }: { mine?: boolean }) {
         {rows.length === 200 && <span>Most recent 200 bills. Search and filters apply to these bills.</span>}</div>
       {!rows.length ? <EmptyState title="No bills yet" description="Add an invoice to get started. Bills also arrive by email." />
         : !filtered.length ? <EmptyState title="No matching bills" description="Try another vendor, invoice number, or status." />
-        : <BillsTable bills={filtered} />}
+        : <>
+            {!mine && <BulkBar bills={selected} onClear={() => setSelectedIds(new Set())}
+              onDone={() => { setSelectedIds(new Set()); load(); }} />}
+            <BillsTable bills={filtered} selectedIds={mine ? undefined : selectedIds}
+              onSelectedIdsChange={mine ? undefined : setSelectedIds} />
+          </>}
     </>}
   </Page>;
 }
