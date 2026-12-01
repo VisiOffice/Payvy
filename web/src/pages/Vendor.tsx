@@ -26,6 +26,7 @@ import { VendorAutoPayLimit } from './AutoPaySettings';
 import { VendorPoSettings, type FieldExample } from './VendorPoSettings';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
 import { BillsTable, type Listed } from '../bills/BillsTable';
+import { BulkBar } from '../bills/BulkActions';
 import { METHOD } from '../inbox/types';
 import { date } from '../money';
 import { describeStep, type Current } from '../workflow';
@@ -68,6 +69,7 @@ export function VendorPage() {
   const [location, setLocation] = useState('');
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const workflowRef = useRef<HTMLDivElement>(null);
 
   const loadVendor = useCallback(async () => {
@@ -151,7 +153,15 @@ export function VendorPage() {
         <Heading level={2}>Bills</Heading>
         {!bills && <Spinner label="Loading bills" />}
         {bills && bills.length === 0 && <EmptyState title="No bills from this vendor yet" />}
-        {bills && bills.length > 0 && <BillsTable bills={bills} showVendor={false} />}
+        {bills && bills.length > 0 && <>
+          <BulkBar bills={bills.filter(b => selectedIds.has(b.bill.id))} onClear={() => setSelectedIds(new Set())}
+            onDone={async () => {
+              setSelectedIds(new Set());
+              const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
+              setBills(r.result.bills);
+            }} />
+          <BillsTable bills={bills} showVendor={false} selectedIds={selectedIds} onSelectedIdsChange={setSelectedIds} />
+        </>}
       </VStack>
 
       <HStack gap={6} wrap="wrap" vAlign="start">

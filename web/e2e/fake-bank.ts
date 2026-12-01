@@ -59,6 +59,7 @@ export function startFakeBank(port: number): Promise<http.Server> {
   let rampTokenRequests = 0;
   let rampWrites = 0;
   const cardTransactions: Record<string, unknown>[] = [];
+  const transfers: Record<string, unknown>[] = [];
 
   const server = http.createServer(async (req, res) => {
     const path = new URL(req.url ?? '/', 'http://bank').pathname;
@@ -97,7 +98,7 @@ export function startFakeBank(port: number): Promise<http.Server> {
     }
 
     // Test controls: how many invitations were sent; complete them all.
-    if (path === '/mercury/test/posts') return send(res, 200, { posts, recipientPosts });
+    if (path === '/mercury/test/posts') return send(res, 200, { posts, recipientPosts, transfers });
     if (path === '/mercury/test/charge') {
       const charge = await json(req);
       const at = String(charge.at ?? new Date().toISOString());
@@ -132,7 +133,22 @@ export function startFakeBank(port: number): Promise<http.Server> {
       recipientPosts++;
       return send(res, 200, { ...body, id: `recipient-entered-${recipientPosts}`, status: 'active', defaultPaymentMethod: 'ach' });
     }
-    if (path === '/mercury/recipients') return send(res, 200, { recipients: [] });
+    if (path === '/mercury/recipients' && req.method !== 'POST') {
+      return send(res, 200, {
+        recipients: [{
+          id: 'recipient-1', name: 'Fake Bank Recipient', status: 'active', emails: ['ar@example.com'],
+          electronicRoutingInfo: { accountNumber: '000123456789', routingNumber: '121000248' },
+        }],
+      });
+    }
+    if (path.startsWith('/mercury/account/') && path.endsWith('/request-send-money') && req.method === 'POST') {
+      const body = await json(req);
+      transfers.push(body);
+      return send(res, 200, { requestId: `req-${transfers.length}`, status: 'pendingApproval' });
+    }
+    if (path.startsWith('/mercury/request-send-money/')) {
+      return send(res, 200, { requestId: path.split('/').pop(), status: 'pendingApproval' });
+    }
     if (path === '/mercury/recipients/invites' && req.method === 'POST') {
       const body = await json(req);
       const id = `invite-${++posts}`;
@@ -150,6 +166,12 @@ export function startFakeBank(port: number): Promise<http.Server> {
       return send(res, invite ? 200 : 404, invite ?? {});
     }
     if (path === `/mercury/recipient/${INVITED_RECIPIENT.id}`) return send(res, 200, INVITED_RECIPIENT);
+    if (path === '/mercury/recipient/recipient-1') {
+      return send(res, 200, {
+        id: 'recipient-1', name: 'Fake Bank Recipient', status: 'active', emails: ['ar@example.com'],
+        electronicRoutingInfo: { accountNumber: '000123456789', routingNumber: '121000248' },
+      });
+    }
 
     if (path === '/rho/accounts') return send(res, 200, { accounts: RHO_ACCOUNTS, page: { next_page_token: null } });
     if (path === '/rho/transactions') {

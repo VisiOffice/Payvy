@@ -1,0 +1,330 @@
+// Release or mark paid several selected bills: one preview and one
+// single-use token per bill, one commit per bill, exactly as from a
+// bill's own page. No batch command exists; this is N single calls.
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
+import { DateInput } from '@astryxdesign/core/DateInput';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { HStack } from '@astryxdesign/core/HStack';
+import { Selector } from '@astryxdesign/core/Selector';
+import { Spinner } from '@astryxdesign/core/Spinner';
+import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { VStack } from '@astryxdesign/core/VStack';
+import { preview, run } from '../api/client';
+import { date, money } from '../money';
+import { useCan } from '../permissions';
+import { billStatus } from '../status';
+import { describeRelease, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
+import { SELECTION_CAP, statusOf, type Listed } from './BillsTable';
+
+type ISODate = NonNullable<ComponentProps<typeof DateInput>['value']>;
+
+/** Why this bill can't be released now, in a few words; null when it can. */
+export function releaseBlock(l: Listed): string | null {
+  if (l.pending_revision_amount_cents != null) return 'has a pending revision';
+  const s = statusOf(l);
+  if (s === 'awaiting_release') return null;
+  if (s === 'ready_to_pay') return 'pays automatically';
+  if (s === 'awaiting_approval') return 'needs approval';
+  return `is ${billStatus(s).label.toLocaleLowerCase()}`;
+}
+
+/** Why this bill can't be marked paid now; null when it can. */
+export function markPaidBlock(l: Listed): string | null {
+  const s = statusOf(l);
+  if (s === 'released' || s === 'ready_to_pay') return null;
+  if (s === 'awaiting_release') return 'is not released yet';
+  if (s === 'awaiting_approval') return 'needs approval';
+  return `is ${billStatus(s).label.toLocaleLowerCase()}`;
+}
+
+function blockSummary(blocks: (string | null)[]): string | null {
+  const counts = new Map<string, number>();
+  for (const b of blocks) if (b) counts.set(b, (counts.get(b) ?? 0) + 1);
+  if (!counts.size) return null;
+  return [...counts.entries()].map(([why, n]) => `${n} ${why}`).join(', ');
+}
+
+export function BulkBar({ bills, onClear, onDone }: { bills: Listed[]; onClear: () => void; onDone: () => void }) {
+  const can = useCan();
+  const [open, setOpen] = useState<'release' | 'mark_paid' | null>(null);
+  const total = bills.reduce((sum, l) => sum + l.bill.amount_cents, 0);
+  const releaseWhy = blockSummary(bills.map(releaseBlock));
+  const markWhy = blockSummary(bills.map(markPaidBlock));
+  const canRelease = can('bill.release');
+  const canMarkPaid = can('bill.mark_paid');
+  if (!bills.length) return null;
+  return (
+    <>
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        <Text weight="semibold">{bills.length} selected · {money(total)}</Text>
+        {bills.length >= SELECTION_CAP && <Text type="supporting">That is the most you can pick at once (50).</Text>}
+        {canRelease && (
+          <Button label="Release…" variant="primary" size="sm" isDisabled={!!releaseWhy} onClick={() => setOpen('release')} />
+        )}
+        {canMarkPaid && (
+          <Button label="Mark paid…" variant="secondary" size="sm" isDisabled={!!markWhy} onClick={() => setOpen('mark_paid')} />
+        )}
+        <Button label="Clear selection" variant="ghost" size="sm" onClick={onClear} />
+      </HStack>
+      {canRelease && releaseWhy && <Text type="supporting">Can't release: {releaseWhy}.</Text>}
+      {canMarkPaid && markWhy && <Text type="supporting">Can't mark paid: {markWhy}.</Text>}
+      {open === 'release' && (
+        <BulkReleaseDialog bills={bills} onClose={() => setOpen(null)} onDone={() => { setOpen(null); onDone(); }} />
+      )}
+      {open === 'mark_paid' && (
+        <BulkMarkPaidDialog bills={bills} onClose={() => setOpen(null)} onDone={() => { setOpen(null); onDone(); }} />
+      )}
+    </>
+  );
+}
+
+interface Row {
+  listed: Listed;
+  phase: 'previewing' | 'ready' | 'refused' | 'committing' | 'done' | 'failed';
+  token?: string;
+  plan?: Plan | null;
+  cardPlan?: CardPlan | null;
+  outsidePlan?: OutsidePlan | null;
+  outsideWarning?: OutsideWarning | null;
+  message?: string;
+}
+
+function RowLine({ row, detail }: { row: Row; detail: string }) {
+  const l = row.listed;
+  return (
+    <HStack gap={3} hAlign="between" vAlign="center">
+      <VStack gap={0}>
+        <Text>{l.bill.vendor_name} · {l.bill.invoice_number} · {money(l.bill.amount_cents)}</Text>
+        <Text type="supporting">{detail}</Text>
+      </VStack>
+      {row.phase === 'previewing' && <Spinner label="Checking" />}
+      {row.phase === 'committing' && <Spinner label="Working" />}
+    </HStack>
+  );
+}
+
+function rowDetail(row: Row): string {
+  switch (row.phase) {
+    case 'previewing': return 'Checking what will happen…';
+    case 'ready': return row.message ?? 'Ready';
+    case 'refused': return `Won't be included: ${row.message ?? 'refused'}`;
+    case 'committing': return 'Working…';
+    case 'done': return row.message ?? 'Done';
+    case 'failed': return `Failed: ${row.message ?? 'failed'}`;
+  }
+}
+
+function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]; onClose: () => void; onDone: () => void }) {
+  // The bills as picked when the dialog opened: a re-render of the page
+  // behind it must never restart the previews while releases are going out.
+  const [bills] = useState(picked);
+  const [rows, setRows] = useState<Row[]>(() => bills.map((listed) => ({ listed, phase: 'previewing' as const })));
+  const [payElsewhere, setPayElsewhere] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [finished, setFinished] = useState(false);
+  const stopRef = useRef(false);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+
+  useEffect(() => {
+    let active = true;
+    stopRef.current = false;
+    setRows(bills.map((listed) => ({ listed, phase: 'previewing' as const })));
+    (async () => {
+      for (const listed of bills) {
+        if (!active || stopRef.current) return;
+        try {
+          const p = await preview<{ payment_plan?: Plan; card_plan?: CardPlan; outside_declaration_plan?: OutsidePlan; outside_declaration_warning?: OutsideWarning }>(
+            'bill.release',
+            { bill_id: listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}) },
+          );
+          if (!active) return;
+          const plan = p.result.payment_plan ?? null;
+          const cardPlan = p.result.card_plan ?? null;
+          const outsidePlan = p.result.outside_declaration_plan ?? null;
+          setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id ? {
+            ...r, phase: 'ready', token: p.confirm_token,
+            plan, cardPlan, outsidePlan,
+            outsideWarning: p.result.outside_declaration_warning ?? null,
+            message: describeRelease(plan, outsidePlan, cardPlan),
+          } : r));
+        } catch (e) {
+          if (!active) return;
+          setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id
+            ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e) } : r));
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [bills, payElsewhere]);
+
+  const ready = rows.filter((r) => r.phase === 'ready');
+  const bankTotal = ready.reduce((sum, r) => sum + (r.plan?.amount_cents ?? 0), 0);
+  const payees = new Set(ready.map((r) => r.plan?.to).filter(Boolean)).size;
+  const sendsNothing = ready.filter((r) => !r.plan).length;
+  const previewing = rows.some((r) => r.phase === 'previewing');
+  const hasPayElsewhereRefusal = rows.some((r) => r.phase === 'refused' && r.message && (r.message.includes('payee') || r.message.includes('Ramp payments are not enabled')));
+
+  async function commitAll() {
+    setRunning(true);
+    for (const row of rowsRef.current) {
+      if (stopRef.current) break;
+      if (row.phase !== 'ready' || !row.token) continue;
+      setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'committing' } : r));
+      try {
+        await run('bill.release', { bill_id: row.listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}) }, row.token);
+        setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'done', message: 'Released' } : r));
+      } catch (e) {
+        // Never retry a failed commit automatically: a release can send money.
+        setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id
+          ? { ...r, phase: 'failed', message: e instanceof Error ? e.message : String(e) } : r));
+      }
+    }
+    setRunning(false);
+    setFinished(true);
+  }
+
+  function close() {
+    if (running) {
+      // Stop after the bill in flight; what is committed stays committed.
+      stopRef.current = true;
+      onDone();
+      return;
+    }
+    if (finished) { onDone(); return; }
+    onClose();
+  }
+
+  return (
+    <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
+      <DialogHeader title={`Release ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} subtitle="Each bill is previewed and released on its own, as from its own page" onOpenChange={(open) => !open && close()} />
+      <VStack gap={4} padding={4}>
+        {hasPayElsewhereRefusal && !payElsewhere && (
+          <CheckboxInput label="Pay these another way (release all without sending through the bank)" value={payElsewhere} onChange={setPayElsewhere} />
+        )}
+        {payElsewhere && <Text type="supporting">Releasing to pay another way applies to the whole selection.</Text>}
+        <VStack gap={2}>
+          {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
+        </VStack>
+        {!previewing && ready.length > 0 && (
+          <Text>{money(bankTotal)} will be sent through the bank to {payees} {payees === 1 ? 'payee' : 'payees'}; {sendsNothing} {sendsNothing === 1 ? 'bill sends' : 'bills send'} nothing.</Text>
+        )}
+        {rows.some((r) => r.outsideWarning) && (
+          <Banner status="warning" title="Unmatched outside-payment declaration" description="A selected bill's purchase order has an unmatched outside-payment declaration. Review it before sending money so the bill isn't paid twice." />
+        )}
+        {running && <Text type="supporting">Closing this dialog stops after the bill in flight. What was already committed stays committed.</Text>}
+        <HStack gap={2} hAlign="end">
+          <Button label={finished ? 'Done' : 'Cancel'} variant="ghost" onClick={close} />
+          {!finished && (
+            <Button label={`Release ${ready.length} ${ready.length === 1 ? 'bill' : 'bills'}`} variant="primary" isDisabled={previewing || running || ready.length === 0} clickAction={commitAll} />
+          )}
+        </HStack>
+      </VStack>
+    </Dialog>
+  );
+}
+
+const METHODS = [
+  { value: 'ach', label: 'ACH' }, { value: 'check', label: 'Check' }, { value: 'wire', label: 'Wire' },
+  { value: 'card', label: 'Card' }, { value: 'other', label: 'Other' },
+] as const;
+type Method = (typeof METHODS)[number]['value'];
+
+function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[]; onClose: () => void; onDone: () => void }) {
+  const [bills] = useState(picked);
+  const today = new Date().toISOString().slice(0, 10) as ISODate;
+  const [paidOn, setPaidOn] = useState<string>(today);
+  const [method, setMethod] = useState<Method>('card');
+  const [reference, setReference] = useState('');
+  const [stage, setStage] = useState<'form' | 'preview' | 'running' | 'finished'>('form');
+  const [rows, setRows] = useState<Row[]>(() => bills.map((listed) => ({ listed, phase: 'previewing' as const })));
+  const stopRef = useRef(false);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const input = useMemo(() => ({
+    paid_on: paidOn,
+    method,
+    ...(reference.trim() ? { reference: reference.trim() } : {}),
+  }), [paidOn, method, reference]);
+  const ready = rows.filter((r) => r.phase === 'ready');
+  const previewing = rows.some((r) => r.phase === 'previewing');
+  const future = paidOn > today;
+
+  async function check() {
+    setStage('preview');
+    setRows(bills.map((listed) => ({ listed, phase: 'previewing' as const })));
+    for (const listed of bills) {
+      if (stopRef.current) return;
+      try {
+        const p = await preview('bill.mark_paid', { bill_id: listed.bill.id, ...input });
+        setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id ? {
+          ...r, phase: 'ready', token: p.confirm_token,
+          message: `Paid ${date(paidOn)} by ${METHODS.find((m) => m.value === method)?.label ?? method}${reference.trim() ? ` · ref ${reference.trim()}` : ''}`,
+        } : r));
+      } catch (e) {
+        setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id
+          ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e) } : r));
+      }
+    }
+  }
+
+  async function commitAll() {
+    setStage('running');
+    for (const row of rowsRef.current) {
+      if (stopRef.current) break;
+      if (row.phase !== 'ready' || !row.token) continue;
+      setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'committing' } : r));
+      try {
+        await run('bill.mark_paid', { bill_id: row.listed.bill.id, ...input }, row.token);
+        setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'done', message: `Marked paid ${date(paidOn)}` } : r));
+      } catch (e) {
+        setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id
+          ? { ...r, phase: 'failed', message: e instanceof Error ? e.message : String(e) } : r));
+      }
+    }
+    setStage('finished');
+  }
+
+  function close() {
+    if (stage === 'running') { stopRef.current = true; onDone(); return; }
+    if (stage === 'finished') { onDone(); return; }
+    onClose();
+  }
+
+  return (
+    <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
+      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle="One payment that covered several invoices" onOpenChange={(open) => !open && close()} />
+      <VStack gap={4} padding={4}>
+        <Text>
+          The same date, method and reference are recorded on every selected bill, for one payment that covered several
+          invoices. This records several bills paid; it does not create one combined payment.
+        </Text>
+        <DateInput label="Paid on" format="date" value={/^\d{4}-\d{2}-\d{2}$/.test(paidOn) ? (paidOn as ISODate) : undefined}
+          max={today} onChange={(v) => setPaidOn(v ?? '')} isRequired isDisabled={stage !== 'form'} />
+        {future && <Banner status="error" title="Paid on can't be in the future" />}
+        <Selector label="Method" value={method} onChange={(v) => setMethod(v as Method)} options={[...METHODS]} isDisabled={stage !== 'form'} />
+        <TextInput label="Reference (optional)" value={reference} onChange={setReference}
+          placeholder="Check number, transfer id" isDisabled={stage !== 'form'} />
+        {stage !== 'form' && (
+          <VStack gap={2}>
+            {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
+          </VStack>
+        )}
+        {stage === 'running' && <Text type="supporting">Closing this dialog stops after the bill in flight. What was already committed stays committed.</Text>}
+        <HStack gap={2} hAlign="end">
+          <Button label={stage === 'finished' ? 'Done' : 'Cancel'} variant="ghost" onClick={close} />
+          {stage === 'form' && (
+            <Button label={`Check ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} variant="primary" isDisabled={!paidOn || future} clickAction={check} />
+          )}
+          {stage === 'preview' && (
+            <Button label={`Mark ${ready.length} paid`} variant="primary" isDisabled={previewing || ready.length === 0} clickAction={commitAll} />
+          )}
+        </HStack>
+      </VStack>
+    </Dialog>
+  );
+}
