@@ -13,6 +13,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import type { VendorProposePayeeInput } from '../api/commands.gen';
 import { METHOD } from '../inbox/types';
+import { useCan } from '../permissions';
 
 interface Recipient {
   id: string;
@@ -21,6 +22,7 @@ interface Recipient {
   methods: { method: VendorProposePayeeInput['method']; destination: string }[];
 }
 
+type Method = VendorProposePayeeInput['method'];
 const SHOWN = 8;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -48,13 +50,26 @@ export function ChooseRecipientDialog({ vendor, onClose, onChanged }: {
     return needle ? all.filter((r) => r.name.toLowerCase().includes(needle)) : all;
   }, [recipients, search]);
 
-  async function propose(r: Recipient, method: VendorProposePayeeInput['method']) {
+  // Whoever may accept a payee does both steps here, with one confirmation:
+  // the proposal and the acceptance are still two commands on the record.
+  const canAccept = useCan()('vendor.accept_payee');
+  const [picked, setPicked] = useState<{ recipient: Recipient; method: Method; destination: string } | null>(null);
+
+  async function confirm() {
+    if (!picked) return;
     setBusy(true); setError(null);
     try {
-      await run('vendor.propose_payee', { vendor_id: vendor.id, recipient_id: r.id, method });
+      const r = await run<{ proposal: { id: string } }>('vendor.propose_payee', {
+        vendor_id: vendor.id, recipient_id: picked.recipient.id, method: picked.method,
+      });
+      if (canAccept) await run('vendor.accept_payee', { proposal_id: r.result.proposal.id });
       await onChanged();
       onClose();
-    } catch (e) { setError(message(e)); } finally { setBusy(false); }
+    } catch (e) {
+      // The proposal may stand even if accepting it failed: show what is there.
+      await onChanged().catch(() => {});
+      setError(message(e));
+    } finally { setBusy(false); }
   }
 
   const close = () => { if (!busy) onClose(); };
@@ -62,7 +77,24 @@ export function ChooseRecipientDialog({ vendor, onClose, onChanged }: {
     <Dialog isOpen onOpenChange={(o) => !o && close()} width={520} purpose="form">
       <DialogHeader title="Choose a recipient from your bank" subtitle={vendor.name} onOpenChange={(o) => !o && close()} />
       <VStack gap={3} padding={4}>
-        <Text type="supporting">Pick who you already pay at the bank. It then waits in Waiting on you to be accepted.</Text>
+        {picked ? (
+          <VStack gap={3}>
+            <Text>
+              Pay {vendor.name} by {METHOD[picked.method] ?? picked.method} to {picked.recipient.name} {picked.destination}?
+            </Text>
+            <Text type="supporting">
+              {canAccept
+                ? 'Check the last four digits against the account you already pay. Bills from this vendor are paid there from now on.'
+                : 'This proposes the change. Someone who can release payments accepts it in Waiting on you.'}
+            </Text>
+            {error && <Banner status="error" title={error} />}
+            <HStack gap={2} hAlign="end">
+              <Button label="Back" variant="ghost" isDisabled={busy} onClick={() => { setPicked(null); setError(null); }} />
+              <Button label={canAccept ? 'Use this account' : 'Propose'} variant="primary" isDisabled={busy} clickAction={confirm} />
+            </HStack>
+          </VStack>
+        ) : (<>
+        <Text type="supporting">Pick who you already pay at the bank.</Text>
         <TextInput label="Search recipients" value={search} onChange={setSearch} placeholder={vendor.name} isDisabled={busy} />
         {!recipients && !error && <Spinner label="Loading recipients" />}
         {error && <Banner status="error" title={error} />}
@@ -79,12 +111,13 @@ export function ChooseRecipientDialog({ vendor, onClose, onChanged }: {
             </div>
             <div style={{ flex: '0 0 auto' }}>
               <Button label="Choose" aria-label={`Choose ${r.name} by ${METHOD[m.method] ?? m.method}`} variant="secondary" size="sm"
-                isDisabled={busy} clickAction={() => propose(r, m.method)} />
+                isDisabled={busy} onClick={() => setPicked({ recipient: r, method: m.method, destination: m.destination })} />
             </div>
           </HStack>
         )))}
         {found.length > SHOWN && <Text type="supporting">Showing {SHOWN} of {found.length}. Search to narrow the list.</Text>}
         <HStack hAlign="end"><Button label="Cancel" variant="ghost" isDisabled={busy} onClick={close} /></HStack>
+        </>)}
       </VStack>
     </Dialog>
   );
