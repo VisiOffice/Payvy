@@ -86,7 +86,6 @@ fn redact_reference(s: &str) -> String {
     out
 }
 
-
 fn valid_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
     if email.len() > 320
