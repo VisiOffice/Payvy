@@ -536,8 +536,16 @@ export function BillPage() {
   );
 }
 
+/** A PO's period as printed dates: both ends, one end, or nothing. */
+function periodText(start?: string | null, end?: string | null): string | null {
+  if (start && end) return start === end ? date(start) : `${date(start)} – ${date(end)}`;
+  if (start) return `from ${date(start)}`;
+  if (end) return `until ${date(end)}`;
+  return null;
+}
+
 interface PoPreview {
-  candidates: { po_id: string; po_number: string; service_address?: string | null; vendor_reference?: string | null; available_cents: number; proposed_cents: number; verified_reference: boolean; over_period: boolean; quantity_findings: { kind: string; detail: string }[] }[];
+  candidates: { po_id: string; po_number: string; service_address?: string | null; vendor_reference?: string | null; period_start?: string | null; period_end?: string | null; available_cents: number; proposed_cents: number; verified_reference: boolean; over_period: boolean; quantity_findings: { kind: string; detail: string }[] }[];
 }
 
 function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>): string {
@@ -1011,7 +1019,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
             <VStack gap={0}>
               <Text weight="semibold">{c.po_number}</Text>
               <Text type="supporting">
-                {[c.service_address, c.vendor_reference, `${money(c.available_cents)} available`].filter(Boolean).join(' · ')}
+                {[c.service_address, periodText(c.period_start, c.period_end), c.vendor_reference, `${money(c.available_cents)} available`].filter(Boolean).join(' · ')}
               </Text>
               {(c.over_period || c.quantity_findings.length > 0) && (
                 <Text type="supporting">
