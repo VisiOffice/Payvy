@@ -91,8 +91,9 @@ test('approve an agent connection, use it on /mcp, and revoke it in Settings > A
   expect(names).toContain('vendor_list');
   expect(names).not.toContain('vendor_create');
 
-  // Open Settings > Agents, see the connection, and revoke it.
+  // Open Settings > Agents > MCP agents, see the connection, and revoke it.
   await page.goto(`${origin}/settings/agents`);
+  await page.getByRole('tab', { name: 'MCP agents' }).click();
   await expect(page.getByText('E2E AI Client')).toBeVisible();
   await expect(page.getByText('Read only')).toBeVisible();
 
