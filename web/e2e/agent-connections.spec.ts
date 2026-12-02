@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { signedOut, state } from './api';
-import { PERSON } from './env';
+import { BASE_URL, PERSON } from './env';
 import { linkAfter, logMark } from './mail';
 
 function pkcePair(seed: string) {
@@ -19,7 +19,7 @@ test('approve an agent connection, use it on /mcp, and revoke it in Settings > A
   page,
   request,
 }) => {
-  const origin = new URL(page.url() === 'about:blank' ? state().url : page.url()).origin;
+  const origin = new URL(BASE_URL).origin;
   const redirectUri = 'http://127.0.0.1:19999/oauth/callback';
 
   // Register a test OAuth client.
@@ -115,8 +115,8 @@ test.describe('signed out', () => {
     page,
     request,
   }) => {
-    const { url: baseUrl, serverLog: log } = state();
-    const origin = new URL(baseUrl).origin;
+    const { serverLog: log } = state();
+    const origin = new URL(BASE_URL).origin;
     const redirectUri = 'http://127.0.0.1:19998/oauth/callback';
 
     const regRes = await request.post(`${origin}/oauth/register`, {
