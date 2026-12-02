@@ -12,6 +12,7 @@ import { preview, run } from '../api/client';
 import type { CommandInputs } from '../api/commands.gen';
 import { METHOD } from '../inbox/types';
 import { RecipientDialog } from './RecipientDialog';
+import { ChooseRecipientDialog } from './ChooseRecipientDialog';
 
 export interface PayeeInvite {
   id: string;
@@ -39,6 +40,7 @@ export function PayeeInvites({ vendor, invites, payees, onChanged }: {
   const [loaded, setLoaded] = useState(false);
   const [open, setOpen] = useState(false);
   const [entering, setEntering] = useState(false);
+  const [choosing, setChoosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
@@ -54,9 +56,11 @@ export function PayeeInvites({ vendor, invites, payees, onChanged }: {
     {current.map(invite => <InviteStatus key={invite.id} invite={invite} proposalStatus={payees.find(p => p.id === invite.proposal_id)?.status} onChanged={onChanged} />)}
     {loaded && !connection && <Text type="supporting">Connect Mercury to invite this vendor to supply payment details.</Text>}
     {connection?.provider === 'mercury' && !pending && <HStack gap={2} wrap="wrap">
+      <Allowed command="vendor.propose_payee"><Button label="Choose from your bank…" variant="secondary" onClick={() => setChoosing(true)} /></Allowed>
       <Allowed command="vendor.invite_payee"><Button label="Invite payment details…" variant="secondary" onClick={() => setOpen(true)} /></Allowed>
       <Allowed command="vendor.create_recipient"><Button label="Enter bank details…" variant="ghost" onClick={() => setEntering(true)} /></Allowed>
     </HStack>}
+    {choosing && <ChooseRecipientDialog vendor={vendor} onClose={() => setChoosing(false)} onChanged={onChanged} />}
     {entering && <RecipientDialog vendor={vendor} onClose={() => setEntering(false)} onChanged={onChanged} />}
     {open && <InviteDialog vendor={vendor} onClose={() => setOpen(false)} onChanged={onChanged} />}
   </VStack>;
