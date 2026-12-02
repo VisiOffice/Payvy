@@ -209,6 +209,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   and never replay unknown delivery. Only explicit rate limits get bounded retries. Preview
   never sends. Initial notices and capped approval reminders are unique by bill/step/person/
   ordinal. Sender response bodies must never enter history or events. See `docs/notifications.md`.
+- **Remittance emails go only to an address a person set** (`remittance.*`, `vendor.set_remittance_*`,
+  migration 0045). One per payment, queued when the bill is recorded paid — bank-sent, card
+  charge, or paid another way — never at release or preview, and never to the vendor's contact
+  email (agents and extraction can write that). A person's untick at payment time is kept on
+  the payment (bank: `payments`, card: `card_charges`) and honoured whenever it settles; the
+  worker rechecks switch, override and address before claiming, with the workflow notices'
+  discipline. No account digits, links or ids in the mail. See `docs/notifications.md`.
 - **Hosted plans are entitlements the core enforces** (`entitlements.rs`, `org_entitlements`,
   docs/hosted.md). `PAYVY_HOSTED=true` (needs `PAYVY_OPERATOR_KEY`) gates `reader` before every
   paid model call and `payments` before every new bank payment (`Cx::require`); no stored row

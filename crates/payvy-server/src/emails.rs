@@ -174,6 +174,7 @@ pub fn sign_in(to: &str, link: &str, link_minutes: i64) -> Mail {
     );
     Mail {
         to: to.to_owned(),
+        reply_to: None,
         subject: "Sign in to Payvy".into(),
         text: format!("Open this link to sign in to Payvy:\n\n{link}\n\n{rules}\n"),
         html: Some(frame(
@@ -290,9 +291,182 @@ pub fn welcome(w: &Welcome<'_>) -> Mail {
     let preview = format!("Sign in to {company} and send your first bill.");
     Mail {
         to: w.to.to_owned(),
+        reply_to: None,
         html: Some(frame(&escape(&subject), &preview, &body, w.public_url)),
         subject,
         text,
+    }
+}
+
+/// A payment's method in words, as a vendor reads it.
+pub fn method_word(method: &str) -> &'static str {
+    match method {
+        "ach" => "ACH",
+        "check" => "Check",
+        "domestic_wire" | "wire" => "Wire",
+        "real_time_payment" => "Real-time payment",
+        "card" => "Card",
+        "cash" => "Cash",
+        _ => "Another way",
+    }
+}
+
+fn timing_line(method: &str) -> &'static str {
+    match method {
+        "ach" => "ACH payments usually take a few business days to arrive.",
+        "domestic_wire" | "wire" => "Wire payments usually arrive the same or next business day.",
+        "check" => "A check payment is sent by mail and can take several days to arrive.",
+        "real_time_payment" => "Real-time payments usually arrive within minutes.",
+        _ => "Payments can take a few business days to arrive.",
+    }
+}
+
+fn money(cents: i64) -> String {
+    format!("${}.{:02}", cents / 100, (cents % 100).abs())
+}
+
+fn day(d: chrono::NaiveDate) -> String {
+    format!("{}", d.format("%B %d, %Y"))
+}
+
+/// What a remittance email says, per kind. Everything a person typed is
+/// escaped in the HTML part; there are no links anywhere in this mail.
+pub struct Remittance<'a> {
+    pub to: &'a str,
+    pub reply_to: Option<&'a str>,
+    /// bank, card, or outside.
+    pub kind: &'a str,
+    pub company: &'a str,
+    pub vendor: &'a str,
+    pub amount_cents: i64,
+    pub method: &'a str,
+    /// The date it was sent, charged, or recorded paid.
+    pub on: chrono::NaiveDate,
+    pub invoice_number: &'a str,
+    pub invoice_date: chrono::NaiveDate,
+    pub bill_memo: Option<&'a str>,
+    /// What the vendor sees on the bank transaction (bank kind only).
+    pub bank_memo: Option<&'a str>,
+    /// The card the vendor charged, last four (card kind only).
+    pub card_last_four: Option<&'a str>,
+    /// What a person typed as the payment reference (outside kind only).
+    pub reference: Option<&'a str>,
+}
+
+/// The frame for mail that carries no link at all: the wordmark, the
+/// body, and no anchor anywhere.
+fn plain_frame(title: &str, preview: &str, body: &str) -> String {
+    format!(
+        concat!(
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+            "<meta name=\"color-scheme\" content=\"light dark\">\n",
+            "<meta name=\"supported-color-schemes\" content=\"light dark\">\n<title>{title}</title>\n</head>\n",
+            "<body style=\"margin:0;padding:0;color-scheme:light dark;\">\n",
+            "<div style=\"display:none;max-height:0;overflow:hidden;opacity:0;\">{preview}</div>\n",
+            "<div style=\"max-width:520px;margin:0 auto;padding:32px 24px;font-family:{FONT};font-size:16px;line-height:1.55;\">\n",
+            "<p style=\"margin:0 0 36px;font-size:26px;font-weight:760;letter-spacing:-1px;line-height:1;\">",
+            "Payvy<span style=\"color:{RED};\">.</span></p>\n{body}</div>\n</body>\n</html>\n",
+        ),
+        title = title,
+        preview = preview,
+        body = body,
+        FONT = FONT,
+        RED = RED,
+    )
+}
+
+fn row(label: &str, value: &str) -> String {
+    format!(
+        "<p style=\"margin:0 0 8px;\"><span style=\"color:{MUTED};\">{label}:</span> {value}</p>\n",
+        label = label,
+        value = value,
+        MUTED = MUTED,
+    )
+}
+
+/// A remittance advice: what was paid, how, when, and for which invoice.
+/// No account digits, no links, no ids, nothing about approvals.
+pub fn remittance(r: &Remittance<'_>) -> Mail {
+    let subject = match r.kind {
+        "outside" => format!(
+            "Invoice {} recorded as paid by {}",
+            r.invoice_number, r.company
+        ),
+        _ => format!("Payment from {}: invoice {}", r.company, r.invoice_number),
+    };
+    let method = method_word(r.method);
+    let mut lines: Vec<String> = Vec::new();
+    let intro = match r.kind {
+        "card" => format!("{} charged the card on file for this invoice.", r.vendor),
+        "outside" => format!("{} recorded this invoice as paid.", r.company),
+        _ => format!("{} sent a payment to {}.", r.company, r.vendor),
+    };
+    lines.push(format!("Amount: {}", money(r.amount_cents)));
+    match r.kind {
+        "card" => {
+            if let Some(last_four) = r.card_last_four.filter(|s| !s.is_empty()) {
+                lines.push(format!("Paid by: the card charged, ending {last_four}"));
+            }
+            lines.push(format!("Charged: {}", day(r.on)));
+        }
+        "outside" => {
+            lines.push(format!("Method: {method}"));
+            lines.push(format!("Recorded paid: {}", day(r.on)));
+            if let Some(reference) = r.reference {
+                lines.push(format!("Reference: {reference}"));
+            }
+        }
+        _ => {
+            lines.push(format!("Method: {method}"));
+            lines.push(format!("Date sent: {}", day(r.on)));
+        }
+    }
+    lines.push(format!(
+        "Invoice: {} dated {}",
+        r.invoice_number,
+        day(r.invoice_date)
+    ));
+    if let Some(memo) = r.bill_memo {
+        lines.push(format!("Invoice memo: {memo}"));
+    }
+    if r.kind == "bank" {
+        if let Some(memo) = r.bank_memo {
+            lines.push(format!("On the bank transaction, the memo reads: {memo}"));
+        }
+        lines.push(timing_line(r.method).to_owned());
+    }
+    if r.kind == "outside" {
+        lines.push(format!(
+            "This is {}'s record of a payment made another way.",
+            r.company
+        ));
+    }
+    let text = format!("{intro}\n\n{}\n", lines.join("\n"));
+
+    let mut body = format!(
+        "<h1 style=\"margin:0 0 12px;font-size:24px;font-weight:650;letter-spacing:-0.5px;line-height:1.25;\">{}</h1>\n",
+        escape(&intro)
+    );
+    for line in &lines {
+        let (label, value) = line.split_once(": ").unwrap_or((line.as_str(), ""));
+        body.push_str(&row(label, &escape(value)));
+    }
+    Mail {
+        to: r.to.to_owned(),
+        reply_to: r.reply_to.map(str::to_owned),
+        subject: subject.clone(),
+        text,
+        html: Some(plain_frame(
+            &escape(&subject),
+            &escape(&format!(
+                "{} · {} · invoice {}",
+                money(r.amount_cents),
+                method,
+                r.invoice_number
+            )),
+            &body,
+        )),
     }
 }
 
@@ -490,9 +664,142 @@ mod tests {
         for (name, mail) in [
             ("welcome", welcome(&sample("Quarry Rentals", Some(note)))),
             ("sign-in", sign_in("robert@example.com", LINK, 15)),
+            (
+                "remittance",
+                remittance(&Remittance {
+                    to: "ar@acme.example",
+                    reply_to: Some("ap@quarry.example"),
+                    kind: "bank",
+                    company: "Quarry Rentals",
+                    vendor: "Acme Supply",
+                    amount_cents: 142_000,
+                    method: "ach",
+                    on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
+                    invoice_number: "INV-1042",
+                    invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                    bill_memo: Some("Monthly hauling"),
+                    bank_memo: Some("Invoice INV-1042"),
+                    card_last_four: None,
+                    reference: None,
+                }),
+            ),
         ] {
             std::fs::write(dir.join(format!("{name}.html")), mail.html.unwrap()).unwrap();
             std::fs::write(dir.join(format!("{name}.txt")), mail.text).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod remittance_tests {
+    use super::*;
+
+    fn bank_remittance() -> Mail {
+        remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: Some("ap@quarry.example"),
+            kind: "bank",
+            company: "Quarry Rentals",
+            vendor: "Acme Supply",
+            amount_cents: 142_000,
+            method: "ach",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
+            invoice_number: "INV-1042",
+            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            bill_memo: Some("Monthly hauling"),
+            bank_memo: Some("Invoice INV-1042"),
+            card_last_four: None,
+            reference: None,
+        })
+    }
+
+    #[test]
+    fn a_bank_remittance_says_what_was_sent_and_nothing_forbidden() {
+        let mail = bank_remittance();
+        assert_eq!(
+            mail.subject,
+            "Payment from Quarry Rentals: invoice INV-1042"
+        );
+        assert_eq!(mail.reply_to.as_deref(), Some("ap@quarry.example"));
+        for part in [&mail.text, mail.html.as_ref().unwrap()] {
+            assert!(part.contains("Quarry Rentals"), "{part}");
+            assert!(part.contains("Acme Supply"), "{part}");
+            assert!(part.contains("$1420.00"), "{part}");
+            assert!(part.contains("ACH"), "{part}");
+            assert!(part.contains("January 16, 2027"), "{part}");
+            assert!(part.contains("INV-1042"), "{part}");
+            assert!(part.contains("Invoice INV-1042"), "{part}");
+            // No links, no account digits, no internal ids.
+            assert!(!part.contains("href="), "{part}");
+            assert!(!part.contains("http"), "{part}");
+            assert!(!part.contains("4410"), "{part}");
+        }
+    }
+
+    #[test]
+    fn card_and_outside_wording_reads_as_what_happened() {
+        let card = remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: None,
+            kind: "card",
+            company: "Quarry Rentals",
+            vendor: "Acme Supply",
+            amount_cents: 5000,
+            method: "card",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
+            invoice_number: "INV-9",
+            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            bill_memo: None,
+            bank_memo: None,
+            card_last_four: Some("4242"),
+            reference: None,
+        });
+        assert!(card.text.contains("charged the card on file"));
+        assert!(card.text.contains("ending 4242"));
+
+        let outside = remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: None,
+            kind: "outside",
+            company: "Quarry Rentals",
+            vendor: "Acme Supply",
+            amount_cents: 5000,
+            method: "check",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
+            invoice_number: "INV-9",
+            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            bill_memo: None,
+            bank_memo: None,
+            card_last_four: None,
+            reference: Some("CHK-77"),
+        });
+        assert!(outside.subject.contains("recorded as paid"));
+        assert!(outside.text.contains("recorded this invoice as paid"));
+        assert!(outside.text.contains("CHK-77"));
+        assert!(!outside.text.contains("sent a payment"));
+    }
+
+    #[test]
+    fn typed_text_is_escaped_in_remittance_html_only() {
+        let escaped = remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: None,
+            kind: "bank",
+            company: "<b>Quarry</b>",
+            vendor: "Acme <script>x</script>",
+            amount_cents: 100,
+            method: "ach",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
+            invoice_number: "INV-1",
+            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            bill_memo: Some("<i>note</i>"),
+            bank_memo: Some("Invoice INV-1"),
+            card_last_four: None,
+            reference: None,
+        });
+        let html = escaped.html.unwrap();
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(escaped.text.contains("<script>x</script>"));
     }
 }

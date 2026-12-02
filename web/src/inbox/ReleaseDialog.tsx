@@ -12,6 +12,7 @@ import { ApiError, preview, run } from '../api/client';
 import { money } from '../money';
 import { useCan } from '../permissions';
 import { useSession } from '../session';
+import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import { METHOD, type Bill } from './types';
 
 export interface Plan {
@@ -98,6 +99,7 @@ export function ReleaseDialog({
   onReleased: (message: string) => void;
 }) {
   const [payElsewhere, setPayElsewhere] = useState(false);
+  const [sendRemittance, setSendRemittance] = useState(true);
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [error, setError] = useState<string | null>(null);
 
@@ -110,6 +112,7 @@ export function ReleaseDialog({
     }>('bill.release', {
       bill_id: bill.id,
       ...(payElsewhere ? { pay_elsewhere: true } : {}),
+      send_remittance: sendRemittance,
     })
       .then((p) =>
         setState({
@@ -132,7 +135,7 @@ export function ReleaseDialog({
           setState({ kind: 'error', message });
         }
       });
-  }, [bill.id, payElsewhere]);
+  }, [bill.id, payElsewhere, sendRemittance]);
 
   async function release() {
     if (state.kind !== 'ready') return;
@@ -140,7 +143,7 @@ export function ReleaseDialog({
     try {
       const r = await run<{ payments?: { status: string }[] }>(
         'bill.release',
-        { bill_id: bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}) },
+        { bill_id: bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance },
         state.token,
       );
       const status = r.result.payments?.[0]?.status;
@@ -235,6 +238,7 @@ export function ReleaseDialog({
                 Payvy won't send this payment. Pay it however you normally do, then mark it paid.
               </Text>
             )}
+            <RemittanceChoice vendorId={bill.vendor_id} vendorName={bill.vendor_name} value={sendRemittance} onChange={setSendRemittance} />
             {error && <Banner status="error" title={error} />}
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={onClose} />

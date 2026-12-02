@@ -77,6 +77,7 @@ pub(super) async fn submit(
     c: &store::BankConnection,
     payee: &Payee,
     authority: Authority,
+    remittance_suppressed_by: Option<&str>,
 ) -> Result<PaymentRow, CommandError> {
     // Every new payment, however it was asked for, needs the plan.
     cx.require(crate::entitlements::Need::Payments).await?;
@@ -120,6 +121,9 @@ pub(super) async fn submit(
         },
     )
     .await?;
+    if let Some(by) = remittance_suppressed_by {
+        store::set_payment_remittance_suppression(&mut cx.tx, row.id, by).await?;
+    }
     cx.emit(
         "payment.created",
         bill.id,
@@ -200,6 +204,20 @@ async fn apply(
         cx.now,
     )
     .await?;
+    if before == "sent" && after != "sent" {
+        // The vendor may already have been told this was paid: record it
+        // on the remittance, and send nothing more.
+        store::mark_remittance_payment_later(
+            &mut cx.tx,
+            row.id,
+            if after == "returned" {
+                "returned"
+            } else {
+                "failed"
+            },
+        )
+        .await?;
+    }
     if before == after {
         // A reference can arrive without a status change; the ledger
         // still wants it.
@@ -236,6 +254,17 @@ async fn apply(
             // first) and then the bank reference. Recorded failures
             // never touch the bank facts above.
             super::ledger::on_payment_sent(cx, &updated, bill, paid_on).await?;
+            let suppressed = store::payment_remittance_suppression(&mut cx.tx, row.id).await?;
+            super::remittances::enqueue(
+                cx,
+                bill,
+                "bank",
+                row.id,
+                Some(row.id),
+                Some(&format!("Invoice {}", bill.invoice_number)),
+                suppressed.as_deref(),
+            )
+            .await?;
         }
         Status::Returned if bill.state == State::Paid => {
             store::reopen_returned_bill(&mut cx.tx, bill.id).await?;

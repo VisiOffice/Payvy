@@ -18,6 +18,7 @@ import { run } from '../api/client';
 import { Page } from '../Page';
 import { cents as toCents, dollars, money } from '../money';
 import { ReasonDialog } from '../inbox/ReasonDialog';
+import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import { useSession } from '../session';
 import { useCan } from '../permissions';
 
@@ -143,6 +144,7 @@ function PurchaseOrderList() {
   const can = useCan();
   const [pos, setPos] = useState<PurchaseOrder[] | null>(null);
   const [selected, setSelected] = useState<PurchaseOrder | null>(null);
+  const [declRemit, setDeclRemit] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [ending, setEnding] = useState<'po.close' | 'po.cancel' | 'po.suspend' | null>(null);
@@ -319,13 +321,15 @@ function PurchaseOrderList() {
                       </HStack>
                       <HStack gap={2}>
                         {d.status === 'declared' && can('po.confirm_paid') && d.declared_by !== me.person.actor && (
+                          <HStack gap={2} vAlign="center">
+                          <RemittanceChoice vendorId={selected.vendor_id} value={declRemit[d.id] ?? true} onChange={(v) => setDeclRemit(m => ({ ...m, [d.id]: v }))} />
                           <Button
                             label="Confirm"
                             variant="primary"
                             size="sm"
                             clickAction={async () => {
                               try {
-                                const r = await run<{ purchase_order: PurchaseOrder }>('po.confirm_paid', { declaration_id: d.id });
+                                const r = await run<{ purchase_order: PurchaseOrder }>('po.confirm_paid', { declaration_id: d.id, send_remittance: declRemit[d.id] ?? true });
                                 setSelected(r.result.purchase_order);
                                 toast({ body: 'Outside payment confirmed' });
                                 load();
@@ -334,6 +338,7 @@ function PurchaseOrderList() {
                               }
                             }}
                           />
+                          </HStack>
                         )}
                         {d.status !== 'withdrawn' && !d.bill_id && can('po.withdraw_paid') && (
                           <Button

@@ -73,6 +73,62 @@
       "tier": "read"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+      "name": "remittance.settings",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Whether remittance emails to vendors are on for the company, the optional reply-to address, and whether a real email sender is configured. Off by default.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"enabled\"],\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"reply_to\":{\"type\":[\"string\",\"null\"],\"description\":\"The address a vendor's reply reaches; null clears it\"}}}",
+      "name": "remittance.configure",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Turn remittance emails to vendors on or off for the company, and set or clear the reply-to address a vendor's reply reaches. Takes effect for payments recorded paid from now on; a payment already paid is never emailed about later.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "remittance.list",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Remittance delivery history for one bill: queued, sent, not sent with its reason (company off, vendor off, no address, a person choosing not to send), and when the payment later failed or was returned.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"remittance_id\"],\"properties\":{\"remittance_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "remittance.deliver",
+      "permission": "admin",
+      "person_only": false,
+      "summary": "Deliver a queued remittance after rechecking the company switch, the vendor override, the remittance address and that the payment is still paid. No arbitrary recipient or content. Uncertain delivery is never automatically retried.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"email\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"email\":{\"type\":\"string\",\"format\":\"email\"}}}",
+      "name": "vendor.set_remittance_email",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Set where a vendor's remittance emails go. Only a person sets it: the vendor's ordinary email can be written by agents and extraction, so it is never used automatically. The event records old and new.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.clear_remittance_email",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Clear a vendor's remittance address: no remittance emails go to it until a person sets one again.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"mode\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"mode\":{\"type\":\"string\",\"enum\":[\"follow\",\"always\",\"never\"]}}}",
+      "name": "vendor.set_remittance_mode",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Whether a vendor's remittances follow the company setting (default), are always sent, or are never sent, whatever the company setting says.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
       "name": "notification.queue",
       "permission": "admin",
@@ -289,7 +345,7 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"pay_elsewhere\":{\"type\":\"boolean\",\"description\":\"Release without paying through the connected bank; record the payment later with bill.mark_paid\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"pay_elsewhere\":{\"type\":\"boolean\",\"description\":\"Release without paying through the connected bank; record the payment later with bill.mark_paid\"},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Set false to not email a remittance for this payment\"}}}",
       "name": "bill.release",
       "permission": "pay",
       "person_only": true,
@@ -305,7 +361,7 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\",\"paid_on\",\"method\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"paid_on\":{\"type\":\"string\",\"format\":\"date\"},\"method\":{\"type\":\"string\",\"enum\":[\"ach\",\"check\",\"wire\",\"card\",\"other\"]},\"reference\":{\"type\":\"string\",\"description\":\"Check number, transfer id\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\",\"paid_on\",\"method\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"paid_on\":{\"type\":\"string\",\"format\":\"date\"},\"method\":{\"type\":\"string\",\"enum\":[\"ach\",\"check\",\"wire\",\"card\",\"other\"]},\"reference\":{\"type\":\"string\",\"description\":\"Check number, transfer id\"},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Set false to not email a remittance for this payment\"}}}",
       "name": "bill.mark_paid",
       "permission": "pay",
       "person_only": false,
@@ -537,7 +593,7 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"declaration_id\"],\"properties\":{\"declaration_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"declaration_id\"],\"properties\":{\"declaration_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Set false to not email a remittance if confirming settles a bill now\"}}}",
       "name": "po.confirm_paid",
       "permission": "pay",
       "person_only": true,
@@ -969,7 +1025,7 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"charge_id\",\"bill_id\"],\"properties\":{\"charge_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"charge_id\",\"bill_id\"],\"properties\":{\"charge_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Set false to not email a remittance for this payment\"}}}",
       "name": "card.match_charge",
       "permission": "pay",
       "person_only": true,

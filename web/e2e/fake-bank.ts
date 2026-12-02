@@ -60,6 +60,7 @@ export function startFakeBank(port: number): Promise<http.Server> {
   let rampWrites = 0;
   const cardTransactions: Record<string, unknown>[] = [];
   const transfers: Record<string, unknown>[] = [];
+  let approved = false;
 
   const server = http.createServer(async (req, res) => {
     const path = new URL(req.url ?? '/', 'http://bank').pathname;
@@ -99,6 +100,10 @@ export function startFakeBank(port: number): Promise<http.Server> {
 
     // Test controls: how many invitations were sent; complete them all.
     if (path === '/mercury/test/posts') return send(res, 200, { posts, recipientPosts, transfers });
+    if (path === '/mercury/test/approve') {
+      approved = true;
+      return send(res, 200, {});
+    }
     if (path === '/mercury/test/charge') {
       const charge = await json(req);
       const at = String(charge.at ?? new Date().toISOString());
@@ -147,7 +152,22 @@ export function startFakeBank(port: number): Promise<http.Server> {
       return send(res, 200, { requestId: `req-${transfers.length}`, status: 'pendingApproval' });
     }
     if (path.startsWith('/mercury/request-send-money/')) {
-      return send(res, 200, { requestId: path.split('/').pop(), status: 'pendingApproval' });
+      return send(res, 200, { requestId: path.split('/').pop(), status: approved ? 'approved' : 'pendingApproval' });
+    }
+    if (path.startsWith('/mercury/account/') && path.endsWith('/transactions') && req.method !== 'POST') {
+      // A payment the bank approved becomes a sent transaction.
+      const txns = approved
+        ? transfers.map((_, i) => ({
+            id: `txn-req-${i + 1}`, status: 'sent', amount: transfers[i]!.amount,
+            requestId: `req-${i + 1}`, counterpartyName: 'Fake Bank Recipient',
+            createdAt: new Date().toISOString(),
+          }))
+        : [];
+      return send(res, 200, { transactions: txns });
+    }
+    if (path.startsWith('/mercury/account/') && path.includes('/transaction/') && req.method !== 'POST') {
+      const id = path.split('/').pop() ?? '';
+      return send(res, 200, { id, status: 'sent', createdAt: new Date().toISOString() });
     }
     if (path === '/mercury/recipients/invites' && req.method === 'POST') {
       const body = await json(req);

@@ -480,6 +480,9 @@ pub(super) async fn settle_bill(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<bool, 
 pub struct MatchCharge {
     charge_id: Uuid,
     bill_id: Uuid,
+    /// The person's choice not to email a remittance when this charge
+    /// pays the bill (absent or true sends one).
+    send_remittance: Option<bool>,
 }
 
 pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, CommandError> {
@@ -539,6 +542,10 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
         Some(cx.now),
     )
     .await?;
+    if input.send_remittance == Some(false) {
+        cards::set_charge_remittance_suppression(&mut cx.tx, charge.id, Some(&cx.actor.name))
+            .await?;
+    }
     cx.emit(
         "card.charge_matched",
         bill.id,

@@ -3227,6 +3227,9 @@ pub async fn declare_paid(cx: &mut Cx<'_>, input: DeclarePaid) -> Result<Value, 
 #[serde(deny_unknown_fields)]
 pub struct ConfirmPaid {
     declaration_id: Uuid,
+    /// The person's choice not to email a remittance if confirming
+    /// settles a bill now (absent or true sends one).
+    send_remittance: Option<bool>,
 }
 
 pub async fn confirm_paid(cx: &mut Cx<'_>, input: ConfirmPaid) -> Result<Value, CommandError> {
@@ -3267,6 +3270,16 @@ pub async fn confirm_paid(cx: &mut Cx<'_>, input: ConfirmPaid) -> Result<Value, 
     .await?;
     // If the paired bill is already Released, mark it paid now.
     settle_po_declarations(cx, po.id, po.vendor_id).await?;
+    if input.send_remittance == Some(false) {
+        store::suppress_remittance_for_source(
+            &mut cx.tx,
+            "outside",
+            decl.id,
+            &cx.actor.name,
+            cx.now,
+        )
+        .await?;
+    }
     let decl = po_store::lock_outside_payment(&mut cx.tx, decl.id)
         .await?
         .unwrap_or(decl);
@@ -3367,7 +3380,7 @@ async fn settle_po_declarations(
     let pairs = payvy_domain::purchase_orders::plain_outside_matches(&domain_decls, &domain_bills);
     let mut settled = 0;
     for (di, bi) in pairs {
-        if super::bills::settle_by_declaration(cx, bills[bi].bill_id, &decls[di]).await? {
+        if super::bills::settle_by_declaration(cx, bills[bi].bill_id, &decls[di], None).await? {
             settled += 1;
         }
     }

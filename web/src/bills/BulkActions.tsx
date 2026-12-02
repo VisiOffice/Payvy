@@ -21,6 +21,7 @@ import { useCan } from '../permissions';
 import { billStatus } from '../status';
 import { BillingLink, describeRelease, NO_PAYMENTS_TITLE, planRefusedPayments, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
 import { SELECTION_CAP, statusOf, type Listed } from './BillsTable';
+import { RemittanceToggle } from '../notifications/RemittanceChoice';
 
 type ISODate = NonNullable<ComponentProps<typeof DateInput>['value']>;
 
@@ -149,6 +150,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const [bills] = useState(picked);
   const [rows, setRows] = useState<Row[]>(() => bills.map((listed) => ({ listed, phase: 'previewing' as const })));
   const [payElsewhere, setPayElsewhere] = useState(false);
+  const [sendRemittance, setSendRemittance] = useState(true);
   const [running, setRunning] = useState(false);
   const [finished, setFinished] = useState(false);
   const stopRef = useRef(false);
@@ -165,7 +167,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         try {
           const p = await preview<{ payment_plan?: Plan; card_plan?: CardPlan; outside_declaration_plan?: OutsidePlan; outside_declaration_warning?: OutsideWarning }>(
             'bill.release',
-            { bill_id: listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}) },
+            { bill_id: listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance },
           );
           if (!active) return;
           const plan = p.result.payment_plan ?? null;
@@ -185,7 +187,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
       }
     })();
     return () => { active = false; };
-  }, [bills, payElsewhere]);
+  }, [bills, payElsewhere, sendRemittance]);
 
   const ready = rows.filter((r) => r.phase === 'ready');
   const bankTotal = ready.reduce((sum, r) => sum + (r.plan?.amount_cents ?? 0), 0);
@@ -208,7 +210,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
       if (row.phase !== 'ready' || !row.token) continue;
       setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'committing' } : r));
       try {
-        await run('bill.release', { bill_id: row.listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}) }, row.token);
+        await run('bill.release', { bill_id: row.listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance }, row.token);
         setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'done', message: 'Released' } : r));
       } catch (e) {
         // Never retry a failed commit automatically: a release can send money.
@@ -239,6 +241,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
           <VStack gap={2}>
             <Banner status="warning" title={cantTitle} description="To release them anyway, tick the box and pay another way." />
             <CheckboxInput label="Pay these another way" value={payElsewhere} onChange={setPayElsewhere} />
+            <RemittanceToggle vendorIds={bills.map(b => b.bill.vendor_id)} value={sendRemittance} onChange={setSendRemittance} />
             {reasons.has('no_plan') && <BillingLink />}
             {[...noPayee.entries()].slice(0, 3).map(([id, name]) => (
               <Link key={id} href={`/vendors/${id}?tab=payment`}>Add bank details for {name}</Link>
@@ -290,6 +293,7 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
   const [paidOn, setPaidOn] = useState<string>(today);
   const [method, setMethod] = useState<Method>('card');
   const [reference, setReference] = useState('');
+  const [sendRemittance, setSendRemittance] = useState(true);
   const [stage, setStage] = useState<'form' | 'preview' | 'running' | 'finished'>('form');
   const [rows, setRows] = useState<Row[]>(() => bills.map((listed) => ({ listed, phase: 'previewing' as const })));
   const stopRef = useRef(false);
@@ -298,8 +302,9 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
   const input = useMemo(() => ({
     paid_on: paidOn,
     method,
+    send_remittance: sendRemittance,
     ...(reference.trim() ? { reference: reference.trim() } : {}),
-  }), [paidOn, method, reference]);
+  }), [paidOn, method, reference, sendRemittance]);
   const ready = rows.filter((r) => r.phase === 'ready');
   const previewing = rows.some((r) => r.phase === 'previewing');
   const future = paidOn > today;
@@ -372,6 +377,7 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
         {stage === 'form' && (
           <Text type="supporting">Each bill gets this date, method and reference. This does not create one combined payment.</Text>
         )}
+        {stage === 'form' && <RemittanceToggle vendorIds={bills.map(b => b.bill.vendor_id)} value={sendRemittance} onChange={setSendRemittance} />}
         {stage !== 'form' && (
           <VStack gap={2}>
             {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
