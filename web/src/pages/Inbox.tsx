@@ -75,6 +75,30 @@ export function Inbox() {
     [toast, load],
   );
 
+  const queue = (action: 'approve' | 'release' | 'look') => {
+    if (!data) return null;
+      const items = data.bills.filter(b => b.action === action);
+      if (!items.length || (view !== 'all' && view !== action)) return null;
+      return <section className="payvy-queue-section" key={action} aria-label={action === 'approve' ? 'Bills to approve' : action === 'release' ? 'Bills to pay' : 'Bills waiting on someone else'}>
+        <div className="payvy-section-heading">
+          <Heading level={2}>{action === 'approve' ? 'Needs approval' : action === 'release' ? 'Ready to pay' : 'Waiting on someone else'}</Heading>
+          <span className="payvy-count">{items.length}</span>
+          <span className="payvy-section-total">{money(items.reduce((s, i) => s + i.bill.amount_cents, 0))}</span>
+        </div>
+        <div className="payvy-table payvy-grid"><Table
+          data={items.map(item => ({ id: item.bill.id, item }))}
+          columns={billColumns(names, {
+            approve: (item) => act(() => run('bill.approve', { bill_id: item.bill.id }), `Approved ${item.bill.vendor_name} ${item.bill.invoice_number}`),
+            release: (item) => setOpen({ kind: 'release', bill: item.bill }),
+            reject: (item) => setOpen({ kind: 'reject', bill: item.bill }),
+          })}
+          idKey="id"
+          density="compact"
+          dividers="grid"
+        /></div>
+      </section>;
+  };
+
   return (
     <Page title="Waiting on you" eyebrow="Action center" description="A clear path from invoice to paid. Here’s what needs your attention.">
       {data && data.count > 0 && <>
@@ -103,28 +127,8 @@ export function Inbox() {
         />
       )}
 
-      {data && (['approve', 'release', 'look'] as const).map(action => {
-        const items = data.bills.filter(b => b.action === action);
-        if (!items.length || (view !== 'all' && view !== action)) return null;
-        return <section className="payvy-queue-section" key={action} aria-label={action === 'approve' ? 'Bills to approve' : action === 'release' ? 'Bills to pay' : 'Bills waiting on someone else'}>
-          <div className="payvy-section-heading">
-            <Heading level={2}>{action === 'approve' ? 'Needs approval' : action === 'release' ? 'Ready to pay' : 'Waiting on someone else'}</Heading>
-            <span className="payvy-count">{items.length}</span>
-            <span className="payvy-section-total">{money(items.reduce((s, i) => s + i.bill.amount_cents, 0))}</span>
-          </div>
-          <div className="payvy-table payvy-grid"><Table
-            data={items.map(item => ({ id: item.bill.id, item }))}
-            columns={billColumns(names, {
-              approve: (item) => act(() => run('bill.approve', { bill_id: item.bill.id }), `Approved ${item.bill.vendor_name} ${item.bill.invoice_number}`),
-              release: (item) => setOpen({ kind: 'release', bill: item.bill }),
-              reject: (item) => setOpen({ kind: 'reject', bill: item.bill }),
-            })}
-            idKey="id"
-            density="compact"
-            dividers="grid"
-          /></div>
-        </section>;
-      })}
+      {queue('approve')}
+      {queue('release')}
       {data && data.count > 0 && ((view === 'approve' || view === 'release') && !data.bills.some(b => b.action === view)
         || view === 'changes' && !data.payee_changes.length && !data.workflow_proposals.length) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
@@ -175,6 +179,9 @@ export function Inbox() {
           ))}
         </VStack>
       )}
+
+      {/* Last: nothing here is waiting on this person. */}
+      {queue('look')}
 
       {open?.kind === 'release' && (
         <ReleaseDialog
