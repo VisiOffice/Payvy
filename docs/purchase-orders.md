@@ -286,7 +286,11 @@ The system that sent a PO can read back what happened to it, two ways:
    `external_id`), then `po.get` by that key. Events younger than a few
    seconds (`EVENT_CURSOR_MARGIN_SECONDS`) are held back from a forward
    read, so a cursor never runs ahead of a transaction that started
-   earlier and commits a moment later.
+   earlier and commits a moment later. The margin does not cover a
+   transaction that stays open longer than the margin: it can still be
+   passed over, so a reader must not rely on the feed alone and should
+   also re-read (`po.get`) the POs it still holds as unpaid, on a
+   schedule.
 
 `po.get` is the truth and the event feed is the prompt to go and read it,
 so a reader should be safe to re-read a PO it already handled: reconcile

@@ -307,6 +307,11 @@ pub async fn list_events_filtered(
 /// Forward from a cursor: events with `id > after_id`, oldest first, and
 /// none created after `not_after` (the reader's safety margin, so a
 /// transaction that started earlier and commits later is not skipped).
+/// Id order and stamp order can differ, so the read also stops at the
+/// first event still inside the margin: it returns nothing at or past
+/// the lowest young id above `after_id`. That boundary is computed over
+/// all of the company's events, before the kinds and entity filters, so
+/// a young event the reader did not ask for still holds the cursor back.
 pub async fn list_events_after(
     tx: &mut Tx,
     entity: Option<Uuid>,
@@ -318,6 +323,10 @@ pub async fn list_events_after(
     let rows = sqlx::query(
         "SELECT id, kind, entity_id, actor, payload, created_at FROM events
          WHERE id > $1 AND created_at <= $2
+           AND id < COALESCE(
+             (SELECT min(young.id) FROM events young
+              WHERE young.id > $1 AND young.created_at > $2),
+             9223372036854775807)
            AND ($3::uuid IS NULL OR entity_id = $3
             OR payload->>'bill_id' = $3::text OR payload->>'vendor_id' = $3::text
             OR payload->>'proposal_id' = $3::text)

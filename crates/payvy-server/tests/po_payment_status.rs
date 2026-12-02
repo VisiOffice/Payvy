@@ -631,6 +631,89 @@ async fn event_list_reads_forward_from_a_cursor() {
     db.drop().await;
 }
 
+fn tick_seconds(db: &TestDb, seconds: i64) {
+    *db.clock.lock().unwrap() += chrono::Duration::seconds(seconds);
+}
+
+/// The newest event id right now: the cursor before the events a test makes.
+async fn cursor(db: &TestDb) -> i64 {
+    let out = events(db, json!({ "limit": 1 })).await;
+    out["events"]
+        .as_array()
+        .unwrap()
+        .first()
+        .map_or(0, |e| e["id"].as_i64().unwrap())
+}
+
+#[tokio::test]
+async fn forward_read_stops_at_the_first_young_event() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let base = cursor(&db).await;
+
+    // The lower id carries the younger stamp: the vendor is created with
+    // the clock a minute ahead, then the clock comes back for the bill.
+    tick_seconds(&db, 60);
+    let v = vendor(&db.state, &person("robert"), "Acme Young").await;
+    tick_seconds(&db, -60);
+    bill(&db.state, &agent("orders"), &v, "ev-young", 10_000).await;
+    tick_seconds(&db, 10);
+
+    // The bill's event is old enough, the vendor's is not: a read that
+    // returned the bill would move the cursor past the vendor's event
+    // and lose it forever, so this read returns nothing.
+    let held = events(
+        &db,
+        json!({ "kinds": ["vendor.created", "bill.created"], "after_id": base }),
+    )
+    .await;
+    assert_eq!(held["events"], json!([]), "{held}");
+    assert_eq!(held["next_after_id"], base);
+
+    // Once the clock passes the margin for both, they come back in id order.
+    tick_seconds(&db, 56);
+    let out = events(
+        &db,
+        json!({ "kinds": ["vendor.created", "bill.created"], "after_id": base }),
+    )
+    .await;
+    let rows = out["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert_eq!(rows[0]["kind"], "vendor.created");
+    assert_eq!(rows[1]["kind"], "bill.created");
+    assert!(rows[0]["id"].as_i64().unwrap() < rows[1]["id"].as_i64().unwrap());
+    assert_eq!(out["next_after_id"], rows[1]["id"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_young_event_of_an_unasked_kind_still_holds_the_cursor() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let base = cursor(&db).await;
+
+    tick_seconds(&db, 60);
+    let v = vendor(&db.state, &person("robert"), "Acme Young").await;
+    tick_seconds(&db, -60);
+    bill(&db.state, &agent("orders"), &v, "ev-held", 10_000).await;
+    tick_seconds(&db, 10);
+
+    // The reader only asked for bill.created, but the young vendor.created
+    // ahead of it in id order still holds the cursor back.
+    let held = events(&db, json!({ "kinds": ["bill.created"], "after_id": base })).await;
+    assert_eq!(held["events"], json!([]), "{held}");
+    assert_eq!(held["next_after_id"], base);
+
+    tick_seconds(&db, 56);
+    let out = events(&db, json!({ "kinds": ["bill.created"], "after_id": base })).await;
+    let rows = out["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0]["kind"], "bill.created");
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn event_list_without_new_parameters_is_unchanged() {
     let Some(db) = TestDb::new().await else {
