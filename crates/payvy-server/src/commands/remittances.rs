@@ -39,29 +39,53 @@ pub struct Deliver {
 /// address must reach a real domain): one @, a non-empty local part,
 /// and a dot in the domain.
 /// What a typed payment reference may show a vendor: a short run (a
-/// check number, a last four) passes; a longer digit run — an account
-/// or card number typed there — never leaves. (payvy_pay's
-/// redact_numbers would also take the check number.)
+/// check number, a last four) passes; a number typed there never
+/// leaves. Numbers are counted across digit groups joined by single
+/// spaces or hyphens ("4111 1111 1111 1111", "0001 2345 6789"): a
+/// sequence of two or more groups with eight or more digits in total
+/// is redacted whole, as is a single group of five or more digits.
 fn redact_reference(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
-    let mut run = String::new();
-    for ch in s.chars().chain(std::iter::once('\0')) {
-        if ch.is_ascii_digit() {
-            run.push(ch);
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            out.push(chars[i]);
+            i += 1;
             continue;
         }
-        if run.len() >= 5 {
+        // One sequence: digit groups joined by a single space or hyphen.
+        let start = i;
+        let mut groups = 0usize;
+        let mut digits = 0usize;
+        let mut end = i;
+        loop {
+            let group_start = end;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            groups += 1;
+            digits += end - group_start;
+            // A single space or hyphen followed by a digit continues it.
+            if end + 1 < chars.len()
+                && (chars[end] == ' ' || chars[end] == '-')
+                && chars[end + 1].is_ascii_digit()
+            {
+                end += 1;
+                continue;
+            }
+            break;
+        }
+        if (groups >= 2 && digits >= 8) || (groups == 1 && digits >= 5) {
             out.push_str("[number]");
         } else {
-            out.push_str(&run);
+            out.extend(&chars[start..end]);
         }
-        run.clear();
-        if ch != '\0' {
-            out.push(ch);
-        }
+        i = end;
     }
     out
 }
+
 
 fn valid_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
@@ -167,7 +191,15 @@ pub async fn enqueue(
     let vendor = store::get_vendor(&mut cx.tx, bill.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
+    // Whether the feature is in play for this payment at all. When it
+    // is not (company off and the vendor follows it, or never while
+    // off), nothing is written: no row, no event, not even for a
+    // person's opt-out (there was nothing to opt out of).
+    let in_play = settings.enabled || vendor.remittance_mode == "always";
     if let Some(by) = suppressed_by {
+        if !in_play {
+            return Ok(());
+        }
         let email = vendor.remittance_email.clone().unwrap_or_default();
         return insert(
             cx,
@@ -193,6 +225,9 @@ pub async fn enqueue(
             .await
         }
         Err(reason) => {
+            if !in_play {
+                return Ok(());
+            }
             insert(
                 cx,
                 bill,
@@ -438,4 +473,27 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         Err(DeliveryFailure::Uncertain) => ("unknown", Some("provider_uncertain"), None),
     };
     finish(cx, &current, status, reason, retry).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_reference;
+
+    #[test]
+    fn grouped_numbers_are_redacted_and_short_ones_pass() {
+        assert_eq!(redact_reference("4111 1111 1111 1111"), "[number]");
+        assert_eq!(redact_reference("4111-1111-1111-1111"), "[number]");
+        assert_eq!(
+            redact_reference("acct 0001 2345 6789 end"),
+            "acct [number] end"
+        );
+        assert_eq!(redact_reference("routing 123456789"), "routing [number]");
+        assert_eq!(redact_reference("Check 1042"), "Check 1042");
+        assert_eq!(
+            redact_reference("Check 1042 on 12/02"),
+            "Check 1042 on 12/02"
+        );
+        assert_eq!(redact_reference("Conf 88213"), "Conf [number]");
+        assert_eq!(redact_reference("paid in full"), "paid in full");
+    }
 }

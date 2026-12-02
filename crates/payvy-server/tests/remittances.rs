@@ -417,7 +417,8 @@ async fn not_sent_reasons_are_recorded() {
     let Some(s) = setup().await else { return };
     let db = &s.db;
     connect(db, "direct").await;
-    // Company setting off (the default): the row records company_off.
+    // Company setting off (the default) and the vendor follows it:
+    // nothing is written at all, no row and no event.
     let v = acme(db, true).await;
     let b = bill(&db.state, &agent("setup"), &v, "INV-3", 10_000).await;
     confirm(
@@ -433,9 +434,47 @@ async fn not_sent_reasons_are_recorded() {
     payment_worker::tick(&db.state).await.unwrap();
     deliver_all(db).await;
     assert!(mails(&s).is_empty());
-    let rows = history(db, &b).await;
-    assert_eq!(rows[0]["status"], "cancelled");
-    assert_eq!(rows[0]["reason"], "company_off");
+    assert!(history(db, &b).await.is_empty());
+    let ev = commit(
+        &db.state,
+        &agent("reader"),
+        "event.list",
+        json!({ "entity_id": b, "kinds": ["remittance.queued", "remittance.not_sent"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev["result"]["events"], json!([]));
+
+    // Vendor never while the company is off: also nothing.
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.set_remittance_mode",
+        json!({ "vendor_id": v, "mode": "never" }),
+    )
+    .await
+    .unwrap();
+    let b_never = bill(&db.state, &agent("setup"), &v, "INV-3N", 10_000).await;
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": b_never }),
+    )
+    .await
+    .unwrap();
+    s.fake.set_status("txn-2", "sent");
+    db.advance(1);
+    payment_worker::tick(&db.state).await.unwrap();
+    assert!(history(db, &b_never).await.is_empty());
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.set_remittance_mode",
+        json!({ "vendor_id": v, "mode": "follow" }),
+    )
+    .await
+    .unwrap();
 
     // No remittance address: no_address.
     remit_on(db).await;
