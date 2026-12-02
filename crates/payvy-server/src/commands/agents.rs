@@ -13,7 +13,7 @@ use super::{CommandError, Cx, people::valid_actor};
 
 /// Names Payvy's own workers act under. An agent key can't take one, so
 /// the record never mixes a customer's agent with Payvy's.
-const RESERVED: [&str; 7] = [
+pub(crate) const RESERVED: [&str; 7] = [
     "bank",
     "email",
     "ledger",
@@ -53,6 +53,11 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
     {
         return Err(CommandError::Conflict(format!(
             "{actor} is a person here; give the agent its own name so the record tells them apart"
+        )));
+    }
+    if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
+        return Err(CommandError::Conflict(format!(
+            "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pick another name"
         )));
     }
     let (key, hash) = crate::new_api_key()?;

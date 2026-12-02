@@ -409,22 +409,28 @@ async fn existing_sessions_and_person_keys_follow_role_changes_and_mcp_filters_t
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (_, listed) = http(
+        let (mcp_status, listed) = http(
             &db,
             "/mcp",
             Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
             key,
         )
         .await;
-        let names: Vec<_> = listed["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert!(names.contains(&"bill_create"));
-        assert!(!names.contains(&"bill_approve"));
-        assert!(!names.contains(&"person_set_roles"));
+        if !key {
+            // Browser sessions cannot authenticate /mcp; only API keys and OAuth tokens.
+            assert_eq!(mcp_status, StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(mcp_status, StatusCode::OK);
+            let names: Vec<_> = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert!(names.contains(&"bill_create"));
+            assert!(!names.contains(&"bill_approve"));
+            assert!(!names.contains(&"person_set_roles"));
+        }
     }
     assign(&db, "clerk", json!(["approver"])).await.unwrap();
     let (_, me) = http(&db, "/auth/session", None, false).await;

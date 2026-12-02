@@ -14,6 +14,8 @@ export default defineConfig({
       '/api': api,
       '/auth': api,
       '/mcp': api,
+      '/oauth': api,
+      '/.well-known': api,
       '/health': api,
     },
   },

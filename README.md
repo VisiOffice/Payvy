@@ -64,11 +64,15 @@ approval, so two approval steps always mean two people; a company can also requi
 entered a bill isn't the one who approves it ([docs/approvals.md](docs/approvals.md)). Company [roles and permissions](docs/roles.md) control who may prepare invoices, approve, release payments, and administer settings.
 
 **Agents prepare, people sign off.** Every action is a command, served the same way over REST
-(`POST /api/commands/{name}`) and MCP (`POST /mcp`). Agent keys can read bills, enter them, file
-documents, signal events and propose workflows. Only a person can approve, release a payment or
-accept a workflow, and agents don't even see those tools. An Admin makes and revokes agent keys in Settings →
-Agents (`agent_key.create`, `agent_key.revoke`); the key is shown once and only its hash is kept. Anything that moves money previews
-first and commits with a single-use token tied to exactly what was previewed.
+(`POST /api/commands/{name}`) and MCP (`POST /mcp`). Agents can connect with either an API key or
+OAuth 2.1 sign-in ([docs/agent-connections.md](docs/agent-connections.md)): add `https://<your-host>/mcp`
+as a connector, sign in as an Admin, and grant `read` (always) and optionally `prepare` (unchecked by
+default). Agents can read bills, enter them, file documents, signal events and propose workflows.
+Only a person can approve, release a payment or accept a workflow, and agents don't even see those
+tools. An Admin manages agent keys (`agent_key.create`, `agent_key.revoke`) and OAuth connections
+(`connection.approve`, `connection.list`, `connection.revoke`) in Settings → Agents; secrets are
+stored only as hashes. Anything that moves money previews first and commits with a single-use token
+tied to exactly what was previewed.
 
 **Documents on your storage.** Original invoices go to any S3-compatible store: Cloudflare R2,
 Backblaze B2, AWS S3, or one you run (Garage, SeaweedFS). A file's type is read from its contents,

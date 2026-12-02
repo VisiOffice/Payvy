@@ -805,6 +805,30 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Admin,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "connection.list",
+        summary: "This company's OAuth agent connections: client, agent name, scopes, who approved it, last used, and whether it is revoked. Never any token or code.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+    },
+    CommandSpec {
+        name: "connection.approve",
+        summary: "Approve an OAuth agent connection for this company and issue a one-minute, single-use authorization code. The connection is always an agent: with read it can only call read commands; with prepare it can do what an agent key can do, and never approves, releases, marks paid, voids or accepts anything. Admin.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["client_id","redirect_uri","code_challenge","code_challenge_method","resource","scopes"],"properties":{"client_id":{"type":"string","format":"uuid"},"redirect_uri":{"type":"string"},"code_challenge":{"type":"string"},"code_challenge_method":{"type":"string","enum":["S256"]},"resource":{"type":"string"},"scopes":{"type":"array","items":{"type":"string","enum":["read","prepare"]}},"state":{"type":"string"},"name":{"type":"string","description":"Agent name recorded on events (defaults to slugged client name)"}}}"#,
+    },
+    CommandSpec {
+        name: "connection.revoke",
+        summary: "Revoke an OAuth agent connection and its tokens: its next call is refused. What the agent did stays on the record. Admin.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
     // ── Organization ────────────────────────────────────────────────────────
     CommandSpec {
         name: "org.get",

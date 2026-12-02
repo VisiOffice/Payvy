@@ -21,7 +21,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   const navigate = useNavigate();
   const location = useLocation();
   const requested = (location.state as { from?: string } | null)?.from ?? new URLSearchParams(location.search).get('return_to');
-  const from = requested && /^\/bills\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requested) ? requested : '/';
+  const isBillRoute = Boolean(requested && /^\/bills\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requested));
+  const isConnectRoute = Boolean(requested && requested.startsWith('/connect/authorize?') && !requested.startsWith('//'));
+  const from = requested && (isBillRoute || isConnectRoute) ? requested : '/';
   const token = new URLSearchParams(location.hash.slice(1)).get('token');
 
   const [email, setEmail] = useState('');
@@ -137,7 +139,11 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
               </VStack>
             )}
             {from !== '/' && !sent && (
-              <Text type="supporting">After signing in you'll go back to {from}.</Text>
+              <Text type="supporting">
+                {isConnectRoute
+                  ? "After signing in you'll return to approve the agent connection."
+                  : `After signing in you'll go back to ${from}.`}
+              </Text>
             )}
           </VStack>
         </Card>

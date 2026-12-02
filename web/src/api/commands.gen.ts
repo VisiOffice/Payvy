@@ -1005,6 +1005,26 @@ export interface AgentKeyRevokeInput {
   id: string;
 }
 
+export interface ConnectionListInput {}
+
+export interface ConnectionApproveInput {
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  code_challenge_method: "S256";
+  resource: string;
+  scopes: ("read" | "prepare")[];
+  state?: string;
+  /**
+   * Agent name recorded on events (defaults to slugged client name)
+   */
+  name?: string;
+}
+
+export interface ConnectionRevokeInput {
+  id: string;
+}
+
 export interface OrgGetInput {}
 
 export interface BillingGetInput {}
@@ -1683,6 +1703,9 @@ export interface CommandInputs {
   "agent_key.list": AgentKeyListInput;
   "agent_key.create": AgentKeyCreateInput;
   "agent_key.revoke": AgentKeyRevokeInput;
+  "connection.list": ConnectionListInput;
+  "connection.approve": ConnectionApproveInput;
+  "connection.revoke": ConnectionRevokeInput;
   "org.get": OrgGetInput;
   "billing.get": BillingGetInput;
   "billing.checkout": BillingCheckoutInput;
@@ -1836,6 +1859,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "agent_key.list": { tier: "read", personOnly: false, summary: "This company's agent API keys: id, the agent's name, when it was made and whether it is revoked. Never the key itself." },
   "agent_key.create": { tier: "routine", personOnly: true, summary: "Make an API key for an agent, for MCP (POST /mcp) or the command API, with Authorization: Bearer <key>. The agent prepares work and never signs off: approving, releasing, accepting payees and workflows stay with people. The key is in this result only; Payvy keeps a hash. name is what the agent's actions are recorded under (a-z 0-9 . _ -), not a person's name or one of Payvy's own." },
   "agent_key.revoke": { tier: "routine", personOnly: true, summary: "Revoke an agent key: its next call is refused. What the agent did stays on the record." },
+  "connection.list": { tier: "read", personOnly: false, summary: "This company's OAuth agent connections: client, agent name, scopes, who approved it, last used, and whether it is revoked. Never any token or code." },
+  "connection.approve": { tier: "routine", personOnly: true, summary: "Approve an OAuth agent connection for this company and issue a one-minute, single-use authorization code. The connection is always an agent: with read it can only call read commands; with prepare it can do what an agent key can do, and never approves, releases, marks paid, voids or accepts anything. Admin." },
+  "connection.revoke": { tier: "routine", personOnly: true, summary: "Revoke an OAuth agent connection and its tokens: its next call is refused. What the agent did stays on the record. Admin." },
   "org.get": { tier: "read", personOnly: false, summary: "This organization: its id, its name as people see it in the app and sign-in emails, and when it was created." },
   "billing.get": { tier: "read", personOnly: false, summary: "Hosted Payvy only: this company's subscription (plan, status, trial and period end) and its card-free trial (when it ends, and whether it is what the company runs on now) as the billing service last saw them, the plans on offer, and what its plan allows now. No links: opening Checkout or the portal is billing.checkout or billing.portal, for an Admin." },
   "billing.checkout": { tier: "routine", personOnly: true, summary: "Hosted Payvy only: a Stripe Checkout link to subscribe this company to a plan (byoa: bring your own agent, reader off; managed: Payvy reads invoices). A company that already subscribes gets the billing portal instead. The plan changes only when Stripe confirms the payment, never by opening the link. return_to says which page of the app Stripe sends the person back to: Settings > Billing (default) or the first-run checklist. Admin." },

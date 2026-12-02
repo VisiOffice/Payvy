@@ -59,11 +59,19 @@ pub async fn handle(
         return StatusCode::ACCEPTED.into_response();
     };
     let result = match req.method.as_str() {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "payvy", "version": env!("CARGO_PKG_VERSION") },
-        })),
+        "initialize" => {
+            let negotiated = req
+                .params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .filter(|v| crate::oauth::SUPPORTED_MCP_PROTOCOLS.contains(v))
+                .unwrap_or(PROTOCOL_VERSION);
+            Ok(json!({
+                "protocolVersion": negotiated,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "payvy", "version": env!("CARGO_PKG_VERSION") },
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => match crate::permissions::visible(&state, &actor).await {
             Ok(specs) => Ok(json!({ "tools": specs.into_iter().map(tool).collect::<Vec<_>>() })),

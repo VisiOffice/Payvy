@@ -118,13 +118,21 @@ async fn send_link(State(state): State<AppState>, Json(body): Json<LinkRequest>)
             "That doesn't look like an email address.",
         );
     }
-    // Only a bill route may survive sign-in; never accept an external redirect.
+    // Only a bill route or `/connect/authorize?...` may survive sign-in;
+    // never accept an external redirect.
     let return_to = body
         .return_to
         .as_deref()
-        .and_then(|p| p.strip_prefix("/bills/"))
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .map(|id| format!("?return_to=/bills/{id}"))
+        .and_then(crate::oauth::sanitize_return_to)
+        .map(|rt| {
+            if rt.starts_with("/bills/") {
+                format!("?return_to={rt}")
+            } else {
+                let mut u = reqwest::Url::parse("http://x/").expect("valid base");
+                u.query_pairs_mut().append_pair("return_to", &rt);
+                format!("?{}", u.query().unwrap_or_default())
+            }
+        })
         .unwrap_or_default();
     if let Err(e) = email_link(&state, &auth, &email, None, &return_to, LinkMail::SignIn).await {
         return internal(e);

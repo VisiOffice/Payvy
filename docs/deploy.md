@@ -22,11 +22,15 @@ Kamal runs under the mise Ruby; if it reports `can't find gem kamal`:
 ## Frontend: Cloudflare Workers Builds
 
 `web/wrangler.jsonc` serves `web/dist` as a single-page app and sends only `/api/*`,
-`/auth/*` and `/mcp` to `https://dev.payvy.com`, so agents can use `https://app.payvy.com/mcp`
-(the address Settings → Agents shows). Session cookies stay on the host the app was opened on;
-the Worker streams requests and responses, disables API caching, and never retries
-commands. Rust still owns authentication, authorization, previews and confirmation.
-Keep `PAYVY_PUBLIC_URL=https://app.payvy.com` on the API so emailed links open the frontend.
+`/auth/*`, `/mcp`, `/oauth/*` and `/.well-known/*` to `https://dev.payvy.com`, so agents can use
+`https://app.payvy.com/mcp` (the address Settings → Agents shows) with either API keys or OAuth
+sign-in. Session cookies stay on the host the app was opened on; the Worker streams requests and
+responses, disables API caching, and never retries commands. Rust still owns authentication,
+authorization, previews and confirmation.
+Keep `PAYVY_PUBLIC_URL=https://app.payvy.com` on the API so emailed links and OAuth discovery point
+at the frontend. Optional `PAYVY_MCP_ALLOWED_ORIGINS` (comma-separated exact origins, default
+`https://claude.ai,https://claude.com`) controls which cross-origin browser clients may call `/mcp`
+in addition to `PAYVY_PUBLIC_URL`.
 
 Connect **VisiOffice/Payvy** to **payvy-web** in the Robert@payvy.com Cloudflare
 account, under **Settings → Builds → Connect**, with these settings:
