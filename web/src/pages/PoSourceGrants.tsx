@@ -21,6 +21,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { Link } from 'react-router';
 import { run } from '../api/client';
 import { cents, money } from '../money';
+import { useCan } from '../permissions';
 import { useSession } from '../session';
 
 interface Grant {
@@ -46,6 +47,7 @@ const date = (s: string) => new Date(s).toLocaleDateString();
 
 export function PoSourceGrants() {
   const { me } = useSession();
+  const canEdit = useCan()('po.source_add_vendors');
   const toast = useToast();
   const [grants, setGrants] = useState<Grant[] | null>(null);
   const [keys, setKeys] = useState<AgentKey[]>([]);
@@ -59,6 +61,9 @@ export function PoSourceGrants() {
   const [owner, setOwner] = useState(me.person.actor);
   const [busy, setBusy] = useState(false);
   const [revoking, setRevoking] = useState<Grant | null>(null);
+  const [addingFor, setAddingFor] = useState<Grant | null>(null);
+  const [addingIds, setAddingIds] = useState<string[]>([]);
+  const [removing, setRemoving] = useState<{ grant: Grant; vendor: Vendor } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -92,6 +97,44 @@ export function PoSourceGrants() {
     finally { setBusy(false); }
   }
 
+  async function addVendors() {
+    if (!addingFor || addingIds.length === 0) return;
+    setBusy(true);
+    try {
+      await run<{ authorization: Grant }>('po.source_add_vendors', {
+        authorization_id: addingFor.id, vendor_ids: addingIds as [string, ...string[]],
+      });
+      const added = addingIds.map(id => vendors.find(v => v.id === id)?.name ?? id);
+      toast({ body: `${addingFor.source} can now send purchase orders for ${added.join(', ')}` });
+      setAddingFor(null); setAddingIds([]);
+      await load();
+    } catch (e) { toast({ body: message(e), type: 'error' }); }
+    finally { setBusy(false); }
+  }
+
+  async function removeVendor() {
+    if (!removing) return;
+    setBusy(true);
+    try {
+      const r = await run<{ removed_po_count: number }>('po.source_remove_vendors', {
+        authorization_id: removing.grant.id, vendor_ids: [removing.vendor.id] as [string],
+      });
+      const n = r.result.removed_po_count;
+      toast({ body: `Removed ${removing.vendor.name} from ${removing.grant.source}; its key can no longer touch ${n} ${n === 1 ? 'PO' : 'POs'} for that vendor` });
+      setRemoving(null);
+      await load();
+    } catch (e) { toast({ body: message(e), type: 'error' }); }
+    finally { setBusy(false); }
+  }
+
+  /** Vendors not on any standing authorization of this source. */
+  function addable(grant: Grant): Vendor[] {
+    const taken = new Set((grants ?? [])
+      .filter(x => x.source === grant.source && !x.revoked_at && !x.key_revoked)
+      .flatMap(x => x.vendors.map(v => v.id)));
+    return vendors.filter(v => !taken.has(v.id));
+  }
+
   async function revoke() {
     if (!revoking) return;
     setBusy(true);
@@ -121,9 +164,22 @@ export function PoSourceGrants() {
               <Text type="supporting">via {g.key_actor ?? 'a deleted key'}</Text>
               {g.revoked_at ? <Badge label="Revoked" variant="neutral" /> : g.key_revoked ? <Badge label="Key revoked" variant="neutral" /> : null}
             </HStack>}
-            description={<VStack gap={0}>
-              <Text type="supporting">Up to {money(g.max_cents)} a PO · {g.vendors.map(v => v.name).join(', ')}</Text>
-              <Text type="supporting">Owner {g.owner} · {g.revoked_at ? `revoked ${date(g.revoked_at)}${g.revoked_by ? ` by ${g.revoked_by}` : ''}` : `granted ${date(g.created_at)} by ${g.authorized_by}`}</Text>
+            description={<VStack gap={1}>
+              <Text type="supporting">Up to {money(g.max_cents)} a PO · Owner {g.owner} · {g.revoked_at ? `revoked ${date(g.revoked_at)}${g.revoked_by ? ` by ${g.revoked_by}` : ''}` : `granted ${date(g.created_at)} by ${g.authorized_by}`}</Text>
+              {g.vendors.map(v => <HStack key={v.id} gap={2} vAlign="center">
+                <Text type="supporting">{v.name}</Text>
+                {!off && canEdit && <Button label="Remove" aria-label={`Remove ${v.name} from ${g.source}`} size="sm" variant="ghost"
+                  isDisabled={busy || g.vendors.length <= 1} onClick={() => setRemoving({ grant: g, vendor: v })} />}
+              </HStack>)}
+              {!off && canEdit && (addingFor?.id === g.id
+                ? <HStack gap={2} vAlign="end" wrap="wrap">
+                    <MultiSelector label="Add vendors" isLabelHidden placeholder="Choose vendors" value={addingIds} onChange={setAddingIds}
+                      options={addable(g).map(v => ({ value: v.id, label: v.name }))} hasSearch={addable(g).length > 15} />
+                    <Button label="Add" variant="primary" size="sm" isDisabled={busy || addingIds.length === 0} clickAction={addVendors} />
+                    <Button label="Cancel" variant="ghost" size="sm" onClick={() => { setAddingFor(null); setAddingIds([]); }} />
+                  </HStack>
+                : <HStack><Button label="Add vendors" aria-label={`Add vendors to ${g.source}`} size="sm" variant="secondary"
+                    isDisabled={addable(g).length === 0} onClick={() => { setAddingFor(g); setAddingIds([]); }} /></HStack>)}
             </VStack>}
             endContent={!off && <Button label="Revoke" aria-label={`Revoke ${g.source}`} size="sm" variant="ghost" onClick={() => setRevoking(g)} />}
           />;
@@ -156,6 +212,15 @@ export function PoSourceGrants() {
           </>}
       </VStack>
     </Card>}
+    <AlertDialog
+      isOpen={removing !== null}
+      onOpenChange={(open) => !open && !busy && setRemoving(null)}
+      title={`Remove ${removing?.vendor.name ?? 'this vendor'} from ${removing?.grant.source ?? 'this system'}?`}
+      description="Its key will no longer create or change this vendor's purchase orders for this source. POs it already sent stay as they are."
+      actionLabel="Remove"
+      isActionLoading={busy}
+      onAction={removeVendor}
+    />
     <AlertDialog
       isOpen={revoking !== null}
       onOpenChange={(open) => !open && !busy && setRevoking(null)}

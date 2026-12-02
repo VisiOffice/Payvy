@@ -264,6 +264,30 @@ for a person. Only that key can change the POs it sent, and not after a person h
 `po.source_revoke` stops new syncs and leaves POs already sent as they are. A grant whose key was
 revoked in Settings > Agents shows as "Key revoked" and matches nothing.
 
+An Admin can change which vendors a standing grant covers without revoking it:
+`po.source_add_vendors` and `po.source_remove_vendors` (person-only, Admin) each take an
+`authorization_id` and `vendor_ids`. Adding is all-or-nothing: a vendor already named on that
+grant, or on another standing grant of the same source, refuses the whole call, naming the
+vendor. Removing a vendor the grant doesn't name is refused, and removing its last vendor is
+refused too — revoke the grant instead. Removal is revocation for one vendor: the key can no
+longer create, revise, activate, close or cancel that vendor's POs for the source, while POs
+already sent and their allocations stand; the result reports how many of the source's POs that
+are not closed or canceled belong to the removed vendors (`removed_po_count`), and both changes
+emit `po.source_vendors_added` / `po.source_vendors_removed` with the vendor list after. The
+vendor's own page also lists the senders that can send for it, with the same Add and Remove for
+an Admin. To bring a new vendor on: create or find the vendor, add it to the sender (Settings >
+Purchase orders, or the vendor's page), then let the system send.
+
+A refused send says which of three things is wrong, and keeps the `po_source:` prefix:
+
+- The calling key holds a standing grant for the source but the vendor isn't named on it:
+  the message starts `po_source_vendor:`, names the vendor, and says an Admin can add it in
+  Settings > Purchase orders. That prefix is the stable detail a sending system can branch on
+  (as `po_already_declared:` is for declarations).
+- A different key holds the source's grant: the existing "only the authorized key" message.
+- No system is authorized for the source at all: the message says so, and that an Admin grants
+  one in Settings > Purchase orders.
+
 ## Reading a PO's payment status from the system that sent it
 
 The system that sent a PO can read back what happened to it, two ways:

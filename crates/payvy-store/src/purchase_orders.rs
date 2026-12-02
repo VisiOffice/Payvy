@@ -942,6 +942,9 @@ fn source_auth_row(r: &PgRow) -> SourceAuth {
 
 /// Active authorizations for this key and vendor. The caller picks the
 /// one whose stored source matches. A revoked key matches nothing.
+/// The authorization rows are locked for the transaction, so a feed
+/// write checked against this list settles before or after a concurrent
+/// add/remove of vendors, never in the middle of it.
 pub async fn active_auths_for_key(
     tx: &mut Tx,
     key_id: Uuid,
@@ -952,7 +955,8 @@ pub async fn active_auths_for_key(
          FROM po_source_authorizations a \
          JOIN po_source_authorization_vendors v ON v.authorization_id = a.id \
          JOIN api_keys k ON k.id = a.key_id AND k.revoked_at IS NULL \
-         WHERE a.revoked_at IS NULL AND a.key_id = $1 AND v.vendor_id = $2",
+         WHERE a.revoked_at IS NULL AND a.key_id = $1 AND v.vendor_id = $2 \
+         FOR UPDATE OF a",
     )
     .bind(key_id)
     .bind(vendor_id)
@@ -1140,6 +1144,153 @@ pub async fn list_source_auths(tx: &mut Tx) -> anyhow::Result<Vec<SourceAuthList
             }
         })
         .collect())
+}
+
+/// Lock one authorization row for the rest of the transaction, before
+/// any vendor rows are locked: a feed write locks the authorization and
+/// then takes key-share locks on vendor rows as it inserts a purchase
+/// order, so this order (authorization first, vendors second) is the
+/// one order both sides use. An upsert racing a removal is created
+/// under the old vendor list or refused under the new one, never
+/// created after the removal commits.
+pub async fn lock_source_auth(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<SourceAuth>> {
+    let row = sqlx::query(
+        "SELECT id, source, key_id, max_cents, owner, authorized_by, revoked_at FROM po_source_authorizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(source_auth_row))
+}
+
+/// Standing authorizations this key holds for this source, whichever
+/// vendors they name, with their rows locked for the transaction.
+pub async fn lock_auths_for_key_source(
+    tx: &mut Tx,
+    key_id: Uuid,
+    source: &str,
+) -> anyhow::Result<Vec<SourceAuth>> {
+    let rows = sqlx::query(
+        "SELECT a.id, a.source, a.key_id, a.max_cents, a.owner, a.authorized_by, a.revoked_at \
+         FROM po_source_authorizations a \
+         JOIN api_keys k ON k.id = a.key_id AND k.revoked_at IS NULL \
+         WHERE a.revoked_at IS NULL AND a.key_id = $1 AND a.source = $2 \
+         ORDER BY a.id FOR UPDATE OF a",
+    )
+    .bind(key_id)
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(source_auth_row).collect())
+}
+
+/// Among already-locked authorizations, the one naming this vendor, if
+/// any. Call this only after `lock_auths_for_key_source`: as a separate
+/// statement it reads a snapshot taken after any removal that held the
+/// lock has committed, which a single join-and-lock statement cannot.
+pub async fn auth_among_covering(
+    tx: &mut Tx,
+    auth_ids: &[Uuid],
+    vendor_id: Uuid,
+) -> anyhow::Result<Option<SourceAuth>> {
+    let row = sqlx::query(
+        "SELECT a.id, a.source, a.key_id, a.max_cents, a.owner, a.authorized_by, a.revoked_at \
+         FROM po_source_authorizations a \
+         JOIN po_source_authorization_vendors v ON v.authorization_id = a.id \
+         WHERE a.id = ANY($1) AND v.vendor_id = $2",
+    )
+    .bind(auth_ids)
+    .bind(vendor_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(source_auth_row))
+}
+
+/// The vendors named on one authorization.
+pub async fn auth_vendor_ids(tx: &mut Tx, auth_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query(
+        "SELECT vendor_id FROM po_source_authorization_vendors WHERE authorization_id = $1 ORDER BY vendor_id",
+    )
+    .bind(auth_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(|r| r.get("vendor_id")).collect())
+}
+
+/// Vendors in `vendor_ids` named on another standing authorization of
+/// the same source: (vendor_id, authorization_id).
+pub async fn vendors_on_other_auth(
+    tx: &mut Tx,
+    source: &str,
+    exclude_auth_id: Uuid,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    let rows = sqlx::query(
+        "SELECT v.vendor_id, a.id AS auth_id FROM po_source_authorizations a \
+         JOIN po_source_authorization_vendors v ON v.authorization_id = a.id \
+         WHERE a.revoked_at IS NULL AND a.source = $1 AND a.id <> $2 AND v.vendor_id = ANY($3)",
+    )
+    .bind(source)
+    .bind(exclude_auth_id)
+    .bind(vendor_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get("vendor_id"), r.get("auth_id")))
+        .collect())
+}
+
+pub async fn add_auth_vendors(
+    tx: &mut Tx,
+    org: Uuid,
+    auth_id: Uuid,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<()> {
+    for vendor_id in vendor_ids {
+        sqlx::query(
+            "INSERT INTO po_source_authorization_vendors (org_id, authorization_id, vendor_id) VALUES ($1,$2,$3)",
+        )
+        .bind(org)
+        .bind(auth_id)
+        .bind(vendor_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn remove_auth_vendors(
+    tx: &mut Tx,
+    auth_id: Uuid,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<u64> {
+    let done = sqlx::query(
+        "DELETE FROM po_source_authorization_vendors WHERE authorization_id = $1 AND vendor_id = ANY($2)",
+    )
+    .bind(auth_id)
+    .bind(vendor_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// How many of the source's POs that are not closed or canceled belong
+/// to these vendors: what the key can no longer touch once they go.
+pub async fn count_open_pos_of_vendors(
+    tx: &mut Tx,
+    source: &str,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<i64> {
+    let row = sqlx::query(
+        "SELECT count(*)::bigint AS n FROM purchase_orders \
+         WHERE external_source = $1 AND vendor_id = ANY($2) AND status NOT IN ('closed', 'canceled')",
+    )
+    .bind(source)
+    .bind(vendor_ids)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(row.get("n"))
 }
 
 /// `Ok(Some(true))` when this call revoked it. `Ok(Some(false))` when it was already revoked.

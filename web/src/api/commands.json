@@ -473,6 +473,22 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"authorization_id\",\"vendor_ids\"],\"properties\":{\"authorization_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"vendor_ids\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "name": "po.source_add_vendors",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Add vendors to a standing purchase-order authorization (po.source_authorize), so its key may send POs for them too. All-or-nothing: a vendor already named on this authorization, or on another standing authorization of the same source, refuses the whole call. Returns the authorization as po.source_list shows it.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"authorization_id\",\"vendor_ids\"],\"properties\":{\"authorization_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"vendor_ids\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "name": "po.source_remove_vendors",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Remove vendors from a standing purchase-order authorization: its key can no longer create, revise, activate, close or cancel that vendor's POs for the source; POs already sent and their allocations stand. Removing the last vendor is refused: revoke the authorization instead. Returns the authorization as po.source_list shows it, plus removed_po_count: how many of the source's POs that are not closed or canceled belong to the removed vendors.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"po_number\",\"external_source\",\"external_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"authorized_cents\":{\"type\":\"integer\",\"minimum\":1},\"opening_consumed_cents\":{\"type\":\"integer\",\"minimum\":0},\"source_allocation_id\":{\"type\":\"string\"},\"service_address\":{\"type\":\"string\"},\"period_start\":{\"type\":\"string\",\"format\":\"date\"},\"period_end\":{\"type\":\"string\",\"format\":\"date\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"quantity\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"account\":{\"type\":\"string\"}}}}}}",
       "name": "po.import",
       "permission": "prepare",
