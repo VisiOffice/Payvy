@@ -96,6 +96,61 @@ test('four bills mark paid together by card with one reference', async ({ page }
   }
 });
 
+test('a plan without payments offers releasing to pay another way, with a link to Billing', async ({ page }) => {
+  const name = 'Multi No Plan Vendor';
+  const v = await vendor(name);
+  const ids: string[] = [];
+  for (const n of [1, 2]) {
+    ids.push(await bill({ vendor_id: v, invoice_number: `NP-${n}`, invoice_date: '2026-11-01', amount_cents: 11_109 }));
+  }
+  // The run's server is self-hosted, so the two hosted answers are given
+  // here: a session whose plan has billing, and the plan's refusal of a
+  // release that would pay through the bank.
+  await page.route('**/auth/session', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const res = await route.fetch();
+    const me = await res.json();
+    await route.fulfill({
+      response: res,
+      json: {
+        ...me,
+        commands: [...new Set([...me.commands, 'billing.checkout'])],
+        plan: { hosted: true, billing: true, reader: true, payments: true },
+      },
+    });
+  });
+  await page.route('**/api/commands/bill.release', (route) => {
+    if (route.request().postData()?.includes('pay_elsewhere')) return route.continue();
+    return route.fulfill({
+      status: 403,
+      json: { error: { code: 'not_entitled', message: "this company's plan doesn't include payments right now" } },
+    });
+  });
+
+  await page.goto('/bills');
+  await page.getByLabel('Search bills').fill(name);
+  for (const n of [1, 2]) await selectBox(page, `NP-${n}`).check();
+  await page.getByRole('button', { name: 'Release…' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText("Your plan doesn't include paying through Payvy", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Won't be included unless you pay it another way", { exact: true })).toHaveCount(2);
+  await expect(dialog.getByText(/bill\.mark_paid/)).toHaveCount(0);
+  await expect(dialog.getByRole('link', { name: 'Check your plan in Billing' })).toHaveAttribute('href', '/settings/billing');
+  await expect(dialog.getByRole('button', { name: 'Release 0 bills' })).toBeDisabled();
+
+  // Ticking it swaps the checkbox for a note, so click and look for the note.
+  await dialog.getByLabel(/Pay these another way/).click();
+  await expect(dialog.getByText('Releasing to pay another way applies to the whole selection.', { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Your plan doesn't include paying through Payvy", { exact: true })).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
+  await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  for (const id of ids) {
+    const detail = await agent<{ bill: { released_at: string | null } }>('bill.get', { bill_id: id });
+    expect(detail.bill.released_at).not.toBeNull();
+  }
+});
+
 test('a bill with a pending revision blocks release until deselected', async ({ page }) => {
   const name = 'Multi Revision Vendor';
   const v = await vendor(name);

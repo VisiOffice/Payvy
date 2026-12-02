@@ -3,12 +3,15 @@ import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { HStack } from '@astryxdesign/core/HStack';
+import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ApiError, preview, run } from '../api/client';
 import { money } from '../money';
+import { useCan } from '../permissions';
+import { useSession } from '../session';
 import { METHOD, type Bill } from './types';
 
 export interface Plan {
@@ -34,6 +37,22 @@ export function describeRelease(plan: Plan | null, outsidePlan: OutsidePlan | nu
   if (outsidePlan) return `Paid outside Payvy per declaration on ${outsidePlan.po_number}; releasing sends no payment and marks it paid`;
   if (cardPlan) return `${cardPlan.card} charges the card on file`;
   return "Payvy won't send this payment. Pay it however you normally do, then mark it paid.";
+}
+
+/** The plan refused a payment through the bank (hosted Payvy). Releasing to
+ *  pay another way is never refused for that, so the dialogs offer it. */
+export function planRefusedPayments(e: unknown): boolean {
+  return e instanceof ApiError && e.code === 'not_entitled';
+}
+
+export const NO_PAYMENTS_TITLE = "Your plan doesn't include paying through Payvy";
+
+/** Where to fix it, for someone who can open Settings > Billing. */
+export function BillingLink() {
+  const { me } = useSession();
+  const can = useCan();
+  if (!me.plan?.billing || !can('billing.checkout')) return null;
+  return <Link href="/settings/billing">Check your plan in Billing</Link>;
 }
 
 export interface OutsidePlan {
@@ -62,6 +81,7 @@ type State =
     }
   | { kind: 'needs_payee'; message: string }
   | { kind: 'ramp_setup' }
+  | { kind: 'no_payments' }
   | { kind: 'error'; message: string };
 
 /**
@@ -102,7 +122,9 @@ export function ReleaseDialog({
       )
       .catch((e: unknown) => {
         const message = e instanceof Error ? e.message : String(e);
-        if (e instanceof ApiError && e.code === 'conflict' && message.includes('Ramp payments are not enabled')) {
+        if (planRefusedPayments(e)) {
+          setState({ kind: 'no_payments' });
+        } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('Ramp payments are not enabled')) {
           setState({ kind: 'ramp_setup' });
         } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('payee')) {
           setState({ kind: 'needs_payee', message });
@@ -155,6 +177,20 @@ export function ReleaseDialog({
               title={state.kind === 'ramp_setup' ? 'Ramp payments are not enabled yet' : 'This vendor has no bank details in Payvy yet'}
               description={state.kind === 'ramp_setup' ? 'You can release this bill to pay outside Payvy, then mark it paid.' : 'Link them to a recipient in Mercury first, or release it and pay it another way.'}
             />
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="ghost" onClick={onClose} />
+              <Button label="Pay it another way" onClick={() => setPayElsewhere(true)} />
+            </HStack>
+          </VStack>
+        )}
+        {state.kind === 'no_payments' && (
+          <VStack gap={3}>
+            <Banner
+              status="warning"
+              title={NO_PAYMENTS_TITLE}
+              description="You can release this bill, pay it another way, then mark it paid."
+            />
+            <BillingLink />
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={onClose} />
               <Button label="Pay it another way" onClick={() => setPayElsewhere(true)} />
