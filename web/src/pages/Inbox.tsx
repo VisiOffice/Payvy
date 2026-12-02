@@ -112,7 +112,7 @@ export function Inbox() {
             <span className="payvy-count">{items.length}</span>
             <span className="payvy-section-total">{money(items.reduce((s, i) => s + i.bill.amount_cents, 0))}</span>
           </div>
-          <div className="payvy-table"><Table
+          <div className="payvy-table payvy-grid"><Table
             data={items.map(item => ({ id: item.bill.id, item }))}
             columns={billColumns(names, {
               approve: (item) => act(() => run('bill.approve', { bill_id: item.bill.id }), `Approved ${item.bill.vendor_name} ${item.bill.invoice_number}`),
