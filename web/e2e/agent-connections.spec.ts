@@ -100,7 +100,7 @@ test('approve an agent connection, use it on /mcp, and revoke it in Settings > A
   await page.getByRole('button', { name: /Revoke connection for e2e-ai-client/i }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke', exact: true }).click();
   // Wait for the command's own answer: 'Revoked' alone can match text already on the page.
-  await expect(page.getByText('Connection for e2e-ai-client revoked')).toBeVisible();
+  await expect(page.getByText('Connection for e2e-ai-client revoked').first()).toBeVisible();
 
   // Token immediately fails on /mcp.
   const afterRevoke = await request.post(`${origin}/mcp`, {
