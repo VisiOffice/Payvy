@@ -15,6 +15,7 @@ test('vendor invite previews, sends once, and still needs payee acceptance', asy
   await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
   try {
     await page.goto(`/vendors/${id}`);
+    await page.getByRole('tab', { name: /^Payment/ }).click();
     await page.getByRole('button', { name: 'Invite payment details…' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Vendor email').fill('vendor@example.com');
@@ -45,6 +46,7 @@ test('vendor invite previews, sends once, and still needs payee acceptance', asy
       .filter({ has: page.getByRole('button', { name: 'Accept' }) }).last();
     await card.getByRole('button', { name: 'Accept' }).click();
     await page.goto(`/vendors/${id}`);
+    await page.getByRole('tab', { name: /^Payment/ }).click();
     await expect(page.getByText('Accepted by', { exact: true })).toBeVisible();
     await expect(page.getByText('Payment details accepted', { exact: true })).toBeVisible();
     await expect(page.getByText('Review the proposed destination in Waiting on you before paying this vendor.')).toHaveCount(0);

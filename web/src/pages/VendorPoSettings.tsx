@@ -10,7 +10,6 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
-import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Switch } from '@astryxdesign/core/Switch';
@@ -135,7 +134,6 @@ export function VendorPoSettings({
     return (
       <section>
         <VStack gap={3}>
-          <Heading level={2}>Purchase orders</Heading>
           <Banner status="error" title="Couldn't load this vendor's PO settings" description={error} />
         </VStack>
       </section>
@@ -172,9 +170,8 @@ export function VendorPoSettings({
   }
 
   return (
-    <section id="purchase-orders" style={{ scrollMarginTop: 16 }}>
+    <section id="purchase-orders">
       <VStack gap={3}>
-        <Heading level={2}>Purchase orders</Heading>
         <Card>
           <VStack gap={3}>
             <Switch

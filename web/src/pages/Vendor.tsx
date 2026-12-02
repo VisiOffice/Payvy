@@ -1,8 +1,8 @@
 import { Allowed, useCan } from '../permissions';
-// One vendor: how its bills are approved and paid (edited here), its bills,
-// where it's paid, and the account numbers it bills under.
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useLocation, useParams } from 'react-router';
+// One vendor: Overview (bills and account numbers), Payment (paid to, card on
+// file, auto-pay limit), Purchase orders (when enabled), and Workflow.
+import { useCallback, useEffect, useState } from 'react';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '@astryxdesign/core/Button';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -14,11 +14,13 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import { Page } from '../Page';
+import { useSession } from '../session';
 import { PayeeInvites, type PayeeInvite } from './PayeeInvites';
 import { RampPayee } from './RampPayee';
 import { VendorDialog } from './VendorDialog';
@@ -32,6 +34,8 @@ import { date } from '../money';
 import { describeStep, type Current } from '../workflow';
 import { Builder, loadPeople } from '../workflows/Builder';
 import type { PersonOption } from '../workflows/StepEditor';
+
+type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'workflow';
 
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null };
@@ -57,11 +61,15 @@ interface VendorDetail {
 
 export function VendorPage() {
   const can = useCan();
+  const { me } = useSession();
   const { id = '' } = useParams();
   const { hash } = useLocation();
+  const [params] = useSearchParams();
+  const navigate = useNavigate();
   const [detail, setDetail] = useState<VendorDetail | null>(null);
   const [people, setPeople] = useState<PersonOption[] | null>(null);
   const [bills, setBills] = useState<Listed[] | null>(null);
+  const [poEnabled, setPoEnabled] = useState(Boolean(me.features?.purchase_orders));
   const [error, setError] = useState<string | null>(null);
   const [editingWorkflow, setEditingWorkflow] = useState(hash === '#workflow');
   const [editing, setEditing] = useState(false);
@@ -70,7 +78,6 @@ export function VendorPage() {
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const workflowRef = useRef<HTMLDivElement>(null);
 
   const loadVendor = useCallback(async () => {
     const r = await run<VendorDetail>('vendor.get', { vendor_id: id });
@@ -84,8 +91,11 @@ export function VendorPage() {
       loadVendor(),
       loadPeople().then(setPeople),
       run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 }).then((r) => setBills(r.result.bills)),
+      run<{ enabled: boolean }>('po.settings', {})
+        .then((r) => setPoEnabled(r.result.enabled))
+        .catch(() => setPoEnabled(Boolean(me.features?.purchase_orders))),
     ]).catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [id, loadVendor]);
+  }, [id, loadVendor, me.features?.purchase_orders]);
 
   // A bank may have been replaced in another tab while this vendor stayed open.
   useEffect(() => {
@@ -94,11 +104,33 @@ export function VendorPage() {
     return () => window.removeEventListener('focus', refresh);
   }, [loadVendor]);
 
-  // Links to a vendor's workflow (from Waiting on you, or Workflows) land on it.
-  const ready = !!detail && !!people;
+  // Links to a vendor's workflow (/vendors/:id#workflow) open the Workflow tab with the editor ready.
   useEffect(() => {
-    if (ready && hash === '#workflow') { setEditingWorkflow(true); workflowRef.current?.scrollIntoView({ block: 'start' }); }
-  }, [ready, hash]);
+    if (hash === '#workflow') setEditingWorkflow(true);
+  }, [hash]);
+
+  const rawTab = params.get('tab');
+  const tab: VendorTab =
+    rawTab === 'payment'
+      ? 'payment'
+      : rawTab === 'purchase-orders' && poEnabled
+        ? 'purchase-orders'
+        : rawTab === 'workflow'
+          ? 'workflow'
+          : rawTab === 'overview'
+            ? 'overview'
+            : hash === '#workflow'
+              ? 'workflow'
+              : hash === '#auto-pay'
+                ? 'payment'
+                : hash === '#purchase-orders' && poEnabled
+                  ? 'purchase-orders'
+                  : 'overview';
+
+  function selectTab(next: string) {
+    const url = next === 'overview' ? `/vendors/${id}` : `/vendors/${id}?tab=${next}`;
+    navigate(url, { replace: true });
+  }
 
   if (error)
     return (
@@ -128,6 +160,9 @@ export function VendorPage() {
   }
   const active = detail.payees.find((p) => p.status === 'active');
   const proposed = detail.payees.filter((p) => p.status === 'proposed');
+  const stalePayee = Boolean(active && !active.is_current_connection);
+  const paymentAttention = proposed.length + (stalePayee ? 1 : 0);
+  const workflowAttention = detail.workflow.proposals.length;
 
   return (
     <Page
@@ -148,148 +183,191 @@ export function VendorPage() {
         </>
       }
     >
+      {stalePayee && (
+        <Banner
+          status="warning"
+          title="This payee belongs to a previous bank connection"
+          description="Choose and propose a payee for the current bank. A person must accept the new mapping before it can be used."
+        />
+      )}
 
-      <VStack gap={3}>
-        <Heading level={2}>Bills</Heading>
-        {!bills && <Spinner label="Loading bills" />}
-        {bills && bills.length === 0 && <EmptyState title="No bills from this vendor yet" />}
-        {bills && bills.length > 0 && <>
-          <BulkBar bills={bills.filter(b => selectedIds.has(b.bill.id))} onClear={() => setSelectedIds(new Set())}
-            onDone={async () => {
-              setSelectedIds(new Set());
-              const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
-              setBills(r.result.bills);
-            }} />
-          <BillsTable bills={bills} showVendor={false} selectedIds={selectedIds} onSelectedIdsChange={setSelectedIds} />
-        </>}
-      </VStack>
+      <TabList value={tab} onChange={selectTab} hasDivider role="tablist">
+        <Tab value="overview" label="Overview" panelId="vendor-overview" />
+        <Tab
+          value="payment"
+          label="Payment"
+          panelId="vendor-payment"
+          endContent={paymentAttention > 0 ? <Badge label={String(paymentAttention)} variant="warning" /> : undefined}
+        />
+        {poEnabled && <Tab value="purchase-orders" label="Purchase orders" panelId="vendor-purchase-orders" />}
+        <Tab
+          value="workflow"
+          label="Workflow"
+          panelId="vendor-workflow"
+          endContent={workflowAttention > 0 ? <Badge label={String(workflowAttention)} variant="warning" /> : undefined}
+        />
+      </TabList>
 
-      <HStack gap={6} wrap="wrap" vAlign="start">
-        <VStack gap={3} width={420} maxWidth="100%">
-          <Heading level={2}>Paid to</Heading>
-          <Card>
+      {tab === 'overview' && (
+        <div role="tabpanel" id="vendor-overview">
+          <VStack gap={6}>
             <VStack gap={3}>
-              {active ? (
-                <VStack gap={2}>
-                {!active.is_current_connection && <Banner status="warning" title="This payee belongs to a previous bank connection" description="Choose and propose a payee for the current bank. A person must accept the new mapping before it can be used." />}
-                <MetadataList>
-                  <MetadataListItem label="Recipient">{active.recipient_name}</MetadataListItem>
-                  <MetadataListItem label="How">
-                    {METHOD[active.method] ?? active.method} · {active.destination}
-                  </MetadataListItem>
-                  <MetadataListItem label="Accepted by">{active.decided_by ?? '—'}</MetadataListItem>
-                </MetadataList>
+              <Heading level={2}>Bills</Heading>
+              {!bills && <Spinner label="Loading bills" />}
+              {bills && bills.length === 0 && <EmptyState title="No bills from this vendor yet" />}
+              {bills && bills.length > 0 && <>
+                <BulkBar bills={bills.filter(b => selectedIds.has(b.bill.id))} onClear={() => setSelectedIds(new Set())}
+                  onDone={async () => {
+                    setSelectedIds(new Set());
+                    const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
+                    setBills(r.result.bills);
+                  }} />
+                <BillsTable bills={bills} showVendor={false} selectedIds={selectedIds} onSelectedIdsChange={setSelectedIds} />
+              </>}
+            </VStack>
+
+            <VStack gap={3} maxWidth={560}>
+              <Heading level={2}>Account numbers</Heading>
+              <Card>
+                <VStack gap={3}>
+                  {detail.accounts.length === 0 ? (
+                    <Text type="supporting">None yet. Invoices that print one help match bills to this vendor.</Text>
+                  ) : (
+                    <MetadataList>
+                      {detail.accounts.map((a) => (
+                        <MetadataListItem key={a.id} label={a.account_number}>
+                          <HStack gap={2} vAlign="center" hAlign="between">
+                            <Text>{a.location ?? '—'}</Text>
+                            <Allowed command="vendor.remove_account"><Button
+                              label="Remove"
+                              aria-label={`Remove account number ${a.account_number}`}
+                              variant="ghost"
+                              size="sm"
+                              isDisabled={accountBusy}
+                              clickAction={() =>
+                                changeAccounts(() => run('vendor.remove_account', { vendor_id: vendor.id, account_id: a.id }))
+                              }
+                            /></Allowed>
+                          </HStack>
+                        </MetadataListItem>
+                      ))}
+                    </MetadataList>
+                  )}
+                  <HStack gap={2} wrap="wrap" vAlign="end">
+                    <TextInput label="Account number" value={accountNumber} onChange={setAccountNumber} isDisabled={accountBusy} />
+                    <TextInput label="Location" value={location} onChange={setLocation} placeholder="Optional, e.g. a job site" isDisabled={accountBusy} />
+                    <Allowed command="vendor.add_account"><Button
+                      label="Add"
+                      variant="secondary"
+                      isDisabled={accountBusy || !accountNumber.trim()}
+                      clickAction={() =>
+                        changeAccounts(async () => {
+                          await run('vendor.add_account', {
+                            vendor_id: vendor.id,
+                            account_number: accountNumber.trim(),
+                            ...(location.trim() ? { location: location.trim() } : {}),
+                          });
+                          setAccountNumber('');
+                          setLocation('');
+                        })
+                      }
+                    /></Allowed>
+                  </HStack>
+                  {accountError && <Banner status="error" title={accountError} />}
                 </VStack>
-              ) : (
-                <Text type="supporting">
-                  Not set. An AP clerk can propose a mapping; a payment releaser accepts it in Waiting on you.
-                </Text>
-              )}
-              <RampPayee key={`ramp:${vendor.id}`} vendorId={vendor.id} vendorName={vendor.name} onChanged={loadVendor} />
-              <PayeeInvites key={vendor.id} vendor={vendor} invites={detail.payee_invites} payees={detail.payees} onChanged={loadVendor} />
-              {proposed.map((p) => (
-                <HStack key={p.id} gap={2} vAlign="center" wrap="wrap">
-                  <Badge variant="warning" label={p.is_current_connection ? "Change proposed" : "Previous connection"} />
-                  <Text>
-                    {p.recipient_name} · {METHOD[p.method] ?? p.method} · {p.destination}, by {p.proposed_by} on{' '}
-                    {date(p.created_at)}.
-                  </Text>
-                  <Link href="/">Review in Waiting on you</Link>
-                </HStack>
-              ))}
+              </Card>
             </VStack>
-          </Card>
-        </VStack>
-
-        <VStack gap={3} width={420} maxWidth="100%">
-          <Heading level={2}>Card on file</Heading>
-          <Card>
-            <VendorCardOnFile
-              vendorId={vendor.id}
-              vendorName={vendor.name}
-              card={detail.card}
-              charges={detail.card_charges}
-              bills={bills}
-              onChanged={async () => {
-                await loadVendor();
-                const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
-                setBills(r.result.bills);
-              }}
-            />
-          </Card>
-        </VStack>
-
-        <VStack gap={3} width={420} maxWidth="100%">
-          <Heading level={2}>Account numbers</Heading>
-          <Card>
-            <VStack gap={3}>
-              {detail.accounts.length === 0 ? (
-                <Text type="supporting">None yet. Invoices that print one help match bills to this vendor.</Text>
-              ) : (
-                <MetadataList>
-                  {detail.accounts.map((a) => (
-                    <MetadataListItem key={a.id} label={a.account_number}>
-                      <HStack gap={2} vAlign="center" hAlign="between">
-                        <Text>{a.location ?? '—'}</Text>
-                        <Allowed command="vendor.remove_account"><Button
-                          label="Remove"
-                          aria-label={`Remove account number ${a.account_number}`}
-                          variant="ghost"
-                          size="sm"
-                          isDisabled={accountBusy}
-                          clickAction={() =>
-                            changeAccounts(() => run('vendor.remove_account', { vendor_id: vendor.id, account_id: a.id }))
-                          }
-                        /></Allowed>
-                      </HStack>
-                    </MetadataListItem>
-                  ))}
-                </MetadataList>
-              )}
-              <HStack gap={2} wrap="wrap" vAlign="end">
-                <TextInput label="Account number" value={accountNumber} onChange={setAccountNumber} isDisabled={accountBusy} />
-                <TextInput label="Location" value={location} onChange={setLocation} placeholder="Optional, e.g. a job site" isDisabled={accountBusy} />
-                <Allowed command="vendor.add_account"><Button
-                  label="Add"
-                  variant="secondary"
-                  isDisabled={accountBusy || !accountNumber.trim()}
-                  clickAction={() =>
-                    changeAccounts(async () => {
-                      await run('vendor.add_account', {
-                        vendor_id: vendor.id,
-                        account_number: accountNumber.trim(),
-                        ...(location.trim() ? { location: location.trim() } : {}),
-                      });
-                      setAccountNumber('');
-                      setLocation('');
-                    })
-                  }
-                /></Allowed>
-              </HStack>
-              {accountError && <Banner status="error" title={accountError} />}
-            </VStack>
-          </Card>
-        </VStack>
-      </HStack>
-      <VendorAutoPayLimit vendorId={vendor.id} limit={detail.auto_pay_limit} onSaved={() => void loadVendor()} />
-      <VendorPoSettings vendorId={vendor.id} examples={detail.field_examples ?? []} onExamplesChanged={loadVendor} />
-      <section ref={workflowRef} id="workflow" className="payvy-vendor-workflow" style={{ scrollMarginTop: 16 }}>
-        <div className="payvy-section-heading">
-          <Heading level={2}>Workflow</Heading>
-          <span className="payvy-muted">{detail.workflow.source === 'vendor' ? 'For this vendor' : 'Company default'}</span>
-          <Allowed command="workflow.propose"><Button label={editingWorkflow ? 'Close editor' : 'Edit workflow'} variant="secondary" size="sm"
-            onClick={() => setEditingWorkflow(v => !v)} aria-expanded={editingWorkflow} /></Allowed>
+          </VStack>
         </div>
-        {editingWorkflow ? <Builder vendor={{ id: vendor.id, name: vendor.name }} current={detail.workflow}
-          people={people} onSaved={loadVendor} /> : <div className="payvy-workflow-summary">
-          {detail.workflow.workflow.steps.map((step, index) => <div key={step.id}>
-            <span className="payvy-step-number">{index + 1}</span>
-            <span>{describeStep(step, actor => people.find(p => p.value === actor)?.label ?? actor)}</span>
-          </div>)}
-          {can('workflow.accept') && detail.workflow.proposals.length > 0 && <Button label={`Review ${detail.workflow.proposals.length} proposed changes`}
-            variant="secondary" onClick={() => setEditingWorkflow(true)} />}
-        </div>}
-      </section>
+      )}
+
+      {tab === 'payment' && (
+        <div role="tabpanel" id="vendor-payment">
+          <VStack gap={6}>
+            <HStack gap={6} wrap="wrap" vAlign="start">
+              <VStack gap={3} width={420} maxWidth="100%">
+                <Heading level={2}>Paid to</Heading>
+                <Card>
+                  <VStack gap={3}>
+                    {active ? (
+                      <MetadataList>
+                        <MetadataListItem label="Recipient">{active.recipient_name}</MetadataListItem>
+                        <MetadataListItem label="How">
+                          {METHOD[active.method] ?? active.method} · {active.destination}
+                        </MetadataListItem>
+                        <MetadataListItem label="Accepted by">{active.decided_by ?? '—'}</MetadataListItem>
+                      </MetadataList>
+                    ) : (
+                      <Text type="supporting">
+                        Not set. An AP clerk can propose a mapping; a payment releaser accepts it in Waiting on you.
+                      </Text>
+                    )}
+                    <RampPayee key={`ramp:${vendor.id}`} vendorId={vendor.id} vendorName={vendor.name} onChanged={loadVendor} />
+                    <PayeeInvites key={vendor.id} vendor={vendor} invites={detail.payee_invites} payees={detail.payees} onChanged={loadVendor} />
+                    {proposed.map((p) => (
+                      <HStack key={p.id} gap={2} vAlign="center" wrap="wrap">
+                        <Badge variant="warning" label={p.is_current_connection ? 'Change proposed' : 'Previous connection'} />
+                        <Text>
+                          {p.recipient_name} · {METHOD[p.method] ?? p.method} · {p.destination}, by {p.proposed_by} on{' '}
+                          {date(p.created_at)}.
+                        </Text>
+                        <Link href="/">Review in Waiting on you</Link>
+                      </HStack>
+                    ))}
+                  </VStack>
+                </Card>
+              </VStack>
+
+              <VStack gap={3} width={420} maxWidth="100%">
+                <Heading level={2}>Card on file</Heading>
+                <Card>
+                  <VendorCardOnFile
+                    vendorId={vendor.id}
+                    vendorName={vendor.name}
+                    card={detail.card}
+                    charges={detail.card_charges}
+                    bills={bills}
+                    onChanged={async () => {
+                      await loadVendor();
+                      const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
+                      setBills(r.result.bills);
+                    }}
+                  />
+                </Card>
+              </VStack>
+            </HStack>
+            <VendorAutoPayLimit vendorId={vendor.id} limit={detail.auto_pay_limit} onSaved={() => void loadVendor()} />
+          </VStack>
+        </div>
+      )}
+
+      {tab === 'purchase-orders' && poEnabled && (
+        <div role="tabpanel" id="vendor-purchase-orders">
+          <VendorPoSettings vendorId={vendor.id} examples={detail.field_examples ?? []} onExamplesChanged={loadVendor} />
+        </div>
+      )}
+
+      {tab === 'workflow' && (
+        <div role="tabpanel" id="vendor-workflow">
+          <section id="workflow">
+            <div className="payvy-section-heading">
+              <span className="payvy-muted">{detail.workflow.source === 'vendor' ? 'For this vendor' : 'Company default'}</span>
+              <Allowed command="workflow.propose"><Button label={editingWorkflow ? 'Close editor' : 'Edit workflow'} variant="secondary" size="sm"
+                onClick={() => setEditingWorkflow(v => !v)} aria-expanded={editingWorkflow} /></Allowed>
+            </div>
+            {editingWorkflow ? <Builder vendor={{ id: vendor.id, name: vendor.name }} current={detail.workflow}
+              people={people} onSaved={loadVendor} /> : <div className="payvy-workflow-summary">
+              {detail.workflow.workflow.steps.map((step, index) => <div key={step.id}>
+                <span className="payvy-step-number">{index + 1}</span>
+                <span>{describeStep(step, actor => people.find(p => p.value === actor)?.label ?? actor)}</span>
+              </div>)}
+              {can('workflow.accept') && detail.workflow.proposals.length > 0 && <Button label={`Review ${detail.workflow.proposals.length} proposed changes`}
+                variant="secondary" onClick={() => setEditingWorkflow(true)} />}
+            </div>}
+          </section>
+        </div>
+      )}
+
       {editing && (
         <VendorDialog
           vendor={vendor}

@@ -54,6 +54,7 @@ test('unmatched bill shows why, person matches and tags address by clicking text
 
     // Bill page shows why it did not match and offers Try again.
     await page.goto(`/bills/${billId}`);
+    await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     await expect(
       page.getByText(/No PO number or service address was read from this invoice\. This vendor has 1 open purchase order\./),
     ).toBeVisible();
@@ -75,6 +76,7 @@ test('unmatched bill shows why, person matches and tags address by clicking text
 
     // Vendor page lists the learned example with Retire…
     await page.goto(`/vendors/${vendorId}`);
+    await page.getByRole('tab', { name: 'Purchase orders', exact: true }).click();
     const poSection = page.locator('#purchase-orders');
     await expect(poSection.getByText('Learned PO matching examples')).toBeVisible();
     await expect(poSection.getByText('“120 Main Street”')).toBeVisible();

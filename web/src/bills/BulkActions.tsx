@@ -241,7 +241,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
             <CheckboxInput label="Pay these another way" value={payElsewhere} onChange={setPayElsewhere} />
             {reasons.has('no_plan') && <BillingLink />}
             {[...noPayee.entries()].slice(0, 3).map(([id, name]) => (
-              <Link key={id} href={`/vendors/${id}`}>Add bank details for {name}</Link>
+              <Link key={id} href={`/vendors/${id}?tab=payment`}>Add bank details for {name}</Link>
             ))}
           </VStack>
         )}

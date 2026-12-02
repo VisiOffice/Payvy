@@ -62,9 +62,10 @@ test('discount lines can be corrected, saved, reloaded and carried to the bill',
     await agent('document.arrange',{document_id:doc.id,expected_version:0,pages:[{page:1,rotation:90}]});
     await page.reload();
     await expect(page.getByText('Pages changed after line review',{exact:true})).toBeVisible();
-    await expect(page.getByText('Pages rearranged: rotated page 1 to 90°')).toBeVisible();
     await expect(page.getByText('Cable for workshop',{exact:true})).toBeVisible();
     await expect(page.getByText('-$35.05',{exact:true})).toBeVisible();
+    await page.getByRole('tab',{name:'Activity',exact:true}).click();
+    await expect(page.getByText('Pages rearranged: rotated page 1 to 90°')).toBeVisible();
     const changed=await agent<{invoice_review_pages_changed:boolean;lines:{amount_cents:number}[]}>('bill.get',{bill_id:billId});
     expect(changed.invoice_review_pages_changed).toBe(true);
     expect(changed.lines).toEqual(saved.lines);

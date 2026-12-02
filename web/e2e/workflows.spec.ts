@@ -16,6 +16,7 @@ test('a person builds a workflow and new bills follow it', async ({ page }) => {
   await page.goto('/vendors');
   await page.getByRole('link', { name: 'Canyon Roofing' }).click();
   await expect(page).toHaveURL(`/vendors/${vendorId}`);
+  await page.getByRole('tab', { name: /^Workflow/ }).click();
   await page.getByRole('button', { name: 'Edit workflow', exact: true }).click();
   await expect(page.getByText(/Canyon Roofing follows Payvy's starting workflow/)).toBeVisible();
 
@@ -61,6 +62,7 @@ test('a person builds a workflow and new bills follow it', async ({ page }) => {
 
   // Both show on its page, and it's listed as having its own workflow.
   await page.reload();
+  await page.getByRole('tab', { name: 'Overview', exact: true }).click();
   await expect(page.getByRole('link', { name: 'R-2' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'R-1' })).toBeVisible();
   await page.goto('/workflows');

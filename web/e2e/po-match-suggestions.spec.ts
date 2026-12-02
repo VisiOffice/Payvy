@@ -75,6 +75,7 @@ test('suggestion card accepts a verified suggestion and lets a person choose ano
     await agent('po.match_suggest', { bill_id: bill1 });
 
     await page.goto(`/bills/${bill1}`);
+    await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     const card1 = page.getByRole('region', { name: 'PO match suggestion' });
     await expect(card1).toBeVisible();
     await expect(card1).toContainText("Suggested: PO PO-4471, because the invoice prints '120 Main St'");
@@ -92,6 +93,7 @@ test('suggestion card accepts a verified suggestion and lets a person choose ano
     await agent('po.match_suggest', { bill_id: bill2 });
 
     await page.goto(`/bills/${bill2}`);
+    await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     const card2 = page.getByRole('region', { name: 'PO match suggestion' });
     await expect(card2).toBeVisible();
     await card2.getByRole('button', { name: 'Choose another…', exact: true }).click();

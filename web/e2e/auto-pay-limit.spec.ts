@@ -54,7 +54,7 @@ test('a bill over the auto-pay limit waits for a person until the limit allows i
   await expect(page.getByText(/auto-pay limit/)).toHaveCount(0);
 
   // A vendor's own limit overrides the company's: lower holds the bill...
-  await page.goto(`/vendors/${id}`);
+  await page.goto(`/vendors/${id}?tab=payment`);
   const section = page.locator('#auto-pay');
   await expect(section.getByText('The company limit', { exact: true })).toBeVisible();
   await section.getByLabel('Limit for this vendor').fill('1000');
@@ -64,7 +64,7 @@ test('a bill over the auto-pay limit waits for a person until the limit allows i
   await expect(page.getByText("Over this vendor's $1,000.00 auto-pay limit")).toBeVisible();
 
   // ...and higher, even above the company's, is confirmed first.
-  await page.goto(`/vendors/${id}`);
+  await page.goto(`/vendors/${id}?tab=payment`);
   await section.getByLabel('Limit for this vendor').fill('20,000');
   await section.getByRole('button', { name: 'Save limit' }).click();
   const vendorDialog = page.getByRole('dialog');
@@ -85,7 +85,7 @@ test('a bill over the auto-pay limit waits for a person until the limit allows i
   await expect(page.getByText('Pays automatically').first()).toBeVisible();
 
   // Removing an override above the company's lowers what applies: no confirmation.
-  await page.goto(`/vendors/${id}`);
+  await page.goto(`/vendors/${id}?tab=payment`);
   await section.getByRole('button', { name: 'Use company limit' }).click();
   await expect(section.getByText('The company limit', { exact: true })).toBeVisible();
   await page.goto(`/bills/${billId}`);

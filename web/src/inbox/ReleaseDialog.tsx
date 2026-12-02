@@ -178,7 +178,7 @@ export function ReleaseDialog({
               description={state.kind === 'ramp_setup' ? 'You can release this bill to pay outside Payvy, then mark it paid.' : 'Payvy needs to know where to send the money. Add bank details on the vendor’s page, or release this bill and pay it yourself.'}
             />
             {state.kind === 'needs_payee' && (
-              <Link href={`/vendors/${bill.vendor_id}`}>Add bank details for {bill.vendor_name}</Link>
+              <Link href={`/vendors/${bill.vendor_id}?tab=payment`}>Add bank details for {bill.vendor_name}</Link>
             )}
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={onClose} />

@@ -26,6 +26,7 @@ test('a resent invoice stacks, a revision is flagged, and a person accepts it', 
   await expect(page.getByText('Sent 3×')).toBeVisible();
   await expect(page.getByText('Revised invoice received')).toBeVisible();
   await expect(page.getByText(/carries \$87\.40.*carries \$37\.49/)).toBeVisible();
+  await page.getByRole('tab', { name: 'Activity', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Received 3 times' })).toBeVisible();
 
   // Accepting makes the latest amount the payable one.
