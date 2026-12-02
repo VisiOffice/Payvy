@@ -102,8 +102,13 @@ test("a vendor's PO rules are set on its page and persist", async ({ page }) => 
   await expect(page.getByText('PO settings saved').first()).toBeVisible();
   await page.getByLabel('Overage cap ($)', { exact: true }).fill('25');
   await page.getByLabel('Overage cap (%)', { exact: true }).fill('5');
+  // The toast from the switch may still be showing, so wait for this save's
+  // own answer before asking the server what it holds.
+  const saved = page.waitForResponse(
+    (r) => r.url().endsWith('/api/commands/po.set_vendor_settings') && r.request().postData()?.includes('2500') === true,
+  );
   await page.getByRole('button', { name: 'Save caps', exact: true }).click();
-  await expect(page.getByText('PO settings saved').first()).toBeVisible();
+  expect((await saved).ok()).toBe(true);
 
   // The server agrees, and a reload shows the same values.
   const settings = await command(page, 'po.vendor_settings', { vendor_id: v });
