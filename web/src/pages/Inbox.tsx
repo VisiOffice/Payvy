@@ -11,6 +11,7 @@ import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
@@ -111,12 +112,17 @@ export function Inbox() {
             <span className="payvy-count">{items.length}</span>
             <span className="payvy-section-total">{money(items.reduce((s, i) => s + i.bill.amount_cents, 0))}</span>
           </div>
-          <div className="payvy-queue">
-            {items.map(item => <BillCard key={item.bill.id} item={item} names={names}
-              onApprove={() => act(() => run('bill.approve', { bill_id: item.bill.id }), `Approved ${item.bill.vendor_name} ${item.bill.invoice_number}`)}
-              onRelease={() => setOpen({ kind: 'release', bill: item.bill })}
-              onReject={() => setOpen({ kind: 'reject', bill: item.bill })} />)}
-          </div>
+          <div className="payvy-table payvy-grid"><Table
+            data={items.map(item => ({ id: item.bill.id, item }))}
+            columns={billColumns(names, {
+              approve: (item) => act(() => run('bill.approve', { bill_id: item.bill.id }), `Approved ${item.bill.vendor_name} ${item.bill.invoice_number}`),
+              release: (item) => setOpen({ kind: 'release', bill: item.bill }),
+              reject: (item) => setOpen({ kind: 'reject', bill: item.bill }),
+            })}
+            idKey="id"
+            density="compact"
+            dividers="grid"
+          /></div>
         </section>;
       })}
       {data && data.count > 0 && ((view === 'approve' || view === 'release') && !data.bills.some(b => b.action === view)
@@ -235,51 +241,66 @@ export function Inbox() {
   );
 }
 
-function BillCard({
-  item,
-  names,
-  onApprove,
-  onRelease,
-  onReject,
-}: {
-  item: BillItem;
-  names: Names;
-  onApprove: () => Promise<void>;
-  onRelease: () => void;
-  onReject: () => void;
-}) {
-  const b = item.bill;
-  return (
-    <div className="payvy-queue-row">
-      <span className="payvy-vendor-glyph" aria-hidden="true">{b.vendor_name.slice(0, 1).toUpperCase()}</span>
-      <div className="payvy-queue-description">
-        <Link href={`/bills/${b.id}`} isStandalone>{b.vendor_name}</Link>
-        <span className="payvy-muted">{b.invoice_number}{b.memo ? ` · ${b.memo}` : ''}</span>
-        <span>
-          {item.received_count && item.received_count > 1 && <Badge label={`Sent ${item.received_count}×`} variant="info" />}{' '}
+type BillRow = { id: string; item: BillItem };
+
+function billColumns(
+  names: Names,
+  on: { approve: (item: BillItem) => Promise<void>; release: (item: BillItem) => void; reject: (item: BillItem) => void },
+): TableColumn<BillRow>[] {
+  return [
+    {
+      key: 'vendor', header: 'Vendor', width: proportional(3),
+      renderCell: ({ item }) => {
+        const b = item.bill;
+        return (
+          <VStack gap={1}>
+            <Link href={`/bills/${b.id}`} isStandalone>{b.vendor_name}</Link>
+            {item.pending_revision_amount_cents != null && (
+              <Text type="supporting">Revised invoice: this bill carries {money(b.amount_cents)}; the latest copy carries {money(item.pending_revision_amount_cents)}. It can't be paid until a person accepts or rejects the revision on the bill.</Text>
+            )}
+            {item.progress?.reason && <Text type="supporting">{item.progress.reason}</Text>}
+            {item.approval && !item.approval.can_approve && (
+              <Text type="supporting">{waitingOnOthers(item.approval, names)}</Text>
+            )}
+          </VStack>
+        );
+      },
+    },
+    {
+      key: 'invoice', header: 'Invoice', width: proportional(3),
+      renderCell: ({ item }) => (
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Text>{item.bill.invoice_number}{item.bill.memo ? ` · ${item.bill.memo}` : ''}</Text>
+          {item.received_count && item.received_count > 1 && <Badge label={`Sent ${item.received_count}×`} variant="info" />}
           {item.pending_revision_amount_cents != null && <Badge label="Revised" variant="warning" />}
           {item.has_po_suggestion && <Badge label="PO suggested" variant="info" />}
-        </span>
-        {item.pending_revision_amount_cents != null && (
-          <span className="payvy-muted">Revised invoice: this bill carries {money(b.amount_cents)}; the latest copy carries {money(item.pending_revision_amount_cents)}. It can't be paid until a person accepts or rejects the revision on the bill.</span>
-        )}
-        {item.progress?.reason && <span className="payvy-muted">{item.progress.reason}</span>}
-        {item.approval && !item.approval.can_approve && (
-          <span className="payvy-muted">{waitingOnOthers(item.approval, names)}</span>
-        )}
-      </div>
-      <div className="payvy-queue-due">
-        <span>{b.due_date ? date(b.due_date) : 'No due date'}</span>
-        {dueLabel(b.due_date) && <DueText iso={b.due_date} />}
-      </div>
-      <strong className="payvy-queue-amount">{money(b.amount_cents)}</strong>
-      <div className="payvy-queue-actions">
-        <Allowed command="bill.reject"><Button label="Reject" variant="ghost" size="sm" onClick={onReject} /></Allowed>
-        {item.action === 'approve' && <Allowed command="bill.approve"><Button label="Approve" variant="primary" size="sm" clickAction={onApprove} /></Allowed>}
-        {item.action === 'release' && <Allowed command="bill.release"><Button label="Pay…" variant="primary" size="sm" onClick={onRelease} /></Allowed>}
-      </div>
-    </div>
-  );
+        </HStack>
+      ),
+    },
+    {
+      key: 'due', header: 'Due', width: pixel(170),
+      renderCell: ({ item }) => (
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Text>{item.bill.due_date ? date(item.bill.due_date) : 'No due date'}</Text>
+          {dueLabel(item.bill.due_date) && <DueText iso={item.bill.due_date} />}
+        </HStack>
+      ),
+    },
+    {
+      key: 'amount', header: 'Amount', width: pixel(110), align: 'end',
+      renderCell: ({ item }) => <Text weight="semibold" hasTabularNumbers>{money(item.bill.amount_cents)}</Text>,
+    },
+    {
+      key: 'actions', header: '', width: pixel(170), align: 'end',
+      renderCell: ({ item }) => (
+        <HStack gap={2} hAlign="end" vAlign="center">
+          <Allowed command="bill.reject"><Button label="Reject" variant="ghost" size="sm" onClick={() => on.reject(item)} /></Allowed>
+          {item.action === 'approve' && <Allowed command="bill.approve"><Button label="Approve" variant="primary" size="sm" clickAction={() => on.approve(item)} /></Allowed>}
+          {item.action === 'release' && <Allowed command="bill.release"><Button label="Pay…" variant="primary" size="sm" onClick={() => on.release(item)} /></Allowed>}
+        </HStack>
+      ),
+    },
+  ];
 }
 
 function PayeeCard({
