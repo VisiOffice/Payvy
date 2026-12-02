@@ -24,12 +24,19 @@ test('an admin adds and removes vendors on a sender, in Settings and on the vend
     source: 'acme-ops', key_id: key.id, vendor_ids: [one], max_cents: 500_000, owner,
   });
 
-  // Settings: add Sender Two to the sender and see it listed.
+  try {
+  // Settings: add Sender Two to the sender and see it listed. (The
+  // multi-select's trigger is a combobox in short lists and a button
+  // once the list is long enough to search.)
   await page.goto('/settings/purchase-orders');
   const grant = page.locator('li').filter({ hasText: 'acme-ops' });
   await expect(grant.getByText('Sender One')).toBeVisible();
   await grant.getByRole('button', { name: 'Add vendors to acme-ops' }).click();
-  await grant.getByRole('combobox', { name: 'Add vendors' }).click();
+  await grant.getByRole('combobox', { name: 'Add vendors' })
+    .or(grant.getByRole('button', { name: 'Add vendors' }))
+    .click();
+  const search = page.getByRole('searchbox');
+  if (await search.count()) await search.first().fill('Sender Two');
   await page.getByRole('option', { name: 'Sender Two' }).click();
   await page.keyboard.press('Escape');
   await grant.getByRole('button', { name: 'Add', exact: true }).click();
@@ -56,7 +63,8 @@ test('an admin adds and removes vendors on a sender, in Settings and on the vend
   await expect(dialog.getByText(/no longer create or change/)).toBeVisible();
   await dialog.getByRole('button', { name: 'Remove' }).click();
   await expect(grant.getByText('Sender Two')).toHaveCount(0);
-
-  // Leave the company as this test found it: other specs expect PO off.
-  if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false });
+  } finally {
+    // Leave the company as this test found it: other specs expect PO off.
+    if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false }).catch(() => undefined);
+  }
 });
