@@ -405,10 +405,9 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
     lines.push(format!("Amount: {}", money(r.amount_cents)));
     match r.kind {
         "card" => {
-            lines.push(format!(
-                "Paid by: the card charged, ending {}",
-                r.card_last_four.unwrap_or("????")
-            ));
+            if let Some(last_four) = r.card_last_four.filter(|s| !s.is_empty()) {
+                lines.push(format!("Paid by: the card charged, ending {last_four}"));
+            }
             lines.push(format!("Charged: {}", day(r.on)));
         }
         "outside" => {

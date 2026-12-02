@@ -24,6 +24,11 @@ ALTER TABLE payments
 ALTER TABLE card_charges
     ADD COLUMN remittance_suppressed_by text;
 
+-- And the choice made at release, for a card charge that only pairs
+-- with the bill afterwards: the bill keeps it until the charge settles.
+ALTER TABLE bills
+    ADD COLUMN remittance_suppressed_by text;
+
 CREATE TABLE remittances (
     id uuid PRIMARY KEY,
     org_id uuid NOT NULL REFERENCES organizations(id),

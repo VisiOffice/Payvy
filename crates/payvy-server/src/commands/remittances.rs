@@ -35,10 +35,44 @@ pub struct Deliver {
     remittance_id: Uuid,
 }
 
+/// The strictest address check the code already uses (a sign-in
+/// address must reach a real domain): one @, a non-empty local part,
+/// and a dot in the domain.
+/// What a typed payment reference may show a vendor: a short run (a
+/// check number, a last four) passes; a longer digit run — an account
+/// or card number typed there — never leaves. (payvy_pay's
+/// redact_numbers would also take the check number.)
+fn redact_reference(s: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for ch in s.chars().chain(std::iter::once('\0')) {
+        if ch.is_ascii_digit() {
+            run.push(ch);
+            continue;
+        }
+        if run.len() >= 5 {
+            out.push_str("[number]");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        if ch != '\0' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn valid_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
+    if email.len() > 320
+        || email.contains(char::is_whitespace)
+        || email.chars().any(char::is_control)
+    {
+        return None;
+    }
     let (local, domain) = email.split_once('@')?;
-    if local.is_empty() || domain.is_empty() || email.contains(char::is_whitespace) {
+    if local.is_empty() || !domain.contains('.') {
         return None;
     }
     Some(email)
@@ -309,6 +343,10 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
     let company = store::organization(&mut cx.tx, cx.org)
         .await?
         .ok_or(CommandError::NotFound("organization"))?;
+    // The reference a person typed is redacted before it can leave
+    // (an account or card number typed there must never reach a
+    // vendor); the bank's and the charge's own ids are never loaded
+    // for the mail at all.
     let (on, method, card_last_four, reference) = match r.kind.as_str() {
         "bank" => {
             let p = store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
@@ -318,7 +356,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
                 bill.paid_on.unwrap_or(bill.invoice_date),
                 bill.paid_method.clone().unwrap_or(p.method),
                 None,
-                bill.paid_reference.clone(),
+                None,
             )
         }
         "card" => {
@@ -331,14 +369,14 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
                     .unwrap_or(bill.paid_on.unwrap_or(bill.invoice_date)),
                 "card".to_string(),
                 Some(c.last_four),
-                Some(c.transaction_id),
+                None,
             )
         }
         _ => (
             bill.paid_on.unwrap_or(bill.invoice_date),
             bill.paid_method.clone().unwrap_or_else(|| "other".into()),
             None,
-            bill.paid_reference.clone(),
+            bill.paid_reference.as_deref().map(redact_reference),
         ),
     };
     let mail = crate::emails::remittance(&crate::emails::Remittance {

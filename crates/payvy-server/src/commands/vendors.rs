@@ -224,12 +224,13 @@ pub struct SetRemittanceMode {
 
 fn remit_email(raw: &str) -> Result<String, CommandError> {
     let email = raw.trim().to_lowercase();
-    let ok = match email.split_once('@') {
-        Some((local, domain)) => {
-            !local.is_empty() && !domain.is_empty() && !email.contains(char::is_whitespace)
-        }
-        None => false,
-    };
+    let ok = email.len() <= 320
+        && !email.contains(char::is_whitespace)
+        && !email.chars().any(char::is_control)
+        && match email.split_once('@') {
+            Some((local, domain)) => !local.is_empty() && domain.contains('.'),
+            None => false,
+        };
     if ok {
         Ok(email)
     } else {

@@ -1032,3 +1032,123 @@ async fn a_declaration_settling_a_bill_sends_the_outside_wording() {
     assert_eq!(history(db, &b).await[0]["kind"], "outside");
     s.db.drop().await;
 }
+
+#[tokio::test]
+async fn a_typed_reference_is_redacted_and_an_agent_may_not_choose() {
+    let Some(s) = setup().await else { return };
+    let db = &s.db;
+    remit_on(db).await;
+    connect(db, "direct").await;
+    let v = acme(db, true).await;
+
+    // An agent passing the field either way is refused; without it, the
+    // agent's mark_paid still works and follows the settings.
+    let b = bill(&db.state, &agent("setup"), &v, "INV-16", 10_000).await;
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": b, "pay_elsewhere": true }),
+    )
+    .await
+    .unwrap();
+    for send in [false, true] {
+        // Confirmed-tier commands run the handler at preview, which is
+        // where this refusal fires; a token minted without the field
+        // would not match a commit carrying it either.
+        let e = payvy_server::commands::run(&db.state, &agent("setup"), "bill.mark_paid",
+                       json!({ "bill_id": b, "paid_on": "2027-01-16", "method": "ach", "send_remittance": send }),
+                       Mode::Preview)
+            .await.unwrap_err();
+        assert!(matches!(e, CommandError::Forbidden(_)), "{e}");
+        assert!(e.to_string().contains("only a person may choose"), "{e}");
+    }
+    // Nothing was written by the refused attempts.
+    let got = commit(
+        &db.state,
+        &person("robert"),
+        "bill.get",
+        json!({ "bill_id": b }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got["result"]["bill"]["state"], "open");
+    confirm(
+        &db.state,
+        &agent("setup"),
+        "bill.mark_paid",
+        json!({ "bill_id": b, "paid_on": "2027-01-16", "method": "ach",
+                    "reference": "account 000123456789" }),
+    )
+    .await
+    .unwrap();
+    deliver_all(db).await;
+    let mail = mails(&s)
+        .into_iter()
+        .find(|m| m.text.contains("INV-16"))
+        .expect("a remittance");
+    assert!(mail.text.contains("[number]"), "{}", mail.text);
+    assert!(!mail.text.contains("123456789"), "{}", mail.text);
+
+    // A short check number passes unchanged.
+    let b2 = bill(&db.state, &agent("setup"), &v, "INV-17", 10_000).await;
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": b2, "pay_elsewhere": true }),
+    )
+    .await
+    .unwrap();
+    confirm(&db.state, &person("robert"), "bill.mark_paid",
+            json!({ "bill_id": b2, "paid_on": "2027-01-16", "method": "check", "reference": "Check 1042" })).await.unwrap();
+    deliver_all(db).await;
+    let mail = mails(&s)
+        .into_iter()
+        .find(|m| m.text.contains("INV-17"))
+        .expect("a remittance");
+    assert!(mail.text.contains("Check 1042"), "{}", mail.text);
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn a_release_time_choice_survives_a_charge_that_pairs_later() {
+    let Some(s) = setup().await else { return };
+    let db = &s.db;
+    remit_on(db).await;
+    connect(db, "direct").await;
+    let v = acme(db, true).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.link_card",
+        json!({ "vendor_id": v, "card_id": CARD, "charges_from": "2027-01-01" }),
+    )
+    .await
+    .unwrap();
+
+    // Released with the box unticked, before any charge exists.
+    let b = bill(&db.state, &agent("setup"), &v, "INV-18", 20_000).await;
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": b, "send_remittance": false }),
+    )
+    .await
+    .unwrap();
+
+    // The charge posts later and pairs; nothing is sent, and history
+    // names the person who turned it off.
+    s.fake.charge("charge-late", 200.0);
+    commit(&db.state, &agent("bank"), "card.sync", json!({}))
+        .await
+        .unwrap();
+    deliver_all(db).await;
+    assert!(mails(&s).is_empty());
+    let rows = history(db, &b).await;
+    assert_eq!(rows[0]["kind"], "card");
+    assert_eq!(rows[0]["reason"], "opted_out");
+    assert_eq!(rows[0]["suppressed_by"], "robert");
+    s.db.drop().await;
+}

@@ -1227,6 +1227,10 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         Some(false) if !cx.preview => Some(cx.actor.name.as_str()),
         _ => None,
     };
+    if !cx.preview {
+        // Kept on the bill too, for a card charge that pairs later.
+        store::set_bill_remittance_suppression(&mut cx.tx, bill.id, suppressed).await?;
+    }
     if let Some((c, payee)) = &pay
         && !cx.preview
     {
@@ -1395,7 +1399,11 @@ pub(super) async fn settle_by_card(
     .await?;
     super::ledger::on_outside_payment(cx, &bill, "card", paid_on, Some(&charge.transaction_id))
         .await?;
-    let suppressed = store::cards::charge_remittance_suppression(&mut cx.tx, charge.id).await?;
+    let suppressed =
+        match store::cards::charge_remittance_suppression(&mut cx.tx, charge.id).await? {
+            Some(by) => Some(by),
+            None => store::bill_remittance_suppression(&mut cx.tx, bill.id).await?,
+        };
     super::remittances::enqueue(
         cx,
         &bill,
@@ -1526,6 +1534,13 @@ pub struct MarkPaid {
 }
 
 pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, CommandError> {
+    // Choosing whether a remittance is emailed is a person's choice;
+    // an agent may record the payment but may not suppress or force one.
+    if input.send_remittance.is_some() && cx.actor.kind != ActorKind::Person {
+        return Err(CommandError::Forbidden(
+            "only a person may choose whether a remittance is emailed for this payment".into(),
+        ));
+    }
     if !["ach", "check", "wire", "card", "other"].contains(&input.method.as_str()) {
         return Err(CommandError::Invalid(
             "method is ach, check, wire, card or other".into(),

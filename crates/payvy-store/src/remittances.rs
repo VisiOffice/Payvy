@@ -245,6 +245,35 @@ pub async fn suppress_remittance_for_source(
     Ok(done.rows_affected() == 1)
 }
 
+/// The release-time "don't email a remittance" choice, kept on the
+/// bill for a card charge that pairs with it later. Set at every
+/// release (the releaser's name, or cleared when they leave it on).
+pub async fn set_bill_remittance_suppression(
+    tx: &mut Tx,
+    bill_id: Uuid,
+    by: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE bills SET remittance_suppressed_by=$2 WHERE id=$1")
+        .bind(bill_id)
+        .bind(by)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn bill_remittance_suppression(
+    tx: &mut Tx,
+    bill_id: Uuid,
+) -> anyhow::Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT remittance_suppressed_by FROM bills WHERE id=$1")
+            .bind(bill_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten(),
+    )
+}
+
 pub async fn set_payment_remittance_suppression(
     tx: &mut Tx,
     payment_id: Uuid,
