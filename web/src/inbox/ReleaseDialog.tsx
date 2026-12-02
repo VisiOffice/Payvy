@@ -238,6 +238,8 @@ export function ReleaseDialog({
             {error && <Banner status="error" title={error} />}
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={onClose} />
+              {/* Already paid some other way, or this one shouldn't go through the bank. */}
+              {state.plan && <Button label="Pay it another way" variant="ghost" onClick={() => setPayElsewhere(true)} />}
               <Button
                 label={state.plan ? `Release ${money(state.plan.amount_cents)}` : 'Release'}
                 variant="primary"

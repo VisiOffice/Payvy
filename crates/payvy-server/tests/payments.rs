@@ -676,7 +676,7 @@ async fn a_refused_status_lookup_never_fails_the_payment_or_reopens_the_bill() {
         let got = get_bill(&db, &b).await;
         assert_eq!(got["payments"][0]["status"], "awaiting_bank_approval");
         assert_eq!(got["payments"][0]["request_id"], "req-1");
-        assert_eq!(got["bill"]["state"], "released", "HTTP {status}");
+        assert_eq!(got["progress"]["status"], "released", "HTTP {status}");
     }
 
     // Approved in the bank: the transaction is found although the request
