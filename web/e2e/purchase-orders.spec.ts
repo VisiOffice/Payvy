@@ -48,7 +48,7 @@ test('an admin turns purchase orders on, a bill is matched to one, and turning t
     await page.goto(`/bills/${id}`);
     await expect(page.getByRole('heading', { name: 'Purchase order', exact: true })).toBeVisible();
     await expect(page.getByText("Can't be paid yet: no po")).toBeVisible();
-    await page.getByRole('button', { name: 'Reserve', exact: true }).click();
+    await page.getByRole('button', { name: /^Reserve against / }).click();
     await expect(page.getByText('Reserved against the purchase order').first()).toBeVisible();
     await expect(page.getByText("Can't be paid yet: no po")).toHaveCount(0);
     await expect(page.getByText(/PO-E2E-1 · \$400\.00 · reserved/)).toBeVisible();
