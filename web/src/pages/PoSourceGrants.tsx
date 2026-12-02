@@ -101,10 +101,11 @@ export function PoSourceGrants() {
     if (!addingFor || addingIds.length === 0) return;
     setBusy(true);
     try {
-      const r = await run<{ authorization: Grant }>('po.source_add_vendors', {
+      await run<{ authorization: Grant }>('po.source_add_vendors', {
         authorization_id: addingFor.id, vendor_ids: addingIds as [string, ...string[]],
       });
-      toast({ body: `${addingFor.source} can now send purchase orders for ${r.result.authorization.vendors.map(v => v.name).join(', ')}` });
+      const added = addingIds.map(id => vendors.find(v => v.id === id)?.name ?? id);
+      toast({ body: `${addingFor.source} can now send purchase orders for ${added.join(', ')}` });
       setAddingFor(null); setAddingIds([]);
       await load();
     } catch (e) { toast({ body: message(e), type: 'error' }); }

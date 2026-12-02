@@ -521,7 +521,7 @@ pub async fn close(
         let source = po.external_source.as_deref().unwrap_or("");
         let allowed = match cx.actor.key_id {
             Some(key_id) if cx.actor.kind == store::ActorKind::Agent => {
-                po_store::key_can_end(&mut cx.tx, key_id, source, po.vendor_id).await?
+                locked_key_can_end(cx, key_id, source, po.vendor_id).await?
             }
             _ => false,
         };
@@ -2383,6 +2383,38 @@ async fn with_outcome(cx: &mut Cx<'_>, id: Uuid, outcome: &str) -> Result<Value,
     Ok(view)
 }
 
+/// Lock this key's standing authorizations for the source, before any
+/// membership is read. Two statements on purpose: a removal that holds
+/// the lock and has deleted a vendor row but not committed must be seen
+/// to its end, and only a statement issued after the lock waits can see
+/// the committed result (a single join-and-lock under READ COMMITTED
+/// hands back its original snapshot).
+async fn lock_key_auths(
+    cx: &mut Cx<'_>,
+    source: &str,
+) -> Result<Vec<po_store::SourceAuth>, CommandError> {
+    match cx.actor.key_id {
+        Some(key_id) if cx.actor.kind == store::ActorKind::Agent => {
+            Ok(po_store::lock_auths_for_key_source(&mut cx.tx, key_id, source).await?)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Among authorizations already locked by `lock_key_auths`, the one
+/// naming this vendor. Read after the lock, in its own statement.
+async fn covering_auth(
+    cx: &mut Cx<'_>,
+    locked: &[po_store::SourceAuth],
+    vendor_id: Uuid,
+) -> Result<Option<po_store::SourceAuth>, CommandError> {
+    if locked.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<Uuid> = locked.iter().map(|a| a.id).collect();
+    Ok(po_store::auth_among_covering(&mut cx.tx, &ids, vendor_id).await?)
+}
+
 /// The standing authorization for this caller, when they authenticated as
 /// its agent key and the request's source is the source stored on it.
 async fn standing_auth(
@@ -2390,14 +2422,23 @@ async fn standing_auth(
     vendor_id: Uuid,
     request_source: &str,
 ) -> Result<Option<po_store::SourceAuth>, CommandError> {
-    if cx.actor.kind != store::ActorKind::Agent {
-        return Ok(None);
+    let locked = lock_key_auths(cx, request_source).await?;
+    covering_auth(cx, &locked, vendor_id).await
+}
+
+/// Whether this key may end (close, cancel, and their kin) a PO of this
+/// source and vendor: the same lock first, membership read after it.
+async fn locked_key_can_end(
+    cx: &mut Cx<'_>,
+    key_id: Uuid,
+    source: &str,
+    vendor_id: Uuid,
+) -> Result<bool, CommandError> {
+    let locked = po_store::lock_auths_for_key_source(&mut cx.tx, key_id, source).await?;
+    if locked.is_empty() {
+        return Ok(false);
     }
-    let Some(key_id) = cx.actor.key_id else {
-        return Ok(None);
-    };
-    let auths = po_store::active_auths_for_key(&mut cx.tx, key_id, vendor_id).await?;
-    Ok(auths.into_iter().find(|a| a.source == request_source))
+    Ok(po_store::key_can_end(&mut cx.tx, key_id, source, vendor_id).await?)
 }
 
 /// A feed upsert creates a PO only for the authorized key. `po.create` and
@@ -2409,17 +2450,13 @@ async fn ensure_can_create(
     vendor_id: Uuid,
     feed: bool,
 ) -> Result<(), CommandError> {
-    if standing_auth(cx, vendor_id, source).await?.is_some() {
-        return Ok(());
-    }
     if cx.actor.kind == store::ActorKind::Agent {
-        // Lock this key's authorizations for the source first: a
-        // concurrent add/remove of vendors then settles before or after
-        // this whole transaction, never in the middle of it.
-        let mine = match cx.actor.key_id {
-            Some(key_id) => po_store::lock_auths_for_key_source(&mut cx.tx, key_id, source).await?,
-            None => Vec::new(),
-        };
+        // Lock first, membership second, so a removal in flight settles
+        // before this check answers (see lock_key_auths).
+        let mine = lock_key_auths(cx, source).await?;
+        if covering_auth(cx, &mine, vendor_id).await?.is_some() {
+            return Ok(());
+        }
         if !mine.is_empty() {
             // The key is right; the vendor is not named on its list. The
             // `po_source_vendor:` prefix is the stable detail a sending
@@ -2895,9 +2932,11 @@ async fn auth_listing(cx: &mut Cx<'_>, id: Uuid) -> Result<Value, CommandError> 
     serde_json::to_value(one).map_err(|e| CommandError::Internal(e.into()))
 }
 
-/// Lock the vendors (in the order `source_authorize` locks them), then
-/// the authorization, and refuse unless it is standing: not revoked, and
-/// its key not revoked.
+/// Lock the authorization first, then the vendors: a feed write locks
+/// the authorization and then takes key-share locks on vendor rows as
+/// it inserts a purchase order, so this is the one order both sides
+/// use and neither can hold what the other wants. Refuse unless the
+/// authorization is standing: not revoked, and its key not revoked.
 async fn standing_locked(
     cx: &mut Cx<'_>,
     input: &SourceVendors,
@@ -2908,12 +2947,12 @@ async fn standing_locked(
     let mut vendor_ids = input.vendor_ids.clone();
     vendor_ids.sort();
     vendor_ids.dedup();
-    if po_store::lock_vendors(&mut cx.tx, &vendor_ids).await? != vendor_ids.len() {
-        return Err(CommandError::NotFound("vendor"));
-    }
     let auth = po_store::lock_source_auth(&mut cx.tx, input.authorization_id)
         .await?
         .ok_or(CommandError::NotFound("authorization"))?;
+    if po_store::lock_vendors(&mut cx.tx, &vendor_ids).await? != vendor_ids.len() {
+        return Err(CommandError::NotFound("vendor"));
+    }
     if auth.revoked_at.is_some() {
         return Err(CommandError::Conflict(format!(
             "the authorization for source {} was revoked; grant a new one in Settings > Purchase orders",
@@ -3090,7 +3129,7 @@ pub async fn declare_paid(cx: &mut Cx<'_>, input: DeclarePaid) -> Result<Value, 
         let source = po.external_source.as_deref().unwrap_or("");
         let allowed = match cx.actor.key_id {
             Some(key_id) if cx.actor.kind == store::ActorKind::Agent => {
-                po_store::key_can_end(&mut cx.tx, key_id, source, po.vendor_id).await?
+                locked_key_can_end(cx, key_id, source, po.vendor_id).await?
             }
             _ => false,
         };

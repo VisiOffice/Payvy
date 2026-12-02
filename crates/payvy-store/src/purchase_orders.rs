@@ -1146,11 +1146,13 @@ pub async fn list_source_auths(tx: &mut Tx) -> anyhow::Result<Vec<SourceAuthList
         .collect())
 }
 
-/// Lock one authorization row for the rest of the transaction. The
-/// add/remove-vendors commands and the feed's create check both take
-/// this lock (the latter through `lock_auths_for_key_source`), so an
-/// upsert racing a removal is created under the old vendor list or
-/// refused under the new one, never created after the removal commits.
+/// Lock one authorization row for the rest of the transaction, before
+/// any vendor rows are locked: a feed write locks the authorization and
+/// then takes key-share locks on vendor rows as it inserts a purchase
+/// order, so this order (authorization first, vendors second) is the
+/// one order both sides use. An upsert racing a removal is created
+/// under the old vendor list or refused under the new one, never
+/// created after the removal commits.
 pub async fn lock_source_auth(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<SourceAuth>> {
     let row = sqlx::query(
         "SELECT id, source, key_id, max_cents, owner, authorized_by, revoked_at FROM po_source_authorizations WHERE id = $1 FOR UPDATE",
@@ -1173,13 +1175,35 @@ pub async fn lock_auths_for_key_source(
          FROM po_source_authorizations a \
          JOIN api_keys k ON k.id = a.key_id AND k.revoked_at IS NULL \
          WHERE a.revoked_at IS NULL AND a.key_id = $1 AND a.source = $2 \
-         FOR UPDATE OF a",
+         ORDER BY a.id FOR UPDATE OF a",
     )
     .bind(key_id)
     .bind(source)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(source_auth_row).collect())
+}
+
+/// Among already-locked authorizations, the one naming this vendor, if
+/// any. Call this only after `lock_auths_for_key_source`: as a separate
+/// statement it reads a snapshot taken after any removal that held the
+/// lock has committed, which a single join-and-lock statement cannot.
+pub async fn auth_among_covering(
+    tx: &mut Tx,
+    auth_ids: &[Uuid],
+    vendor_id: Uuid,
+) -> anyhow::Result<Option<SourceAuth>> {
+    let row = sqlx::query(
+        "SELECT a.id, a.source, a.key_id, a.max_cents, a.owner, a.authorized_by, a.revoked_at \
+         FROM po_source_authorizations a \
+         JOIN po_source_authorization_vendors v ON v.authorization_id = a.id \
+         WHERE a.id = ANY($1) AND v.vendor_id = $2",
+    )
+    .bind(auth_ids)
+    .bind(vendor_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(source_auth_row))
 }
 
 /// The vendors named on one authorization.

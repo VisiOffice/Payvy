@@ -29,7 +29,7 @@ async fn po_on(db: &TestDb) {
 }
 
 /// A sender key and its standing authorization over `vendor_ids`.
-async fn sender(db: &TestDb, vendor_ids: &[String]) -> (Actor, String) {
+async fn sender(db: &TestDb, vendor_ids: &[String]) -> (Actor, String, Uuid) {
     let key_id = db
         .state
         .store
@@ -55,6 +55,7 @@ async fn sender(db: &TestDb, vendor_ids: &[String]) -> (Actor, String) {
     (
         agent(SOURCE).with_key(key_id),
         granted["result"]["id"].as_str().unwrap().to_owned(),
+        key_id,
     )
 }
 
@@ -112,7 +113,7 @@ async fn add_then_remove_a_vendor() {
     let robert = person("robert");
     let v1 = vendor(&db.state, &robert, "Acme One").await;
     let v2 = vendor(&db.state, &robert, "Acme Two").await;
-    let (key, auth) = sender(&db, std::slice::from_ref(&v1)).await;
+    let (key, auth, _) = sender(&db, std::slice::from_ref(&v1)).await;
 
     // Before the add, the refusal names the vendor and carries the marker.
     let e = commit(
@@ -236,7 +237,7 @@ async fn add_and_remove_refusals() {
     let v1 = vendor(&db.state, &robert, "Acme One").await;
     let v2 = vendor(&db.state, &robert, "Acme Two").await;
     let v3 = vendor(&db.state, &robert, "Acme Three").await;
-    let (key, auth) = sender(&db, &[v1.clone(), v2.clone()]).await;
+    let (key, auth, _) = sender(&db, &[v1.clone(), v2.clone()]).await;
     // A second standing authorization of the same source, another key.
     let key2_id = db
         .state
@@ -347,7 +348,7 @@ async fn the_three_refusals_say_different_things() {
     let v2 = vendor(&db.state, &robert, "Acme Two").await;
 
     // No sender for the source at all.
-    let (key, _auth) = sender(&db, std::slice::from_ref(&v1)).await;
+    let (key, _auth, _) = sender(&db, std::slice::from_ref(&v1)).await;
     let no_sender = commit(
         &db.state,
         &agent("other-key"),
@@ -428,6 +429,98 @@ async fn the_three_refusals_say_different_things() {
 }
 
 #[tokio::test]
+async fn a_revoked_key_refuses_add_and_remove() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    po_on(&db).await;
+    let robert = person("robert");
+    let v1 = vendor(&db.state, &robert, "Acme One").await;
+    let v2 = vendor(&db.state, &robert, "Acme Two").await;
+    let (_key, auth, key_id) = sender(&db, &[v1.clone(), v2.clone()]).await;
+    commit(
+        &db.state,
+        &robert,
+        "agent_key.revoke",
+        json!({ "id": key_id }),
+    )
+    .await
+    .unwrap();
+
+    let e = add_vendors(&db, &auth, &[&v1]).await.unwrap_err();
+    assert!(
+        e.to_string().contains("agent key on the authorization")
+            && e.to_string().contains("was revoked"),
+        "{e}"
+    );
+    let e = remove_vendors(&db, &robert, &auth, &[&v2])
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("agent key on the authorization")
+            && e.to_string().contains("was revoked"),
+        "{e}"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_removal_in_flight_blocks_the_feed_check_until_it_commits() {
+    use std::time::Duration;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    po_on(&db).await;
+    let robert = person("robert");
+    let v1 = vendor(&db.state, &robert, "Acme One").await;
+    let v2 = vendor(&db.state, &robert, "Acme Two").await;
+    let (_key, auth, key_id) = sender(&db, &[v1, v2.clone()]).await;
+    let auth_id = Uuid::parse_str(&auth).unwrap();
+    let v2_id = Uuid::parse_str(&v2).unwrap();
+
+    // T1: locks the authorization and deletes the vendor row, uncommitted.
+    let mut hold = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    payvy_store::purchase_orders::lock_source_auth(&mut hold, auth_id)
+        .await
+        .unwrap();
+    payvy_store::purchase_orders::remove_auth_vendors(&mut hold, auth_id, &[v2_id])
+        .await
+        .unwrap();
+
+    // T2: the feed check for that vendor blocks on the authorization lock.
+    let state = db.state.clone();
+    let mut up = tokio::spawn(async move {
+        let actor = agent(SOURCE).with_key(key_id);
+        commit(
+            &state,
+            &actor,
+            "po.upsert",
+            upsert(&v2, "PO-RACE", "race-1", 10_000),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), &mut up)
+            .await
+            .is_err(),
+        "the upsert must wait while the removal holds the authorization"
+    );
+
+    // T1 commits: the membership read after the lock sees the removal, so
+    // the refused vendor case answers, and no PO is created.
+    hold.commit().await.unwrap();
+    let e = up.await.unwrap().unwrap_err();
+    assert!(e.to_string().starts_with("po_source_vendor:"), "{e}");
+    assert!(e.to_string().contains("Acme Two"), "{e}");
+    let list = commit(&db.state, &robert, "po.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["purchase_orders"], json!([]));
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn a_refusal_never_names_another_companys_vendor() {
     let Some(db) = TestDb::new().await else {
         return;
@@ -435,7 +528,7 @@ async fn a_refusal_never_names_another_companys_vendor() {
     po_on(&db).await;
     let robert = person("robert");
     let v1 = vendor(&db.state, &robert, "Acme One").await;
-    let (key, _auth) = sender(&db, &[v1]).await;
+    let (key, _auth, _) = sender(&db, &[v1]).await;
 
     // A vendor id from another company is simply not found here; the
     // refusal that comes back cannot carry its name.
