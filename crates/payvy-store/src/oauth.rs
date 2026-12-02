@@ -290,7 +290,26 @@ impl Store {
         let connection_id: Uuid = code_row.get("connection_id");
         let consumed_at: Option<DateTime<Utc>> = code_row.get("consumed_at");
         if consumed_at.is_some() {
-            revoke_connection_internal(&mut tx, connection_id, "system:code_reuse", ex.now).await?;
+            if let Some((client_name, actor)) =
+                revoke_connection_internal(&mut tx, connection_id, "system:code_reuse", ex.now)
+                    .await?
+            {
+                crate::append_event(
+                    &mut tx,
+                    org_id,
+                    "connection.revoked",
+                    Some(connection_id),
+                    "payvy",
+                    &serde_json::json!({
+                        "connection_id": connection_id,
+                        "client_name": client_name,
+                        "agent": actor,
+                        "reason": "code_reuse",
+                    }),
+                    ex.now,
+                )
+                .await?;
+            }
             tx.commit().await?;
             return Ok(CodeExchangeResult::Reused);
         }
@@ -401,8 +420,26 @@ impl Store {
         let connection_id: Uuid = tok_row.get("connection_id");
         let rotated_at: Option<DateTime<Utc>> = tok_row.get("rotated_at");
         if rotated_at.is_some() {
-            revoke_connection_internal(&mut tx, connection_id, "system:refresh_reuse", ex.now)
+            if let Some((client_name, actor)) =
+                revoke_connection_internal(&mut tx, connection_id, "system:refresh_reuse", ex.now)
+                    .await?
+            {
+                crate::append_event(
+                    &mut tx,
+                    org_id,
+                    "connection.revoked",
+                    Some(connection_id),
+                    "payvy",
+                    &serde_json::json!({
+                        "connection_id": connection_id,
+                        "client_name": client_name,
+                        "agent": actor,
+                        "reason": "refresh_reuse",
+                    }),
+                    ex.now,
+                )
                 .await?;
+            }
             tx.commit().await?;
             return Ok(RefreshExchangeResult::Reused);
         }
@@ -513,7 +550,25 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         if kind == "refresh" {
-            revoke_connection_internal(&mut tx, connection_id, "client:revoke", now).await?;
+            if let Some((client_name, actor)) =
+                revoke_connection_internal(&mut tx, connection_id, "client:revoke", now).await?
+            {
+                crate::append_event(
+                    &mut tx,
+                    org_id,
+                    "connection.revoked",
+                    Some(connection_id),
+                    &actor,
+                    &serde_json::json!({
+                        "connection_id": connection_id,
+                        "client_name": client_name,
+                        "agent": actor,
+                        "reason": "client_revoke",
+                    }),
+                    now,
+                )
+                .await?;
+            }
         } else {
             sqlx::query(
                 "UPDATE oauth_tokens SET revoked_at = $2 \
@@ -561,15 +616,16 @@ async fn revoke_connection_internal(
     connection_id: Uuid,
     by: &str,
     at: DateTime<Utc>,
-) -> anyhow::Result<()> {
-    sqlx::query(
+) -> anyhow::Result<Option<(String, String)>> {
+    let row = sqlx::query(
         "UPDATE agent_connections SET revoked_at = $2, revoked_by = $3 \
-         WHERE id = $1 AND revoked_at IS NULL",
+         WHERE id = $1 AND revoked_at IS NULL \
+         RETURNING client_name, actor",
     )
     .bind(connection_id)
     .bind(at)
     .bind(by)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
     sqlx::query(
         "UPDATE oauth_tokens SET revoked_at = $2 \
@@ -579,18 +635,21 @@ async fn revoke_connection_internal(
     .bind(at)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(row.map(|r| (r.get("client_name"), r.get("actor"))))
 }
 
 /// Inserts an approved agent connection inside the command's transaction.
+/// Returns `Ok(None)` if an active connection with the same actor already exists
+/// (`agent_connections_active_actor`).
 pub async fn insert_agent_connection(
     tx: &mut Tx,
     c: &NewAgentConnection<'_>,
-) -> anyhow::Result<AgentConnection> {
+) -> anyhow::Result<Option<AgentConnection>> {
     let row = sqlx::query(
         "INSERT INTO agent_connections \
          (id, org_id, client_id, client_name, redirect_host, actor, scopes, approved_by, approved_at, expires_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (org_id, actor) WHERE revoked_at IS NULL DO NOTHING \
          RETURNING id, org_id, client_id, client_name, redirect_host, actor, scopes, \
                    approved_by, approved_at, expires_at, last_used_at, revoked_at, revoked_by",
     )
@@ -604,9 +663,108 @@ pub async fn insert_agent_connection(
     .bind(c.approved_by)
     .bind(c.approved_at)
     .bind(c.expires_at)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    Ok(connection_from(&row))
+    Ok(row.as_ref().map(connection_from))
+}
+
+/// True when `actor` is held by an unrevoked, unexpired connection in `org`.
+pub async fn has_live_agent_connection_actor(
+    tx: &mut Tx,
+    org: Uuid,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 AS ok FROM agent_connections \
+         WHERE org_id = $1 AND actor = $2 AND revoked_at IS NULL AND expires_at > $3 \
+         LIMIT 1",
+    )
+    .bind(org)
+    .bind(actor)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// A dead connection automatically revoked before reusing its actor name.
+pub struct DeadConnection {
+    pub id: Uuid,
+    pub client_name: String,
+    pub actor: String,
+    pub reason: &'static str,
+}
+
+/// Revokes any unrevoked connection of `org` with `actor` that is either:
+/// - past `expires_at` (`reason = "expired"`), or
+/// - has no token at all and whose authorization code has expired unconsumed
+///   (`reason = "abandoned"`).
+///
+/// Connections with live tokens or an unexpired/consumed code are left intact.
+pub async fn revoke_dead_connections_for_actor(
+    tx: &mut Tx,
+    org: Uuid,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<DeadConnection>> {
+    let rows = sqlx::query(
+        "SELECT id, client_name, actor, expires_at \
+         FROM agent_connections \
+         WHERE org_id = $1 AND actor = $2 AND revoked_at IS NULL \
+         FOR UPDATE",
+    )
+    .bind(org)
+    .bind(actor)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut revoked = Vec::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let client_name: String = r.get("client_name");
+        let conn_actor: String = r.get("actor");
+        let expires_at: DateTime<Utc> = r.get("expires_at");
+        let reason = if expires_at <= now {
+            Some(("system:expired", "expired"))
+        } else {
+            let has_token: bool =
+                sqlx::query("SELECT 1 FROM oauth_tokens WHERE connection_id = $1 LIMIT 1")
+                    .bind(id)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .is_some();
+            if has_token {
+                None
+            } else {
+                let has_live_or_used_code: bool = sqlx::query(
+                    "SELECT 1 FROM oauth_codes \
+                     WHERE connection_id = $1 AND (consumed_at IS NOT NULL OR expires_at > $2) \
+                     LIMIT 1",
+                )
+                .bind(id)
+                .bind(now)
+                .fetch_optional(&mut **tx)
+                .await?
+                .is_some();
+                if has_live_or_used_code {
+                    None
+                } else {
+                    Some(("system:abandoned", "abandoned"))
+                }
+            }
+        };
+        if let Some((by, reason)) = reason
+            && revoke_connection_internal(tx, id, by, now).await?.is_some()
+        {
+            revoked.push(DeadConnection {
+                id,
+                client_name,
+                actor: conn_actor,
+                reason,
+            });
+        }
+    }
+    Ok(revoked)
 }
 
 /// Inserts a single-use authorization code inside the command's transaction.

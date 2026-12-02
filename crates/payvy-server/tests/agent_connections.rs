@@ -351,12 +351,24 @@ async fn full_oauth_flow_discovery_register_approve_token_mcp_refresh_revoke() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 9. No secret (code, verifier, access, refresh) ever appears in any event payload.
+    // 9. Client revoke wrote a connection.revoked event under the agent's name,
+    // and no secret (code, verifier, access, refresh) ever appears in any event payload.
     let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
     let events = payvy_store::list_events(&mut tx, None, 100).await.unwrap();
     tx.rollback().await.unwrap();
     let dump = serde_json::to_string(&events).unwrap();
     assert!(dump.contains("connection.approved"));
+    let client_revoked = events
+        .iter()
+        .find(|e| e.kind == "connection.revoked" && e.payload["reason"] == "client_revoke")
+        .expect("POST /oauth/revoke with refresh token must emit connection.revoked");
+    assert_eq!(client_revoked.actor, "test-ai-client");
+    assert_eq!(client_revoked.payload["agent"], "test-ai-client");
+    assert_eq!(client_revoked.payload["client_name"], "Test AI Client");
+    assert_eq!(
+        client_revoked.payload["connection_id"],
+        approved["result"]["connection"]["id"]
+    );
     for secret in [&code, &verifier, &access, &refresh, &access2, &refresh2] {
         assert!(!dump.contains(secret), "secret leaked into events!");
     }
@@ -863,6 +875,20 @@ async fn refusals_pkce_resource_redirect_reuse_expiry_origin_and_auth_boundaries
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Reusing again does not emit a duplicate connection.revoked event.
+    let (s, _, _) = exchange_token(
+        &db.state,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", &verifier),
+            ("client_id", &client_id),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // Access token issued from that connection is now 401.
     let (s, _, _) = mcp_call(
@@ -873,6 +899,25 @@ async fn refusals_pkce_resource_redirect_reuse_expiry_origin_and_auth_boundaries
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Verify code_reuse emitted exactly one connection.revoked event with no secrets.
+    {
+        let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+        let events = payvy_store::list_events(&mut tx, None, 100).await.unwrap();
+        tx.rollback().await.unwrap();
+        let code_reuse_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "connection.revoked" && e.payload["reason"] == "code_reuse")
+            .collect();
+        assert_eq!(code_reuse_events.len(), 1);
+        assert_eq!(code_reuse_events[0].actor, "payvy");
+        assert_eq!(code_reuse_events[0].payload["agent"], "client-one");
+        assert_eq!(code_reuse_events[0].payload["client_name"], "Main Client");
+        let dump = serde_json::to_string(&events).unwrap();
+        assert!(!dump.contains(&code));
+        assert!(!dump.contains(&verifier));
+        assert!(!dump.contains(&access));
+    }
 
     // Test refresh-token reuse revokes connection, and access-token expiry at 15+ min.
     let (v2, c2) = pkce_pair("refusals-2");
@@ -950,6 +995,28 @@ async fn refusals_pkce_resource_redirect_reuse_expiry_origin_and_auth_boundaries
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Verify refresh_reuse emitted a connection.revoked event with no secrets.
+    {
+        let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+        let events = payvy_store::list_events(&mut tx, None, 100).await.unwrap();
+        tx.rollback().await.unwrap();
+        let refresh_reuse_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "connection.revoked" && e.payload["reason"] == "refresh_reuse")
+            .collect();
+        assert_eq!(refresh_reuse_events.len(), 1);
+        assert_eq!(refresh_reuse_events[0].actor, "payvy");
+        assert_eq!(refresh_reuse_events[0].payload["agent"], "client-two");
+        assert_eq!(
+            refresh_reuse_events[0].payload["client_name"],
+            "Main Client"
+        );
+        let dump = serde_json::to_string(&events).unwrap();
+        assert!(!dump.contains(&r1));
+        assert!(!dump.contains(&r2));
+        assert!(!dump.contains(&a3));
+    }
 
     // Unknown paths under /.well-known/ and /oauth/ are JSON 404s.
     for path in ["/.well-known/anything-else", "/oauth/nope"] {
@@ -1155,6 +1222,213 @@ async fn feature_off_without_public_url() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn actor_name_uniqueness_bidirectional_and_dead_connections_do_not_hold_names() {
+    let Some(mut db) = TestDb::new().await else {
+        return;
+    };
+    with_oauth(&mut db);
+    let admin = person("robert");
+
+    let (_, _, reg) = register_client(&db.state, "Name Reuse Client", &[REDIRECT_URI]).await;
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+
+    // 1. Live connection blocks agent_key.create, person.add, and another connection.approve.
+    let (v1, c1) = pkce_pair("live-name");
+    let app1 = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c1,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read"],
+            "name": "shared-bot",
+        }),
+    )
+    .await
+    .unwrap();
+    let code1 = extract_code(app1["result"]["redirect_url"].as_str().unwrap());
+    let (s, _, _) = exchange_token(
+        &db.state,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code1),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", &v1),
+            ("client_id", &client_id),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // agent_key.create refused with Conflict.
+    assert!(matches!(
+        commit(
+            &db.state,
+            &admin,
+            "agent_key.create",
+            json!({"name": "shared-bot"}),
+        )
+        .await,
+        Err(CommandError::Conflict(_))
+    ));
+
+    // person.add refused with Conflict.
+    assert!(matches!(
+        commit(
+            &db.state,
+            &admin,
+            "person.add",
+            json!({"name": "Shared Bot", "actor": "shared-bot", "email": "bot@example.com"}),
+        )
+        .await,
+        Err(CommandError::Conflict(_))
+    ));
+
+    // Second connection.approve with the same name while live is refused with Conflict
+    // pointing to Settings > Agents.
+    let (_, c2) = pkce_pair("live-name-dup");
+    let err = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c2,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read"],
+            "name": "shared-bot",
+        }),
+    )
+    .await
+    .unwrap_err();
+    match err {
+        CommandError::Conflict(msg) => assert!(msg.contains("Settings > Agents"), "{msg}"),
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+
+    // 2. Direct unique-index conflict on insert_agent_connection returns Ok(None) (not 500).
+    {
+        let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+        let now = (db.state.clock)();
+        let cid: uuid::Uuid = client_id.parse().unwrap();
+        let inserted = payvy_store::insert_agent_connection(
+            &mut tx,
+            &payvy_store::NewAgentConnection {
+                id: uuid::Uuid::new_v4(),
+                org_id: DEFAULT_ORG,
+                client_id: cid,
+                client_name: "Name Reuse Client",
+                redirect_host: "client.example.com",
+                actor: "shared-bot",
+                scopes: &["read".to_owned()],
+                approved_by: "robert",
+                approved_at: now,
+                expires_at: now + chrono::Duration::days(90),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inserted.is_none());
+        tx.rollback().await.unwrap();
+    }
+
+    // 3. Abandoned approval (code never exchanged, code expired) does NOT hold its name.
+    let (_, c3) = pkce_pair("abandoned-1");
+    let ab1 = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c3,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read"],
+            "name": "abandoned-bot",
+        }),
+    )
+    .await
+    .unwrap();
+    let ab1_id = ab1["result"]["connection"]["id"].clone();
+
+    // Advance clock past the 1-minute code TTL (1 day).
+    db.advance(1);
+
+    let (_, c4) = pkce_pair("abandoned-2");
+    let ab2 = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c4,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read"],
+            "name": "abandoned-bot",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(ab2["result"]["connection"]["id"], ab1_id);
+    {
+        let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+        let events = payvy_store::list_events(&mut tx, None, 50).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(events.iter().any(|e| {
+            e.kind == "connection.revoked"
+                && e.payload["connection_id"] == ab1_id
+                && e.payload["reason"] == "abandoned"
+        }));
+    }
+
+    // 4. Expired connection (past 90-day expires_at) does NOT hold its name.
+    db.advance(91);
+    let (_, c5) = pkce_pair("expired-reuse");
+    let reapproved = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c5,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read"],
+            "name": "shared-bot",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        reapproved["result"]["connection"]["id"],
+        app1["result"]["connection"]["id"]
+    );
+    {
+        let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+        let events = payvy_store::list_events(&mut tx, None, 50).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(events.iter().any(|e| {
+            e.kind == "connection.revoked"
+                && e.payload["connection_id"] == app1["result"]["connection"]["id"]
+                && e.payload["reason"] == "expired"
+        }));
+    }
 
     db.drop().await;
 }

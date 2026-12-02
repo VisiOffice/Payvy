@@ -108,16 +108,16 @@ async fn json_not_found() -> Response {
     json_no_store(StatusCode::NOT_FOUND, json!({ "error": "not_found" }))
 }
 
+/// Client address for rate limiting.
+///
+/// In hosted Payvy, traffic enters through Cloudflare (`payvy-web` Worker on
+/// `app.payvy.com`), which overwrites `CF-Connecting-IP` at the edge before
+/// forwarding to `dev.payvy.com` (nginx → kamal-proxy → Rust). When
+/// `CF-Connecting-IP` is absent (direct/self-hosted behind a reverse proxy),
+/// we take the *rightmost* `X-Forwarded-For` entry added by the nearest proxy
+/// — never the leftmost entry, which the caller can spoof. Direct connections
+/// with neither header fall back to `"local"`.
 fn client_addr(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.to_owned();
-    }
     if let Some(ip) = headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
@@ -125,6 +125,13 @@ fn client_addr(headers: &HeaderMap) -> String {
         .filter(|s| !s.is_empty())
     {
         return ip.to_owned();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit(',').map(str::trim).find(|p| !p.is_empty()))
+    {
+        return xff.to_owned();
     }
     "local".to_owned()
 }
@@ -698,4 +705,27 @@ pub async fn prune_once(state: &AppState) -> anyhow::Result<u64> {
         tx.commit().await?;
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_addr;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn rate_limit_addr_prefers_cf_connecting_ip_then_rightmost_xff_then_local() {
+        let mut h = HeaderMap::new();
+        assert_eq!(client_addr(&h), "local");
+
+        // Spoofed leftmost X-Forwarded-For must be ignored; rightmost proxy entry wins.
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 198.51.100.7"),
+        );
+        assert_eq!(client_addr(&h), "198.51.100.7");
+
+        // Cloudflare's CF-Connecting-IP wins over X-Forwarded-For.
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(client_addr(&h), "203.0.113.9");
+    }
 }

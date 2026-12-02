@@ -180,13 +180,30 @@ pub async fn approve(cx: &mut Cx<'_>, input: Approve) -> Result<Value, CommandEr
             "{actor} is already used by an active agent key; choose another name"
         )));
     }
+    // Revoke any dead (expired or abandoned) connection holding this actor name
+    // before checking for a live conflict.
+    let dead = store::revoke_dead_connections_for_actor(&mut cx.tx, cx.org, &actor, cx.now).await?;
+    for d in dead {
+        cx.emit(
+            "connection.revoked",
+            d.id,
+            json!({
+                "connection_id": d.id,
+                "client_name": d.client_name,
+                "agent": d.actor,
+                "reason": d.reason,
+            }),
+        )
+        .await?;
+    }
+
     if store::agent_connections(&mut cx.tx, cx.org)
         .await?
         .iter()
         .any(|c| c.revoked_at.is_none() && c.actor == actor)
     {
         return Err(CommandError::Conflict(format!(
-            "{actor} is already used by an active agent connection; choose another name"
+            "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pick another name"
         )));
     }
 
@@ -206,7 +223,12 @@ pub async fn approve(cx: &mut Cx<'_>, input: Approve) -> Result<Value, CommandEr
             expires_at: cx.now + Duration::days(CONNECTION_DAYS),
         },
     )
-    .await?;
+    .await?
+    .ok_or_else(|| {
+        CommandError::Conflict(format!(
+            "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pick another name"
+        ))
+    })?;
 
     let code = crate::auth::random_token()?;
     let code_hash = crate::hash_key(&code);

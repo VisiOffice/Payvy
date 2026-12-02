@@ -55,6 +55,11 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
             "{actor} is a person here; give the agent its own name so the record tells them apart"
         )));
     }
+    if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
+        return Err(CommandError::Conflict(format!(
+            "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pick another name"
+        )));
+    }
     let (key, hash) = crate::new_api_key()?;
     let id = Uuid::new_v4();
     store::insert_agent_key(&mut cx.tx, cx.org, id, &actor, &hash, cx.now).await?;

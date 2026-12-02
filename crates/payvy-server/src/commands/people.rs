@@ -58,6 +58,11 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
             "actor {actor:?} must be a-z 0-9 . _ - (up to 64), starting with a letter or digit; pass actor to choose one"
         )));
     }
+    if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
+        return Err(CommandError::Conflict(format!(
+            "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
+        )));
+    }
     let person = store::insert_person(
         &mut cx.tx,
         &NewPerson {
