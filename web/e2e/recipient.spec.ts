@@ -37,3 +37,24 @@ test('a person enters bank details, Mercury creates the recipient, and it still 
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' });
   }
 });
+
+test('a person links a vendor to a recipient already in the bank, and it still needs accepting', async ({ page }) => {
+  const id = await vendor('Already-paid vendor');
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  try {
+    await page.goto(`/vendors/${id}`);
+    await page.getByRole('button', { name: 'Choose from your bank…' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Search recipients').fill('fake bank');
+    await dialog.getByRole('button', { name: 'Choose Fake Bank Recipient by ACH' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText('Change proposed')).toBeVisible();
+    expect(await page.locator('body').innerText()).not.toContain('000123456789');
+    const detail = await agent<{ payees: { status: string; destination: string }[] }>('vendor.get', { vendor_id: id });
+    expect(detail.payees).toHaveLength(1);
+    expect(detail.payees[0]!.status).toBe('proposed');
+    expect(detail.payees[0]!.destination).toBe('…6789');
+  } finally {
+    await personCommand(page, 'bank.disconnect', { provider: 'mercury' });
+  }
+});
