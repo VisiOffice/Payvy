@@ -752,7 +752,28 @@ impl Mercury {
 
     /// Where a payment stands now. In request mode, once approved, the
     /// transaction is found by the request's id.
+    /// Where a payment that already exists stands. A refusal here says only
+    /// that the lookup was refused (a token without access to the endpoint,
+    /// an id the bank no longer serves), never that the payment did not
+    /// happen, so every error from this method is `Unclear`: the caller
+    /// leaves the payment as it was and asks again later.
     pub async fn status(
+        &self,
+        account_id: &str,
+        transaction_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<Observed, BankError> {
+        self.lookup(account_id, transaction_id, request_id)
+            .await
+            .map_err(|e| match e {
+                BankError::Refused(m) | BankError::Unauthorized(m) => {
+                    BankError::Unclear(format!("the bank refused the status lookup: {m}"))
+                }
+                unclear => unclear,
+            })
+    }
+
+    async fn lookup(
         &self,
         account_id: &str,
         transaction_id: Option<&str>,
@@ -768,30 +789,38 @@ impl Mercury {
             return Ok(o);
         }
         let Some(r) = request_id else {
-            return Err(BankError::Refused(
+            return Err(BankError::Unclear(
                 "nothing to look up: no transaction or request id".into(),
             ));
         };
-        let request = observed_request(&self.get(&format!("/request-send-money/{r}")).await?);
-        if request.status != Status::Pending {
-            return Ok(request);
-        }
+        // Some tokens may create a request but not read it back. The
+        // transaction it became is still readable, so look there either way.
+        let request = match self.get(&format!("/request-send-money/{r}")).await {
+            Ok(body) => {
+                let request = observed_request(&body);
+                if request.status != Status::Pending {
+                    return Ok(request);
+                }
+                Ok(request)
+            }
+            Err(e @ (BankError::Refused(_) | BankError::Unauthorized(_))) => Err(e),
+            Err(unclear) => return Err(unclear),
+        };
         let found = self
             .get(&format!(
                 "/account/{account_id}/transactions?requestId={r}&limit=10"
             ))
             .await?;
-        Ok(
-            match found["transactions"].as_array().and_then(|t| t.first()) {
-                Some(t) => {
-                    let mut o = observed_transaction(t);
-                    o.request_id = Some(r.to_owned());
-                    o
-                }
-                // Approved, transaction not made yet.
-                None => request,
-            },
-        )
+        match found["transactions"].as_array().and_then(|t| t.first()) {
+            Some(t) => {
+                let mut o = observed_transaction(t);
+                o.request_id = Some(r.to_owned());
+                Ok(o)
+            }
+            // Approved with no transaction yet, or the request can't be read
+            // and nothing has come of it so far.
+            None => request,
+        }
     }
 }
 

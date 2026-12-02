@@ -290,6 +290,10 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
             .ok_or_else(|| anyhow::anyhow!("payment {} has no payee", row.id))?;
         send(cx, &c, &payee, &row, &bill).await?
     } else {
+        // The payment exists at the bank. A lookup the bank refuses is not a
+        // payment that failed: `apply` reads a refusal as "nothing was
+        // created", which is true only of a submission, and would reopen a
+        // bill whose money is on its way.
         bank::mercury(cx, &c)?
             .status(
                 &c.account_id,
@@ -297,6 +301,10 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
                 row.request_id.as_deref(),
             )
             .await
+            .map_err(|e| match e {
+                BankError::Refused(m) | BankError::Unauthorized(m) => BankError::Unclear(m),
+                unclear => unclear,
+            })
     };
     let updated = apply(cx, row, &bill, outcome).await?;
     let changed = updated.status != before;

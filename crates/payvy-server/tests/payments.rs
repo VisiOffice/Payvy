@@ -42,6 +42,8 @@ struct Bank0 {
     recipient_posts: Vec<Value>,
     /// The next recipient creation gets this status and echoes the body back.
     recipient_failure: Option<u16>,
+    /// Reading a payment request back answers with this status.
+    request_lookup_failure: Option<u16>,
 }
 
 #[derive(Clone, Default)]
@@ -273,6 +275,14 @@ async fn by_request(
 }
 
 async fn get_request(State(f): State<Fake>, Path(id): Path<String>) -> Reply {
+    if let Some(status) = f.0.lock().unwrap().request_lookup_failure {
+        return (
+            StatusCode::from_u16(status).unwrap(),
+            Json(
+                json!({ "errors": { "message": "You must have a token with access to this endpoint." } }),
+            ),
+        );
+    }
     match f.0.lock().unwrap().requests.get(&id) {
         Some(r) => (StatusCode::OK, Json(r.clone())),
         None => (StatusCode::NOT_FOUND, Json(json!({}))),
@@ -646,6 +656,40 @@ async fn a_direct_release_pays_and_the_bank_says_when_it_went() {
     );
     let history = get_bill(&db, &b).await["history"].to_string();
     assert!(history.contains("bill.payment_returned"), "{history}");
+    db.drop().await;
+}
+
+/// Found in real use: a token that could create a payment request but not
+/// read it back. The refused lookup was recorded as a failed payment and the
+/// bill went back to Ready to pay while the money was on its way.
+#[tokio::test]
+async fn a_refused_status_lookup_never_fails_the_payment_or_reopens_the_bill() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "request").await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    release(&db, &b).await;
+
+    for status in [401, 403, 404] {
+        fake.0.lock().unwrap().request_lookup_failure = Some(status);
+        assert_eq!(check(&db).await, 0, "HTTP {status}");
+        let got = get_bill(&db, &b).await;
+        assert_eq!(got["payments"][0]["status"], "awaiting_bank_approval");
+        assert_eq!(got["payments"][0]["request_id"], "req-1");
+        assert_eq!(got["bill"]["state"], "released", "HTTP {status}");
+    }
+
+    // Approved in the bank: the transaction is found although the request
+    // still can't be read, and the bank's answer marks the bill paid.
+    let txn = fake.approve("req-1");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(
+        get_bill(&db, &b).await["payments"][0]["transaction_id"],
+        txn.as_str()
+    );
+    fake.set_transaction(&txn, "sent");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
     db.drop().await;
 }
 
