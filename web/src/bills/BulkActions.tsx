@@ -291,6 +291,8 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
   const ready = rows.filter((r) => r.phase === 'ready');
   const previewing = rows.some((r) => r.phase === 'previewing');
   const future = paidOn > today;
+  const total = bills.reduce((sum, l) => sum + l.bill.amount_cents, 0);
+  const readyTotal = ready.reduce((sum, r) => sum + r.listed.bill.amount_cents, 0);
 
   async function check() {
     setStage('preview');
@@ -335,18 +337,31 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
 
   return (
     <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
-      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle="One payment that covered several invoices" onOpenChange={(open) => !open && close()} />
+      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle={`One payment of ${money(total)}`} onOpenChange={(open) => !open && close()} />
       <VStack gap={4} padding={4}>
-        <Text>
-          The same date, method and reference are recorded on every selected bill, for one payment that covered several
-          invoices. This records several bills paid; it does not create one combined payment.
-        </Text>
+        {stage === 'form' && (
+          <VStack gap={1}>
+            {bills.map((l) => (
+              <HStack key={l.bill.id} gap={3} hAlign="between">
+                <Text>{l.bill.vendor_name} · {l.bill.invoice_number}</Text>
+                <Text hasTabularNumbers>{money(l.bill.amount_cents)}</Text>
+              </HStack>
+            ))}
+            <HStack gap={3} hAlign="between">
+              <Text weight="semibold">Total</Text>
+              <Text weight="semibold" hasTabularNumbers>{money(total)}</Text>
+            </HStack>
+          </VStack>
+        )}
         <DateInput label="Paid on" format="date" value={/^\d{4}-\d{2}-\d{2}$/.test(paidOn) ? (paidOn as ISODate) : undefined}
           max={today} onChange={(v) => setPaidOn(v ?? '')} isRequired isDisabled={stage !== 'form'} />
         {future && <Banner status="error" title="Paid on can't be in the future" />}
         <Selector label="Method" value={method} onChange={(v) => setMethod(v as Method)} options={[...METHODS]} isDisabled={stage !== 'form'} />
         <TextInput label="Reference (optional)" value={reference} onChange={setReference}
-          placeholder="Check number, transfer id" isDisabled={stage !== 'form'} />
+          placeholder="Check number, confirmation number" isDisabled={stage !== 'form'} />
+        {stage === 'form' && (
+          <Text type="supporting">Each bill gets this date, method and reference. This does not create one combined payment.</Text>
+        )}
         {stage !== 'form' && (
           <VStack gap={2}>
             {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
@@ -356,10 +371,10 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
         <HStack gap={2} hAlign="end">
           <Button label={stage === 'finished' ? 'Done' : 'Cancel'} variant="ghost" onClick={close} />
           {stage === 'form' && (
-            <Button label={`Check ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} variant="primary" isDisabled={!paidOn || future} clickAction={check} />
+            <Button label="Continue" variant="primary" isDisabled={!paidOn || future} clickAction={check} />
           )}
           {stage === 'preview' && (
-            <Button label={`Mark ${ready.length} paid`} variant="primary" isDisabled={previewing || ready.length === 0} clickAction={commitAll} />
+            <Button label={`Mark ${ready.length} paid · ${money(readyTotal)}`} variant="primary" isDisabled={previewing || ready.length === 0} clickAction={commitAll} />
           )}
         </HStack>
       </VStack>

@@ -81,9 +81,13 @@ test('four bills mark paid together by card with one reference', async ({ page }
   await page.getByRole('button', { name: 'Mark paid…' }).click();
   dialog = page.getByRole('dialog');
   await expect(dialog.getByText(/does not create one combined payment/)).toBeVisible();
+  // What is being paid: each bill, and the total, before anything is typed.
+  await expect(dialog.getByText('One payment of $500.00', { exact: true })).toBeVisible();
+  await expect(dialog.getByText(`${name} · MC-4`, { exact: true })).toBeVisible();
+  await expect(dialog.getByText('Total', { exact: true })).toBeVisible();
   await dialog.getByLabel('Reference (optional)').fill('CARD-BATCH-1');
-  await dialog.getByRole('button', { name: 'Check 4 bills' }).click();
-  await dialog.getByRole('button', { name: 'Mark 4 paid' }).click();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  await dialog.getByRole('button', { name: 'Mark 4 paid · $500.00' }).click();
   await expect(dialog.getByText(/Marked paid/).first()).toBeVisible();
   await dialog.getByRole('button', { name: 'Done' }).click();
   await expect(page.locator('table').getByText('Paid', { exact: true }).first()).toBeVisible();
@@ -239,7 +243,7 @@ test('a preview refusal is shown per bill and the rest still mark paid', async (
   await page.getByRole('button', { name: 'Mark paid…' }).click();
   dialog = page.getByRole('dialog');
   await dialog.getByLabel('Paid on').fill('Nov 10, 2026');
-  await dialog.getByRole('button', { name: 'Check 2 bills' }).click();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
   await expect(dialog.getByText(/Won't be included:.*paid_on is before the invoice date/)).toBeVisible();
   await dialog.getByRole('button', { name: 'Mark 1 paid' }).click();
   await expect(dialog.getByText(/Marked paid/).first()).toBeVisible();
