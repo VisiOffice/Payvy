@@ -505,7 +505,7 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"over_period\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"require_full_cover\"]},\"quantity_matching\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"enforce\"],\"description\":\"enforce: quantity_over and rate_mismatch block payment\"},\"paid_outside\":{\"type\":\"string\",\"enum\":[\"person_confirms\",\"accept_from_source\"],\"description\":\"person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once\"},\"reason\":{\"type\":\"string\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"over_period\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"require_full_cover\"]},\"quantity_matching\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"enforce\"],\"description\":\"enforce: quantity_over and rate_mismatch block payment\"},\"paid_outside\":{\"type\":\"string\",\"enum\":[\"person_confirms\",\"accept_from_source\"],\"description\":\"person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once\"},\"matching\":{\"type\":\"string\",\"enum\":[\"plain\",\"suggest\",\"auto\"],\"description\":\"plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once\"},\"reason\":{\"type\":\"string\"}}}",
       "name": "po.policy_set",
       "permission": "admin",
       "person_only": true,
@@ -575,6 +575,30 @@
       "person_only": true,
       "summary": "Retire a learned vendor field example with a reason (person only, Admin).",
       "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "po.match_suggest",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Try deterministic PO matching first; if that does not match and the vendor's matching policy allows a model, ask the model to locate printed PO references or service addresses on the invoice, ground each quote against the document, and run the plain rule. Under suggest, records an open suggestion for a person; under auto, reserves verified matches as workflow (rule model_located) and records unverified ones as suggestions.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"suggestion_id\"],\"properties\":{\"suggestion_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "po.suggestion_accept",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Accept an open PO match suggestion (person only, confirmed): reserves the bill against the suggested PO through the same path as po.match_apply and saves grounded matching quotes as vendor field examples.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"suggestion_id\"],\"properties\":{\"suggestion_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"},\"chosen_po_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "po.suggestion_reject",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Reject an open PO match suggestion (person only, confirmed), optionally with a reason and/or chosen_po_id to apply a different PO instead.",
+      "tier": "confirmed"
     },
     {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\",\"authorized_excess_cents\",\"reason\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"authorized_excess_cents\":{\"type\":\"integer\",\"minimum\":0},\"reason\":{\"type\":\"string\"}}}",

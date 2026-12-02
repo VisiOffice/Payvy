@@ -43,6 +43,9 @@ pub async fn run(state: AppState) {
         if let Err(e) = check_invites(&state).await {
             tracing::warn!("invitation checker: {e:#}");
         }
+        if let Err(e) = suggest_po_matches(&state).await {
+            tracing::warn!("po match suggester: {e:#}");
+        }
         tokio::time::sleep(EVERY).await;
     }
 }
@@ -202,4 +205,73 @@ pub async fn sync_cards(state: &AppState) -> anyhow::Result<usize> {
         }
     }
     Ok(paid)
+}
+
+/// One pass over open, unallocated bills whose vendor has active POs: runs
+/// `po.match_suggest` as `workflow`. Checks reader entitlement and model
+/// configuration once per company before listing, excludes unmatchable bills
+/// in SQL, orders never-tried/least-recently-tried first, and advances a
+/// per-org cursor across ticks so skipped bills never starve newer ones.
+pub async fn suggest_po_matches(state: &AppState) -> anyhow::Result<usize> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CURSORS: OnceLock<
+        Mutex<HashMap<uuid::Uuid, store::purchase_orders::PoSuggestionCursor>>,
+    > = OnceLock::new();
+    let cursors = CURSORS.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let mut processed = 0;
+    for org in state.store.org_ids().await? {
+        if !crate::entitlements::company_allows(state, org, crate::entitlements::Need::Reader)
+            .await?
+        {
+            continue;
+        }
+        let mut tx = state.store.begin(org).await?;
+        let po_enabled = store::purchase_orders::company_settings(&mut tx)
+            .await?
+            .enabled;
+        let has_model =
+            state.extractor.is_some() || store::reader_key(&mut tx, org).await?.is_some();
+        if !po_enabled || !has_model {
+            tx.rollback().await?;
+            continue;
+        }
+        let after = cursors.lock().unwrap().get(&org).copied();
+        let rows = store::purchase_orders::bills_needing_po_suggestion(
+            &mut tx,
+            PER_TICK,
+            payvy_domain::purchase_orders::MAX_SUGGEST_ATTEMPTS as i64,
+            after,
+        )
+        .await?;
+        tx.rollback().await?;
+        if rows.len() < PER_TICK as usize {
+            cursors.lock().unwrap().remove(&org);
+        } else if let Some(&(id, last_tried, received_at)) = rows.last() {
+            cursors
+                .lock()
+                .unwrap()
+                .insert(org, (last_tried, received_at, id));
+        }
+        let actor = Actor::agent(org, "workflow");
+        for (id, _, _) in rows {
+            match commands::run(
+                state,
+                &actor,
+                "po.match_suggest",
+                json!({ "bill_id": id }),
+                Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await
+            {
+                Ok(out) if out["result"]["skipped_reason"].is_null() => processed += 1,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(bill = %id, "po match suggester: {e}"),
+            }
+        }
+    }
+    Ok(processed)
 }

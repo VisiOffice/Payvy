@@ -339,6 +339,23 @@ export function startFakeModel(port: number): Promise<http.Server> {
       }
       const body = JSON.parse(raw);
       const file = fileOf(body);
+      if (body.response_format?.json_schema?.name === 'po_locations') {
+        const locations: { field: string; quote: string; page: number }[] = [];
+        if (file.includes('120 Main St')) {
+          locations.push({ field: 'service_address', quote: '120 Main St', page: 1 });
+        }
+        if (file.includes('450 Oak Ave')) {
+          locations.push({ field: 'service_address', quote: '450 Oak Ave', page: 1 });
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            model: 'fake',
+            choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ locations }) } }],
+          }),
+        );
+        return;
+      }
       if (file.includes('Cholla Freight')) {
         const read = readCholla(pagesAsked(body));
         res.writeHead(200, { 'content-type': 'application/json' });

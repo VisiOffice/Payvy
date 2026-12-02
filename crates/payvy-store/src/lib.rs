@@ -1396,6 +1396,31 @@ pub async fn bill_documents(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Vec<Do
     Ok(rows.iter().map(document).collect())
 }
 
+/// Whether any bill other than `bill_id` references `document_id` (filed as
+/// `documents.bill_id`, stacked in `bill_arrivals`, or linked via `invoice_reviews`).
+pub async fn document_shared_with_other_bill(
+    tx: &mut Tx,
+    document_id: Uuid,
+    bill_id: Uuid,
+) -> anyhow::Result<bool> {
+    let row = sqlx::query(
+        "SELECT EXISTS(
+            SELECT 1 FROM documents WHERE id = $1 AND bill_id IS NOT NULL AND bill_id <> $2
+            UNION ALL
+            SELECT 1 FROM bill_arrivals WHERE document_id = $1 AND bill_id <> $2
+            UNION ALL
+            SELECT 1 FROM invoice_reviews r
+             JOIN bill_invoice_reviews b ON b.review_id = r.id AND b.org_id = r.org_id
+             WHERE r.document_id = $1 AND b.bill_id <> $2
+        ) AS shared",
+    )
+    .bind(document_id)
+    .bind(bill_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(row.get("shared"))
+}
+
 /// Who uploaded the documents filed with these bills: (bill, actor).
 pub async fn bill_uploaders(tx: &mut Tx, bill_ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, String)>> {
     let rows = sqlx::query(

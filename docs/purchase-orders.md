@@ -363,3 +363,42 @@ creation) includes `paid_outside`:
 
 Under either value, the payment block applies immediately upon declaration.
 
+## Model-located PO hints and suggestions
+
+When the plain rule does not match an open, unallocated bill — even after backfilling missing
+`po_reference` or `service_address` hints from the bill's stored reading (`extract::bill_reading`,
+which accepts an invoice-review link, a matching invoice number and total, or a null-invoice-number
+single-invoice reading whose total matches and whose document belongs to this bill alone) — Payvy
+can ask the configured extraction model to locate printed text on the invoice.
+
+- **Models locate text; Payvy checks and decides.** `po.match_suggest` (Routine, `Prepare`) runs
+  the deterministic retry first. Only if that does not match and the bill's pinned `matching`
+  policy allows a model does it make one call (`Extractor::locate_po_hints_tracked`, gated by
+  `Need::Reader`, metered in `ai_usage_attempts`, skipped in preview). The model receives only the
+  invoice's pages, candidate PO identifiers and periods (no amounts), and up to five live grounded
+  `vendor_field_examples`. It returns verbatim `{ field, quote, page }` locations in one schema
+  shared by both backends.
+- **Pure verification (`payvy_domain::purchase_orders::check_located_hints`).** Every quote is
+  grounded against the document's extracted text (`quote_located`); ungrounded quotes are discarded
+  and counted. Each grounded quote is normalized and fed to the existing `auto_match`. A quote that
+  produces a plain match is **verified**; conflicting verified locations yield nothing verified. A
+  grounded quote that names a PO failing the plain rule (`not_in_period`, `not_covered`,
+  `several_candidates`) becomes an **unverified suggestion** carrying that reason and can never
+  reserve by itself.
+- **The `matching` policy** (`vendor_po_policies`, pinned on bills at creation):
+  - `plain`: no model call (Phase 1 only).
+  - `suggest` (default): verified and unverified results are stored in `po_match_suggestions` for a
+    person to accept (`po.suggestion_accept`, Confirmed, person-only) or reject
+    (`po.suggestion_reject`, Confirmed, person-only, with optional `reason` and `chosen_po_id`). Accepting
+    reserves via `po.match_apply` and saves grounded matching quotes as `vendor_field_examples`
+    (`source: suggestion_accepted`).
+  - `auto`: a verified location reserves immediately as `workflow` (`rule: "model_located"`, quote
+    in the event) and records an `applied` suggestion; unverified ones stay suggestions.
+  - When no model is configured or a hosted plan excludes `Need::Reader`, `matching` behaves as
+    `plain` with no error and explains why in `matching_note`.
+- **Background worker & attempt limits.** `payment_worker::suggest_po_matches` runs
+  `po.match_suggest` as `workflow` for open unallocated bills with no open suggestion whose vendor
+  has an active PO. At most one model attempt is made per bill per candidate PO fingerprint, capped
+  at 3 total attempts per bill; failed calls are recorded and counted so nothing loops.
+
+

@@ -900,19 +900,22 @@ pub async fn set_vendor_settings(
 
 // ── The enumerated policy registry ───────────────────────────────────────
 
-use payvy_domain::purchase_orders::{OverPeriod, PaidOutside, Policies, QuantityMatching};
+use payvy_domain::purchase_orders::{
+    OverPeriod, PaidOutside, PoMatching, Policies, QuantityMatching,
+};
 
 fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
     match v {
         Some(v) => json!({ "vendor_id": vendor_id, "version": v.version,
             "over_period": v.over_period, "quantity_matching": v.quantity_matching,
-            "paid_outside": v.paid_outside,
+            "paid_outside": v.paid_outside, "matching": v.matching,
             "reason": v.reason,
             "updated_by": v.created_by, "updated_at": v.created_at }),
         None => json!({ "vendor_id": vendor_id, "version": 0,
             "over_period": Policies::default().over_period.as_str(),
             "quantity_matching": Policies::default().quantity_matching.as_str(),
             "paid_outside": Policies::default().paid_outside.as_str(),
+            "matching": Policies::default().matching.as_str(),
             "reason": null, "updated_by": null, "updated_at": null }),
     }
 }
@@ -924,6 +927,7 @@ pub struct PolicyIn {
     over_period: Option<String>,
     quantity_matching: Option<String>,
     paid_outside: Option<String>,
+    matching: Option<String>,
     reason: Option<String>,
 }
 
@@ -963,9 +967,15 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         })?,
         None => cur_policies.paid_outside,
     };
+    let next_matching = match input.matching.as_deref() {
+        Some(s) => PoMatching::parse(s)
+            .ok_or_else(|| CommandError::Invalid("matching is plain, suggest, or auto".into()))?,
+        None => cur_policies.matching,
+    };
     if next_over == cur_policies.over_period
         && next_qty == cur_policies.quantity_matching
         && next_paid_outside == cur_policies.paid_outside
+        && next_matching == cur_policies.matching
     {
         return Err(CommandError::Conflict(
             "these policies are already in force for this vendor".into(),
@@ -979,6 +989,7 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         next_over.as_str(),
         next_qty.as_str(),
         next_paid_outside.as_str(),
+        next_matching.as_str(),
         reason.as_deref(),
         &cx.actor.name,
         cx.now,
@@ -990,10 +1001,12 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         json!({ "vendor_id": input.vendor_id, "version": v.version,
                 "from": { "over_period": cur_policies.over_period.as_str(),
                           "quantity_matching": cur_policies.quantity_matching.as_str(),
-                          "paid_outside": cur_policies.paid_outside.as_str() },
+                          "paid_outside": cur_policies.paid_outside.as_str(),
+                          "matching": cur_policies.matching.as_str() },
                 "to": { "over_period": next_over.as_str(),
                         "quantity_matching": next_qty.as_str(),
-                        "paid_outside": next_paid_outside.as_str() }, "reason": reason }),
+                        "paid_outside": next_paid_outside.as_str(),
+                        "matching": next_matching.as_str() }, "reason": reason }),
     )
     .await?;
     Ok(policy_view(input.vendor_id, Some(&v)))
@@ -1007,6 +1020,7 @@ fn policies_of(v: Option<&po_store::PolicyVersion>) -> Policies {
                 .unwrap_or(QuantityMatching::FlagOnly),
             paid_outside: PaidOutside::parse(&v.paid_outside)
                 .unwrap_or(PaidOutside::PersonConfirms),
+            matching: PoMatching::parse(&v.matching).unwrap_or(PoMatching::Suggest),
         },
         None => Policies::default(),
     }
@@ -1387,6 +1401,7 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
         .await?;
     }
     let examples = save_evidence_tags(cx, &bill, &locked, &input.evidence).await?;
+    po_store::supersede_open_po_match_suggestion(&mut cx.tx, bill.id).await?;
     let mut out = json!({ "bill_id": bill.id, "bill_amount_cents": bill.amount_cents,
         "allocated_cents": existing + total, "uncovered_cents": bill.amount_cents - existing - total,
         "allocations": made });
@@ -1911,6 +1926,24 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     } else {
         None
     };
+    let open_suggestion =
+        match po_store::open_po_match_suggestion_for_bill(&mut cx.tx, bill.id).await? {
+            Some(s) => Some(suggestion_view(cx, &s).await?),
+            None => None,
+        };
+    let applied_suggestion = if !rows.is_empty() {
+        match po_store::latest_applied_po_match_suggestion_for_bill(&mut cx.tx, bill.id).await? {
+            Some(s) => Some(suggestion_view(cx, &s).await?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let matching_note = if diagnosis.is_some() && policies.matching != PoMatching::Plain {
+        reader_unavailable_note(cx).await?
+    } else {
+        None
+    };
     Ok(json!({
         "enabled": on,
         "can_override": can_override,
@@ -1919,6 +1952,9 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         "uncovered_cents": bill.amount_cents - covered,
         "allocations": rows,
         "diagnosis": diagnosis,
+        "suggestion": open_suggestion,
+        "applied_suggestion": applied_suggestion,
+        "matching_note": matching_note,
         "exception": ex.map(|e| json!({ "kind": e.kind, "excess_cents": e.excess_cents, "detail": e.detail })),
         "exceptions": exception_details,
         "overridden": all_permitted,
@@ -1927,6 +1963,8 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         "quantity_findings": quantity_findings,
         "policy": { "over_period": policies.over_period.as_str(),
                     "quantity_matching": policies.quantity_matching.as_str(),
+                    "paid_outside": policies.paid_outside.as_str(),
+                    "matching": policies.matching.as_str(),
                     "version": policy_version },
     }))
 }
@@ -3460,9 +3498,9 @@ async fn bill_stored_extraction(
 
 /// Copies missing `po_reference` or `service_address` onto the bill from its
 /// stored reading without ever overwriting a hint the bill already carries.
-/// When the reading comes from the document fallback (no invoice review), it
-/// is used only when its invoice number and total match the bill's, so a
-/// multi-invoice document cannot copy hints from a different invoice.
+/// Uses `extract::bill_reading`, which requires an invoice-review link, a
+/// matching invoice number + total, or (when no invoice number was printed) a
+/// matching total on a single-invoice document filed with this bill alone.
 async fn fill_hints_from_reading(
     cx: &mut Cx<'_>,
     mut bill: store::Bill,
@@ -3470,7 +3508,7 @@ async fn fill_hints_from_reading(
     if bill.po_reference.is_some() && bill.service_address.is_some() {
         return Ok(bill);
     }
-    let (_, Some(ex), from_review) = bill_stored_extraction(cx, bill.id).await? else {
+    let Some((_, ex)) = super::extract::bill_reading(cx, &bill).await? else {
         return Ok(bill);
     };
     let read_str = |key: &str| {
@@ -3480,26 +3518,6 @@ async fn fill_hints_from_reading(
             .or_else(|| ex.answer.as_ref().and_then(|a| a[key].as_str()))
             .map(str::to_owned)
     };
-    if !from_review {
-        let reading_inv = read_str("invoice_number");
-        let reading_cents = ex
-            .draft
-            .as_ref()
-            .and_then(|d| d["total_cents"].as_i64())
-            .or_else(|| {
-                ex.answer
-                    .as_ref()
-                    .and_then(|a| a["total"].as_str())
-                    .and_then(|s| payvy_domain::extraction::parse_money(s).ok())
-            });
-        let inv_matches = reading_inv.as_deref().is_some_and(|inv| {
-            let k = payvy_domain::bills::invoice_key(inv);
-            !k.is_empty() && k == payvy_domain::bills::invoice_key(&bill.invoice_number)
-        });
-        if !inv_matches || reading_cents != Some(bill.amount_cents) {
-            return Ok(bill);
-        }
-    }
     let fill_po = if bill.po_reference.is_none() {
         text(read_str("po_number"))
     } else {
@@ -3602,10 +3620,14 @@ pub async fn match_retry(cx: &mut Cx<'_>, input: MatchRetry) -> Result<Value, Co
     let bill = store::get_bill(&mut cx.tx, input.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
-    if bill.state != payvy_domain::bills::State::Open {
+    if bill.state != payvy_domain::bills::State::Open || bill.released_at.is_some() {
         return Err(CommandError::Conflict(format!(
-            "bill is {}; only open bills can be matched",
-            bill.state.as_str()
+            "bill is {}; only open, unreleased bills can be matched",
+            if bill.released_at.is_some() {
+                "released"
+            } else {
+                bill.state.as_str()
+            }
         )));
     }
     if !po_store::allocations_for_bill(&mut cx.tx, bill.id)
@@ -3906,4 +3928,998 @@ pub async fn example_retire(cx: &mut Cx<'_>, input: ExampleRetire) -> Result<Val
     )
     .await?;
     Ok(json!({ "example": retired }))
+}
+
+// ── Phase 2: model-located PO hints and suggestions ──────────────────────────
+
+use payvy_domain::purchase_orders::MAX_SUGGEST_ATTEMPTS;
+const MAX_PROMPT_EXAMPLES: usize = 5;
+
+async fn reader_unavailable_note(cx: &mut Cx<'_>) -> Result<Option<String>, CommandError> {
+    if let Err(CommandError::NotEntitled(_)) = cx.require(crate::entitlements::Need::Reader).await {
+        return Ok(Some(
+            "This company's plan does not include the built-in reader, so automatic PO matching runs in plain mode only.".into(),
+        ));
+    }
+    if let Err(CommandError::NotConfigured(_)) = cx.reader().await {
+        return Ok(Some(
+            "No extraction model is configured, so automatic PO matching runs in plain mode only."
+                .into(),
+        ));
+    }
+    Ok(None)
+}
+
+async fn suggestion_view(
+    cx: &mut Cx<'_>,
+    s: &po_store::PoMatchSuggestion,
+) -> Result<Value, CommandError> {
+    let po_number = match s.po_id {
+        Some(id) => po_store::get_po(&mut cx.tx, id).await?.map(|p| p.po_number),
+        None => None,
+    };
+    let chosen_po_number = match s.chosen_po_id {
+        Some(id) => po_store::get_po(&mut cx.tx, id).await?.map(|p| p.po_number),
+        None => None,
+    };
+    let mut v = json!(s);
+    v["po_number"] = json!(po_number);
+    v["chosen_po_number"] = json!(chosen_po_number);
+    Ok(v)
+}
+
+fn candidate_fingerprint(pos: &[po_store::PurchaseOrder]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut entries: Vec<String> = pos
+        .iter()
+        .map(|p| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                p.id,
+                p.po_number,
+                p.vendor_reference.as_deref().unwrap_or(""),
+                p.service_address.as_deref().unwrap_or(""),
+                p.period_start.map(|d| d.to_string()).unwrap_or_default(),
+                p.period_end.map(|d| d.to_string()).unwrap_or_default(),
+                p.revision
+                    .as_ref()
+                    .map(|r| r.id.to_string())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    entries.sort();
+    let mut hasher = Sha256::new();
+    for e in &entries {
+        hasher.update(e.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn build_locate_context(
+    pages: Option<&[u32]>,
+    candidates: &[po_store::PurchaseOrder],
+    examples: &[po_store::VendorFieldExample],
+) -> String {
+    let mut out = String::new();
+    if let Some(p) = pages {
+        let list: Vec<String> = p.iter().map(u32::to_string).collect();
+        let word = if p.len() == 1 { "page" } else { "pages" };
+        out.push_str(&format!(
+            "Inspect only {word} {} of this file. Give page numbers as 1-based pages of the whole file.\n\n",
+            list.join(", ")
+        ));
+    }
+    out.push_str("Candidate purchase orders for this vendor (identifiers and periods only; do not choose one, only locate verbatim matching text if printed on the invoice):\n");
+    for po in candidates {
+        let mut parts = vec![format!("PO {}", po.po_number)];
+        if let Some(vr) = &po.vendor_reference {
+            parts.push(format!("vendor reference: {vr}"));
+        }
+        if let Some(addr) = &po.service_address {
+            parts.push(format!("service address: {addr}"));
+        }
+        if po.period_start.is_some() || po.period_end.is_some() {
+            parts.push(format!(
+                "period: {} to {}",
+                po.period_start
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "open".into()),
+                po.period_end
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "open".into()),
+            ));
+        }
+        out.push_str("- ");
+        out.push_str(&parts.join("; "));
+        out.push('\n');
+    }
+    if !examples.is_empty() {
+        out.push_str(
+            "\nIllustrations of where this vendor prints these fields on earlier invoices:\n",
+        );
+        for ex in examples {
+            let page_str = ex.page.map(|p| format!(" (page {p})")).unwrap_or_default();
+            out.push_str(&format!("- {}: \"{}\"{page_str}\n", ex.field, ex.quote));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchSuggest {
+    bill_id: Uuid,
+}
+
+pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value, CommandError> {
+    let bill = store::get_bill(&mut cx.tx, input.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if bill.state != payvy_domain::bills::State::Open || bill.released_at.is_some() {
+        return Err(CommandError::Conflict(format!(
+            "bill is {}; only open, unreleased bills can be matched",
+            if bill.released_at.is_some() {
+                "released"
+            } else {
+                bill.state.as_str()
+            }
+        )));
+    }
+    if !po_store::allocations_for_bill(&mut cx.tx, bill.id)
+        .await?
+        .is_empty()
+    {
+        return Err(CommandError::Conflict(
+            "bill already has purchase order allocations".into(),
+        ));
+    }
+    if !enabled(cx).await? {
+        let diag = diagnose_bill(cx, &bill).await?;
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": null,
+            "diagnosis": diag,
+            "skipped_reason": "purchase_orders_off",
+        }));
+    }
+
+    // Always run Phase 1's deterministic retry first.
+    if let Some(matched) = place_bill(cx, bill.id, true).await? {
+        let diag = payvy_domain::purchase_orders::MatchDiagnosis::Matched {
+            po_number: matched["po_number"].as_str().unwrap_or_default().to_owned(),
+            rule: matched["rule"].as_str().unwrap_or_default().to_owned(),
+        };
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": matched,
+            "suggestion": null,
+            "diagnosis": diag,
+        }));
+    }
+
+    let bill = store::get_bill(&mut cx.tx, bill.id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    let (policies, _) = policies_for_bill(cx, &bill).await?;
+    let diag = diagnose_bill(cx, &bill).await?;
+
+    if policies.matching == PoMatching::Plain {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": null,
+            "diagnosis": diag,
+            "skipped_reason": "policy_plain",
+        }));
+    }
+
+    // Where the plan excludes the reader or no model is configured, behave as
+    // plain and explain why — never an error.
+    if let Err(CommandError::NotEntitled(_)) = cx.require(crate::entitlements::Need::Reader).await {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": null,
+            "diagnosis": diag,
+            "matching_note": "This company's plan does not include the built-in reader, so automatic PO matching runs in plain mode only.",
+            "skipped_reason": "reader_not_entitled",
+        }));
+    }
+    let extractor = match cx.reader().await {
+        Ok(e) => e,
+        Err(CommandError::NotConfigured(_)) => {
+            return Ok(json!({
+                "bill_id": bill.id,
+                "matched": null,
+                "suggestion": null,
+                "diagnosis": diag,
+                "matching_note": "No extraction model is configured, so automatic PO matching runs in plain mode only.",
+                "skipped_reason": "no_model_configured",
+            }));
+        }
+        Err(e) => return Err(e),
+    };
+
+    let active_pos: Vec<po_store::PurchaseOrder> =
+        po_store::list_pos(&mut cx.tx, Some(bill.vendor_id))
+            .await?
+            .into_iter()
+            .filter(|p| p.status == "active" && p.revision.is_some())
+            .collect();
+    if active_pos.is_empty() {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": null,
+            "diagnosis": diag,
+            "skipped_reason": "no_active_po",
+        }));
+    }
+
+    let fingerprint = candidate_fingerprint(&active_pos);
+    let prior = po_store::list_po_match_suggestions_for_bill(&mut cx.tx, bill.id).await?;
+    let open_existing = match prior.iter().find(|s| s.status == "open") {
+        Some(s) => Some(suggestion_view(cx, s).await?),
+        None => None,
+    };
+    if prior.len() >= MAX_SUGGEST_ATTEMPTS {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": open_existing,
+            "diagnosis": diag,
+            "skipped_reason": "attempt_limit_reached",
+        }));
+    }
+    if prior.iter().any(|s| s.candidate_fingerprint == fingerprint) {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": open_existing,
+            "diagnosis": diag,
+            "skipped_reason": "already_attempted_for_candidates",
+        }));
+    }
+
+    let documents = store::bill_documents(&mut cx.tx, bill.id).await?;
+    let Some(doc) = documents.first().cloned() else {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": open_existing,
+            "diagnosis": diag,
+            "skipped_reason": "no_document",
+        }));
+    };
+    let Ok(storage) = cx.storage() else {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": open_existing,
+            "diagnosis": diag,
+            "skipped_reason": "no_storage",
+        }));
+    };
+
+    let (doc_pages, hint) = super::documents::pages_to_read(cx, &doc).await?;
+    let stored_reading = super::extract::bill_reading(cx, &bill).await?;
+    let reading_id = stored_reading.as_ref().map(|(_, ex)| ex.id);
+    let stored_source_pages: Vec<payvy_domain::invoice_evidence::SourcePage> = stored_reading
+        .as_ref()
+        .and_then(|(_, ex)| ex.analysis.as_ref())
+        .and_then(|a| serde_json::from_value(a["source_pages"].clone()).ok())
+        .unwrap_or_default();
+
+    let grounded_examples: Vec<po_store::VendorFieldExample> =
+        po_store::list_live_vendor_field_examples(&mut cx.tx, bill.vendor_id)
+            .await?
+            .into_iter()
+            .filter(|e| e.grounded)
+            .take(MAX_PROMPT_EXAMPLES)
+            .collect();
+
+    let provider = extractor.label();
+    if cx.preview {
+        return Ok(json!({
+            "would_suggest": bill.id,
+            "provider": provider,
+            "model": extractor.model(),
+            "candidate_count": active_pos.len(),
+            "diagnosis": diag,
+        }));
+    }
+
+    let context = build_locate_context(hint.as_deref(), &active_pos, &grounded_examples);
+    let actor_kind = cx.actor.kind;
+
+    // Release DB locks before external storage/OCR/model HTTP calls.
+    let next = cx.store.begin(cx.org).await?;
+    let prev = std::mem::replace(&mut cx.tx, next);
+    prev.commit().await.map_err(anyhow::Error::from)?;
+
+    let mut source_pages = stored_source_pages;
+    let locate_res: Result<payvy_extract::LocateOutput, String> = async {
+        let bytes = storage
+            .get(&doc.storage_key)
+            .await
+            .map_err(|e| format!("couldn't fetch the file: {e:#}"))?;
+        let kind = payvy_domain::documents::check(&bytes).map_err(|e| e.to_string())?;
+        if source_pages.is_empty() {
+            let pages = if doc_pages.is_empty() {
+                vec![1]
+            } else {
+                doc_pages.clone()
+            };
+            source_pages = crate::source_text::read(&bytes, kind, &pages).await;
+        }
+        let attempt_id = {
+            let mut utx = cx
+                .store
+                .begin(cx.org)
+                .await
+                .map_err(|e| format!("couldn't record usage attempt: {e:#}"))?;
+            let id = store::start_ai_usage_attempt(
+                &mut utx,
+                cx.org,
+                &store::NewAiUsageAttempt {
+                    document_id: doc.id,
+                    actor_kind,
+                    actor_name: &cx.actor.name,
+                    provider: &provider,
+                    requested_model: extractor.model(),
+                    started_at: (cx.clock)(),
+                },
+            )
+            .await
+            .map_err(|e| format!("couldn't record usage attempt: {e:#}"))?;
+            utx.commit()
+                .await
+                .map_err(|e| format!("couldn't record usage attempt: {e:#}"))?;
+            id
+        };
+
+        let attempt = extractor
+            .locate_po_hints_tracked(&bytes, kind, hint.as_deref(), &context)
+            .await;
+
+        let err_msg = attempt.outcome.fixed_error_message();
+        let priced_model = attempt
+            .telemetry
+            .actual_model
+            .as_deref()
+            .unwrap_or_else(|| extractor.model());
+        let priced =
+            payvy_domain::ai_usage::compute_cost_microcents(priced_model, &attempt.telemetry.usage);
+        let (pricing_version, cost_microcents) = match priced {
+            Some((v, c)) => (Some(v), Some(c)),
+            None => (None, None),
+        };
+        if let Ok(mut utx) = cx.store.begin(cx.org).await {
+            if let Err(e) = store::complete_ai_usage_attempt(
+                &mut utx,
+                attempt_id,
+                &store::CompleteAiUsageAttempt {
+                    outcome: attempt.outcome.as_str(),
+                    actual_model: attempt.telemetry.actual_model.as_deref(),
+                    provider_request_id: attempt.telemetry.provider_request_id.as_deref(),
+                    error: err_msg,
+                    usage: attempt.telemetry.usage,
+                    pricing_version,
+                    cost_microcents,
+                    completed_at: (cx.clock)(),
+                },
+            )
+            .await
+            {
+                tracing::warn!(attempt = %attempt_id, "couldn't complete usage attempt: {e:#}");
+            } else if let Err(e) = utx.commit().await {
+                tracing::warn!(attempt = %attempt_id, "couldn't commit usage attempt: {e:#}");
+            }
+        }
+        attempt.result.map_err(|e| e.to_string())
+    }
+    .await;
+
+    // Reacquire bill and verify state hasn't changed while calling the model.
+    let bill = store::get_bill(&mut cx.tx, bill.id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if bill.state != payvy_domain::bills::State::Open
+        || bill.released_at.is_some()
+        || !po_store::allocations_for_bill(&mut cx.tx, bill.id)
+            .await?
+            .is_empty()
+    {
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": null,
+            "suggestion": null,
+            "skipped_reason": "bill_changed_during_call",
+        }));
+    }
+
+    let out = match locate_res {
+        Err(error) => {
+            let ev = json!({ "locations": [], "discarded_ungrounded": 0 });
+            let row = po_store::insert_po_match_suggestion(
+                &mut cx.tx,
+                cx.org,
+                &po_store::NewPoMatchSuggestion {
+                    bill_id: bill.id,
+                    po_id: None,
+                    verified: false,
+                    evidence: &ev,
+                    reason: Some("model_call_failed"),
+                    status: "superseded",
+                    decided_by: None,
+                    decided_at: None,
+                    candidate_fingerprint: &fingerprint,
+                    provider: Some(&provider),
+                    model: Some(extractor.model()),
+                    reading_id,
+                    error: Some(&error),
+                    created_by: &cx.actor.name,
+                    created_at: cx.now,
+                },
+            )
+            .await?;
+            cx.emit(
+                "po.match_suggested",
+                bill.id,
+                json!({
+                    "bill_id": bill.id,
+                    "suggestion_id": row.id,
+                    "po_id": null,
+                    "verified": false,
+                    "status": row.status,
+                    "error": error,
+                }),
+            )
+            .await?;
+            let view = suggestion_view(cx, &row).await?;
+            let diag = diagnose_bill(cx, &bill).await?;
+            return Ok(json!({
+                "bill_id": bill.id,
+                "matched": null,
+                "suggestion": view,
+                "diagnosis": diag,
+            }));
+        }
+        Ok(out) => out,
+    };
+
+    // Lock active POs and evaluate the model's quotes with the pure domain checker.
+    let ids: Vec<Uuid> = po_store::list_pos(&mut cx.tx, Some(bill.vendor_id))
+        .await?
+        .into_iter()
+        .filter(|p| p.status == "active" && p.revision.is_some())
+        .map(|p| p.id)
+        .collect();
+    let locked: Vec<po_store::PurchaseOrder> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        po_store::lock_pos(&mut cx.tx, &ids)
+            .await?
+            .into_iter()
+            .filter(|p| {
+                p.status == "active" && p.vendor_id == bill.vendor_id && p.revision.is_some()
+            })
+            .collect()
+    };
+    let mut unbilled = Vec::with_capacity(locked.len());
+    for po in &locked {
+        let a = po_store::amounts(&mut cx.tx, po).await?;
+        unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
+    }
+    let candidates: Vec<_> = locked
+        .iter()
+        .zip(&unbilled)
+        .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
+            po_number: &po.po_number,
+            vendor_reference: po.vendor_reference.as_deref(),
+            service_address: po.service_address.as_deref(),
+            unbilled_cents: left,
+            in_period: !payvy_domain::purchase_orders::outside_period(
+                po.period_start,
+                po.period_end,
+                bill.invoice_date,
+            ),
+        })
+        .collect();
+
+    let checked = payvy_domain::purchase_orders::check_located_hints(
+        bill.amount_cents,
+        bill.po_reference.as_deref(),
+        bill.service_address.as_deref(),
+        &out.response.locations,
+        &candidates,
+        &source_pages,
+    );
+    let po_id = checked.candidate_index.map(|i| locked[i].id);
+    let evidence_json = json!({
+        "locations": checked.checked,
+        "discarded_ungrounded": checked.discarded_ungrounded,
+    });
+
+    // Under `auto`, a verified location reserves immediately as `workflow`
+    // with rule `model_located` and the justifying quote in the event.
+    if checked.verified
+        && policies.matching == PoMatching::Auto
+        && let Some(idx) = checked.candidate_index
+    {
+        let po = &locked[idx];
+        let rev = po
+            .revision
+            .as_ref()
+            .expect("filtered to POs with a revision");
+        let verified_quotes: Vec<&payvy_domain::purchase_orders::CheckedLocation> = checked
+            .checked
+            .iter()
+            .filter(|c| c.status == "verified" && c.matched_po_index == Some(idx))
+            .collect();
+        let primary_quote = verified_quotes.first().map(|c| c.quote.clone());
+
+        // Fill NULL bill hints from verified quotes.
+        let mut fill_po = None;
+        let mut fill_addr = None;
+        for q in &verified_quotes {
+            if matches!(q.field.as_str(), "po_reference" | "vendor_reference")
+                && bill.po_reference.is_none()
+                && fill_po.is_none()
+            {
+                fill_po = Some(q.quote.clone());
+            } else if q.field == "service_address"
+                && bill.service_address.is_none()
+                && fill_addr.is_none()
+            {
+                fill_addr = Some(q.quote.clone());
+            }
+        }
+        if fill_po.is_some() || fill_addr.is_some() {
+            store::fill_bill_po_hints(
+                &mut cx.tx,
+                bill.id,
+                fill_po.as_deref(),
+                fill_addr.as_deref(),
+            )
+            .await?;
+            let mut fields = Vec::new();
+            if fill_po.is_some() {
+                fields.push("po_reference");
+            }
+            if fill_addr.is_some() {
+                fields.push("service_address");
+            }
+            cx.emit(
+                "bill.po_hints_filled",
+                bill.id,
+                json!({
+                    "bill_id": bill.id,
+                    "fields": fields,
+                    "source": "model_located",
+                }),
+            )
+            .await?;
+        }
+
+        let alloc_id = po_store::insert_allocation(
+            &mut cx.tx,
+            cx.org,
+            po.id,
+            rev.id,
+            Some(bill.id),
+            bill.amount_cents,
+            "reserved",
+            "match",
+            AUTO_MATCHER,
+            None,
+            None,
+            None,
+            cx.now,
+        )
+        .await?;
+        let triggered_by = cx.actor.name.clone();
+        cx.emit_as(
+            AUTO_MATCHER,
+            "po.auto_matched",
+            po.id,
+            json!({
+                "bill_id": bill.id,
+                "allocation_id": alloc_id,
+                "amount_cents": bill.amount_cents,
+                "rule": "model_located",
+                "quote": primary_quote,
+                "triggered_by": triggered_by,
+            }),
+        )
+        .await?;
+
+        let row = po_store::insert_po_match_suggestion(
+            &mut cx.tx,
+            cx.org,
+            &po_store::NewPoMatchSuggestion {
+                bill_id: bill.id,
+                po_id: Some(po.id),
+                verified: true,
+                evidence: &evidence_json,
+                reason: None,
+                status: "applied",
+                decided_by: Some(AUTO_MATCHER),
+                decided_at: Some(cx.now),
+                candidate_fingerprint: &fingerprint,
+                provider: Some(&provider),
+                model: Some(&out.model),
+                reading_id,
+                error: None,
+                created_by: &cx.actor.name,
+                created_at: cx.now,
+            },
+        )
+        .await?;
+        cx.emit(
+            "po.match_suggested",
+            bill.id,
+            json!({
+                "bill_id": bill.id,
+                "suggestion_id": row.id,
+                "po_id": po.id,
+                "verified": true,
+                "status": "applied",
+                "quote": primary_quote,
+            }),
+        )
+        .await?;
+        let view = suggestion_view(cx, &row).await?;
+        return Ok(json!({
+            "bill_id": bill.id,
+            "matched": {
+                "allocation_id": alloc_id,
+                "po_id": po.id,
+                "po_number": po.po_number,
+                "amount_cents": bill.amount_cents,
+                "rule": "model_located",
+                "quote": primary_quote,
+            },
+            "suggestion": view,
+            "diagnosis": payvy_domain::purchase_orders::MatchDiagnosis::Matched {
+                po_number: po.po_number.clone(),
+                rule: "model_located".into(),
+            },
+        }));
+    }
+
+    let status = if po_id.is_some() {
+        "open"
+    } else {
+        "superseded"
+    };
+    let row = po_store::insert_po_match_suggestion(
+        &mut cx.tx,
+        cx.org,
+        &po_store::NewPoMatchSuggestion {
+            bill_id: bill.id,
+            po_id,
+            verified: checked.verified,
+            evidence: &evidence_json,
+            reason: checked.reason.as_deref(),
+            status,
+            decided_by: None,
+            decided_at: None,
+            candidate_fingerprint: &fingerprint,
+            provider: Some(&provider),
+            model: Some(&out.model),
+            reading_id,
+            error: None,
+            created_by: &cx.actor.name,
+            created_at: cx.now,
+        },
+    )
+    .await?;
+    cx.emit(
+        "po.match_suggested",
+        bill.id,
+        json!({
+            "bill_id": bill.id,
+            "suggestion_id": row.id,
+            "po_id": po_id,
+            "verified": checked.verified,
+            "reason": checked.reason,
+            "status": status,
+        }),
+    )
+    .await?;
+    let view = suggestion_view(cx, &row).await?;
+    let diag = diagnose_bill(cx, &bill).await?;
+    Ok(json!({
+        "bill_id": bill.id,
+        "matched": null,
+        "suggestion": view,
+        "diagnosis": diag,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionAccept {
+    suggestion_id: Uuid,
+}
+
+pub async fn suggestion_accept(
+    cx: &mut Cx<'_>,
+    input: SuggestionAccept,
+) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let suggestion = po_store::get_po_match_suggestion(&mut cx.tx, input.suggestion_id)
+        .await?
+        .ok_or(CommandError::NotFound("po match suggestion"))?;
+    if suggestion.status != "open" {
+        return Err(CommandError::Conflict(format!(
+            "suggestion is {}; only an open suggestion can be accepted",
+            suggestion.status
+        )));
+    }
+    let Some(po_id) = suggestion.po_id else {
+        return Err(CommandError::Conflict(
+            "this suggestion has no purchase order to accept".into(),
+        ));
+    };
+    let bill = store::get_bill(&mut cx.tx, suggestion.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+
+    // Reserve through the exact same code path as po.match_apply.
+    let applied = match_apply(
+        cx,
+        Apply {
+            bill_id: bill.id,
+            allocations: vec![AllocIn {
+                po_id,
+                amount_cents: bill.amount_cents,
+            }],
+            evidence: Vec::new(),
+        },
+    )
+    .await?;
+
+    let decided = po_store::decide_po_match_suggestion(
+        &mut cx.tx,
+        suggestion.id,
+        "accepted",
+        &cx.actor.name,
+        cx.now,
+        None,
+        Some(po_id),
+    )
+    .await?;
+
+    // Save grounded locations that normalize to the accepted PO as vendor field examples.
+    let mut saved_examples = Vec::new();
+    if let Some(po) = po_store::get_po(&mut cx.tx, po_id).await? {
+        let docs = store::bill_documents(&mut cx.tx, bill.id).await?;
+        let doc_id = docs.first().map(|d| d.id);
+        let locs: Vec<payvy_domain::purchase_orders::CheckedLocation> = suggestion
+            .evidence
+            .get("locations")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let mut fill_po = None;
+        let mut fill_addr = None;
+        for loc in locs {
+            if !loc.grounded {
+                continue;
+            }
+            let normalized = match loc.field.as_str() {
+                "po_reference" => {
+                    let k = payvy_domain::purchase_orders::reference_key(&loc.quote);
+                    let matches = !k.is_empty()
+                        && (payvy_domain::purchase_orders::reference_key(&po.po_number) == k
+                            || po
+                                .vendor_reference
+                                .as_deref()
+                                .map(payvy_domain::purchase_orders::reference_key)
+                                .as_deref()
+                                == Some(k.as_str()));
+                    matches.then_some(k)
+                }
+                "vendor_reference" => {
+                    let k = payvy_domain::purchase_orders::reference_key(&loc.quote);
+                    let matches = !k.is_empty()
+                        && po
+                            .vendor_reference
+                            .as_deref()
+                            .map(payvy_domain::purchase_orders::reference_key)
+                            .as_deref()
+                            == Some(k.as_str());
+                    matches.then_some(k)
+                }
+                "service_address" => {
+                    let k = payvy_domain::purchase_orders::street_key(&loc.quote);
+                    let matches = k.is_some()
+                        && po
+                            .service_address
+                            .as_deref()
+                            .and_then(payvy_domain::purchase_orders::street_key)
+                            == k;
+                    matches.then_some(k).flatten()
+                }
+                _ => None,
+            };
+            let Some(val) = normalized else {
+                continue;
+            };
+            if po_store::has_live_vendor_field_example_on_bill(
+                &mut cx.tx, bill.id, &loc.field, &val,
+            )
+            .await?
+            {
+                continue;
+            }
+            let ex = po_store::insert_vendor_field_example(
+                &mut cx.tx,
+                cx.org,
+                &po_store::NewVendorFieldExample {
+                    vendor_id: bill.vendor_id,
+                    bill_id: bill.id,
+                    document_id: doc_id,
+                    po_id: Some(po.id),
+                    field: &loc.field,
+                    quote: &loc.quote,
+                    value: &val,
+                    page: Some(loc.page as i32),
+                    grounded: true,
+                    source: "suggestion_accepted",
+                    created_by: &cx.actor.name,
+                    created_at: cx.now,
+                },
+            )
+            .await?;
+            cx.emit(
+                "vendor.field_example_added",
+                bill.vendor_id,
+                json!({
+                    "example_id": ex.id,
+                    "vendor_id": bill.vendor_id,
+                    "bill_id": bill.id,
+                    "po_id": po.id,
+                    "field": ex.field,
+                    "quote": ex.quote,
+                    "grounded": true,
+                    "source": "suggestion_accepted",
+                }),
+            )
+            .await?;
+            if matches!(loc.field.as_str(), "po_reference" | "vendor_reference")
+                && bill.po_reference.is_none()
+                && fill_po.is_none()
+            {
+                fill_po = Some(loc.quote.clone());
+            } else if loc.field == "service_address"
+                && bill.service_address.is_none()
+                && fill_addr.is_none()
+            {
+                fill_addr = Some(loc.quote.clone());
+            }
+            saved_examples.push(ex);
+        }
+        if fill_po.is_some() || fill_addr.is_some() {
+            store::fill_bill_po_hints(
+                &mut cx.tx,
+                bill.id,
+                fill_po.as_deref(),
+                fill_addr.as_deref(),
+            )
+            .await?;
+            let mut fields = Vec::new();
+            if fill_po.is_some() {
+                fields.push("po_reference");
+            }
+            if fill_addr.is_some() {
+                fields.push("service_address");
+            }
+            cx.emit(
+                "bill.po_hints_filled",
+                bill.id,
+                json!({
+                    "bill_id": bill.id,
+                    "fields": fields,
+                    "source": "suggestion_accepted",
+                }),
+            )
+            .await?;
+        }
+    }
+
+    cx.emit(
+        "po.suggestion_accepted",
+        bill.id,
+        json!({
+            "bill_id": bill.id,
+            "suggestion_id": decided.id,
+            "po_id": po_id,
+        }),
+    )
+    .await?;
+    let view = suggestion_view(cx, &decided).await?;
+    Ok(json!({
+        "suggestion": view,
+        "applied": applied,
+        "examples": saved_examples,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionReject {
+    suggestion_id: Uuid,
+    reason: Option<String>,
+    chosen_po_id: Option<Uuid>,
+}
+
+pub async fn suggestion_reject(
+    cx: &mut Cx<'_>,
+    input: SuggestionReject,
+) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let suggestion = po_store::get_po_match_suggestion(&mut cx.tx, input.suggestion_id)
+        .await?
+        .ok_or(CommandError::NotFound("po match suggestion"))?;
+    if suggestion.status != "open" {
+        return Err(CommandError::Conflict(format!(
+            "suggestion is {}; only an open suggestion can be rejected",
+            suggestion.status
+        )));
+    }
+    let bill = store::get_bill(&mut cx.tx, suggestion.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+
+    let applied = if let Some(chosen) = input.chosen_po_id {
+        Some(
+            match_apply(
+                cx,
+                Apply {
+                    bill_id: bill.id,
+                    allocations: vec![AllocIn {
+                        po_id: chosen,
+                        amount_cents: bill.amount_cents,
+                    }],
+                    evidence: Vec::new(),
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let reason = text(input.reason);
+    let decided = po_store::decide_po_match_suggestion(
+        &mut cx.tx,
+        suggestion.id,
+        "rejected",
+        &cx.actor.name,
+        cx.now,
+        reason.as_deref(),
+        input.chosen_po_id,
+    )
+    .await?;
+    cx.emit(
+        "po.suggestion_rejected",
+        bill.id,
+        json!({
+            "bill_id": bill.id,
+            "suggestion_id": decided.id,
+            "reason": reason,
+            "chosen_po_id": input.chosen_po_id,
+        }),
+    )
+    .await?;
+    let view = suggestion_view(cx, &decided).await?;
+    Ok(json!({
+        "suggestion": view,
+        "applied": applied,
+    }))
 }

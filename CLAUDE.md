@@ -111,8 +111,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   period, must name exactly one active PO of its vendor whose unbilled amount
   (never the allowance) covers the whole bill. It runs on `bill.create` and when
   a PO becomes active or is resent, reserves only, and is recorded as agent
-  `workflow`. Never widen it to guess (fuzzy text, partial cover, nearest
-  address); anything less plain stays for a person. See `docs/purchase-orders.md`.
+  `workflow`. Under the pinned `matching` policy (`plain` / `suggest` default /
+  `auto`), a model may locate verbatim printed text on the invoice
+  (`po.match_suggest`), which Payvy grounds against the document text and checks
+  with the exact same plain `auto_match` rule (`check_located_hints`); unverified
+  or conflicting locations never reserve automatically, and the rule is never
+  widened to guess (fuzzy text, partial cover, nearest address). Anything less
+  plain stays for a person (`po.suggestion_accept` / `po.suggestion_reject`). See
+  `docs/purchase-orders.md`.
 - **A bill that doesn't match says why, and a person's match teaches the vendor.**
   Before automatic matching (`place_bill`, `po.match_retry`), missing `po_reference` or
   `service_address` hints are copied from the bill's stored reading (`bill.po_hints_filled`,

@@ -22,6 +22,8 @@ export interface BillItem {
   received_count?: number;
   /** A revised copy's amount while it awaits a person's decision. */
   pending_revision_amount_cents?: number | null;
+  /** True when the bill has an open PO match suggestion waiting for a person. */
+  has_po_suggestion?: boolean;
   /** look: waiting on someone other than you. */
   action: 'approve' | 'release' | 'look';
 }

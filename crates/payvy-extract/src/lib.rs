@@ -563,6 +563,274 @@ impl Extractor {
             }
         }
     }
+
+    /// Asks the configured model to locate verbatim PO-matching quotes on the
+    /// document's pages using `payvy_domain::purchase_orders::locate_schema()`.
+    /// Uses the same backends, timeouts, 4 MiB response limit, and telemetry.
+    pub async fn locate_po_hints_tracked(
+        &self,
+        bytes: &[u8],
+        kind: Kind,
+        pages: Option<&[u32]>,
+        context: &str,
+    ) -> LocateAttempt {
+        let mut body = match request_pages(&self.config, bytes, kind, pages) {
+            Ok(body) => body,
+            Err(err) => {
+                return LocateAttempt {
+                    result: Err(err),
+                    outcome: AttemptOutcome::Unsupported,
+                    telemetry: AttemptTelemetry::default(),
+                };
+            }
+        };
+        let schema = payvy_domain::purchase_orders::locate_schema();
+        let instructions = payvy_domain::purchase_orders::LOCATE_INSTRUCTIONS;
+        match self.config.provider {
+            Provider::Anthropic => {
+                body["system"] = json!(instructions);
+                body["messages"][0]["content"][1]["text"] = json!(context);
+                body["output_config"]["format"]["schema"] = schema;
+            }
+            Provider::OpenAiCompatible => {
+                body["messages"][0]["content"] = json!(instructions);
+                body["messages"][1]["content"][1]["text"] = json!(context);
+                body["response_format"]["json_schema"]["name"] = json!("po_locations");
+                body["response_format"]["json_schema"]["schema"] = schema;
+            }
+        }
+        let base = self.config.base_url.trim_end_matches('/');
+        let req = match self.config.provider {
+            Provider::Anthropic => {
+                let mut r = self
+                    .http
+                    .post(format!("{base}/v1/messages"))
+                    .header("anthropic-version", ANTHROPIC_VERSION);
+                if let Some(k) = &self.config.api_key {
+                    r = r.header("x-api-key", k);
+                }
+                if claude_fallback(&self.config.model) {
+                    r = r.header("anthropic-beta", "server-side-fallback-2026-07-01");
+                }
+                r
+            }
+            Provider::OpenAiCompatible => {
+                let r = self.http.post(format!("{base}/chat/completions"));
+                match &self.config.api_key {
+                    Some(k) => r.bearer_auth(k),
+                    None => r,
+                }
+            }
+        };
+        let mut res = match req.json(&body).send().await {
+            Ok(res) => res,
+            Err(e) => {
+                let outcome = if e.is_timeout() {
+                    AttemptOutcome::Timeout
+                } else {
+                    AttemptOutcome::ProviderError
+                };
+                return LocateAttempt {
+                    result: Err(ExtractError::Failed(format!(
+                        "couldn't reach the model: {e}"
+                    ))),
+                    outcome,
+                    telemetry: AttemptTelemetry::default(),
+                };
+            }
+        };
+        let status = res.status();
+        let header_request_id = res
+            .headers()
+            .get("request-id")
+            .or_else(|| res.headers().get("x-request-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut raw_bytes = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    if raw_bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                        return LocateAttempt {
+                            result: Err(ExtractError::Failed(
+                                "The model response exceeded the 4 MiB limit".into(),
+                            )),
+                            outcome: AttemptOutcome::ProviderError,
+                            telemetry: AttemptTelemetry {
+                                provider_request_id: header_request_id,
+                                ..Default::default()
+                            },
+                        };
+                    }
+                    raw_bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let outcome = if e.is_timeout() {
+                        AttemptOutcome::Timeout
+                    } else {
+                        AttemptOutcome::ProviderError
+                    };
+                    return LocateAttempt {
+                        result: Err(ExtractError::Failed(
+                            "The model response was cut off".into(),
+                        )),
+                        outcome,
+                        telemetry: AttemptTelemetry {
+                            provider_request_id: header_request_id,
+                            ..Default::default()
+                        },
+                    };
+                }
+            }
+        }
+        let text = match String::from_utf8(raw_bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                return LocateAttempt {
+                    result: Err(ExtractError::Failed(
+                        "The model response was not UTF-8".into(),
+                    )),
+                    outcome: AttemptOutcome::InvalidOutput,
+                    telemetry: AttemptTelemetry {
+                        provider_request_id: header_request_id,
+                        ..Default::default()
+                    },
+                };
+            }
+        };
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let mut telemetry = telemetry_from_value(self.config.provider, &value);
+        if telemetry.provider_request_id.is_none() {
+            telemetry.provider_request_id = header_request_id;
+        }
+        if !status.is_success() {
+            return LocateAttempt {
+                result: Err(ExtractError::Failed(format!(
+                    "the model's API answered {status}"
+                ))),
+                outcome: AttemptOutcome::ProviderError,
+                telemetry,
+            };
+        }
+        let parsed = match self.config.provider {
+            Provider::Anthropic => extract_anthropic_text(&value, &self.config.model),
+            Provider::OpenAiCompatible => extract_openai_text(&value, &self.config.model),
+        };
+        match parsed.and_then(|(content, model)| {
+            parse_locate(&content, &model).map_err(|e| (e, AttemptOutcome::InvalidOutput))
+        }) {
+            Err((err, outcome)) => LocateAttempt {
+                result: Err(err),
+                outcome,
+                telemetry,
+            },
+            Ok(out) => LocateAttempt {
+                result: Ok(out),
+                outcome: AttemptOutcome::Succeeded,
+                telemetry,
+            },
+        }
+    }
+}
+
+/// Output of [`Extractor::locate_po_hints_tracked`].
+#[derive(Debug, Clone)]
+pub struct LocateOutput {
+    pub response: payvy_domain::purchase_orders::LocateResponse,
+    pub raw: Value,
+    pub model: String,
+}
+
+#[derive(Debug)]
+pub struct LocateAttempt {
+    pub result: Result<LocateOutput, ExtractError>,
+    pub outcome: AttemptOutcome,
+    pub telemetry: AttemptTelemetry,
+}
+
+fn extract_anthropic_text(
+    v: &Value,
+    asked: &str,
+) -> Result<(String, String), (ExtractError, AttemptOutcome)> {
+    match v["stop_reason"].as_str() {
+        Some("refusal") => {
+            let why = v["stop_details"]["explanation"]
+                .as_str()
+                .or_else(|| v["stop_details"]["category"].as_str())
+                .unwrap_or("no reason given");
+            return Err((ExtractError::Refused(why.into()), AttemptOutcome::Refused));
+        }
+        Some("max_tokens") => {
+            return Err((
+                ExtractError::Failed("the model ran out of room before finishing".into()),
+                AttemptOutcome::Truncated,
+            ));
+        }
+        _ => {}
+    }
+    let text = v["content"]
+        .as_array()
+        .and_then(|blocks| {
+            blocks
+                .iter()
+                .find(|b| b["type"] == "text")
+                .and_then(|b| b["text"].as_str())
+        })
+        .ok_or_else(|| {
+            (
+                ExtractError::Failed("the model's answer had no text".into()),
+                AttemptOutcome::InvalidOutput,
+            )
+        })?;
+    Ok((
+        text.to_owned(),
+        v["model"].as_str().unwrap_or(asked).to_owned(),
+    ))
+}
+
+fn extract_openai_text(
+    v: &Value,
+    asked: &str,
+) -> Result<(String, String), (ExtractError, AttemptOutcome)> {
+    let choice = &v["choices"][0];
+    if let Some(r) = choice["message"]["refusal"].as_str() {
+        return Err((ExtractError::Refused(r.into()), AttemptOutcome::Refused));
+    }
+    if choice["finish_reason"] == "length" {
+        return Err((
+            ExtractError::Failed("the model ran out of room before finishing".into()),
+            AttemptOutcome::Truncated,
+        ));
+    }
+    let text = choice["message"]["content"].as_str().ok_or_else(|| {
+        (
+            ExtractError::Failed("the model's answer had no text".into()),
+            AttemptOutcome::InvalidOutput,
+        )
+    })?;
+    Ok((
+        text.to_owned(),
+        v["model"].as_str().unwrap_or(asked).to_owned(),
+    ))
+}
+
+fn parse_locate(text: &str, model: &str) -> Result<LocateOutput, ExtractError> {
+    let json = match (text.find('{'), text.rfind('}')) {
+        (Some(a), Some(b)) if a < b => &text[a..=b],
+        _ => text,
+    };
+    let raw: Value = serde_json::from_str(json)
+        .map_err(|e| ExtractError::Failed(format!("the model's answer isn't JSON: {e}")))?;
+    let response: payvy_domain::purchase_orders::LocateResponse =
+        serde_json::from_value(raw.clone()).map_err(|e| {
+            ExtractError::Failed(format!("the model's answer doesn't fit the schema: {e}"))
+        })?;
+    Ok(LocateOutput {
+        response,
+        raw,
+        model: model.into(),
+    })
 }
 
 /// Claude models that take the server-side fallback for a declined

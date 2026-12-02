@@ -39,6 +39,28 @@ interface Step {
   reason?: string;
 }
 
+interface CheckedLocation {
+  field: string;
+  quote: string;
+  page: number;
+  grounded: boolean;
+  status: string;
+  matched_po_number?: string | null;
+  reason?: string | null;
+}
+
+interface PoSuggestion {
+  id: string;
+  bill_id: string;
+  po_id: string | null;
+  po_number: string | null;
+  verified: boolean;
+  evidence: { locations?: CheckedLocation[]; discarded_ungrounded?: number };
+  reason: string | null;
+  status: 'open' | 'applied' | 'accepted' | 'rejected' | 'superseded';
+  model: string | null;
+}
+
 interface Detail {
   invoice_review_pages_changed: boolean;
   invoice_review?: { id:string; version:number; document_id:string; created_by:string; summary_reason:string | null; payload:ReviewPayload } | null;
@@ -92,6 +114,9 @@ interface Detail {
       po_number?: string | null;
       rule?: string;
     } | null;
+    suggestion?: PoSuggestion | null;
+    applied_suggestion?: PoSuggestion | null;
+    matching_note?: string | null;
     exception: { kind: string; excess_cents: number; detail: string } | null;
     /** Every standing exception, each with its own permitted state. */
     exceptions: { kind: string; excess_cents: number; detail: string; overridden: boolean; overridden_by: string | null }[];
@@ -100,7 +125,7 @@ interface Detail {
     notices: { kind: string; po_number: string | null; detail: string }[];
     quantity_lines: { po_number: string; description: string; unit: string | null; ordered: string; billed: string; remaining: string; unit_price_cents: number | null }[];
     quantity_findings: { kind: string; detail: string; po_number: string }[];
-    policy: { over_period: string; quantity_matching: string; version: number | null };
+    policy: { over_period: string; quantity_matching: string; paid_outside?: string; matching?: string; version: number | null };
   };
   arrivals: {
     id: string;
@@ -565,6 +590,8 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
   });
   const [activeField, setActiveField] = useState<EvidenceField>('service_address');
   const [retrying, setRetrying] = useState(false);
+  const [suggestionBusy, setSuggestionBusy] = useState(false);
+  const [choosingOther, setChoosingOther] = useState(false);
   const toast = useToast();
 
   useEffect(() => {
@@ -682,19 +709,165 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
     }
   }
 
+  async function acceptSuggestion(suggestionId: string) {
+    setSuggestionBusy(true);
+    try {
+      const input = { suggestion_id: suggestionId };
+      const p = await previewCommand('po.suggestion_accept', input);
+      await run('po.suggestion_accept', input, p.confirm_token);
+      toast({ body: 'Accepted PO suggestion and reserved bill' });
+      setChoosingOther(false);
+      onChange();
+      loadPreview();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    } finally {
+      setSuggestionBusy(false);
+    }
+  }
+
+  async function rejectSuggestion(suggestionId: string, chosenPoId?: string) {
+    setSuggestionBusy(true);
+    try {
+      const input = {
+        suggestion_id: suggestionId,
+        ...(chosenPoId ? { chosen_po_id: chosenPoId } : {}),
+      };
+      const p = await previewCommand('po.suggestion_reject', input);
+      await run('po.suggestion_reject', input, p.confirm_token);
+      toast({ body: chosenPoId ? 'Reserved against chosen purchase order' : 'Dismissed PO suggestion' });
+      setChoosingOther(false);
+      onChange();
+      loadPreview();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    } finally {
+      setSuggestionBusy(false);
+    }
+  }
+
   const candidates = preview?.candidates ?? [];
+  const primaryQuoteOf = (s: PoSuggestion | null | undefined) => {
+    const locs = s?.evidence?.locations ?? [];
+    return locs.find((l) => l.grounded && (l.status === 'verified' || l.status === 'unverified'))
+      ?? locs.find((l) => l.grounded);
+  };
+  const unverifiedReasonText = (r: string | null) => {
+    switch (r) {
+      case 'not_in_period':
+        return "This PO's service period does not cover the invoice date.";
+      case 'not_covered':
+        return "This PO's unbilled amount does not cover the whole bill.";
+      case 'several_candidates':
+        return 'More than one active PO fits this invoice.';
+      case 'conflicting_locations':
+        return 'Quotes on the invoice point to different POs.';
+      default:
+        return r ? r.replaceAll('_', ' ') : 'Needs a person to confirm.';
+    }
+  };
+  const openSuggestion = po.suggestion && po.suggestion.po_id ? po.suggestion : null;
+  const openQuote = primaryQuoteOf(openSuggestion);
+  const appliedQuote = primaryQuoteOf(po.applied_suggestion);
+  const otherCandidates = openSuggestion
+    ? candidates.filter((c) => c.po_id !== openSuggestion.po_id)
+    : [];
+
   return (
     <VStack gap={2}>
       <Heading level={2}>Purchase order</Heading>
       <Text>
         Covered {money(po.covered_cents)} · Uncovered {money(po.uncovered_cents)}
       </Text>
+      {po.applied_suggestion && (
+        <Banner
+          status="info"
+          title={`Matched automatically to PO ${po.applied_suggestion.po_number ?? ''}`}
+          description={
+            appliedQuote
+              ? `Reserved automatically because the invoice prints '${appliedQuote.quote}' (page ${appliedQuote.page}).`
+              : 'Reserved automatically from a verified quote on the invoice.'
+          }
+        />
+      )}
+      {openSuggestion && (
+        <section aria-label="PO match suggestion">
+          <Card>
+            <VStack gap={2}>
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Text weight="semibold">
+                  Suggested: PO {openSuggestion.po_number}
+                  {openQuote ? `, because the invoice prints '${openQuote.quote}'` : ''}
+                </Text>
+                {!openSuggestion.verified && (
+                  <Badge label="Unverified" variant="warning" />
+                )}
+              </HStack>
+              {!openSuggestion.verified && (
+                <Text type="supporting">{unverifiedReasonText(openSuggestion.reason)}</Text>
+              )}
+              <HStack gap={2} wrap="wrap">
+                <Allowed command="po.suggestion_accept">
+                  <Button
+                    label="Accept"
+                    variant="primary"
+                    size="sm"
+                    isDisabled={suggestionBusy}
+                    clickAction={() => void acceptSuggestion(openSuggestion.id)}
+                  />
+                </Allowed>
+                <Allowed command="po.suggestion_reject">
+                  {otherCandidates.length > 0 && (
+                    <Button
+                      label="Choose another…"
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={suggestionBusy}
+                      onClick={() => setChoosingOther((v) => !v)}
+                    />
+                  )}
+                  <Button
+                    label="None of these"
+                    variant="ghost"
+                    size="sm"
+                    isDisabled={suggestionBusy}
+                    clickAction={() => void rejectSuggestion(openSuggestion.id)}
+                  />
+                </Allowed>
+              </HStack>
+              {choosingOther && otherCandidates.length > 0 && (
+                <VStack gap={1}>
+                  <Text type="supporting">Pick another active PO for this vendor:</Text>
+                  {otherCandidates.map((c) => (
+                    <HStack key={c.po_id} gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                      <Text>
+                        {c.po_number} · {money(c.available_cents)} available
+                      </Text>
+                      <Button
+                        label={`Choose ${c.po_number}`}
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={suggestionBusy}
+                        clickAction={() => void rejectSuggestion(openSuggestion.id, c.po_id)}
+                      />
+                    </HStack>
+                  ))}
+                </VStack>
+              )}
+            </VStack>
+          </Card>
+        </section>
+      )}
       {po.diagnosis && po.diagnosis.outcome === 'not_matched' && (
         <VStack gap={2}>
           <Banner
             status="info"
             title="Not matched automatically"
-            description={diagnosisMessage(po.diagnosis)}
+            description={
+              po.matching_note
+                ? `${diagnosisMessage(po.diagnosis)} ${po.matching_note}`
+                : diagnosisMessage(po.diagnosis)
+            }
           />
           <HStack gap={2}>
             <Allowed command="po.match_retry">
