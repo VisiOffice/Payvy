@@ -188,15 +188,15 @@ async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Value, CommandE
     let versions = store::document_arrangements(&mut cx.tx, doc.id).await?;
     let version = versions.first().map_or(0, |a| a.version);
     let locked = lock(cx, &doc).await?;
-    let extractions: Vec<Value> = store::document_extractions(&mut cx.tx, doc.id)
-        .await?
-        .iter()
-        .map(|row| {
-            let mut summary = super::extract::summary(row);
-            summary["out_of_date"] = json!(row.arrangement_version < version);
-            summary
-        })
-        .collect();
+    let extraction_rows = store::document_extractions(&mut cx.tx, doc.id).await?;
+    let mut extractions = Vec::with_capacity(extraction_rows.len());
+    for row in &extraction_rows {
+        let mut summary = super::extract::summary(row);
+        summary["out_of_date"] = json!(row.arrangement_version < version);
+        summary["carried_balance"] =
+            json!(super::extract::extraction_carried_balance(cx, row, doc.bill_id).await?);
+        extractions.push(summary);
+    }
     let history = store::list_events(&mut cx.tx, Some(doc.id), 200).await?;
     let sources: Vec<Uuid> = doc.derived_from.into_iter().collect();
     let names = store::document_filenames(&mut cx.tx, &sources).await?;

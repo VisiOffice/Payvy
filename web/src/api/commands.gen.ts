@@ -1140,6 +1140,10 @@ export interface DocumentSubmitReadingInput {
      */
     account_number: string | null;
     /**
+     * The balance the document asks to be paid, exactly as printed (e.g. Total Due, Amount Due, Pay This Amount), or null when not printed
+     */
+    amount_due: string | null;
+    /**
      * ISO 4217 code, e.g. USD
      */
     currency: string | null;
@@ -1185,9 +1189,17 @@ export interface DocumentSubmitReadingInput {
      */
     notes: string | null;
     /**
+     * Payments and credits since the last invoice, exactly as printed, sign included, or null when not printed
+     */
+    payments_received: string | null;
+    /**
      * Purchase order number, if printed
      */
     po_number: string | null;
+    /**
+     * A balance carried from earlier invoices, exactly as printed (e.g. Previous Balance, Balance Forward, Past Due), or null when not printed
+     */
+    previous_balance: string | null;
     /**
      * Where the work was done or the goods delivered (job site, service or delivery address), one line, if printed; not the vendor's or the bill-to address
      */
@@ -1205,7 +1217,7 @@ export interface DocumentSubmitReadingInput {
      */
     terms: string | null;
     /**
-     * The amount the document says is owed, exactly as printed
+     * The charges of this invoice alone, tax included, exactly as printed; excluding any previous or past-due balance and before payments received. Often printed as Current Charges, New Charges, or Invoice Total; when the document prints only one amount, that amount
      */
     total: string | null;
     /**

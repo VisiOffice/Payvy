@@ -1,0 +1,63 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 1237 >>
+stream
+BT /F2 18 Tf 50 740 Td (Acme Supply) Tj ET
+BT /F1 10 Tf 50 718 Td (400 Industrial Way, Mesa, AZ 85201) Tj ET
+BT /F1 10 Tf 50 704 Td (ar@acmesupply.example) Tj ET
+BT /F2 10 Tf 360 640 Td (INVOICE) Tj ET
+BT /F1 10 Tf 470 640 Td () Tj ET
+BT /F2 10 Tf 360 626 Td (Invoice #) Tj ET
+BT /F1 10 Tf 470 626 Td (191005) Tj ET
+BT /F2 10 Tf 360 612 Td (Date) Tj ET
+BT /F1 10 Tf 470 612 Td (01/01/2027) Tj ET
+BT /F2 10 Tf 360 598 Td (Account) Tj ET
+BT /F1 10 Tf 470 598 Td (A-7781) Tj ET
+BT /F2 10 Tf 360 584 Td (Terms) Tj ET
+BT /F1 10 Tf 470 584 Td (Net 30) Tj ET
+BT /F2 10 Tf 360 570 Td (Due) Tj ET
+BT /F1 10 Tf 470 570 Td (01/31/2027) Tj ET
+BT /F2 10 Tf 50 536 Td (Description) Tj ET
+BT /F2 10 Tf 470 536 Td (Amount) Tj ET
+BT /F1 10 Tf 50 518 Td (Monthly service, Jan 2027) Tj ET
+BT /F1 10 Tf 470 518 Td (111.09) Tj ET
+BT /F2 10 Tf 360 494 Td (Previous Balance) Tj ET
+BT /F1 10 Tf 470 494 Td ($444.36) Tj ET
+BT /F2 10 Tf 360 480 Td (Payment Received) Tj ET
+BT /F1 10 Tf 470 480 Td (444.36-) Tj ET
+BT /F2 10 Tf 360 466 Td (Current Charges) Tj ET
+BT /F1 10 Tf 470 466 Td ($111.09) Tj ET
+BT /F2 10 Tf 360 452 Td (Total Due) Tj ET
+BT /F2 10 Tf 470 452 Td ($111.09) Tj ET
+BT /F1 9 Tf 50 418 Td (Please remit to Acme Supply, PO Box 7781, Mesa AZ.) Tj ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000321 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1685
+%%EOF

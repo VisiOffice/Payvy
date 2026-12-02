@@ -22,6 +22,10 @@ symbols, do arithmetic or round. Write dates as YYYY-MM-DD. Use null for anythin
 doesn't show; never guess. \
 List the line items as printed. Put tax in `tax`, not in the lines. Shipping, fees and \
 discounts that are printed as their own lines are lines (a discount's amount is negative). \
+`total` is the charges of this invoice alone (tax included, excluding any previous or past-due \
+balance and before payments received); put any carried balance in `previous_balance`, payments \
+or credits since the last invoice in `payments_received`, and the final balance asked to be paid \
+in `amount_due`. Previous balances and payments received are not line items. \
 `kind` is what the document is: an invoice asks to be paid; a statement lists invoices or a \
 balance; a credit memo reduces what is owed; a receipt shows something already paid. \
 If anything would make a careful bookkeeper hesitate (a past-due notice, a changed bank \
@@ -56,8 +60,19 @@ pub struct Read {
     pub service_address: Option<String>,
     pub subtotal: Option<String>,
     pub tax: Option<String>,
-    /// What the document says is owed.
+    /// The charges of this invoice alone, tax included, excluding any previous
+    /// or past-due balance and before payments received.
     pub total: Option<String>,
+    /// A balance carried from earlier invoices, as printed. Older answers don't have it.
+    #[serde(default)]
+    pub previous_balance: Option<String>,
+    /// Payments and credits since the last invoice, as printed, sign included.
+    /// Older answers don't have it.
+    #[serde(default)]
+    pub payments_received: Option<String>,
+    /// The balance the document asks to be paid, as printed. Older answers don't have it.
+    #[serde(default)]
+    pub amount_due: Option<String>,
     #[serde(default)]
     pub lines: Vec<ReadLine>,
     pub notes: Option<String>,
@@ -241,7 +256,19 @@ pub fn schema() -> Value {
         ("tax", "Total tax, exactly as printed"),
         (
             "total",
-            "The amount the document says is owed, exactly as printed",
+            "The charges of this invoice alone, tax included, exactly as printed; excluding any previous or past-due balance and before payments received. Often printed as Current Charges, New Charges, or Invoice Total; when the document prints only one amount, that amount",
+        ),
+        (
+            "previous_balance",
+            "A balance carried from earlier invoices, exactly as printed (e.g. Previous Balance, Balance Forward, Past Due), or null when not printed",
+        ),
+        (
+            "payments_received",
+            "Payments and credits since the last invoice, exactly as printed, sign included, or null when not printed",
+        ),
+        (
+            "amount_due",
+            "The balance the document asks to be paid, exactly as printed (e.g. Total Due, Amount Due, Pay This Amount), or null when not printed",
         ),
         (
             "notes",
@@ -298,9 +325,9 @@ pub fn schema() -> Value {
     })
 }
 
-/// "1,234.56", "$1,234.56", "-12.00", "(12.00)" or "12" to cents. Refuses
-/// more than two decimals and anything that isn't plainly a number, rather
-/// than guessing.
+/// "1,234.56", "$1,234.56", "-12.00", "12.00-", "(12.00)" or "12" to cents.
+/// Refuses more than two decimals and anything that isn't plainly a number,
+/// rather than guessing.
 pub fn parse_money(s: &str) -> Result<Cents, String> {
     let original = s;
     let mut s = s.trim();
@@ -315,6 +342,12 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
     }
     let s = s.trim_start_matches(['$', '€', '£']).trim();
     let s = s.strip_suffix("USD").unwrap_or(s).trim();
+    let s = if !negative && let Some(rest) = s.strip_suffix('-') {
+        negative = true;
+        rest.trim()
+    } else {
+        s
+    };
     let bad = || format!("\"{original}\" isn't an amount Payvy can read");
     if s.is_empty() {
         return Err(bad());
@@ -362,6 +395,12 @@ pub struct Draft {
     pub subtotal_cents: Option<Cents>,
     pub tax_cents: Option<Cents>,
     pub total_cents: Option<Cents>,
+    #[serde(default)]
+    pub previous_balance_cents: Option<Cents>,
+    #[serde(default)]
+    pub payments_received_cents: Option<Cents>,
+    #[serde(default)]
+    pub amount_due_cents: Option<Cents>,
     pub lines: Vec<Line>,
     pub notes: Option<String>,
 }
@@ -416,6 +455,9 @@ pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
     let subtotal = money("subtotal", &read.subtotal, &mut checks);
     let tax = money("tax", &read.tax, &mut checks);
     let total = money("total", &read.total, &mut checks);
+    let previous_balance = money("previous_balance", &read.previous_balance, &mut checks);
+    let payments_received = money("payments_received", &read.payments_received, &mut checks);
+    let amount_due = money("amount_due", &read.amount_due, &mut checks);
     let mut lines = Vec::new();
     let mut lines_ok = true;
     for (i, l) in read.lines.iter().enumerate() {
@@ -469,6 +511,9 @@ pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
         subtotal_cents: subtotal,
         tax_cents: tax,
         total_cents: total,
+        previous_balance_cents: previous_balance,
+        payments_received_cents: payments_received,
+        amount_due_cents: amount_due,
         lines,
         notes: clean(&read.notes),
     };
@@ -584,7 +629,172 @@ pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
             ),
         );
     }
+    match (
+        draft.previous_balance_cents,
+        draft.payments_received_cents,
+        draft.total_cents,
+        draft.amount_due_cents,
+    ) {
+        (Some(prev), payments, Some(t), Some(due)) => {
+            let paid = payments.map(i64::abs).unwrap_or(0);
+            let carried = prev.checked_sub(paid);
+            let expected = carried.and_then(|c| c.checked_add(t));
+            let ok = expected == Some(due);
+            let detail = if ok {
+                let c = carried.unwrap_or(0);
+                if c == 0 {
+                    if paid > 0 {
+                        format!(
+                            "Previous balance of {} was cleared by {} in payments; this invoice is the {} due",
+                            dollars(prev),
+                            dollars(paid),
+                            dollars(due)
+                        )
+                    } else {
+                        format!(
+                            "No balance carried from earlier invoices; this invoice is the {} due",
+                            dollars(due)
+                        )
+                    }
+                } else if c < 0 {
+                    if paid > 0 {
+                        format!(
+                            "Carries a {} credit from earlier invoices ({} previous less {} payments); this invoice is {} leaving {} due",
+                            dollars(c.abs()),
+                            dollars(prev),
+                            dollars(paid),
+                            dollars(t),
+                            dollars(due)
+                        )
+                    } else {
+                        format!(
+                            "Carries a {} credit from earlier invoices; this invoice is {} leaving {} due",
+                            dollars(c.abs()),
+                            dollars(t),
+                            dollars(due)
+                        )
+                    }
+                } else if paid > 0 {
+                    format!(
+                        "Carries {} from earlier invoices ({} previous less {} payments); this invoice is {} of the {} due",
+                        dollars(c),
+                        dollars(prev),
+                        dollars(paid),
+                        dollars(t),
+                        dollars(due)
+                    )
+                } else {
+                    format!(
+                        "Carries {} from earlier invoices; this invoice is {} of the {} due",
+                        dollars(c),
+                        dollars(t),
+                        dollars(due)
+                    )
+                }
+            } else {
+                let payment_part = if let Some(p) = payments {
+                    format!(" less payments {}", dollars(p.abs()))
+                } else {
+                    String::new()
+                };
+                let sum_part = expected
+                    .map(|e| format!(" is {}, not", dollars(e)))
+                    .unwrap_or_else(|| " does not equal".into());
+                format!(
+                    "The printed amounts do not add up: previous balance {}{payment_part} plus this invoice {}{sum_part} the {} due",
+                    dollars(prev),
+                    dollars(t),
+                    dollars(due)
+                )
+            };
+            check(&mut checks, "balance_adds_up", ok, detail);
+        }
+        (None, _, Some(t), Some(due)) if due != t => {
+            check(
+                &mut checks,
+                "balance_adds_up",
+                false,
+                format!(
+                    "The printed amount due ({}) differs from this invoice's total ({}) with no previous balance printed",
+                    dollars(due),
+                    dollars(t)
+                ),
+            );
+        }
+        _ => {}
+    }
     (draft, checks)
+}
+
+/// Net balance carried from earlier invoices: `previous_balance` less
+/// `payments_received` (always treated as a reduction), when a previous
+/// balance was printed.
+pub fn carried_balance_cents(draft: &Draft) -> Option<Cents> {
+    let prev = draft.previous_balance_cents?;
+    let paid = draft.payments_received_cents.map(i64::abs).unwrap_or(0);
+    prev.checked_sub(paid)
+}
+
+/// One open bill from earlier than this invoice, for explaining a carried balance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenBillRef {
+    pub id: String,
+    pub invoice_number: String,
+    pub amount_cents: Cents,
+}
+
+/// Advisory notice comparing a printed carried balance against the vendor's
+/// open bills in Payvy dated before this invoice. Blocks nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedBalanceNotice {
+    pub carried_cents: Cents,
+    pub open_before_cents: Cents,
+    pub explained: bool,
+    pub bills: Vec<OpenBillRef>,
+    pub detail: String,
+}
+
+/// Compares a draft's carried balance with the vendor's other open bills
+/// dated before this invoice. Returns `None` when nothing is carried.
+pub fn carried_balance_notice(
+    draft: &Draft,
+    open_before: Vec<OpenBillRef>,
+) -> Option<CarriedBalanceNotice> {
+    let carried_cents = carried_balance_cents(draft).filter(|&c| c > 0)?;
+    let open_before_cents: Cents = open_before.iter().map(|b| b.amount_cents).sum();
+    let explained = open_before_cents == carried_cents;
+    let detail = if explained {
+        let names = match open_before.as_slice() {
+            [a] => format!("bill {}", a.invoice_number),
+            [a, b] => format!("bills {} and {}", a.invoice_number, b.invoice_number),
+            [a, b, c] => format!(
+                "bills {}, {} and {}",
+                a.invoice_number, b.invoice_number, c.invoice_number
+            ),
+            [a, b, c, rest @ ..] => format!(
+                "bills {}, {}, {} and {} more",
+                a.invoice_number,
+                b.invoice_number,
+                c.invoice_number,
+                rest.len()
+            ),
+            [] => String::new(),
+        };
+        format!("The {} carried forward is {names}", dollars(carried_cents))
+    } else {
+        format!(
+            "This invoice carries {} from earlier invoices; Payvy has {} open for this vendor before this date.",
+            dollars(carried_cents),
+            dollars(open_before_cents)
+        )
+    };
+    Some(CarriedBalanceNotice {
+        carried_cents,
+        open_before_cents,
+        explained,
+        bills: open_before,
+        detail,
+    })
 }
 
 /// The lines a bill can carry: positive, adding up to the total, with tax
@@ -826,7 +1036,10 @@ mod tests {
         assert_eq!(parse_money("$1,234.5"), Ok(123_450));
         assert_eq!(parse_money("12"), Ok(1_200));
         assert_eq!(parse_money("-12.00"), Ok(-1_200));
+        assert_eq!(parse_money("444.36-"), Ok(-44_436));
+        assert_eq!(parse_money("$444.36-"), Ok(-44_436));
         assert_eq!(parse_money("(12.00)"), Ok(-1_200));
+        assert!(parse_money("-444.36-").is_err());
         assert_eq!(parse_money("$ 0.99 USD"), Ok(99));
         assert_eq!(parse_money("1,000,000.00"), Ok(100_000_000));
         assert!(parse_money("12.345").is_err());
@@ -1137,5 +1350,250 @@ mod tests {
         assert_eq!(name_key("The Home Depot"), "home depot");
         assert_eq!(name_key("Smith & Sons Co."), "smith and sons");
         assert_eq!(name_key("Co"), "co");
+    }
+
+    fn monthly_invoice() -> Read {
+        Read {
+            kind: Kind::Invoice,
+            vendor_name: s("Acme Supply"),
+            invoice_number: s("190412"),
+            invoice_date: s("2026-12-01"),
+            due_date: s("2026-12-31"),
+            currency: s("USD"),
+            previous_balance: s("$111.09"),
+            total: s("$111.09"),
+            amount_due: s("$222.18"),
+            lines: vec![ReadLine {
+                details: None,
+                description: "Monthly service, Dec 2026".into(),
+                amount: "111.09".into(),
+            }],
+            ..Read::default()
+        }
+    }
+
+    #[test]
+    fn carried_balance_adds_up_and_drafts_this_invoices_charges() {
+        let (draft, checks) = interpret(&monthly_invoice());
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert_eq!(draft.total_cents, Some(11_109));
+        assert_eq!(draft.previous_balance_cents, Some(11_109));
+        assert_eq!(draft.payments_received_cents, None);
+        assert_eq!(draft.amount_due_cents, Some(22_218));
+        assert_eq!(carried_balance_cents(&draft), Some(11_109));
+        let bal = checks
+            .iter()
+            .find(|c| c.check == "balance_adds_up")
+            .expect("balance_adds_up check");
+        assert!(bal.ok);
+        assert_eq!(
+            bal.detail,
+            "Carries $111.09 from earlier invoices; this invoice is $111.09 of the $222.18 due"
+        );
+    }
+
+    #[test]
+    fn payment_received_clears_previous_balance_signed_or_unsigned() {
+        for payment in ["444.36-", "-444.36", "(444.36)", "444.36"] {
+            let mut r = monthly_invoice();
+            r.previous_balance = s("$444.36");
+            r.payments_received = s(payment);
+            r.total = s("$111.09");
+            r.amount_due = s("$111.09");
+            let (draft, checks) = interpret(&r);
+            assert!(checks.iter().all(|c| c.ok), "{payment}: {checks:#?}");
+            assert_eq!(draft.total_cents, Some(11_109));
+            assert_eq!(carried_balance_cents(&draft), Some(0));
+            assert_eq!(carried_balance_notice(&draft, vec![]), None);
+            let bal = checks
+                .iter()
+                .find(|c| c.check == "balance_adds_up")
+                .expect("balance_adds_up check");
+            assert!(bal.ok, "{payment}: {bal:?}");
+            assert!(
+                bal.detail.contains("$444.36") && bal.detail.contains("$111.09"),
+                "{payment}: {}",
+                bal.detail
+            );
+        }
+    }
+
+    #[test]
+    fn carried_balance_amounts_that_do_not_add_up_fail_and_name_them() {
+        let mut r = monthly_invoice();
+        r.amount_due = s("$300.00");
+        let (_, checks) = interpret(&r);
+        let bal = checks
+            .iter()
+            .find(|c| c.check == "balance_adds_up")
+            .expect("balance_adds_up check");
+        assert!(!bal.ok);
+        assert!(bal.detail.contains("$111.09"), "{}", bal.detail);
+        assert!(bal.detail.contains("$222.18"), "{}", bal.detail);
+        assert!(bal.detail.contains("$300.00"), "{}", bal.detail);
+
+        // Payments printed positively still reduce; adding instead of subtracting fails.
+        let mut r2 = monthly_invoice();
+        r2.previous_balance = s("444.36");
+        r2.payments_received = s("100.00");
+        r2.total = s("111.09");
+        r2.amount_due = s("655.45");
+        let (_, checks2) = interpret(&r2);
+        let bal2 = checks2
+            .iter()
+            .find(|c| c.check == "balance_adds_up")
+            .expect("balance_adds_up check");
+        assert!(!bal2.ok);
+        assert!(bal2.detail.contains("$444.36"), "{}", bal2.detail);
+        assert!(bal2.detail.contains("$100.00"), "{}", bal2.detail);
+        assert!(bal2.detail.contains("$655.45"), "{}", bal2.detail);
+    }
+
+    #[test]
+    fn model_putting_amount_due_in_total_fails_lines_check() {
+        let mut r = monthly_invoice();
+        r.total = s("$222.18");
+        let (draft, checks) = interpret(&r);
+        // Payvy never silently swaps total and amount_due.
+        assert_eq!(draft.total_cents, Some(22_218));
+        let lines = checks
+            .iter()
+            .find(|c| c.check == "lines_add_up")
+            .expect("lines_add_up check");
+        assert!(!lines.ok, "expected lines_add_up to fail: {checks:#?}");
+        assert_eq!(bill_lines(&draft), None);
+    }
+
+    #[test]
+    fn amount_due_differs_from_total_without_previous_balance_fails() {
+        let mut r = monthly_invoice();
+        r.previous_balance = None;
+        r.payments_received = None;
+        r.total = s("$111.09");
+        r.amount_due = s("$222.18");
+        let (_, checks) = interpret(&r);
+        let bal = checks
+            .iter()
+            .find(|c| c.check == "balance_adds_up")
+            .expect("balance_adds_up check");
+        assert!(!bal.ok);
+        assert!(bal.detail.contains("$222.18"), "{}", bal.detail);
+        assert!(bal.detail.contains("$111.09"), "{}", bal.detail);
+    }
+
+    #[test]
+    fn old_answer_without_balance_fields_gives_identical_draft_and_checks() {
+        let old: Read = serde_json::from_value(json!({
+            "kind": "invoice",
+            "vendor_name": "King Environmental, LLC",
+            "vendor_email": "AR@KingEnv.com",
+            "vendor_address": null,
+            "account_number": "004417",
+            "invoice_number": "189727",
+            "invoice_date": "2026-11-01",
+            "due_date": "2026-12-01",
+            "terms": null,
+            "currency": "USD",
+            "po_number": null,
+            "subtotal": "425.00",
+            "tax": "34.00",
+            "total": "$459.00",
+            "lines": [
+                { "description": "30 yd roll-off haul", "amount": "300.00" },
+                { "description": "Disposal, 2.5 tons", "amount": "125.00" }
+            ],
+            "notes": null
+        }))
+        .unwrap();
+        assert_eq!(old.previous_balance, None);
+        assert_eq!(old.payments_received, None);
+        assert_eq!(old.amount_due, None);
+        let (old_draft, old_checks) = interpret(&old);
+        let (cur_draft, cur_checks) = interpret(&invoice());
+        assert_eq!(old_draft, cur_draft);
+        assert_eq!(old_checks, cur_checks);
+        assert!(!old_checks.iter().any(|c| c.check == "balance_adds_up"));
+    }
+
+    #[test]
+    fn both_schemas_require_nullable_balance_fields() {
+        for (label, s) in [("v1", schema()), ("v2", schema_v2())] {
+            let required = s["required"].as_array().unwrap();
+            let props = s["properties"].as_object().unwrap();
+            for field in ["previous_balance", "payments_received", "amount_due"] {
+                assert!(
+                    required.contains(&json!(field)),
+                    "{label} missing {field} in required"
+                );
+                let any_of = props[field]["anyOf"].as_array().unwrap();
+                assert!(
+                    any_of.contains(&json!({"type": "string"}))
+                        && any_of.contains(&json!({"type": "null"})),
+                    "{label} {field} is not nullable string: {}",
+                    props[field]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn carried_balance_notice_explains_or_flags_open_bills() {
+        let (mut draft, _) = interpret(&monthly_invoice());
+        let b = |n: &str, c: i64| OpenBillRef {
+            id: n.into(),
+            invoice_number: n.into(),
+            amount_cents: c,
+        };
+        let one = carried_balance_notice(&draft, vec![b("189900", 11_109)]).unwrap();
+        assert!(one.explained);
+        assert_eq!(one.detail, "The $111.09 carried forward is bill 189900");
+
+        draft.previous_balance_cents = Some(44_436);
+        let four = carried_balance_notice(
+            &draft,
+            vec![
+                b("101", 11_109),
+                b("102", 11_109),
+                b("103", 11_109),
+                b("104", 11_109),
+            ],
+        )
+        .unwrap();
+        assert!(four.explained);
+        assert_eq!(
+            four.detail,
+            "The $444.36 carried forward is bills 101, 102, 103 and 1 more"
+        );
+
+        draft.previous_balance_cents = Some(33_327);
+        let mismatch = carried_balance_notice(&draft, vec![b("101", 11_109)]).unwrap();
+        assert!(!mismatch.explained);
+        assert_eq!(
+            mismatch.detail,
+            "This invoice carries $333.27 from earlier invoices; Payvy has $111.09 open for this vendor before this date."
+        );
+    }
+
+    #[test]
+    fn payments_exceeding_previous_balance_worded_as_credit_carried_forward() {
+        let mut r = monthly_invoice();
+        r.previous_balance = s("100.00");
+        r.payments_received = s("105.00");
+        r.total = s("111.09");
+        r.amount_due = s("106.09");
+        let (draft, checks) = interpret(&r);
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert_eq!(draft.total_cents, Some(11_109));
+        assert_eq!(carried_balance_cents(&draft), Some(-500));
+        assert_eq!(carried_balance_notice(&draft, vec![]), None);
+        let bal = checks
+            .iter()
+            .find(|c| c.check == "balance_adds_up")
+            .expect("balance_adds_up check");
+        assert!(bal.ok);
+        assert_eq!(
+            bal.detail,
+            "Carries a $5.00 credit from earlier invoices ($100.00 previous less $105.00 payments); this invoice is $111.09 leaving $106.09 due"
+        );
     }
 }

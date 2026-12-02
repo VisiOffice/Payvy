@@ -31,6 +31,30 @@ agent `extractor` within about 30 seconds. A failed read is recorded on the docu
 and tried again after 15 minutes. After three failures, it waits for a person. Agents can also call
 `document.extract` themselves; it refuses a document that was already read unless `again` is true.
 
+## Carried balances
+
+A bill's amount is what this invoice charges, never a balance carried from earlier invoices.
+
+The model reads four separate printed amounts when present: `total` (this invoice's own charges,
+tax included), `previous_balance` (carried from earlier invoices), `payments_received` (payments
+and credits since the last invoice, sign included), and `amount_due` (the final balance the page
+asks to be paid). Previous balances and payments are not line items.
+
+Payvy drafts the bill from `total` and checks the printed arithmetic (`balance_adds_up`):
+- `payments_received` always reduces `previous_balance` by its magnitude, whether printed with a
+  sign (`-444.36`, `(444.36)`, `444.36-`) or as an unsigned positive figure (`444.36`).
+- When both `previous_balance` and `amount_due` are printed,
+  `previous_balance - |payments_received| + total` must equal `amount_due` to the cent.
+- When `amount_due` is printed without a `previous_balance` and differs from `total`, the check
+  fails.
+- If a model puts the amount due in `total`, the line-items check fails rather than silently
+  swapping fields.
+
+When the net carried amount (`previous_balance - |payments_received|`) is positive, Payvy derives
+an advisory notice on read (on both the draft and the created bill) comparing it against the
+vendor's other open bills dated before this invoice. It names up to three open bills when the
+totals match, or reports the difference when they do not. The notice blocks nothing.
+
 ## Your own agent's reading
 
 A company can read with its own agent and model instead, as on the hosted plan without Payvy's

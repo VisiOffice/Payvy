@@ -53,7 +53,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   through one adapter (`mailer.rs`) with two backends: Cloudflare Email Service's REST API, the
   default we document for self-hosters (same account as inbound), and Amazon SES (API v2, signed
   by `sigv4.rs`, tested against AWS's vector), which hosted Payvy uses. No AWS SDK.
-- **Models read, Payvy decides.** Extraction (`document.extract`, `payvy-extract`) asks the model
+- **Models read, Payvy decides.** A bill's amount is what this invoice charges, never a balance
+  carried from earlier invoices. Extraction (`document.extract`, `payvy-extract`) asks the model
   only for what is printed, with amounts as strings. Converting to cents, checking, vendor matching
   and duplicates live in `payvy-domain/src/extraction.rs`, which is pure and tested, so a weaker
   model produces drafts that fail checks, never wrong bills. The same schema goes to both backends

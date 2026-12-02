@@ -873,6 +873,34 @@ pub async fn list_bills(
     rows.iter().map(bill).collect()
 }
 
+/// Open bills of one vendor dated strictly before `before_date` (excluding
+/// `exclude_bill_id` when checking from an existing bill), oldest first.
+pub async fn open_vendor_bills_before(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+    before_date: NaiveDate,
+    exclude_bill_id: Option<Uuid>,
+) -> anyhow::Result<Vec<(Uuid, String, i64)>> {
+    let rows = sqlx::query(
+        "SELECT id, invoice_number, amount_cents
+         FROM bills
+         WHERE vendor_id = $1
+           AND state = 'open'
+           AND invoice_date < $2
+           AND ($3::uuid IS NULL OR id <> $3)
+         ORDER BY invoice_date ASC, id ASC",
+    )
+    .bind(vendor_id)
+    .bind(before_date)
+    .bind(exclude_bill_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("invoice_number"), r.get("amount_cents")))
+        .collect())
+}
+
 pub async fn bill_lines(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Vec<Line>> {
     let rows = sqlx::query("SELECT description, amount_cents, account, quantity_micro, unit, unit_price_cents FROM bill_lines WHERE bill_id = $1 ORDER BY position")
         .bind(bill_id)

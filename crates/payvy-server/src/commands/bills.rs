@@ -255,10 +255,42 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
             .is_some_and(|version| version != i64::from(r.arrangement_version))
     });
     let received_count = arrivals.len();
+    let carried_draft = if let Some(eid) = invoice_review.as_ref().and_then(|r| r.extraction_id) {
+        store::get_extraction(&mut cx.tx, eid)
+            .await?
+            .filter(|e| e.status == "read")
+            .and_then(|e| e.draft)
+            .and_then(|d| serde_json::from_value::<payvy_domain::extraction::Draft>(d).ok())
+    } else if let Some(doc) = documents.first() {
+        let bill_inv_key = rules::invoice_key(&bill.invoice_number);
+        store::document_extractions(&mut cx.tx, doc.id)
+            .await?
+            .into_iter()
+            .find(|e| e.status == "read")
+            .and_then(|e| e.draft)
+            .and_then(|d| serde_json::from_value::<payvy_domain::extraction::Draft>(d).ok())
+            .filter(|d| {
+                let inv_matches = d.invoice_number.as_deref().is_some_and(|inv| {
+                    let k = rules::invoice_key(inv);
+                    !k.is_empty() && k == bill_inv_key
+                });
+                inv_matches && d.total_cents == Some(bill.amount_cents)
+            })
+    } else {
+        None
+    };
+    let carried_balance = match carried_draft {
+        Some(ref d) => {
+            extract::carried_balance_notice(cx, d, bill.vendor_id, bill.invoice_date, Some(bill.id))
+                .await?
+        }
+        None => None,
+    };
     Ok(json!({
         "arrivals": arrivals,
         "received_count": received_count,
         "pending_revision": pending_revision,
+        "carried_balance": carried_balance,
         "payments": payments,
         "outside_payment": outside_payment,
         "card_charge": card_charge,

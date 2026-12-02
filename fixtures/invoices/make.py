@@ -137,6 +137,37 @@ CASES = {
         {"kind": "credit_memo", "vendor_name": "Valley Fuel", "invoice_number": "CM-4410",
          "total_cents": -15560},
     ),
+    "acme-supply-190412": (
+        document(
+            ["Acme Supply", "400 Industrial Way, Mesa, AZ 85201", "ar@acmesupply.example"],
+            [("INVOICE", ""), ("Invoice #", "190412"), ("Date", "12/01/2026"),
+             ("Account", "A-7781"), ("Terms", "Net 30"), ("Due", "12/31/2026")],
+            [("Monthly service, Dec 2026", "111.09")],
+            [("Previous Balance", "$111.09"), ("Current Charges", "$111.09"), ("Total Due", "$222.18")],
+            ["Please remit to Acme Supply, PO Box 7781, Mesa AZ."],
+        ),
+        {"kind": "invoice", "vendor_name": "Acme Supply", "invoice_number": "190412",
+         "invoice_date": "2026-12-01", "due_date": "2026-12-31", "account_number": "A-7781",
+         "previous_balance_cents": 11109, "payments_received_cents": None,
+         "total_cents": 11109, "amount_due_cents": 22218, "line_count": 1,
+         "lines": [{"description": "Monthly service, Dec 2026", "amount_cents": 11109}]},
+    ),
+    "acme-supply-191005": (
+        document(
+            ["Acme Supply", "400 Industrial Way, Mesa, AZ 85201", "ar@acmesupply.example"],
+            [("INVOICE", ""), ("Invoice #", "191005"), ("Date", "01/01/2027"),
+             ("Account", "A-7781"), ("Terms", "Net 30"), ("Due", "01/31/2027")],
+            [("Monthly service, Jan 2027", "111.09")],
+            [("Previous Balance", "$444.36"), ("Payment Received", "444.36-"),
+             ("Current Charges", "$111.09"), ("Total Due", "$111.09")],
+            ["Please remit to Acme Supply, PO Box 7781, Mesa AZ."],
+        ),
+        {"kind": "invoice", "vendor_name": "Acme Supply", "invoice_number": "191005",
+         "invoice_date": "2027-01-01", "due_date": "2027-01-31", "account_number": "A-7781",
+         "previous_balance_cents": 44436, "payments_received_cents": -44436,
+         "total_cents": 11109, "amount_due_cents": 11109, "line_count": 1,
+         "lines": [{"description": "Monthly service, Jan 2027", "amount_cents": 11109}]},
+    ),
 }
 
 if __name__ == "__main__":
