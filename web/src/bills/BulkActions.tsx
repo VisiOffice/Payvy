@@ -11,6 +11,7 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
@@ -266,6 +267,17 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   );
 }
 
+type PaidRow = { id: string; vendor: string; invoice: string; amount: number; isTotal: boolean };
+
+const PAID_COLUMNS: TableColumn<PaidRow>[] = [
+  { key: 'vendor', header: 'Vendor', width: proportional(3), renderCell: (row) => <Text weight={row.isTotal ? 'semibold' : undefined}>{row.vendor}</Text> },
+  { key: 'invoice', header: 'Invoice', width: proportional(2), renderCell: (row) => row.invoice },
+  {
+    key: 'amount', header: 'Amount', width: pixel(110), align: 'end',
+    renderCell: (row) => <Text weight={row.isTotal ? 'semibold' : undefined} hasTabularNumbers>{money(row.amount)}</Text>,
+  },
+];
+
 const METHODS = [
   { value: 'ach', label: 'ACH' }, { value: 'check', label: 'Check' }, { value: 'wire', label: 'Wire' },
   { value: 'card', label: 'Card' }, { value: 'other', label: 'Other' },
@@ -340,18 +352,16 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
       <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle={`One payment of ${money(total)}`} onOpenChange={(open) => !open && close()} />
       <VStack gap={4} padding={4}>
         {stage === 'form' && (
-          <VStack gap={1}>
-            {bills.map((l) => (
-              <HStack key={l.bill.id} gap={3} hAlign="between">
-                <Text>{l.bill.vendor_name} · {l.bill.invoice_number}</Text>
-                <Text hasTabularNumbers>{money(l.bill.amount_cents)}</Text>
-              </HStack>
-            ))}
-            <HStack gap={3} hAlign="between">
-              <Text weight="semibold">Total</Text>
-              <Text weight="semibold" hasTabularNumbers>{money(total)}</Text>
-            </HStack>
-          </VStack>
+          <Table
+            data={[
+              ...bills.map((l) => ({ id: l.bill.id, vendor: l.bill.vendor_name, invoice: l.bill.invoice_number, amount: l.bill.amount_cents, isTotal: false })),
+              { id: 'total', vendor: 'Total', invoice: '', amount: total, isTotal: true },
+            ]}
+            columns={PAID_COLUMNS}
+            idKey="id"
+            density="compact"
+            dividers="grid"
+          />
         )}
         <DateInput label="Paid on" format="date" value={/^\d{4}-\d{2}-\d{2}$/.test(paidOn) ? (paidOn as ISODate) : undefined}
           max={today} onChange={(v) => setPaidOn(v ?? '')} isRequired isDisabled={stage !== 'form'} />
