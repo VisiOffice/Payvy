@@ -134,7 +134,7 @@ test('mobile queue actions stay reachable and update the navigation count', asyn
   await expect(page.getByRole('region', { name: 'Bills to pay' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('inbox-mobile.png'), animations: 'disabled' });
-  const row = page.locator('.payvy-queue-row').filter({ hasText: 'Ponderosa Maintenance' });
+  const row = page.getByRole('row').filter({ hasText: 'Ponderosa Maintenance' });
   await row.getByRole('button', { name: 'Reject', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Why').fill('Incorrect invoice');

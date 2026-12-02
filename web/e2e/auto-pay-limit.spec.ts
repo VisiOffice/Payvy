@@ -28,7 +28,7 @@ test('a bill over the auto-pay limit waits for a person until the limit allows i
 
   // Waiting on you shows it to release, with the reason.
   await page.goto('/');
-  const row = page.locator('.payvy-queue-row').filter({ hasText: 'Ceiling Supply' });
+  const row = page.getByRole('row').filter({ hasText: 'Ceiling Supply' });
   await expect(row.getByText("Over the company's $5,000.00 auto-pay limit")).toBeVisible();
   await expect(row.getByRole('button', { name: 'Pay…' })).toBeVisible();
   // So does the bill's page.
