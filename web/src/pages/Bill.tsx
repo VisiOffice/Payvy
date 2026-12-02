@@ -769,7 +769,14 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
     }
   }
 
-  const candidates = preview?.candidates ?? [];
+  const allCandidates = preview?.candidates ?? [];
+  // Once the bill is covered, or a PO has nothing left, there is nothing to
+  // reserve against it: only POs with room are offered.
+  const candidates = po.uncovered_cents > 0 ? allCandidates.filter((c) => c.available_cents > 0) : [];
+  const poDetail = (id: string) => {
+    const c = allCandidates.find((x) => x.po_id === id);
+    return c ? [c.service_address, periodText(c.period_start, c.period_end)].filter(Boolean).join(' · ') : '';
+  };
   const primaryQuoteOf = (s: PoSuggestion | null | undefined) => {
     const locs = s?.evidence?.locations ?? [];
     return locs.find((l) => l.grounded && (l.status === 'verified' || l.status === 'unverified'))
@@ -963,14 +970,19 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         </VStack>
       )}
       {po.allocations.map((a) => (
-        <HStack key={a.allocation_id} hAlign="between" gap={3} vAlign="center">
-          <Text>
-            {a.po_number ?? 'PO'} · {money(a.amount_cents)} · {a.state}
-          </Text>
-          <HStack gap={2}>
+        <HStack key={a.allocation_id} gap={3} vAlign="center">
+          <div style={{ flex: '1 1 0', minWidth: 0 }}>
+            <VStack gap={0}>
+              <Text>
+                {a.po_number ?? 'PO'} · {money(a.amount_cents)} · {a.state}
+              </Text>
+              {poDetail(a.po_id) && <Text type="supporting">{poDetail(a.po_id)}</Text>}
+            </VStack>
+          </div>
+          <div style={{ flex: '0 0 auto' }}><HStack gap={2}>
             {a.state === 'reserved' && <Button label="Accept" variant="ghost" clickAction={() => accept(a.allocation_id)} />}
             <Button label="Reverse…" variant="ghost" onClick={() => setReverseId(a.allocation_id)} />
-          </HStack>
+          </HStack></div>
         </HStack>
       ))}
       {taggingPo && (
