@@ -113,6 +113,7 @@ test('bill search, status and sorting work together', async ({ page }, testInfo)
   await dark(page);
   await page.screenshot({ path: testInfo.outputPath('bills-dark.png'), animations: 'disabled' });
   await page.goto(`/vendors/${vendorId}`);
+  await page.getByRole('tab', { name: /^Workflow/ }).click();
   await expect(page.getByRole('button', { name: 'Edit workflow', exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('vendor-dark.png'), animations: 'disabled' });
 });

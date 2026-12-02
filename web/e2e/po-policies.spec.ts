@@ -40,6 +40,7 @@ test('a person suspends and reactivates a PO, and sets the over-period policy', 
 
   // The vendor's matching policy, on its own page.
   await page.goto(`/vendors/${v}`);
+  await page.getByRole('tab', { name: 'Purchase orders', exact: true }).click();
   const policySwitch = page.getByRole('switch', { name: "An invoice outside a PO's period can't be covered by it" });
   await policySwitch.click();
   await expect(page.getByRole('region', { name: 'Notifications' }).getByText('Matching policy saved')).toBeVisible();
@@ -82,6 +83,7 @@ test('quantities show ordered, billed and remaining on the bill', async ({ page 
     expect(applied.ok(), await applied.text()).toBe(true);
 
     await page.goto(`/bills/${b.bill.id}`);
+    await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     await expect(page.getByText('Quantities')).toBeVisible();
     await expect(page.getByText(/2 of 3 load billed · 1 left/)).toBeVisible();
 
@@ -101,6 +103,7 @@ test('quantities show ordered, billed and remaining on the bill', async ({ page 
       data: { mode: 'commit', confirm_token: token2, input: { bill_id: over.bill.id, allocations: [{ po_id: created.id, amount_cents: 20_000 }] } },
     });
     await page.goto(`/bills/${over.bill.id}`);
+    await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     // The blocking finding shows once, as the payment gate's banner.
     await expect(page.getByText(/Can't be paid yet: quantity over/)).toBeVisible();
     await expect(page.getByText(/4 of 3 load billed · 0 left/)).toBeVisible();

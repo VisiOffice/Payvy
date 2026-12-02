@@ -2,7 +2,7 @@ import type { ReviewPayload } from '../documents/LineReview';
 import { NotificationHistory } from '../notifications/History';
 import { Allowed, useAccessVersion } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams } from 'react-router';
+import { useParams, useSearchParams } from 'react-router';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -12,6 +12,7 @@ import { Link } from '@astryxdesign/core/Link';
 import { HStack } from '@astryxdesign/core/HStack';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
@@ -159,9 +160,12 @@ const STEP_STATE: Record<Step['state'], { label: string; variant: 'success' | 'i
   skipped: { label: 'Skipped', variant: 'neutral' },
 };
 
+type BillTab = 'details' | 'purchase-orders' | 'activity';
+
 export function BillPage() {
   const access = useAccessVersion();
   const { id } = useParams<{ id: string }>();
+  const [params, setParams] = useSearchParams();
   const [detail, setDetail] = useState<Detail | null>(null);
   usePageTitle(detail ? `${detail.bill.vendor_name} ${detail.bill.invoice_number}` : 'Bill');
   const [read, setRead] = useState<Read | null>(null);
@@ -236,6 +240,32 @@ export function BillPage() {
 
   const isOpen = !['paid', 'released', 'rejected', 'void'].includes(status);
   const badge = billStatus(status);
+  const po = detail.purchase_orders;
+  const poOn = po.enabled;
+  const openSuggestion = Boolean(po.suggestion && po.suggestion.po_id);
+  const hasUnpermittedException = po.exceptions.some((e) => !e.overridden);
+  const poNeedsPerson =
+    poOn && isOpen && (po.uncovered_cents > 0 || openSuggestion || hasUnpermittedException);
+  const poTabLabel =
+    isOpen && po.uncovered_cents > 0
+      ? `Purchase orders · ${money(po.uncovered_cents)} uncovered`
+      : isOpen && hasUnpermittedException
+        ? 'Purchase orders · Exception'
+        : isOpen && openSuggestion
+          ? 'Purchase orders · Suggestion'
+          : 'Purchase orders';
+
+  const rawTab = params.get('tab');
+  const tab: BillTab =
+    rawTab === 'purchase-orders' && poOn
+      ? 'purchase-orders'
+      : rawTab === 'activity'
+        ? 'activity'
+        : 'details';
+
+  function selectTab(next: string) {
+    setParams(next === 'details' ? {} : { tab: next }, { replace: true });
+  }
 
   const side = (
     <VStack gap={5} padding={5}>
@@ -319,7 +349,7 @@ export function BillPage() {
             title="Revised invoice received"
             description={`This bill carries ${money(detail.pending_revision.current_amount_cents)}; the copy received ${date(detail.pending_revision.received_at)} carries ${money(detail.pending_revision.amount_cents)}. It can't be paid until a person accepts or rejects the revision.`}
           />
-          <HStack gap={2}>
+          <HStack gap={2} wrap="wrap">
             <Allowed command="bill.revision_accept"><Button label="Accept revision" variant="primary" clickAction={() => decideRevision(true)} /></Allowed>
             <Allowed command="bill.revision_reject"><Button label="Reject revision" variant="ghost" clickAction={() => decideRevision(false)} /></Allowed>
           </HStack>
@@ -327,7 +357,7 @@ export function BillPage() {
       )}
 
       {isOpen && (
-        <HStack gap={2}>
+        <HStack gap={2} wrap="wrap">
           {status === 'awaiting_approval' && detail.approval?.can_approve !== false && (
             <Allowed command="bill.approve"><Button label="Approve" variant="primary" clickAction={approve} /></Allowed>
           )}
@@ -339,143 +369,185 @@ export function BillPage() {
         <Banner status="info" title="Waiting on someone else" description={waitingOnOthers(detail.approval)} />
       )}
 
-      <MetadataList>
-        <MetadataListItem label="Invoice date">{date(b.invoice_date)}</MetadataListItem>
-        <MetadataListItem label="Due">
-          {b.due_date ? (
-            <>
-              {date(b.due_date)} {isOpen && <DueText iso={b.due_date} />}
-            </>
-          ) : (
-            'Not set'
-          )}
-        </MetadataListItem>
-        {b.memo && <MetadataListItem label="Memo">{b.memo}</MetadataListItem>}
-        <MetadataListItem label="Entered by">{b.created_by}</MetadataListItem>
-      </MetadataList>
+      <TabList value={tab} onChange={selectTab} hasDivider role="tablist">
+        <Tab value="details" label="Details" panelId="bill-details" />
+        {poOn && <Tab value="purchase-orders" label={poTabLabel} panelId="bill-purchase-orders" />}
+        <Tab value="activity" label="Activity" panelId="bill-activity" />
+      </TabList>
 
-      {read && <ReadFields read={read} focus={focus} onFocus={setFocus} />}
+      {tab === 'details' && (
+        <div role="tabpanel" id="bill-details">
+          <VStack gap={5}>
+            <MetadataList>
+              <MetadataListItem label="Invoice date">{date(b.invoice_date)}</MetadataListItem>
+              <MetadataListItem label="Due">
+                {b.due_date ? (
+                  <>
+                    {date(b.due_date)} {isOpen && <DueText iso={b.due_date} />}
+                  </>
+                ) : (
+                  'Not set'
+                )}
+              </MetadataListItem>
+              {b.memo && <MetadataListItem label="Memo">{b.memo}</MetadataListItem>}
+              <MetadataListItem label="Entered by">{b.created_by}</MetadataListItem>
+            </MetadataList>
 
-      {steps.length > 0 && (
-        <VStack gap={2}>
-          <Heading level={2}>Workflow</Heading>
-          <ol className="payvy-steps">
-            {steps.map((s) => (
-              <li key={s.id}>
-                <span className={`payvy-dot payvy-dot-${s.state}`} aria-hidden="true" />
-                <Text>
-                  {s.describe}{' '}
-                  <Text type="supporting">
-                    · {STEP_STATE[s.state].label}
-                    {s.at ? ` · ${date(s.at)}` : ''}
-                    {s.reason ? ` · ${s.reason}` : ''}
-                  </Text>
-                </Text>
-              </li>
-            ))}
-          </ol>
-        </VStack>
-      )}
-
-      {detail.invoice_review && <Card><VStack gap={2}>
-        <Text weight="semibold">Invoice review · revision {detail.invoice_review.version}</Text>
-        <Text type="supporting">Recorded by {detail.invoice_review.created_by}. Review history and excluded rows remain with the source document.</Text>
-        {detail.invoice_review.summary_reason && <Banner status="warning" title="Summary-only bill" description={detail.invoice_review.summary_reason} />}
-        {detail.invoice_review.payload.rows.filter(row => row.details && row.excluded_reason === null).map(row => <VStack key={row.id} gap={1}><Text>{row.description} · {row.amount}</Text><Text type="supporting">{Object.entries(row.details ?? {}).filter(([,v]) => typeof v === 'string').map(([k,v]) => `${k.replaceAll('_',' ')}: ${v}`).join(' · ')}</Text>{row.source_resolution && <Text type="supporting">Source check: {row.source_resolution}</Text>}{row.quantity_resolution && <Text type="supporting">Quantity check: {row.quantity_resolution}</Text>}</VStack>)}
-        <Link href={`/inbox/${detail.invoice_review.document_id}`}>View source and review history</Link>
-      </VStack></Card>}
-      {detail.lines.length > 0 && (
-        <VStack gap={2}>
-          <Heading level={2}>Lines</Heading>
-          {detail.lines.map((l, i) => (
-            <HStack key={i} hAlign="between" gap={3}>
-              <Text>{l.description}</Text>
-              <Text hasTabularNumbers>{money(l.amount_cents)}</Text>
-            </HStack>
-          ))}
-        </VStack>
-      )}
-
-      {detail.purchase_orders.enabled && (
-        <PoPanel
-          billId={b.id}
-          po={detail.purchase_orders}
-          copiedText={copiedText}
-          onClearCopied={() => setCopiedText(null)}
-          onRegisterCopyTarget={(fn) => {
-            onCopyRef.current = fn;
-          }}
-          onChange={load}
-        />
-      )}
-
-      {detail.payments.length > 0 && (
-        <VStack gap={2}>
-          <Heading level={2}>Payments</Heading>
-          {detail.payments.map((pm) => (
-            <Card key={pm.id}>
-              <HStack hAlign="between" gap={3}>
-                <VStack gap={0}>
-                  <Text>{pm.method ? (METHOD[pm.method] ?? pm.method) : 'Paid elsewhere'}</Text>
-                  <Text type="supporting">{date(pm.created_at)}</Text>
-                </VStack>
-                <VStack gap={0} hAlign="end">
-                  <Text hasTabularNumbers>{money(pm.amount_cents)}</Text>
-                  <Badge label={pm.state.replaceAll('_', ' ')} />
-                </VStack>
-              </HStack>
-            </Card>
-          ))}
-        </VStack>
-      )}
-
-      <NotificationHistory billId={b.id} />
-
-      {detail.arrivals.length > 1 && (
-        <VStack gap={2}>
-          <Heading level={2}>Received {detail.received_count} times</Heading>
-          <Text type="supporting">Every copy of this invoice the vendor sent, oldest first. Only the bill's current amount can be paid.</Text>
-          {detail.arrivals.map((a, i) => (
-            <HStack key={a.id} hAlign="between" gap={3}>
-              <VStack gap={0}>
-                <Text>
-                  {i === 0 ? 'First received' : `Copy ${i + 1}`} · {money(a.amount_cents)}
-                  {a.document_id && <> · <Link href={`/inbox/${a.document_id}`}>Document</Link></>}
-                </Text>
+            {poNeedsPerson && (
+              <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
                 <Text type="supporting">
-                  {date(a.received_at)} · by {a.received_by}
-                  {a.decision === 'pending' && ' · Revised — awaiting a decision'}
-                  {a.decision === 'accepted' && ` · Accepted${a.decided_by ? ` by ${a.decided_by}` : ''} — this is the payable amount`}
-                  {a.decision === 'rejected' && ` · Rejected${a.decided_by ? ` by ${a.decided_by}` : ''} — the bill kept its amount`}
-                  {a.decision === 'superseded' && ' · Superseded by a newer copy'}
-                  {a.decision === 'none' && i > 0 && ' · Same amount — a resend'}
+                  {po.uncovered_cents > 0
+                    ? `${money(po.uncovered_cents)} uncovered by purchase orders.`
+                    : hasUnpermittedException
+                      ? 'A purchase order exception needs review.'
+                      : 'A purchase order match suggestion is waiting.'}
                 </Text>
+                <div style={{ flex: '0 0 auto' }}>
+                  <Button
+                    label="Review purchase orders"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => selectTab('purchase-orders')}
+                  />
+                </div>
+              </HStack>
+            )}
+
+            {read && <ReadFields read={read} focus={focus} onFocus={setFocus} />}
+
+            {steps.length > 0 && (
+              <VStack gap={2}>
+                <Heading level={2}>Workflow</Heading>
+                <ol className="payvy-steps">
+                  {steps.map((s) => (
+                    <li key={s.id}>
+                      <span className={`payvy-dot payvy-dot-${s.state}`} aria-hidden="true" />
+                      <Text>
+                        {s.describe}{' '}
+                        <Text type="supporting">
+                          · {STEP_STATE[s.state].label}
+                          {s.at ? ` · ${date(s.at)}` : ''}
+                          {s.reason ? ` · ${s.reason}` : ''}
+                        </Text>
+                      </Text>
+                    </li>
+                  ))}
+                </ol>
               </VStack>
-            </HStack>
-          ))}
-        </VStack>
+            )}
+
+            {detail.invoice_review && <Card><VStack gap={2}>
+              <Text weight="semibold">Invoice review · revision {detail.invoice_review.version}</Text>
+              <Text type="supporting">Recorded by {detail.invoice_review.created_by}. Review history and excluded rows remain with the source document.</Text>
+              {detail.invoice_review.summary_reason && <Banner status="warning" title="Summary-only bill" description={detail.invoice_review.summary_reason} />}
+              {detail.invoice_review.payload.rows.filter(row => row.details && row.excluded_reason === null).map(row => <VStack key={row.id} gap={1}><Text>{row.description} · {row.amount}</Text><Text type="supporting">{Object.entries(row.details ?? {}).filter(([,v]) => typeof v === 'string').map(([k,v]) => `${k.replaceAll('_',' ')}: ${v}`).join(' · ')}</Text>{row.source_resolution && <Text type="supporting">Source check: {row.source_resolution}</Text>}{row.quantity_resolution && <Text type="supporting">Quantity check: {row.quantity_resolution}</Text>}</VStack>)}
+              <Link href={`/inbox/${detail.invoice_review.document_id}`}>View source and review history</Link>
+            </VStack></Card>}
+
+            {detail.lines.length > 0 && (
+              <VStack gap={2}>
+                <Heading level={2}>Lines</Heading>
+                {detail.lines.map((l, i) => (
+                  <HStack key={i} hAlign="between" gap={3}>
+                    <Text>{l.description}</Text>
+                    <Text hasTabularNumbers>{money(l.amount_cents)}</Text>
+                  </HStack>
+                ))}
+              </VStack>
+            )}
+
+            {!doc && <Text type="supporting">No invoice is attached: this bill was entered without one.</Text>}
+          </VStack>
+        </div>
       )}
 
-      {detail.history.length > 0 && (
-        <VStack gap={2}>
-          <Heading level={2}>History</Heading>
-          <ol className="payvy-steps">
-            {detail.history.map((h) => (
-              <li key={h.id}>
-                <span className="payvy-dot" aria-hidden="true" />
-                <Text>
-                  {eventLabel(h.kind)}
-                  {h.kind === 'bill.pages_arranged' && h.payload?.summary ? `: ${h.payload.summary}` : ''}{' '}
-                  <Text type="supporting">
-                    {date(h.at)} · by {h.actor}
-                  </Text>
-                </Text>
-              </li>
-            ))}
-          </ol>
-        </VStack>
+      {tab === 'purchase-orders' && poOn && (
+        <div role="tabpanel" id="bill-purchase-orders">
+          <PoPanel
+            billId={b.id}
+            po={po}
+            copiedText={copiedText}
+            onClearCopied={() => setCopiedText(null)}
+            onRegisterCopyTarget={(fn) => {
+              onCopyRef.current = fn;
+            }}
+            onChange={load}
+          />
+        </div>
       )}
-      {!doc && <Text type="supporting">No invoice is attached: this bill was entered without one.</Text>}
+
+      {tab === 'activity' && (
+        <div role="tabpanel" id="bill-activity">
+          <VStack gap={5}>
+            {detail.payments.length > 0 && (
+              <VStack gap={2}>
+                <Heading level={2}>Payments</Heading>
+                {detail.payments.map((pm) => (
+                  <Card key={pm.id}>
+                    <HStack hAlign="between" gap={3}>
+                      <VStack gap={0}>
+                        <Text>{pm.method ? (METHOD[pm.method] ?? pm.method) : 'Paid elsewhere'}</Text>
+                        <Text type="supporting">{date(pm.created_at)}</Text>
+                      </VStack>
+                      <VStack gap={0} hAlign="end">
+                        <Text hasTabularNumbers>{money(pm.amount_cents)}</Text>
+                        <Badge label={pm.state.replaceAll('_', ' ')} />
+                      </VStack>
+                    </HStack>
+                  </Card>
+                ))}
+              </VStack>
+            )}
+
+            <NotificationHistory billId={b.id} />
+
+            {detail.arrivals.length > 1 && (
+              <VStack gap={2}>
+                <Heading level={2}>Received {detail.received_count} times</Heading>
+                <Text type="supporting">Every copy of this invoice the vendor sent, oldest first. Only the bill's current amount can be paid.</Text>
+                {detail.arrivals.map((a, i) => (
+                  <HStack key={a.id} hAlign="between" gap={3}>
+                    <VStack gap={0}>
+                      <Text>
+                        {i === 0 ? 'First received' : `Copy ${i + 1}`} · {money(a.amount_cents)}
+                        {a.document_id && <> · <Link href={`/inbox/${a.document_id}`}>Document</Link></>}
+                      </Text>
+                      <Text type="supporting">
+                        {date(a.received_at)} · by {a.received_by}
+                        {a.decision === 'pending' && ' · Revised — awaiting a decision'}
+                        {a.decision === 'accepted' && ` · Accepted${a.decided_by ? ` by ${a.decided_by}` : ''} — this is the payable amount`}
+                        {a.decision === 'rejected' && ` · Rejected${a.decided_by ? ` by ${a.decided_by}` : ''} — the bill kept its amount`}
+                        {a.decision === 'superseded' && ' · Superseded by a newer copy'}
+                        {a.decision === 'none' && i > 0 && ' · Same amount — a resend'}
+                      </Text>
+                    </VStack>
+                  </HStack>
+                ))}
+              </VStack>
+            )}
+
+            {detail.history.length > 0 && (
+              <VStack gap={2}>
+                <Heading level={2}>History</Heading>
+                <ol className="payvy-steps">
+                  {detail.history.map((h) => (
+                    <li key={h.id}>
+                      <span className="payvy-dot" aria-hidden="true" />
+                      <Text>
+                        {eventLabel(h.kind)}
+                        {h.kind === 'bill.pages_arranged' && h.payload?.summary ? `: ${h.payload.summary}` : ''}{' '}
+                        <Text type="supporting">
+                          {date(h.at)} · by {h.actor}
+                        </Text>
+                      </Text>
+                    </li>
+                  ))}
+                </ol>
+              </VStack>
+            )}
+          </VStack>
+        </div>
+      )}
     </VStack>
   );
 
@@ -815,7 +887,6 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
 
   return (
     <VStack gap={2}>
-      <Heading level={2}>Purchase order</Heading>
       <Text>
         Covered {money(po.covered_cents)} · Uncovered {money(po.uncovered_cents)}
       </Text>
@@ -970,8 +1041,8 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         </VStack>
       )}
       {po.allocations.map((a) => (
-        <HStack key={a.allocation_id} gap={3} vAlign="center">
-          <div style={{ flex: '1 1 0', minWidth: 0 }}>
+        <HStack key={a.allocation_id} hAlign="between" gap={2} vAlign="center" wrap="wrap">
+          <div style={{ flex: '1 1 160px', minWidth: 0 }}>
             <VStack gap={0}>
               <Text>
                 {a.po_number ?? 'PO'} · {money(a.amount_cents)} · {a.state}
@@ -979,10 +1050,12 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
               {poDetail(a.po_id) && <Text type="supporting">{poDetail(a.po_id)}</Text>}
             </VStack>
           </div>
-          <div style={{ flex: '0 0 auto' }}><HStack gap={2}>
-            {a.state === 'reserved' && <Button label="Accept" variant="ghost" clickAction={() => accept(a.allocation_id)} />}
-            <Button label="Reverse…" variant="ghost" onClick={() => setReverseId(a.allocation_id)} />
-          </HStack></div>
+          <div style={{ flex: '0 0 auto' }}>
+            <HStack gap={2}>
+              {a.state === 'reserved' && <Button label="Accept" variant="ghost" clickAction={() => accept(a.allocation_id)} />}
+              <Button label="Reverse…" variant="ghost" onClick={() => setReverseId(a.allocation_id)} />
+            </HStack>
+          </div>
         </HStack>
       ))}
       {taggingPo && (
@@ -1017,17 +1090,21 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
               />
             </div>
             <HStack gap={2} wrap="wrap">
-              <Allowed command="po.match_tag">
-                <Button label="Save example" variant="primary" size="sm" clickAction={saveTag} />
-              </Allowed>
-              <Button label="Skip" variant="ghost" size="sm" onClick={() => setTaggingPo(null)} />
+              <div style={{ flex: '0 0 auto' }}>
+                <Allowed command="po.match_tag">
+                  <Button label="Save example" variant="primary" size="sm" clickAction={saveTag} />
+                </Allowed>
+              </div>
+              <div style={{ flex: '0 0 auto' }}>
+                <Button label="Skip" variant="ghost" size="sm" onClick={() => setTaggingPo(null)} />
+              </div>
             </HStack>
           </VStack>
         </Card>
       )}
       {candidates.map((c) => (
-        <HStack key={c.po_id} gap={2} vAlign="center">
-          <div style={{ flex: '1 1 0', minWidth: 0 }}>
+        <HStack key={c.po_id} gap={2} vAlign="center" wrap="wrap">
+          <div style={{ flex: '1 1 100px', minWidth: 0 }}>
             <VStack gap={0}>
               <Text weight="semibold">{c.po_number}</Text>
               <Text type="supporting">

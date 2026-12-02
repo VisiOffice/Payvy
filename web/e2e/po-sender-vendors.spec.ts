@@ -44,6 +44,7 @@ test('an admin adds and removes vendors on a sender, in Settings and on the vend
 
   // The vendor page says the sender covers it, and offers Remove.
   await page.goto(`/vendors/${two}`);
+  await page.getByRole('tab', { name: 'Purchase orders', exact: true }).click();
   await expect(page.getByText('Systems that can send purchase orders for this vendor')).toBeVisible();
   await expect(page.getByText('can send for this vendor')).toBeVisible();
   await page.getByRole('button', { name: 'Remove this vendor from acme-ops' }).click();

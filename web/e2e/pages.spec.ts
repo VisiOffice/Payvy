@@ -114,6 +114,7 @@ test('pages are reordered, rotated, hidden and restored, then lock once the bill
   await strip(page).getByRole('button', { name: 'Restore page 2' }).click();
   await expect(history(page).getByText('Robert restored page 2')).toHaveCount(2);
   await page.goto(`/bills/${bill.bill.id}`);
+  await page.getByRole('tab', { name: 'Activity', exact: true }).click();
   await expect(page.getByText('Pages rearranged: restored page 2')).toBeVisible();
   await expect.poll(() => shown(page)).toEqual([3, 1, 2]);
 

@@ -24,6 +24,7 @@ test('a person links the card a vendor keeps, then matches and dismisses its cha
   await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
   try {
     await page.goto(`/vendors/${id}`);
+    await page.getByRole('tab', { name: /^Payment/ }).click();
     await expect(page.getByRole('heading', { name: 'Card on file' })).toBeVisible();
     await page.getByRole('button', { name: 'Link a card…' }).click();
     await page.getByRole('combobox', { name: 'Card at the bank' }).click();

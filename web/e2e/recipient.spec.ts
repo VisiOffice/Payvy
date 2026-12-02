@@ -13,6 +13,7 @@ test('a person enters bank details, Mercury creates the recipient, and it still 
   await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
   try {
     await page.goto(`/vendors/${id}`);
+    await page.getByRole('tab', { name: /^Payment/ }).click();
     await page.getByRole('button', { name: 'Enter bank details…' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Vendor email').fill('ar@typed.example');
@@ -43,6 +44,7 @@ test('a person who may accept payees links a vendor to a recipient already in th
   await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
   try {
     await page.goto(`/vendors/${id}`);
+    await page.getByRole('tab', { name: /^Payment/ }).click();
     await page.getByRole('button', { name: 'Choose from your bank…' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Search recipients').fill('fake bank');

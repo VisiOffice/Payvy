@@ -131,6 +131,7 @@ test('a copy the vendor sent again stacks on the bill it belongs to', async ({ p
   await page.getByRole('button', { name: 'Create bill' }).click();
   await expect(page).toHaveURL(`/bills/${existing}`);
   await expect(page.getByText('Revised invoice received')).toBeVisible();
+  await page.getByRole('tab', { name: 'Activity', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Received 2 times' })).toBeVisible();
 });
 

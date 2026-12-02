@@ -113,7 +113,6 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-shell .astryx-badge[data-variant='error'] { background: var(--color-error-muted); color: var(--color-text-error); }
 .payvy-shell .astryx-badge[data-variant='info'] { background: var(--color-accent-muted); color: var(--color-text-accent); }
 .payvy-shell .astryx-card { box-shadow: none; }
-.payvy-vendor-workflow { border-top: 1px solid var(--color-border); padding-top: 24px; }
 .payvy-workflow-summary { display: flex; flex-wrap: wrap; gap: 18px; }
 .payvy-workflow-summary > div { display: flex; align-items: center; gap: 9px; max-width: 300px; color: var(--color-text-secondary); font-size: 12px; line-height: 1.5; }
 .payvy-step-number { display: grid; place-content: center; flex-shrink: 0; width: 22px; height: 22px; background: var(--color-accent-muted); color: var(--color-text-accent); border-radius: 50%; font-size: 10px; font-weight: 600; }

@@ -46,7 +46,7 @@ test('an admin turns purchase orders on, a bill is matched to one, and turning t
 
     // The bill can't be paid until it is matched; reserving clears it.
     await page.goto(`/bills/${id}`);
-    await expect(page.getByRole('heading', { name: 'Purchase order', exact: true })).toBeVisible();
+    await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     await expect(page.getByText("Can't be paid yet: no po")).toBeVisible();
     await page.getByRole('button', { name: /^Reserve against / }).click();
     await expect(page.getByText('Reserved against the purchase order').first()).toBeVisible();
@@ -73,7 +73,7 @@ test('an admin turns purchase orders on, a bill is matched to one, and turning t
   await expect(poNav(page)).toHaveCount(0);
   await page.goto(`/bills/${id}`);
   await expect(page.getByText('PO-E2E-INV').first()).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Purchase order', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: /^Purchase orders/ })).toHaveCount(0);
 });
 
 test('the settings page fits a phone', async ({ page }, info) => {
@@ -95,7 +95,7 @@ test("a vendor's PO rules are set on its page and persist", async ({ page }) => 
 
   const v = await vendor('PO Settings Vendor');
   await page.goto(`/vendors/${v}`);
-  await expect(page.getByRole('heading', { name: 'Purchase orders', exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: 'Purchase orders', exact: true }).click();
   const requireSwitch = page.getByRole('switch', { name: 'Bills from this vendor require a PO', exact: true });
   await expect(requireSwitch).not.toBeChecked();
   await requireSwitch.click();

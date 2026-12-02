@@ -175,7 +175,7 @@ test('a vendor with no payee gets a short reason, a link to its page, and paying
     await expect(dialog.getByText(`No bank details in Payvy for ${name}`, { exact: true })).toBeVisible();
     await expect(dialog.getByText('No bank details for this vendor', { exact: true })).toHaveCount(2);
     await expect(dialog.getByText(/propose_payee|pay_elsewhere/)).toHaveCount(0);
-    await expect(dialog.getByRole('link', { name: `Add bank details for ${name}` })).toHaveAttribute('href', `/vendors/${v}`);
+    await expect(dialog.getByRole('link', { name: `Add bank details for ${name}` })).toHaveAttribute('href', `/vendors/${v}?tab=payment`);
 
     await dialog.getByLabel('Pay these another way').click();
     await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
