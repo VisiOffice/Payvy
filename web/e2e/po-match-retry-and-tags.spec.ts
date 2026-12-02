@@ -60,7 +60,7 @@ test('unmatched bill shows why, person matches and tags address by clicking text
     await expect(page.getByRole('button', { name: 'Try again', exact: true })).toBeVisible();
 
     // Reserve against PO-TAG-E2E, then tag the service address by clicking text on the PDF.
-    await page.getByRole('button', { name: 'Reserve', exact: true }).click();
+    await page.getByRole('button', { name: /^Reserve against / }).click();
     await expect(page.getByText('What on the invoice ties it to PO-TAG-E2E?')).toBeVisible();
 
     const addrInput = page.getByRole('textbox', { name: 'Service address printed on invoice' });

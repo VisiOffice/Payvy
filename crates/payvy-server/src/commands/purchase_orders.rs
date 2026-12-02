@@ -1255,6 +1255,8 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
             "po_id": po.id, "po_number": po.po_number,
             "vendor_reference": po.vendor_reference,
             "service_address": po.service_address,
+            "period_start": po.period_start,
+            "period_end": po.period_end,
             "final_period": po.final_period,
             "final_match": final_match,
             "verified_reference": reference.is_some() && (

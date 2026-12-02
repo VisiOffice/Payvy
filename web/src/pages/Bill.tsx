@@ -536,8 +536,16 @@ export function BillPage() {
   );
 }
 
+/** A PO's period as printed dates: both ends, one end, or nothing. */
+function periodText(start?: string | null, end?: string | null): string | null {
+  if (start && end) return start === end ? date(start) : `${date(start)} – ${date(end)}`;
+  if (start) return `from ${date(start)}`;
+  if (end) return `until ${date(end)}`;
+  return null;
+}
+
 interface PoPreview {
-  candidates: { po_id: string; po_number: string; available_cents: number; proposed_cents: number; verified_reference: boolean; over_period: boolean; quantity_findings: { kind: string; detail: string }[] }[];
+  candidates: { po_id: string; po_number: string; service_address?: string | null; vendor_reference?: string | null; period_start?: string | null; period_end?: string | null; available_cents: number; proposed_cents: number; verified_reference: boolean; over_period: boolean; quantity_findings: { kind: string; detail: string }[] }[];
 }
 
 function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>): string {
@@ -663,6 +671,21 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
     }
   }
 
+  async function applyAll() {
+    if (!reserveAll) return;
+    try {
+      // Confirmed: reserve exactly what the preview checked, all or none.
+      const input: PoMatchApplyInput = { bill_id: billId, allocations: reserveAll.allocations };
+      const p = await previewCommand('po.match_apply', input);
+      await run('po.match_apply', input, p.confirm_token);
+      toast({ body: `Reserved ${money(reserveAll.total)} against ${reserveAll.allocations.length} purchase orders` });
+      onChange();
+      loadPreview();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    }
+  }
+
   async function saveTag() {
     const evList = (['po_reference', 'service_address', 'vendor_reference'] as EvidenceField[])
       .filter((f) => evidence[f].trim().length > 0)
@@ -746,7 +769,14 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
     }
   }
 
-  const candidates = preview?.candidates ?? [];
+  const allCandidates = preview?.candidates ?? [];
+  // Once the bill is covered, or a PO has nothing left, there is nothing to
+  // reserve against it: only POs with room are offered.
+  const candidates = po.uncovered_cents > 0 ? allCandidates.filter((c) => c.available_cents > 0) : [];
+  const poDetail = (id: string) => {
+    const c = allCandidates.find((x) => x.po_id === id);
+    return c ? [c.service_address, periodText(c.period_start, c.period_end)].filter(Boolean).join(' · ') : '';
+  };
   const primaryQuoteOf = (s: PoSuggestion | null | undefined) => {
     const locs = s?.evidence?.locations ?? [];
     return locs.find((l) => l.grounded && (l.status === 'verified' || l.status === 'unverified'))
@@ -766,6 +796,16 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         return r ? r.replaceAll('_', ' ') : 'Needs a person to confirm.';
     }
   };
+  // Every filled amount at once, when there is more than one and together
+  // they fit what the bill still has uncovered.
+  const filled = candidates
+    .map((c) => ({ po_id: c.po_id, amount_cents: toCents(amounts[c.po_id] ?? '') }))
+    .filter((x): x is { po_id: string; amount_cents: number } => x.amount_cents !== null && x.amount_cents > 0);
+  const filledTotal = filled.reduce((sum, x) => sum + x.amount_cents, 0);
+  const [firstFilled, ...restFilled] = filled;
+  const reserveAll = firstFilled && restFilled.length > 0 && filledTotal <= po.uncovered_cents
+    ? { allocations: [firstFilled, ...restFilled] as PoMatchApplyInput['allocations'], total: filledTotal }
+    : null;
   const openSuggestion = po.suggestion && po.suggestion.po_id ? po.suggestion : null;
   const openQuote = primaryQuoteOf(openSuggestion);
   const appliedQuote = primaryQuoteOf(po.applied_suggestion);
@@ -930,14 +970,19 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         </VStack>
       )}
       {po.allocations.map((a) => (
-        <HStack key={a.allocation_id} hAlign="between" gap={3} vAlign="center">
-          <Text>
-            {a.po_number ?? 'PO'} · {money(a.amount_cents)} · {a.state}
-          </Text>
-          <HStack gap={2}>
+        <HStack key={a.allocation_id} gap={3} vAlign="center">
+          <div style={{ flex: '1 1 0', minWidth: 0 }}>
+            <VStack gap={0}>
+              <Text>
+                {a.po_number ?? 'PO'} · {money(a.amount_cents)} · {a.state}
+              </Text>
+              {poDetail(a.po_id) && <Text type="supporting">{poDetail(a.po_id)}</Text>}
+            </VStack>
+          </div>
+          <div style={{ flex: '0 0 auto' }}><HStack gap={2}>
             {a.state === 'reserved' && <Button label="Accept" variant="ghost" clickAction={() => accept(a.allocation_id)} />}
             <Button label="Reverse…" variant="ghost" onClick={() => setReverseId(a.allocation_id)} />
-          </HStack>
+          </HStack></div>
         </HStack>
       ))}
       {taggingPo && (
@@ -981,15 +1026,40 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         </Card>
       )}
       {candidates.map((c) => (
-        <HStack key={c.po_id} gap={2} vAlign="end">
-          <TextInput
-            label={`${c.po_number} (${money(c.available_cents)} available)${c.over_period ? ' · outside its period' : ''}${c.quantity_findings.length ? ` · ${c.quantity_findings.length} quantity finding${c.quantity_findings.length === 1 ? '' : 's'}` : ''}`}
-            value={amounts[c.po_id] ?? ''}
-            onChange={(v: string) => setAmounts((m) => ({ ...m, [c.po_id]: v }))}
-          />
-          <Button label="Reserve" variant="secondary" onClick={() => apply(c.po_id, c.po_number)} />
+        <HStack key={c.po_id} gap={2} vAlign="center">
+          <div style={{ flex: '1 1 0', minWidth: 0 }}>
+            <VStack gap={0}>
+              <Text weight="semibold">{c.po_number}</Text>
+              <Text type="supporting">
+                {[c.service_address, periodText(c.period_start, c.period_end), c.vendor_reference, `${money(c.available_cents)} available`].filter(Boolean).join(' · ')}
+              </Text>
+              {(c.over_period || c.quantity_findings.length > 0) && (
+                <Text type="supporting">
+                  {[c.over_period ? 'Outside its period' : null,
+                    c.quantity_findings.length ? `${c.quantity_findings.length} quantity finding${c.quantity_findings.length === 1 ? '' : 's'}` : null,
+                  ].filter(Boolean).join(' · ')}
+                </Text>
+              )}
+            </VStack>
+          </div>
+          <div style={{ flex: '0 0 6.5rem' }}>
+            <TextInput
+              label={`Amount for ${c.po_number}`}
+              isLabelHidden
+              value={amounts[c.po_id] ?? ''}
+              onChange={(v: string) => setAmounts((m) => ({ ...m, [c.po_id]: v }))}
+            />
+          </div>
+          <div style={{ flex: '0 0 auto' }}>
+            <Button label="Reserve" aria-label={`Reserve against ${c.po_number}`} variant="secondary" onClick={() => apply(c.po_id, c.po_number)} />
+          </div>
         </HStack>
       ))}
+      {reserveAll && (
+        <HStack hAlign="end">
+          <Button label={`Reserve all · ${money(reserveAll.total)}`} variant="primary" clickAction={applyAll} />
+        </HStack>
+      )}
       {candidates.length === 0 && po.allocations.length === 0 && !po.exception && (
         <Text type="supporting">No active purchase order for this vendor.</Text>
       )}
