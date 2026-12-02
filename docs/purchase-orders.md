@@ -264,6 +264,40 @@ for a person. Only that key can change the POs it sent, and not after a person h
 `po.source_revoke` stops new syncs and leaves POs already sent as they are. A grant whose key was
 revoked in Settings > Agents shows as "Key revoked" and matches nothing.
 
+## Reading a PO's payment status from the system that sent it
+
+The system that sent a PO can read back what happened to it, two ways:
+
+1. **Ask about one PO.** `po.get` takes `external_source` + `external_id`
+   instead of `po_id` (exactly one form; any key that can read may use
+   either). Alongside the usual lifecycle and amounts it returns `bills`:
+   every bill standing on the PO, oldest first, with its allocated share,
+   its evaluated status, and — when the bill is paid now — `paid` with
+   `paid_on`, `method`, `reference` and `via` (`bank`, `card`,
+   `declaration` with `declaration_id`, or `mark_paid`). `paid_cents` sums
+   the paid bills' shares; `paid_in_full` is true once that reaches the
+   authorized amount. A bill paid and then reopened (a returned ACH, a
+   reversed card charge) is not paid: `paid` is null again and its share
+   leaves `paid_cents`. Status is evaluated, never stored, as everywhere.
+2. **Follow the event feed.** `event.list` with `kinds` and `after_id`
+   reads forward in id order and returns `next_after_id` to pass next
+   time. Follow `bill.paid` and `bill.payment_returned`, take the bill id
+   to `bill.get` (its allocations name each PO's `external_source` and
+   `external_id`), then `po.get` by that key. Events younger than a few
+   seconds (`EVENT_CURSOR_MARGIN_SECONDS`) are held back from a forward
+   read, so a cursor never runs ahead of a transaction that started
+   earlier and commits a moment later. The margin does not cover a
+   transaction that stays open longer than the margin: it can still be
+   passed over, so a reader must not rely on the feed alone and should
+   also re-read (`po.get`) the POs it still holds as unpaid, on a
+   schedule.
+
+`po.get` is the truth and the event feed is the prompt to go and read it,
+so a reader should be safe to re-read a PO it already handled: reconcile
+from `po.get`, never from the events alone. References never carry an
+account, routing or card number; they are the value already shown on the
+bill.
+
 ## Payments made outside Payvy
 
 Sometimes a vendor is paid outside Payvy before its invoice is processed — a staff member lets the

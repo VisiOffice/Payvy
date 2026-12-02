@@ -618,11 +618,122 @@ pub async fn reactivate(cx: &mut Cx<'_>, input: PoId) -> Result<Value, CommandEr
     and_auto_match(cx, result).await
 }
 
-pub async fn get(cx: &mut Cx<'_>, input: PoId) -> Result<Value, CommandError> {
-    {
-        let fresh = must_po(cx, input.po_id).await?;
-        view(cx, &fresh).await
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Get {
+    po_id: Option<Uuid>,
+    external_source: Option<String>,
+    external_id: Option<String>,
+}
+
+/// One PO by its Payvy id, or by the source system's own key
+/// (`external_source` + `external_id`): exactly one of the two forms.
+/// Any key that can read may use either form.
+pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
+    let po = match (
+        input.po_id,
+        text(input.external_source),
+        text(input.external_id),
+    ) {
+        (Some(id), None, None) => must_po(cx, id).await?,
+        (None, Some(source), Some(ext)) => po_store::po_by_external(&mut cx.tx, &source, &ext)
+            .await?
+            .ok_or(CommandError::NotFound("purchase order"))?,
+        _ => {
+            return Err(CommandError::Invalid(
+                "give po_id, or external_source and external_id".into(),
+            ));
+        }
+    };
+    let mut out = view(cx, &po).await?;
+    let (bills, paid_cents) = bills_paid(cx, &po).await?;
+    let authorized = out["amounts"]["authorized_cents"].as_i64().unwrap_or(0);
+    out["bills"] = json!(bills);
+    out["paid_cents"] = json!(paid_cents);
+    out["paid_in_full"] = json!(authorized > 0 && paid_cents >= authorized);
+    Ok(out)
+}
+
+/// The bills standing on this PO (live allocations, oldest first) and how
+/// much of it is paid now. "Paid now" is the bill's own state, as the rest
+/// of the app reads it: a bill paid and then reopened (a returned ACH, a
+/// reversed card charge) is not paid, and its share leaves `paid_cents`.
+async fn bills_paid(
+    cx: &mut Cx<'_>,
+    po: &po_store::PurchaseOrder,
+) -> Result<(Vec<Value>, Cents), CommandError> {
+    let allocations = po_store::allocations_for(&mut cx.tx, po.id).await?;
+    let outside = po_store::outside_payments_for_po(&mut cx.tx, po.id).await?;
+    // One entry per bill, in the order its first live allocation came.
+    let mut order: Vec<Uuid> = Vec::new();
+    let mut allocated: BTreeMap<Uuid, Cents> = BTreeMap::new();
+    for a in allocations.iter().filter(|a| a.state != "released") {
+        if let Some(bill_id) = a.bill_id {
+            if !allocated.contains_key(&bill_id) {
+                order.push(bill_id);
+            }
+            *allocated.entry(bill_id).or_insert(0) += a.amount_cents;
+        }
     }
+    let mut bills = Vec::new();
+    let mut paid_cents: Cents = 0;
+    for bill_id in order {
+        let Some(bill) = store::get_bill(&mut cx.tx, bill_id).await? else {
+            continue;
+        };
+        let share = allocated[&bill_id];
+        let paid = if bill.state == payvy_domain::bills::State::Paid {
+            paid_cents += share;
+            Some(paid_view(cx, &bill, &outside).await?)
+        } else {
+            None
+        };
+        bills.push(json!({
+            "bill_id": bill.id, "invoice_number": bill.invoice_number,
+            "invoice_date": bill.invoice_date, "amount_cents": bill.amount_cents,
+            "allocated_cents": share,
+            "status": super::bills::evaluated_status_name(cx, &bill).await?,
+            "paid": paid,
+        }));
+    }
+    Ok((bills, paid_cents))
+}
+
+/// How a paid bill was paid, from what Payvy already records: the bill's
+/// own paid fields, and `via` in the vocabulary its `bill.paid` events
+/// already use (`bank`, `card`, `declaration`; a payment a person recorded
+/// with `bill.mark_paid` carries that command's name).
+async fn paid_view(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+    outside: &[po_store::OutsidePayment],
+) -> Result<Value, CommandError> {
+    let reference = bill.paid_reference.clone();
+    let (via, declaration_id) = if let Some(d) = outside.iter().find(|d| d.bill_id == Some(bill.id))
+    {
+        ("declaration", Some(d.id))
+    } else if store::bill_payments(&mut cx.tx, bill.id)
+        .await?
+        .iter()
+        .any(|p| p.status == "sent" && p.transaction_id.is_some() && p.transaction_id == reference)
+    {
+        ("bank", None)
+    } else if store::cards::charge_for_bill(&mut cx.tx, bill.id)
+        .await?
+        .is_some_and(|c| reference.as_deref() == Some(c.transaction_id.as_str()))
+    {
+        ("card", None)
+    } else {
+        ("mark_paid", None)
+    };
+    let mut paid = json!({
+        "paid_on": bill.paid_on, "method": bill.paid_method,
+        "reference": reference, "via": via,
+    });
+    if let Some(id) = declaration_id {
+        paid["declaration_id"] = json!(id);
+    }
+    Ok(paid)
 }
 
 #[derive(Deserialize)]
@@ -1723,7 +1834,10 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         let po = po_store::get_po(&mut cx.tx, a.po_id).await?;
         rows.push(json!({ "allocation_id": a.id, "po_id": a.po_id,
             "po_number": po.as_ref().map(|p| p.po_number.clone()),
-            "amount_cents": a.amount_cents, "state": a.state, "kind": a.kind }));
+            "external_source": po.as_ref().and_then(|p| p.external_source.clone()),
+            "external_id": po.as_ref().and_then(|p| p.external_id.clone()),
+            "amount_cents": a.amount_cents, "allocated_cents": a.amount_cents,
+            "state": a.state, "kind": a.kind }));
     }
     let exceptions = bill_exceptions(cx, bill).await?;
     let ex = exceptions.first();

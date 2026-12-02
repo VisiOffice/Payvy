@@ -475,11 +475,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "po.get",
-        summary: "A purchase order: lifecycle, billing progress, authorized/reserved/consumed/available, its current lines, revisions and allocation history.",
+        summary: "A purchase order, by po_id or by the source system's external_source + external_id (exactly one form): lifecycle, billing progress, authorized/reserved/consumed/available, its current lines, revisions and allocation history, plus bills: each bill standing on it with its allocated share, evaluated status and, when paid now, paid_on/method/reference/via (bank, card, declaration with declaration_id, or mark_paid); paid_cents and paid_in_full follow. po.get is the truth about payment; event.list is only the prompt to re-read it.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","required":["po_id"],"properties":{"po_id":{"type":"string","format":"uuid"}}}"#,
+        input_schema: r#"{"type":"object","properties":{"po_id":{"type":"string","format":"uuid"},"external_source":{"type":"string","description":"The source system's name, with external_id: the PO's key in that system"},"external_id":{"type":"string"}}}"#,
     },
     CommandSpec {
         name: "po.list",
@@ -1174,11 +1174,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     // ── Audit ───────────────────────────────────────────────────────────────
     CommandSpec {
         name: "event.list",
-        summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id.",
+        summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. The margin does not cover a transaction that stays open longer than the margin: it can still be passed over, so do not rely on the feed alone; also re-read (po.get) the POs you still hold as unpaid, on a schedule. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","properties":{"entity_id":{"type":"string","format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
+        input_schema: r#"{"type":"object","properties":{"entity_id":{"type":"string","format":"uuid"},"kinds":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20,"description":"Only these event kinds"},"after_id":{"type":"integer","minimum":0,"description":"Read forward: events with a higher id, oldest first"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
     },
     // ── Usage ───────────────────────────────────────────────────────────────
     CommandSpec {

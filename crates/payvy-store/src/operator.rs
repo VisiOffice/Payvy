@@ -181,6 +181,7 @@ impl Store {
                 "admin_actor": admin.actor,
                 "admin_email": admin.email,
             }),
+            input.now,
         )
         .await?;
 
@@ -196,6 +197,7 @@ impl Store {
                 "name": admin.name,
                 "roles": &admin_roles,
             }),
+            input.now,
         )
         .await?;
 

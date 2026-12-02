@@ -567,7 +567,16 @@ impl<'a> Cx<'a> {
         entity: Uuid,
         payload: Value,
     ) -> Result<(), CommandError> {
-        store::append_event(&mut self.tx, self.org, kind, Some(entity), actor, &payload).await?;
+        store::append_event(
+            &mut self.tx,
+            self.org,
+            kind,
+            Some(entity),
+            actor,
+            &payload,
+            self.now,
+        )
+        .await?;
         self.events.push(kind.to_owned());
         Ok(())
     }
