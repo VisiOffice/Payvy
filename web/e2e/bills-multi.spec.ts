@@ -138,7 +138,10 @@ test('a plan without payments offers releasing to pay another way, with a link t
   await expect(dialog.getByRole('link', { name: 'Check your plan in Billing' })).toHaveAttribute('href', '/settings/billing');
   await expect(dialog.getByRole('button', { name: 'Release 0 bills' })).toBeDisabled();
 
-  await dialog.getByLabel(/Pay these another way/).check();
+  // Ticking it swaps the checkbox for a note, so click and look for the note.
+  await dialog.getByLabel(/Pay these another way/).click();
+  await expect(dialog.getByText('Releasing to pay another way applies to the whole selection.', { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Your plan doesn't include paying through Payvy", { exact: true })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
   await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
   await dialog.getByRole('button', { name: 'Done' }).click();
