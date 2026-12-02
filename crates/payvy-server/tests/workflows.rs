@@ -102,7 +102,10 @@ async fn quarry_workflow_end_to_end() {
         .iter()
         .map(|e| e["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["bill.paid", "bill.signalled", "bill.created"]);
+    assert_eq!(
+        kinds,
+        ["remittance.not_sent", "bill.paid", "bill.signalled", "bill.created"]
+    );
     db.drop().await;
 }
 

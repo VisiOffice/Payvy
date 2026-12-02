@@ -19,6 +19,14 @@ export function billStatus(s: string): { label: string; variant: Variant } {
 }
 
 const EVENT: Record<string, string> = {
+  'remittance.queued': 'Remittance email queued',
+  'remittance.not_sent': 'Remittance not sent',
+  'remittance.sending': 'Remittance email sending',
+  'remittance.delivery': 'Remittance delivery updated',
+  'remittance.settings_changed': 'Remittance settings changed',
+  'vendor.remittance_email_set': 'Remittance address set',
+  'vendor.remittance_email_cleared': 'Remittance address cleared',
+  'vendor.remittance_mode_set': 'Remittance override changed',
   'notification.queued': 'Email notification queued',
   'notification.sending': 'Email sending started',
   'notification.delivery': 'Email delivery updated',

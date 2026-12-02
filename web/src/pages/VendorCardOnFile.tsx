@@ -15,6 +15,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
+import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
 import { Allowed } from '../permissions';
@@ -211,7 +212,7 @@ export function VendorCardOnFile({
         <VStack gap={2}>
           <Text weight="semibold">Charges</Text>
           {charges.map((c) => (
-            <Charge key={c.id} charge={c} bills={bills} busy={busy} act={act} />
+            <Charge key={c.id} charge={c} bills={bills} busy={busy} act={act} vendorId={vendorId} vendorName={vendorName} />
           ))}
         </VStack>
       )}
@@ -224,13 +225,18 @@ function Charge({
   bills,
   busy,
   act,
+  vendorId,
+  vendorName,
 }: {
   charge: CardCharge;
   bills: Listed[] | null;
   busy: boolean;
   act: (f: () => Promise<unknown>) => Promise<boolean>;
+  vendorId: string;
+  vendorName: string;
 }) {
   const [mode, setMode] = useState<'match' | 'dismiss' | null>(null);
+  const [sendRemittance, setSendRemittance] = useState(true);
   const [bill, setBill] = useState<string | undefined>();
   const [reason, setReason] = useState('');
   const candidates = (bills ?? []).filter((b) => b.bill.state === 'open' && b.bill.amount_cents === c.amount_cents);
@@ -278,12 +284,13 @@ function Charge({
               options={candidates.map((b) => ({ value: b.bill.id, label: `${b.bill.invoice_number} · ${money(b.bill.amount_cents)}` }))}
             />
           )}
+          <RemittanceChoice vendorId={vendorId} vendorName={vendorName} value={sendRemittance} onChange={setSendRemittance} />
           <HStack gap={2}>
             <Button
               label="Match"
               isDisabled={busy || !bill}
               clickAction={async () => {
-                if (await act(() => run('card.match_charge', { charge_id: c.id, bill_id: bill! }))) setMode(null);
+                if (await act(() => run('card.match_charge', { charge_id: c.id, bill_id: bill!, send_remittance: sendRemittance }))) setMode(null);
               }}
             />
             <Button label="Cancel" variant="ghost" onClick={() => setMode(null)} />

@@ -104,6 +104,7 @@ async fn fake_ses() -> (Fake, Mailer) {
 fn mail() -> Mail {
     Mail {
         to: "robert@example.com".into(),
+        reply_to: None,
         subject: "Sign in to Payvy".into(),
         text: "Open this link: https://beta.payvy.com/sign-in#token=abc\n".into(),
         html: None,
@@ -302,4 +303,29 @@ async fn the_memory_backend_keeps_both_parts() {
     mailer.send(mail.clone()).await.unwrap();
     Mailer::Log.send(mail.clone()).await.unwrap();
     assert_eq!(kept.lock().unwrap().as_slice(), &[mail]);
+}
+
+#[tokio::test]
+async fn reply_to_reaches_both_backends() {
+    let mut with_reply = mail();
+    with_reply.reply_to = Some("ap@example.com".into());
+
+    let (fake, mailer) = fake_ses().await;
+    mailer.send(with_reply.clone()).await.unwrap();
+    mailer.send(mail()).await.unwrap();
+    let sent = fake.sent.lock().unwrap().clone();
+    assert_eq!(sent[0]["ReplyToAddresses"], json!(["ap@example.com"]));
+    assert!(sent[1].get("ReplyToAddresses").is_none());
+
+    let (sent, mailer) = fake_cloudflare().await;
+    mailer.send(with_reply).await.unwrap();
+    mailer.send(mail()).await.unwrap();
+    let bodies: Vec<Value> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(bodies[0]["reply_to"], json!("ap@example.com"));
+    assert!(bodies[1].get("reply_to").is_none());
 }

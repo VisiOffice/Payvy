@@ -204,6 +204,130 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SetRemittanceEmail {
+    vendor_id: Uuid,
+    email: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VendorOnly {
+    vendor_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetRemittanceMode {
+    vendor_id: Uuid,
+    mode: String,
+}
+
+fn remit_email(raw: &str) -> Result<String, CommandError> {
+    let email = raw.trim().to_lowercase();
+    let ok = match email.split_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty() && !domain.is_empty() && !email.contains(char::is_whitespace)
+        }
+        None => false,
+    };
+    if ok {
+        Ok(email)
+    } else {
+        Err(CommandError::Invalid(format!(
+            "{email} isn't an email address"
+        )))
+    }
+}
+
+/// Set where this vendor's remittance emails go. A person-only address,
+/// deliberately separate from the vendor's contact email, which agents
+/// and extraction can write.
+pub async fn set_remittance_email(
+    cx: &mut Cx<'_>,
+    input: SetRemittanceEmail,
+) -> Result<Value, CommandError> {
+    let email = remit_email(&input.email)?;
+    let current = store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    if current.remittance_email.as_deref() == Some(email.as_str()) {
+        return Err(CommandError::Conflict(
+            "that is already the vendor's remittance address".into(),
+        ));
+    }
+    let v = store::set_vendor_remittance_email(&mut cx.tx, current.id, Some(&email))
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    cx.emit(
+        "vendor.remittance_email_set",
+        v.id,
+        json!({ "vendor_id": v.id, "from": current.remittance_email, "to": email }),
+    )
+    .await?;
+    Ok(json!(v))
+}
+
+pub async fn clear_remittance_email(
+    cx: &mut Cx<'_>,
+    input: VendorOnly,
+) -> Result<Value, CommandError> {
+    let current = store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    if current.remittance_email.is_none() {
+        return Err(CommandError::Conflict(
+            "the vendor has no remittance address to clear".into(),
+        ));
+    }
+    let v = store::set_vendor_remittance_email(&mut cx.tx, current.id, None)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    cx.emit(
+        "vendor.remittance_email_cleared",
+        v.id,
+        json!({ "vendor_id": v.id, "from": current.remittance_email, "to": null }),
+    )
+    .await?;
+    Ok(json!(v))
+}
+
+/// follow the company setting (default), always send, or never send.
+pub async fn set_remittance_mode(
+    cx: &mut Cx<'_>,
+    input: SetRemittanceMode,
+) -> Result<Value, CommandError> {
+    if !["follow", "always", "never"].contains(&input.mode.as_str()) {
+        return Err(CommandError::Invalid(
+            "mode is follow, always or never".into(),
+        ));
+    }
+    let current = store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    if current.remittance_mode == input.mode {
+        return Err(CommandError::Conflict(format!(
+            "the vendor's remittances already {}",
+            match input.mode.as_str() {
+                "always" => "always send",
+                "never" => "never send",
+                _ => "follow the company setting",
+            }
+        )));
+    }
+    let v = store::set_vendor_remittance_mode(&mut cx.tx, current.id, &input.mode)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    cx.emit(
+        "vendor.remittance_mode_set",
+        v.id,
+        json!({ "vendor_id": v.id, "from": current.remittance_mode, "to": input.mode }),
+    )
+    .await?;
+    Ok(json!(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoveAccount {
     vendor_id: Uuid,
     account_id: Uuid,

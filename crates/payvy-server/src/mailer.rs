@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mail {
     pub to: String,
+    /// Where a reply goes, when the sender wants one somewhere other
+    /// than its own address (a company's AP inbox). None is as before.
+    pub reply_to: Option<String>,
     pub subject: String,
     /// Always present, and complete on its own.
     pub text: String,
@@ -141,6 +144,9 @@ impl Mailer {
                 let mut message = json!({
                     "from": from, "to": mail.to, "subject": mail.subject, "text": mail.text,
                 });
+                if let Some(reply_to) = &mail.reply_to {
+                    message["reply_to"] = json!(reply_to);
+                }
                 if let Some(html) = mail.html {
                     message["html"] = json!(html);
                 }
@@ -187,6 +193,9 @@ impl Mailer {
                         "Body": { "Text": { "Data": mail.text, "Charset": "UTF-8" } },
                     } },
                 });
+                if let Some(reply_to) = &mail.reply_to {
+                    message["ReplyToAddresses"] = json!([reply_to]);
+                }
                 if let Some(html) = mail.html {
                     message["Content"]["Simple"]["Body"]["Html"] =
                         json!({ "Data": html, "Charset": "UTF-8" });

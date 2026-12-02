@@ -78,6 +78,62 @@ the linked app always checks current access. Provider response bodies and
 credentials never enter notification history or events. No manual resend button
 is provided in this first version.
 
+## Remittance emails to vendors
+
+A remittance tells a vendor what was paid, how, when, and for which invoice.
+It is off by default, company-wide (`remittance.configure`, person-only Admin,
+in **Settings → Notifications**, beside the workflow notices), with an optional
+**reply-to** so a vendor's reply reaches the company's AP inbox. One email goes
+out per payment, however it was made, and only once the payment is made:
+
+- **Through the bank** — when the bank reports the payment sent (the moment the
+  bill is marked paid). Never on release, never while it waits for approval in
+  the bank, and never on preview. It carries the memo that went on the bank
+  transaction.
+- **By a card on file** — when a posted charge is matched to the bill: it says
+  the vendor charged the card on file, the charge date, and the card's last
+  four.
+- **Paid another way** — when a person records it (`bill.mark_paid`) or an
+  outside-payment declaration settles the bill: it reads as the company's
+  record, with the date, method, and any reference that was typed.
+
+It goes to the vendor's **remittance address**, a separate address a person
+sets on the vendor's Payment tab (`vendor.set_remittance_email`, person-only,
+Pay — the same gate as accepting a payee). It is kept apart from the vendor's
+ordinary email on purpose: agents and extraction can write that, and an
+automatic mail to it would let any agent key cause mail to an arbitrary
+address. A per-vendor override (`vendor.set_remittance_mode`) follows the
+company setting by default, or always sends, or never sends.
+
+Wherever a person pays or records a payment — Pay…, bulk release, mark paid,
+matching a card charge, confirming a declaration — an **"Email a remittance"**
+checkbox appears when an email would actually go, ticked by default. Unticking
+records who turned it off on the payment; no email is sent for that payment,
+and the bill's history says so.
+
+The row is queued in the same transaction that records the bill paid, unique
+per payment, and the notification worker rechecks the switch, the override,
+the address, and that the payment is still paid immediately before claiming;
+anything no longer true cancels it with the reason. Enabling the setting never
+emails about a payment completed before it was enabled. If a bank payment is
+later returned or fails after its remittance went out, the row records that
+and no follow-up is sent. Delivery discipline is the workflow notices' own:
+the `sending` checkpoint commits before the provider call, locks come off
+first, an uncertain delivery is never replayed, and only explicit rate limits
+retry (Migration `0045_remittances.sql`).
+
+The email never contains any account or routing digits, a link into Payvy, an
+attachment, or an internal id. The bill's Activity tab shows the remittance:
+queued, sent, not sent with its reason, and "payment later failed" when that
+applies. It uses the same mail adapter as sign-in and the workflow notices, so
+a self-hoster needs no new provider credentials.
+
+Out of scope: one email covering several payments, attachments or PDFs, a
+vendor portal, follow-up or correction emails, and any recipient, subject, or
+body supplied through a command — agents can read the settings and history
+but can never set an address, change the switch or the override, or cause a
+send.
+
 ## Commands and storage
 
 - `notification.settings`: company read access.

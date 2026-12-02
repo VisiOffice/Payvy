@@ -253,6 +253,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         .mailer
         .deliver(Mail {
             to: n.email.clone(),
+            reply_to: None,
             subject,
             text,
             html: None,

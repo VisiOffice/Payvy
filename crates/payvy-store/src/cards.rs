@@ -399,6 +399,34 @@ pub async fn charges_paying_open_bills(
     Ok(rows.iter().map(charge).collect())
 }
 
+/// A person's choice, while matching this charge by hand, not to email
+/// a remittance when it pays a bill: kept on the charge until it settles.
+pub async fn set_charge_remittance_suppression(
+    tx: &mut Tx,
+    id: Uuid,
+    by: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE card_charges SET remittance_suppressed_by = $2 WHERE id = $1")
+        .bind(id)
+        .bind(by)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn charge_remittance_suppression(
+    tx: &mut Tx,
+    id: Uuid,
+) -> anyhow::Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT remittance_suppressed_by FROM card_charges WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten(),
+    )
+}
+
 pub async fn set_charge_bill(
     tx: &mut Tx,
     id: Uuid,

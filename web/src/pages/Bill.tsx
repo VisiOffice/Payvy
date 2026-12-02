@@ -1,5 +1,6 @@
 import type { ReviewPayload } from '../documents/LineReview';
 import { NotificationHistory } from '../notifications/History';
+import { RemittanceHistory } from '../notifications/RemittanceHistory';
 import { Allowed, useAccessVersion } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
@@ -74,7 +75,7 @@ interface Detail {
   can_release: boolean;
   payments: {
     id: string;
-    state: string;
+    status: string;
     method: string | null;
     amount_cents: number;
     created_at: string;
@@ -491,7 +492,7 @@ export function BillPage() {
                       </VStack>
                       <VStack gap={0} hAlign="end">
                         <Text hasTabularNumbers>{money(pm.amount_cents)}</Text>
-                        <Badge label={pm.state.replaceAll('_', ' ')} />
+                        <Badge label={pm.status.replaceAll('_', ' ')} />
                       </VStack>
                     </HStack>
                   </Card>
@@ -500,6 +501,7 @@ export function BillPage() {
             )}
 
             <NotificationHistory billId={b.id} />
+            <RemittanceHistory billId={b.id} />
 
             {detail.arrivals.length > 1 && (
               <VStack gap={2}>

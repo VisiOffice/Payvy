@@ -33,6 +33,7 @@ mod purchase_orders;
 mod ramp;
 mod ramp_health;
 mod reader_key;
+mod remittances;
 mod usage;
 mod vendors;
 mod workflows;
@@ -320,6 +321,13 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "notification.list" => notifications::list(cx, parse(input)?).await,
         "notification.queue" => notifications::queue(cx, parse(input)?).await,
         "notification.deliver" => notifications::deliver(cx, parse(input)?).await,
+        "remittance.settings" => remittances::settings(cx, parse(input)?).await,
+        "remittance.configure" => remittances::configure(cx, parse(input)?).await,
+        "remittance.list" => remittances::list(cx, parse(input)?).await,
+        "remittance.deliver" => remittances::deliver(cx, parse(input)?).await,
+        "vendor.set_remittance_email" => vendors::set_remittance_email(cx, parse(input)?).await,
+        "vendor.clear_remittance_email" => vendors::clear_remittance_email(cx, parse(input)?).await,
+        "vendor.set_remittance_mode" => vendors::set_remittance_mode(cx, parse(input)?).await,
         "vendor.create" => vendors::create(cx, parse(input)?).await,
         "vendor.update" => vendors::update(cx, parse(input)?).await,
         "vendor.link_external" => vendors::link_external(cx, parse(input)?).await,

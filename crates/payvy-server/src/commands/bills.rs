@@ -1108,6 +1108,11 @@ pub struct Release {
     /// will be paid some other way, then marked paid.
     #[serde(default)]
     pay_elsewhere: bool,
+    /// The person's choice at release not to email a remittance for this
+    /// payment (absent or true sends one). Honoured when a bank payment
+    /// is later reported sent, when a card charge settles the bill, and
+    /// when an outside-payment declaration settles it.
+    send_remittance: Option<bool>,
 }
 
 pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandError> {
@@ -1218,15 +1223,19 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
                 "card": card_plan, "outside_declaration": outside_plan }),
     )
     .await?;
+    let suppressed = match input.send_remittance {
+        Some(false) if !cx.preview => Some(cx.actor.name.as_str()),
+        _ => None,
+    };
     if let Some((c, payee)) = &pay
         && !cx.preview
     {
         // The bank is asked only on commit; the preview shows the plan.
-        payments::submit(cx, &bill, c, payee, payments::Authority::Person).await?;
+        payments::submit(cx, &bill, c, payee, payments::Authority::Person, suppressed).await?;
     }
     // Outside-payment declaration is effective: paid now.
     if let Some((po_number, decl)) = &outside_decl
-        && !settle_by_declaration(cx, bill.id, decl).await?
+        && !settle_by_declaration(cx, bill.id, decl, suppressed).await?
     {
         return Err(CommandError::Conflict(format!(
             "outside-payment declaration ({}) on PO {} could not settle this bill; nothing was released",
@@ -1235,6 +1244,12 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     }
     // Charged before it was released: paid now.
     if card_plan.is_some() {
+        if let Some(by) = suppressed
+            && let Some(charge) = store::cards::charge_for_bill(&mut cx.tx, bill.id).await?
+        {
+            store::cards::set_charge_remittance_suppression(&mut cx.tx, charge.id, Some(by))
+                .await?;
+        }
         super::cards::settle_bill(cx, bill.id).await?;
     }
     let mut out = detail(cx, bill.id).await?;
@@ -1262,6 +1277,7 @@ pub(super) async fn settle_by_declaration(
     cx: &mut Cx<'_>,
     bill_id: Uuid,
     decl: &store::purchase_orders::OutsidePayment,
+    suppressed_by: Option<&str>,
 ) -> Result<bool, CommandError> {
     if decl.bill_id.is_some() || decl.status == "withdrawn" {
         return Ok(false);
@@ -1318,6 +1334,7 @@ pub(super) async fn settle_by_declaration(
     .await?;
     super::ledger::on_outside_payment(cx, &bill, bill_method, paid_on, decl.reference.as_deref())
         .await?;
+    super::remittances::enqueue(cx, &bill, "outside", decl.id, None, None, suppressed_by).await?;
     Ok(true)
 }
 
@@ -1378,6 +1395,17 @@ pub(super) async fn settle_by_card(
     .await?;
     super::ledger::on_outside_payment(cx, &bill, "card", paid_on, Some(&charge.transaction_id))
         .await?;
+    let suppressed = store::cards::charge_remittance_suppression(&mut cx.tx, charge.id).await?;
+    super::remittances::enqueue(
+        cx,
+        &bill,
+        "card",
+        charge.id,
+        None,
+        None,
+        suppressed.as_deref(),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -1464,7 +1492,7 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     )
     .await?;
     if !cx.preview {
-        payments::submit(cx, &bill, &c, &payee, payments::Authority::Workflow).await?;
+        payments::submit(cx, &bill, &c, &payee, payments::Authority::Workflow, None).await?;
     }
     let mut out = detail(cx, bill.id).await?;
     out["payment_plan"] = plan;
@@ -1492,6 +1520,9 @@ pub struct MarkPaid {
     paid_on: NaiveDate,
     method: String,
     reference: Option<String>,
+    /// The person's choice not to email a remittance for this payment
+    /// (absent or true sends one).
+    send_remittance: Option<bool>,
 }
 
 pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, CommandError> {
@@ -1554,6 +1585,11 @@ pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, Comman
         reference.as_deref(),
     )
     .await?;
+    let suppressed = match input.send_remittance {
+        Some(false) => Some(cx.actor.name.as_str()),
+        _ => None,
+    };
+    super::remittances::enqueue(cx, &bill, "outside", bill.id, None, None, suppressed).await?;
     let mut out = detail(cx, bill.id).await?;
     out["po_warning"] = json!(po_warning);
     out["revision_warning"] = json!(revision_warning);

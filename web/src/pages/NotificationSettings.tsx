@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Switch } from '@astryxdesign/core/Switch';
@@ -8,16 +9,25 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Page } from '../Page';
 import { run } from '../api/client';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Allowed } from '../permissions';
 interface Settings { enabled: boolean; reminders: boolean; updated_by: string | null; updated_at: string | null }
 interface Data { settings: Settings; sender: 'unconfigured' | 'log' | 'email' }
+interface RemitData { settings: { enabled: boolean; reply_to: string | null; updated_by: string | null }; sender: string }
 export function NotificationSettings() {
   const [data, setData] = useState<Data | null>(null);
+  const [remit, setRemit] = useState<RemitData | null>(null);
+  const [replyTo, setReplyTo] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const toast = useToast();
   const load = useCallback(async () => {
-    try { setData((await run<Data>('notification.settings', {})).result); setError(null); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    try {
+      setData((await run<Data>('notification.settings', {})).result);
+      const r = (await run<RemitData>('remittance.settings', {})).result;
+      setRemit(r); setReplyTo(r.settings.reply_to ?? '');
+      setError(null);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   }, []);
   useEffect(() => { void load(); }, [load]);
   async function change(patch: Partial<Settings>) {
@@ -27,6 +37,17 @@ export function NotificationSettings() {
       const { enabled, reminders } = { ...data.settings, ...patch };
       setData((await run<Data>('notification.configure', { enabled, reminders })).result);
       toast({ body: 'Notification settings saved' });
+    } catch (e) { toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }); await load(); }
+    finally { setBusy(false); }
+  }
+  async function changeRemit(patch: { enabled?: boolean; reply_to?: string | null }) {
+    if (!remit) return;
+    setBusy(true);
+    try {
+      const next = { enabled: remit.settings.enabled, reply_to: remit.settings.reply_to, ...patch };
+      const r = (await run<RemitData>('remittance.configure', next)).result;
+      setRemit(r);
+      toast({ body: 'Remittance settings saved' });
     } catch (e) { toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }); await load(); }
     finally { setBusy(false); }
   }
@@ -45,6 +66,17 @@ export function NotificationSettings() {
       <Text type="supporting">Recipients follow the bill's current step, company roles, and approval rules. Notices stop when the bill moves on or someone loses access. Automatic payment steps don't send a release notice unless they fall back to a person.</Text>
       <Text type="supporting">Open Email notifications on a bill to see its delivery history. Turning notifications off pauses pending mail; a message already being sent may still arrive.</Text>
       {data.settings.updated_by && <Text type="supporting">Last changed by {data.settings.updated_by}{data.settings.updated_at ? ` · ${new Date(data.settings.updated_at).toLocaleString()}` : ''}</Text>}
+      {remit && <Card><VStack gap={4}>
+        <Text weight="semibold">Remittance emails to vendors</Text>
+        <Switch label="Email a vendor when its payment goes out" value={remit.settings.enabled} isDisabled={busy || remit.sender === 'unconfigured'} changeAction={enabled => changeRemit({ enabled })}
+          description="One email per payment, sent only once the payment is made: when the bank reports it sent, when the vendor's card charge pays the bill, or when a payment made another way is recorded. It says what was paid, how, when, and for which invoice. Nothing is sent for a payment already made before this was turned on." />
+        <TextInput label="Reply-to (optional)" value={replyTo} onChange={setReplyTo} placeholder="ap@yourcompany.example"
+          description="Where a vendor's reply goes, such as your AP inbox. Blank replies go to the sending address." />
+        <Allowed command="remittance.configure">
+          <Button label="Save reply-to" variant="secondary" size="sm" isDisabled={busy || (replyTo.trim() || null) === remit.settings.reply_to} clickAction={() => changeRemit({ reply_to: replyTo.trim() || null })} />
+        </Allowed>
+        <Text type="supporting">Each vendor's address is set on its Payment tab, by a person; a vendor can also be set to always or never receive these, whatever the company setting says.</Text>
+      </VStack></Card>}
     </VStack>}
   </Page>;
 }

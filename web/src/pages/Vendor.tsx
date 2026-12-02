@@ -27,6 +27,7 @@ import { VendorDialog } from './VendorDialog';
 import { VendorAutoPayLimit } from './AutoPaySettings';
 import { VendorPoSettings, type FieldExample } from './VendorPoSettings';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
+import { VendorRemittance } from './VendorRemittance';
 import { BillsTable, type Listed } from '../bills/BillsTable';
 import { BulkBar } from '../bills/BulkActions';
 import { METHOD } from '../inbox/types';
@@ -38,7 +39,7 @@ import type { PersonOption } from '../workflows/StepEditor';
 type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'workflow';
 
 interface VendorDetail {
-  vendor: { id: string; name: string; email: string | null; terms_days: number | null };
+  vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never' };
   accounts: { id: string; account_number: string; location: string | null }[];
   workflow: Current;
   auto_pay_limit: Parameters<typeof VendorAutoPayLimit>[0]['limit'];
@@ -335,6 +336,7 @@ export function VendorPage() {
                   />
                 </Card>
               </VStack>
+              <VendorRemittance vendor={vendor} onChanged={loadVendor} />
             </HStack>
             <VendorAutoPayLimit vendorId={vendor.id} limit={detail.auto_pay_limit} onSaved={() => void loadVendor()} />
           </VStack>

@@ -179,6 +179,38 @@ export interface NotificationListInput {
   bill_id: string;
 }
 
+export interface RemittanceSettingsInput {}
+
+export interface RemittanceConfigureInput {
+  enabled: boolean;
+  /**
+   * The address a vendor's reply reaches; null clears it
+   */
+  reply_to?: string | null;
+}
+
+export interface RemittanceListInput {
+  bill_id: string;
+}
+
+export interface RemittanceDeliverInput {
+  remittance_id: string;
+}
+
+export interface VendorSetRemittanceEmailInput {
+  vendor_id: string;
+  email: string;
+}
+
+export interface VendorClearRemittanceEmailInput {
+  vendor_id: string;
+}
+
+export interface VendorSetRemittanceModeInput {
+  vendor_id: string;
+  mode: "follow" | "always" | "never";
+}
+
 export interface NotificationQueueInput {
   bill_id: string;
 }
@@ -537,6 +569,10 @@ export interface BillReleaseInput {
    * Release without paying through the connected bank; record the payment later with bill.mark_paid
    */
   pay_elsewhere?: boolean;
+  /**
+   * Set false to not email a remittance for this payment
+   */
+  send_remittance?: boolean;
 }
 
 export interface BillAutoPayInput {
@@ -551,6 +587,10 @@ export interface BillMarkPaidInput {
    * Check number, transfer id
    */
   reference?: string;
+  /**
+   * Set false to not email a remittance for this payment
+   */
+  send_remittance?: boolean;
 }
 
 export interface BillVoidInput {
@@ -811,6 +851,10 @@ export interface PoDeclarePaidInput {
 
 export interface PoConfirmPaidInput {
   declaration_id: string;
+  /**
+   * Set false to not email a remittance if confirming settles a bill now
+   */
+  send_remittance?: boolean;
 }
 
 export interface PoWithdrawPaidInput {
@@ -1159,6 +1203,10 @@ export interface CardChargesInput {
 export interface CardMatchChargeInput {
   charge_id: string;
   bill_id: string;
+  /**
+   * Set false to not email a remittance for this payment
+   */
+  send_remittance?: boolean;
 }
 
 export interface CardDismissChargeInput {
@@ -1618,6 +1666,13 @@ export interface CommandInputs {
   "notification.settings": NotificationSettingsInput;
   "notification.configure": NotificationConfigureInput;
   "notification.list": NotificationListInput;
+  "remittance.settings": RemittanceSettingsInput;
+  "remittance.configure": RemittanceConfigureInput;
+  "remittance.list": RemittanceListInput;
+  "remittance.deliver": RemittanceDeliverInput;
+  "vendor.set_remittance_email": VendorSetRemittanceEmailInput;
+  "vendor.clear_remittance_email": VendorClearRemittanceEmailInput;
+  "vendor.set_remittance_mode": VendorSetRemittanceModeInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "vendor.create": VendorCreateInput;
@@ -1774,6 +1829,13 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "notification.settings": { tier: "read", personOnly: false, summary: "Notification settings and whether a real email sender is configured." },
   "notification.configure": { tier: "routine", personOnly: true, summary: "Enable workflow email notices for currently actionable bills. Approval reminders start after 48 hours, daily thereafter, at most three." },
   "notification.list": { tier: "read", personOnly: false, summary: "Delivery history for one bill. Sent means accepted by the provider, not confirmed delivery." },
+  "remittance.settings": { tier: "read", personOnly: false, summary: "Whether remittance emails to vendors are on for the company, the optional reply-to address, and whether a real email sender is configured. Off by default." },
+  "remittance.configure": { tier: "routine", personOnly: true, summary: "Turn remittance emails to vendors on or off for the company, and set or clear the reply-to address a vendor's reply reaches. Takes effect for payments recorded paid from now on; a payment already paid is never emailed about later." },
+  "remittance.list": { tier: "read", personOnly: false, summary: "Remittance delivery history for one bill: queued, sent, not sent with its reason (company off, vendor off, no address, a person choosing not to send), and when the payment later failed or was returned." },
+  "remittance.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued remittance after rechecking the company switch, the vendor override, the remittance address and that the payment is still paid. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
+  "vendor.set_remittance_email": { tier: "routine", personOnly: true, summary: "Set where a vendor's remittance emails go. Only a person sets it: the vendor's ordinary email can be written by agents and extraction, so it is never used automatically. The event records old and new." },
+  "vendor.clear_remittance_email": { tier: "routine", personOnly: true, summary: "Clear a vendor's remittance address: no remittance emails go to it until a person sets one again." },
+  "vendor.set_remittance_mode": { tier: "routine", personOnly: true, summary: "Whether a vendor's remittances follow the company setting (default), are always sent, or are never sent, whatever the company setting says." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "vendor.create": { tier: "routine", personOnly: false, summary: "Create a vendor." },
