@@ -17,7 +17,7 @@ import { preview, run } from '../api/client';
 import { date, money } from '../money';
 import { useCan } from '../permissions';
 import { billStatus } from '../status';
-import { describeRelease, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
+import { BillingLink, describeRelease, NO_PAYMENTS_TITLE, planRefusedPayments, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
 import { SELECTION_CAP, statusOf, type Listed } from './BillsTable';
 
 type ISODate = NonNullable<ComponentProps<typeof DateInput>['value']>;
@@ -41,11 +41,15 @@ export function markPaidBlock(l: Listed): string | null {
   return `is ${billStatus(s).label.toLocaleLowerCase()}`;
 }
 
+const PLURAL: [RegExp, string][] = [[/^is /, 'are '], [/^has /, 'have '], [/^needs /, 'need '], [/^pays /, 'pay ']];
+
 function blockSummary(blocks: (string | null)[]): string | null {
   const counts = new Map<string, number>();
   for (const b of blocks) if (b) counts.set(b, (counts.get(b) ?? 0) + 1);
   if (!counts.size) return null;
-  return [...counts.entries()].map(([why, n]) => `${n} ${why}`).join(', ');
+  return [...counts.entries()]
+    .map(([why, n]) => `${n} ${n === 1 ? why : PLURAL.reduce((w, [from, to]) => w.replace(from, to), why)}`)
+    .join(', ');
 }
 
 export function BulkBar({ bills, onClear, onDone }: { bills: Listed[]; onClear: () => void; onDone: () => void }) {
@@ -91,6 +95,8 @@ interface Row {
   outsidePlan?: OutsidePlan | null;
   outsideWarning?: OutsideWarning | null;
   message?: string;
+  /** The plan refused a bank payment; releasing to pay another way still works. */
+  noPayments?: boolean;
 }
 
 function RowLine({ row, detail }: { row: Row; detail: string }) {
@@ -111,7 +117,7 @@ function rowDetail(row: Row): string {
   switch (row.phase) {
     case 'previewing': return 'Checking what will happen…';
     case 'ready': return row.message ?? 'Ready';
-    case 'refused': return `Won't be included: ${row.message ?? 'refused'}`;
+    case 'refused': return row.noPayments ? "Won't be included unless you pay it another way" : `Won't be included: ${row.message ?? 'refused'}`;
     case 'committing': return 'Working…';
     case 'done': return row.message ?? 'Done';
     case 'failed': return `Failed: ${row.message ?? 'failed'}`;
@@ -155,7 +161,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         } catch (e) {
           if (!active) return;
           setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id
-            ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e) } : r));
+            ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e), noPayments: planRefusedPayments(e) } : r));
         }
       }
     })();
@@ -167,7 +173,8 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const payees = new Set(ready.map((r) => r.plan?.to).filter(Boolean)).size;
   const sendsNothing = ready.filter((r) => !r.plan).length;
   const previewing = rows.some((r) => r.phase === 'previewing');
-  const hasPayElsewhereRefusal = rows.some((r) => r.phase === 'refused' && r.message && (r.message.includes('payee') || r.message.includes('Ramp payments are not enabled')));
+  const noPayments = rows.some((r) => r.phase === 'refused' && r.noPayments);
+  const hasPayElsewhereRefusal = noPayments || rows.some((r) => r.phase === 'refused' && r.message && (r.message.includes('payee') || r.message.includes('Ramp payments are not enabled')));
 
   async function commitAll() {
     setRunning(true);
@@ -203,6 +210,12 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
     <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
       <DialogHeader title={`Release ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} subtitle="Each bill is previewed and released on its own, as from its own page" onOpenChange={(open) => !open && close()} />
       <VStack gap={4} padding={4}>
+        {noPayments && !payElsewhere && (
+          <VStack gap={2}>
+            <Banner status="warning" title={NO_PAYMENTS_TITLE} description="You can release these bills, pay them another way, then mark them paid." />
+            <BillingLink />
+          </VStack>
+        )}
         {hasPayElsewhereRefusal && !payElsewhere && (
           <CheckboxInput label="Pay these another way (release all without sending through the bank)" value={payElsewhere} onChange={setPayElsewhere} />
         )}
