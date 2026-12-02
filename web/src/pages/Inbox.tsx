@@ -258,6 +258,7 @@ function BillCard({
         <span>
           {item.received_count && item.received_count > 1 && <Badge label={`Sent ${item.received_count}×`} variant="info" />}{' '}
           {item.pending_revision_amount_cents != null && <Badge label="Revised" variant="warning" />}
+          {item.has_po_suggestion && <Badge label="PO suggested" variant="info" />}
         </span>
         {item.pending_revision_amount_cents != null && (
           <span className="payvy-muted">Revised invoice: this bill carries {money(b.amount_cents)}; the latest copy carries {money(item.pending_revision_amount_cents)}. It can't be paid until a person accepts or rejects the revision on the bill.</span>

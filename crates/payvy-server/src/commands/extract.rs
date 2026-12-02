@@ -576,6 +576,87 @@ pub(super) async fn extraction_carried_balance(
     carried_balance_notice(cx, &draft, vendor_id, invoice_date, exclude_bill_id).await
 }
 
+/// Returns the stored reading that belongs to `bill`, along with its document id.
+/// Prefers the extraction linked through `invoice_reviews`. Without an invoice
+/// review, falls back to the bill's first filed document's latest `read`
+/// extraction only when:
+/// - its normalized invoice number equals the bill's and its total equals the
+///   bill's amount; or
+/// - it prints no invoice number, its total equals the bill's amount, it
+///   describes a single invoice (`invoices` empty or one entry), and no other
+///   bill shares the document.
+///
+/// A reading that prints a different invoice number is always refused.
+pub(super) async fn bill_reading(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+) -> Result<Option<(Uuid, Extraction)>, CommandError> {
+    if let Some(rev) = store::bill_invoice_review(&mut cx.tx, bill.id).await?
+        && let Some(eid) = rev.extraction_id
+        && let Some(ex) = store::get_extraction(&mut cx.tx, eid).await?
+        && ex.status == "read"
+    {
+        return Ok(Some((rev.document_id, ex)));
+    }
+    let docs = store::bill_documents(&mut cx.tx, bill.id).await?;
+    let Some(doc) = docs.first() else {
+        return Ok(None);
+    };
+    let Some(ex) = store::document_extractions(&mut cx.tx, doc.id)
+        .await?
+        .into_iter()
+        .find(|e| e.status == "read" && (e.draft.is_some() || e.answer.is_some()))
+    else {
+        return Ok(None);
+    };
+    let reading_cents = ex
+        .draft
+        .as_ref()
+        .and_then(|d| d["total_cents"].as_i64())
+        .or_else(|| {
+            ex.answer
+                .as_ref()
+                .and_then(|a| a["total"].as_str())
+                .and_then(|s| rules::parse_money(s).ok())
+        });
+    if reading_cents != Some(bill.amount_cents) {
+        return Ok(None);
+    }
+    let reading_inv = ex
+        .draft
+        .as_ref()
+        .and_then(|d| d["invoice_number"].as_str())
+        .or_else(|| {
+            ex.answer
+                .as_ref()
+                .and_then(|a| a["invoice_number"].as_str())
+        })
+        .map(invoice_key)
+        .filter(|k| !k.is_empty());
+    let allowed = match reading_inv {
+        Some(inv_key) => {
+            let bill_key = invoice_key(&bill.invoice_number);
+            !bill_key.is_empty() && inv_key == bill_key
+        }
+        None => {
+            let multi_extracted = ex
+                .invoices
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() > 1);
+            let multi_answer = ex
+                .answer
+                .as_ref()
+                .and_then(|a| a["invoices"].as_array())
+                .is_some_and(|a| a.len() > 1);
+            !multi_extracted
+                && !multi_answer
+                && !store::document_shared_with_other_bill(&mut cx.tx, doc.id, bill.id).await?
+        }
+    };
+    Ok(allowed.then_some((doc.id, ex)))
+}
+
 /// What a reading found, compact enough for one row of a list: who it is
 /// from, how many invoices and for how much, and what still needs a person.
 pub(super) fn glance(row: &Extraction) -> Value {

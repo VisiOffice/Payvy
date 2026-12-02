@@ -43,6 +43,9 @@ pub async fn run(state: AppState) {
         if let Err(e) = check_invites(&state).await {
             tracing::warn!("invitation checker: {e:#}");
         }
+        if let Err(e) = suggest_po_matches(&state).await {
+            tracing::warn!("po match suggester: {e:#}");
+        }
         tokio::time::sleep(EVERY).await;
     }
 }
@@ -202,4 +205,42 @@ pub async fn sync_cards(state: &AppState) -> anyhow::Result<usize> {
         }
     }
     Ok(paid)
+}
+
+/// One pass over open, unallocated bills whose vendor has active POs: runs
+/// `po.match_suggest` as `workflow`. Attempt caps, policy (`plain`), and
+/// missing reader/entitlement are enforced inside `po.match_suggest`.
+pub async fn suggest_po_matches(state: &AppState) -> anyhow::Result<usize> {
+    let mut processed = 0;
+    for org in state.store.org_ids().await? {
+        let mut tx = state.store.begin(org).await?;
+        let po_enabled = store::purchase_orders::company_settings(&mut tx)
+            .await?
+            .enabled;
+        if !po_enabled {
+            tx.rollback().await?;
+            continue;
+        }
+        let ids = store::purchase_orders::bills_needing_po_suggestion(&mut tx, PER_TICK).await?;
+        tx.rollback().await?;
+        let actor = Actor::agent(org, "workflow");
+        for id in ids {
+            match commands::run(
+                state,
+                &actor,
+                "po.match_suggest",
+                json!({ "bill_id": id }),
+                Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await
+            {
+                Ok(out) if out["result"]["skipped_reason"].is_null() => processed += 1,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(bill = %id, "po match suggester: {e}"),
+            }
+        }
+    }
+    Ok(processed)
 }

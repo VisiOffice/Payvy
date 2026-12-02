@@ -11,6 +11,7 @@ import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Switch } from '@astryxdesign/core/Switch';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -53,6 +54,7 @@ interface VendorPolicy {
   over_period: 'flag_only' | 'require_full_cover';
   quantity_matching: 'flag_only' | 'enforce';
   paid_outside: 'person_confirms' | 'accept_from_source';
+  matching: 'plain' | 'suggest' | 'auto';
   updated_by: string | null;
 }
 
@@ -217,6 +219,18 @@ export function VendorPoSettings({
                 changeAction={(v: boolean) => void savePolicy({ paid_outside: v ? 'accept_from_source' : 'person_confirms' })}
                 description="Off: a paid-outside declaration needs another person to confirm it before a released bill is marked paid. On: a declaration from the standing-authorization PO source key is effective at once; anyone else's still needs confirming."
               />
+              <Selector
+                label="Automatic PO matching"
+                value={policy.matching}
+                isDisabled={busy || !canPolicy}
+                onChange={(v) => void savePolicy({ matching: v as VendorPolicy['matching'] })}
+                description="Plain: deterministic rule only (no model calls). Suggest (default): a model locates printed text and suggests a PO for a person. Auto: a verified quote reserves automatically as workflow."
+                options={[
+                  { value: 'plain', label: 'Plain only (no model)' },
+                  { value: 'suggest', label: 'Suggest for a person (default)' },
+                  { value: 'auto', label: 'Auto-reserve verified matches' },
+                ]}
+              />
               <Text type="supporting">
                 Policy version {policy.version === 0 ? '0 (the defaults; nobody has set a policy)' : policy.version}
                 {policy.updated_by ? `, set by ${policy.updated_by}` : ''}. Every bill keeps the policy version
@@ -278,7 +292,7 @@ export function VendorPoSettings({
     </section>
   );
 
-  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'quantity_matching' | 'paid_outside'>>) {
+  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'quantity_matching' | 'paid_outside' | 'matching'>>) {
     setBusy(true);
     try {
       const r = await run<VendorPolicy>('po.policy_set', { vendor_id: vendorId, ...patch });

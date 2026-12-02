@@ -627,6 +627,8 @@ pub struct PolicyVersion {
     pub quantity_matching: String,
     /// person_confirms | accept_from_source (payvy-domain::purchase_orders::PaidOutside)
     pub paid_outside: String,
+    /// plain | suggest | auto (payvy-domain::purchase_orders::PoMatching)
+    pub matching: String,
     pub reason: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -641,6 +643,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
         over_period: r.get("over_period"),
         quantity_matching: r.get("quantity_matching"),
         paid_outside: r.get("paid_outside"),
+        matching: r.get("matching"),
         reason: r.get("reason"),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
@@ -649,7 +652,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
 
 macro_rules! policy_cols {
     () => {
-        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, reason, created_by, created_at"
+        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, reason, created_by, created_at"
     };
 }
 
@@ -689,6 +692,7 @@ pub async fn set_policy(
     over_period: &str,
     quantity_matching: &str,
     paid_outside: &str,
+    matching: &str,
     reason: Option<&str>,
     by: &str,
     now: DateTime<Utc>,
@@ -715,9 +719,9 @@ pub async fn set_policy(
     .get("v");
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, reason, created_by, created_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10)",
+        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, reason, created_by, created_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11)",
     )
-    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(reason).bind(by).bind(now)
+    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(reason).bind(by).bind(now)
     .execute(&mut **tx)
     .await?;
     policy_by_id(tx, id)
@@ -1689,4 +1693,267 @@ pub async fn retire_vendor_field_example(
     .fetch_one(&mut **tx)
     .await?;
     Ok(field_example(&row))
+}
+
+// ── PO match suggestions (Phase 2) ──────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PoMatchSuggestion {
+    pub id: Uuid,
+    pub bill_id: Uuid,
+    pub po_id: Option<Uuid>,
+    pub verified: bool,
+    pub evidence: Value,
+    pub reason: Option<String>,
+    /// open | applied | accepted | rejected | superseded
+    pub status: String,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub decision_reason: Option<String>,
+    pub chosen_po_id: Option<Uuid>,
+    pub candidate_fingerprint: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reading_id: Option<Uuid>,
+    pub error: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+fn po_match_suggestion(r: &PgRow) -> PoMatchSuggestion {
+    PoMatchSuggestion {
+        id: r.get("id"),
+        bill_id: r.get("bill_id"),
+        po_id: r.get("po_id"),
+        verified: r.get("verified"),
+        evidence: r.get("evidence"),
+        reason: r.get("reason"),
+        status: r.get("status"),
+        decided_by: r.get("decided_by"),
+        decided_at: r.get("decided_at"),
+        decision_reason: r.get("decision_reason"),
+        chosen_po_id: r.get("chosen_po_id"),
+        candidate_fingerprint: r.get("candidate_fingerprint"),
+        provider: r.get("provider"),
+        model: r.get("model"),
+        reading_id: r.get("reading_id"),
+        error: r.get("error"),
+        created_by: r.get("created_by"),
+        created_at: r.get("created_at"),
+    }
+}
+
+macro_rules! suggestion_cols {
+    () => {
+        "id, bill_id, po_id, verified, evidence, reason, status, decided_by, decided_at, \
+         decision_reason, chosen_po_id, candidate_fingerprint, provider, model, reading_id, \
+         error, created_by, created_at"
+    };
+}
+
+pub struct NewPoMatchSuggestion<'a> {
+    pub bill_id: Uuid,
+    pub po_id: Option<Uuid>,
+    pub verified: bool,
+    pub evidence: &'a Value,
+    pub reason: Option<&'a str>,
+    pub status: &'a str,
+    pub decided_by: Option<&'a str>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub candidate_fingerprint: &'a str,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub reading_id: Option<Uuid>,
+    pub error: Option<&'a str>,
+    pub created_by: &'a str,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Inserts a suggestion row for a bill, first superseding any earlier `open`
+/// suggestion on the same bill.
+pub async fn insert_po_match_suggestion(
+    tx: &mut Tx,
+    org: Uuid,
+    new: &NewPoMatchSuggestion<'_>,
+) -> anyhow::Result<PoMatchSuggestion> {
+    sqlx::query(
+        "UPDATE po_match_suggestions SET status = 'superseded' \
+         WHERE bill_id = $1 AND status = 'open'",
+    )
+    .bind(new.bill_id)
+    .execute(&mut **tx)
+    .await?;
+    let id = Uuid::new_v4();
+    let row = sqlx::query(concat!(
+        "INSERT INTO po_match_suggestions \
+         (id, org_id, bill_id, po_id, verified, evidence, reason, status, decided_by, decided_at, \
+          candidate_fingerprint, provider, model, reading_id, error, created_by, created_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING ",
+        suggestion_cols!()
+    ))
+    .bind(id)
+    .bind(org)
+    .bind(new.bill_id)
+    .bind(new.po_id)
+    .bind(new.verified)
+    .bind(new.evidence)
+    .bind(new.reason)
+    .bind(new.status)
+    .bind(new.decided_by)
+    .bind(new.decided_at)
+    .bind(new.candidate_fingerprint)
+    .bind(new.provider)
+    .bind(new.model)
+    .bind(new.reading_id)
+    .bind(new.error)
+    .bind(new.created_by)
+    .bind(new.created_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(po_match_suggestion(&row))
+}
+
+pub async fn list_po_match_suggestions_for_bill(
+    tx: &mut Tx,
+    bill_id: Uuid,
+) -> anyhow::Result<Vec<PoMatchSuggestion>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        suggestion_cols!(),
+        " FROM po_match_suggestions WHERE bill_id = $1 ORDER BY created_at DESC, id DESC"
+    ))
+    .bind(bill_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(po_match_suggestion).collect())
+}
+
+pub async fn open_po_match_suggestion_for_bill(
+    tx: &mut Tx,
+    bill_id: Uuid,
+) -> anyhow::Result<Option<PoMatchSuggestion>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        suggestion_cols!(),
+        " FROM po_match_suggestions WHERE bill_id = $1 AND status = 'open' LIMIT 1"
+    ))
+    .bind(bill_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(po_match_suggestion))
+}
+
+pub async fn latest_applied_po_match_suggestion_for_bill(
+    tx: &mut Tx,
+    bill_id: Uuid,
+) -> anyhow::Result<Option<PoMatchSuggestion>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        suggestion_cols!(),
+        " FROM po_match_suggestions WHERE bill_id = $1 AND status = 'applied' \
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    ))
+    .bind(bill_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(po_match_suggestion))
+}
+
+pub async fn open_po_match_suggestions_for_bills(
+    tx: &mut Tx,
+    bill_ids: &[Uuid],
+) -> anyhow::Result<Vec<PoMatchSuggestion>> {
+    if bill_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        suggestion_cols!(),
+        " FROM po_match_suggestions WHERE bill_id = ANY($1) AND status = 'open'"
+    ))
+    .bind(bill_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(po_match_suggestion).collect())
+}
+
+pub async fn get_po_match_suggestion(
+    tx: &mut Tx,
+    id: Uuid,
+) -> anyhow::Result<Option<PoMatchSuggestion>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        suggestion_cols!(),
+        " FROM po_match_suggestions WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(po_match_suggestion))
+}
+
+pub async fn decide_po_match_suggestion(
+    tx: &mut Tx,
+    id: Uuid,
+    status: &str,
+    by: &str,
+    now: DateTime<Utc>,
+    decision_reason: Option<&str>,
+    chosen_po_id: Option<Uuid>,
+) -> anyhow::Result<PoMatchSuggestion> {
+    let row = sqlx::query(concat!(
+        "UPDATE po_match_suggestions \
+         SET status = $2, decided_by = $3, decided_at = $4, decision_reason = $5, chosen_po_id = $6 \
+         WHERE id = $1 RETURNING ",
+        suggestion_cols!()
+    ))
+    .bind(id)
+    .bind(status)
+    .bind(by)
+    .bind(now)
+    .bind(decision_reason)
+    .bind(chosen_po_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(po_match_suggestion(&row))
+}
+
+pub async fn supersede_open_po_match_suggestion(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE po_match_suggestions SET status = 'superseded' \
+         WHERE bill_id = $1 AND status = 'open'",
+    )
+    .bind(bill_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Open, unallocated bills with no open suggestion whose vendor has at least
+/// one active PO, oldest first, for the background suggestion worker.
+pub async fn bills_needing_po_suggestion(tx: &mut Tx, limit: i64) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query(
+        "SELECT b.id \
+         FROM bills b \
+         WHERE b.state = 'open' \
+           AND b.released_at IS NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM po_allocations a \
+               WHERE a.bill_id = b.id AND a.state <> 'released' \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM po_match_suggestions s \
+               WHERE s.bill_id = b.id AND s.status = 'open' \
+           ) \
+           AND EXISTS ( \
+               SELECT 1 FROM purchase_orders p \
+               WHERE p.vendor_id = b.vendor_id AND p.status = 'active' \
+           ) \
+         ORDER BY b.received_at ASC, b.id ASC \
+         LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.get("id")).collect())
 }

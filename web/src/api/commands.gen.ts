@@ -765,6 +765,10 @@ export interface PoPolicySetInput {
    * person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once
    */
   paid_outside?: "person_confirms" | "accept_from_source";
+  /**
+   * plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once
+   */
+  matching?: "plain" | "suggest" | "auto";
   reason?: string;
 }
 
@@ -854,6 +858,20 @@ export interface PoMatchTagInput {
 export interface PoExampleRetireInput {
   example_id: string;
   reason: string;
+}
+
+export interface PoMatchSuggestInput {
+  bill_id: string;
+}
+
+export interface PoSuggestionAcceptInput {
+  suggestion_id: string;
+}
+
+export interface PoSuggestionRejectInput {
+  suggestion_id: string;
+  reason?: string;
+  chosen_po_id?: string;
 }
 
 export interface PoOverrideInput {
@@ -1627,6 +1645,9 @@ export interface CommandInputs {
   "po.match_retry": PoMatchRetryInput;
   "po.match_tag": PoMatchTagInput;
   "po.example_retire": PoExampleRetireInput;
+  "po.match_suggest": PoMatchSuggestInput;
+  "po.suggestion_accept": PoSuggestionAcceptInput;
+  "po.suggestion_reject": PoSuggestionRejectInput;
   "po.override": PoOverrideInput;
   "po.allocation_accept": PoAllocationAcceptInput;
   "po.allocation_reverse": PoAllocationReverseInput;
@@ -1775,6 +1796,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.match_retry": { tier: "routine", personOnly: false, summary: "Fill any missing PO number or service address on an open, unmatched bill from its stored reading, then retry the plain automatic-matching rule. Always returns a structured diagnosis explaining why the bill matched or did not match." },
   "po.match_tag": { tier: "routine", personOnly: true, summary: "Record what on an invoice tied an already-allocated bill to its purchase order (person only). Each quote must normalize to the allocated PO's number, vendor reference, or service address; fills missing hints on the bill and saves a vendor field example." },
   "po.example_retire": { tier: "routine", personOnly: true, summary: "Retire a learned vendor field example with a reason (person only, Admin)." },
+  "po.match_suggest": { tier: "routine", personOnly: false, summary: "Try deterministic PO matching first; if that does not match and the vendor's matching policy allows a model, ask the model to locate printed PO references or service addresses on the invoice, ground each quote against the document, and run the plain rule. Under suggest, records an open suggestion for a person; under auto, reserves verified matches as workflow (rule model_located) and records unverified ones as suggestions." },
+  "po.suggestion_accept": { tier: "confirmed", personOnly: true, summary: "Accept an open PO match suggestion (person only, confirmed): reserves the bill against the suggested PO through the same path as po.match_apply and saves grounded matching quotes as vendor field examples." },
+  "po.suggestion_reject": { tier: "routine", personOnly: true, summary: "Reject an open PO match suggestion (person only), optionally with a reason and/or chosen_po_id to apply a different PO instead." },
   "po.override": { tier: "confirmed", personOnly: true, summary: "Permit one bill's PO exception (person only, separate from vendor approval): bound to this bill, its current POs and allocations, the exception and an authorized excess amount, with a required reason. Relevant changes void it and need a new override. It does not create PO capacity or hide the excess." },
   "po.allocation_accept": { tier: "routine", personOnly: false, summary: "Accept a reserved allocation as part of preparing a bill: the amount moves from reserved to consumed. This is not bill approval." },
   "po.allocation_reverse": { tier: "routine", personOnly: false, summary: "Release a reserved or consumed allocation with a reason (match rejected, bill rejected, bill voided). Capacity returns by this reversal record; allocations are never deleted. A PO revision never releases an allocation." },
