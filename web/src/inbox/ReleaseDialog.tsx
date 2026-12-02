@@ -174,9 +174,12 @@ export function ReleaseDialog({
           <VStack gap={3}>
             <Banner
               status="warning"
-              title={state.kind === 'ramp_setup' ? 'Ramp payments are not enabled yet' : 'This vendor has no bank details in Payvy yet'}
-              description={state.kind === 'ramp_setup' ? 'You can release this bill to pay outside Payvy, then mark it paid.' : 'Link them to a recipient in Mercury first, or release it and pay it another way.'}
+              title={state.kind === 'ramp_setup' ? 'Ramp payments are not enabled yet' : `${bill.vendor_name} has no bank details in Payvy yet`}
+              description={state.kind === 'ramp_setup' ? 'You can release this bill to pay outside Payvy, then mark it paid.' : 'Payvy needs to know where to send the money. Add bank details on the vendor’s page, or release this bill and pay it yourself.'}
             />
+            {state.kind === 'needs_payee' && (
+              <Link href={`/vendors/${bill.vendor_id}`}>Add bank details for {bill.vendor_name}</Link>
+            )}
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={onClose} />
               <Button label="Pay it another way" onClick={() => setPayElsewhere(true)} />
