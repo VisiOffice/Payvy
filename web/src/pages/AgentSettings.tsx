@@ -32,6 +32,21 @@ interface AgentKey {
   revoked_at: string | null;
 }
 
+interface AgentConnection {
+  id: string;
+  client_id: string;
+  client_name: string;
+  redirect_host: string;
+  actor: string;
+  scopes: string[];
+  approved_by: string;
+  approved_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+}
+
 interface Made extends AgentKey {
   key: string;
 }
@@ -41,16 +56,23 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 function McpTab() {
   const toast = useToast();
   const [keys, setKeys] = useState<AgentKey[] | null>(null);
+  const [connections, setConnections] = useState<AgentConnection[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [made, setMade] = useState<Made | null>(null);
   const [revoking, setRevoking] = useState<AgentKey | null>(null);
+  const [revokingConn, setRevokingConn] = useState<AgentConnection | null>(null);
   const mcp = `${window.location.origin}/mcp`;
 
   const load = useCallback(async () => {
     try {
-      setKeys((await run<{ keys: AgentKey[] }>('agent_key.list', {})).result.keys);
+      const [kRes, cRes] = await Promise.all([
+        run<{ keys: AgentKey[] }>('agent_key.list', {}),
+        run<{ connections: AgentConnection[] }>('connection.list', {}),
+      ]);
+      setKeys(kRes.result.keys);
+      setConnections(cRes.result.connections);
       setError(null);
     } catch (e) {
       setError(message(e));
@@ -78,6 +100,19 @@ function McpTab() {
       toast({ body: `Key for ${revoking.actor} revoked` });
       if (made?.id === revoking.id) setMade(null);
       setRevoking(null);
+      await load();
+    } catch (e) {
+      toast({ body: message(e), type: 'error' });
+    } finally { setBusy(false); }
+  }
+
+  async function revokeConnection() {
+    if (!revokingConn) return;
+    setBusy(true);
+    try {
+      await run('connection.revoke', { id: revokingConn.id });
+      toast({ body: `Connection for ${revokingConn.actor} revoked` });
+      setRevokingConn(null);
       await load();
     } catch (e) {
       toast({ body: message(e), type: 'error' });
@@ -144,6 +179,33 @@ function McpTab() {
         </Card>
       )}
       {keys && keys.length === 0 && <Text type="supporting">No agent keys yet.</Text>}
+
+      <VStack gap={2}>
+        <Text weight="semibold">Connections</Text>
+        <Text type="supporting">AI clients connected by signing in to {mcp}. Each connection acts as an agent and can be revoked at any time.</Text>
+      </VStack>
+      {connections && connections.length > 0 && (
+        <Card>
+          <List hasDividers edge="bleed">
+            {connections.map(c => (
+              <ListItem key={c.id} itemKey={c.id}
+                label={
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Text weight="semibold">{c.client_name}</Text>
+                    <Text type="supporting">({c.actor})</Text>
+                    <Badge label={c.scopes.includes('prepare') ? 'Read + Prepare' : 'Read only'} variant={c.scopes.includes('prepare') ? 'info' : 'neutral'} />
+                    {c.revoked_at && <Badge label="Revoked" variant="neutral" />}
+                  </HStack>
+                }
+                description={`${c.redirect_host} · approved by ${c.approved_by} on ${date(c.approved_at)} · last used ${c.last_used_at ? date(c.last_used_at) : 'never'}${c.revoked_at ? ` · revoked ${date(c.revoked_at)}` : ''}`}
+                endContent={!c.revoked_at && <Button label="Revoke" aria-label={`Revoke connection for ${c.actor}`} size="sm" variant="ghost" onClick={() => setRevokingConn(c)} />}
+              />
+            ))}
+          </List>
+        </Card>
+      )}
+      {connections && connections.length === 0 && <Text type="supporting">No agent connections yet.</Text>}
+
       <AlertDialog
         isOpen={revoking !== null}
         onOpenChange={(open) => !open && !busy && setRevoking(null)}
@@ -152,6 +214,15 @@ function McpTab() {
         actionLabel="Revoke"
         isActionLoading={busy}
         onAction={revoke}
+      />
+      <AlertDialog
+        isOpen={revokingConn !== null}
+        onOpenChange={(open) => !open && !busy && setRevokingConn(null)}
+        title={`Revoke ${revokingConn?.client_name ?? 'this connection'} (${revokingConn?.actor ?? 'agent'})?`}
+        description="Its access and refresh tokens stop working immediately. What it already did stays on the record."
+        actionLabel="Revoke"
+        isActionLoading={busy}
+        onAction={revokeConnection}
       />
     </VStack>
   );

@@ -230,6 +230,10 @@ struct WebArgs {
     /// point here. Without it, nobody can sign in (API keys still work).
     #[arg(long, env = "PAYVY_PUBLIC_URL")]
     public_url: Option<String>,
+    /// Comma-separated exact `Origin` values allowed on `/mcp` in addition to
+    /// `PAYVY_PUBLIC_URL` (default: `https://claude.ai,https://claude.com`).
+    #[arg(long, env = "PAYVY_MCP_ALLOWED_ORIGINS")]
+    mcp_allowed_origins: Option<String>,
     /// The built web app (web/dist) to serve beside the API.
     #[arg(long, env = "PAYVY_WEB_DIR")]
     web_dir: Option<std::path::PathBuf>,
@@ -543,6 +547,15 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => tracing::warn!("PAYVY_SECRETS_KEY not set; bills are paid outside Payvy"),
             }
+            if let Some(raw_origins) = &web.mcp_allowed_origins {
+                let origins: Vec<String> = raw_origins
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                state = state.with_mcp_allowed_origins(origins);
+            }
             let mut notifying = false;
             match &web.public_url {
                 Some(url) => {
@@ -576,6 +589,7 @@ async fn main() -> anyhow::Result<()> {
             }
             if notifying {
                 tokio::spawn(payvy_server::notification_worker::run(state.clone()));
+                tokio::spawn(payvy_server::oauth::prune_loop(state.clone()));
             }
             if let Some(dir) = &web.web_dir {
                 anyhow::ensure!(

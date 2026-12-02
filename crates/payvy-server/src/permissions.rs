@@ -16,7 +16,13 @@ pub async fn roles(tx: &mut store::Tx, actor: &Actor) -> anyhow::Result<Vec<Role
 }
 pub fn allowed(actor: &Actor, roles: &[Role], spec: &CommandSpec) -> bool {
     if actor.kind == ActorKind::Agent {
-        !spec.person_only
+        if spec.person_only {
+            return false;
+        }
+        if actor.is_read_only() {
+            return spec.tier == payvy_domain::commands::RiskTier::Read;
+        }
+        true
     } else {
         spec.permission.allows(roles)
     }

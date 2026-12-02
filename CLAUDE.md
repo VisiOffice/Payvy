@@ -12,7 +12,12 @@ Conventions follow Visirent (`~/Code/visirent`).
   `payvy-server/src/commands/mod.rs`. Never add a REST route or UI path that writes outside it:
   MCP tools are generated from the registry, so a bypass is invisible to agents.
 - **People sign off, agents prepare.** `person_only` commands (approve, reject, release, void,
-  accept/decline a workflow) refuse agent keys, and agents don't see them in `tools/list`.
+  accept/decline a workflow) refuse agent keys and OAuth agent connections, and agents don't see
+  them in `tools/list`. An OAuth agent connection (`oauth.rs`, `connection.approve`/`.list`/`.revoke`)
+  is always an agent: `read` allows only `RiskTier::Read` commands (enforced in the shared
+  dispatcher `permissions::allowed`), `prepare` starts unchecked on `/connect/authorize`, OAuth
+  tokens authenticate only `/mcp` (never `/api/commands`), and removing an approver or their Admin
+  role revokes their connections in the same transaction. See `docs/agent-connections.md`.
   Don't clear `person_only` to make an agent flow easier.
 - **Confirmed tier** (release, mark paid, void): preview → single-use token bound to the input →
   commit. A preview runs the real command and rolls back.

@@ -13,6 +13,7 @@ pub mod mailer;
 pub mod mcp;
 pub mod mercury_webhook;
 pub mod notification_worker;
+pub mod oauth;
 pub mod operator;
 pub mod page_count;
 pub mod payment_worker;
@@ -50,8 +51,12 @@ pub struct Actor {
     pub kind: ActorKind,
     bootstrap: bool,
     /// Set when this caller authenticated with an `api_keys` row.
-    /// The bootstrap admin key and a session cookie have none.
+    /// The bootstrap admin key, a session cookie, and OAuth connections have none.
     pub key_id: Option<Uuid>,
+    /// Set when this caller authenticated with an OAuth agent connection.
+    pub connection_id: Option<Uuid>,
+    /// Granted OAuth scopes when `connection_id` is `Some`.
+    pub scopes: Option<Vec<String>>,
 }
 
 impl Actor {
@@ -63,6 +68,8 @@ impl Actor {
             kind: ActorKind::Person,
             bootstrap: true,
             key_id: None,
+            connection_id: None,
+            scopes: None,
         }
     }
 
@@ -73,6 +80,8 @@ impl Actor {
             kind: ActorKind::Person,
             bootstrap: false,
             key_id: None,
+            connection_id: None,
+            scopes: None,
         }
     }
 
@@ -83,6 +92,26 @@ impl Actor {
             kind: ActorKind::Agent,
             bootstrap: false,
             key_id: None,
+            connection_id: None,
+            scopes: None,
+        }
+    }
+
+    /// An OAuth agent connection. Always `ActorKind::Agent`, never has `key_id`.
+    pub fn connection(
+        org_id: Uuid,
+        connection_id: Uuid,
+        name: impl Into<String>,
+        scopes: Vec<String>,
+    ) -> Self {
+        Self {
+            org_id,
+            name: name.into(),
+            kind: ActorKind::Agent,
+            bootstrap: false,
+            key_id: None,
+            connection_id: Some(connection_id),
+            scopes: Some(scopes),
         }
     }
 
@@ -90,6 +119,13 @@ impl Actor {
     pub fn with_key(mut self, key_id: Uuid) -> Self {
         self.key_id = Some(key_id);
         self
+    }
+
+    /// True when this actor is an OAuth connection without the `prepare` scope.
+    pub fn is_read_only(&self) -> bool {
+        self.scopes
+            .as_ref()
+            .is_some_and(|s| !s.iter().any(|scope| scope == "prepare"))
     }
 }
 
@@ -145,6 +181,11 @@ pub struct AppState {
     /// PAYVY_BILLING_KEY), behind Settings > Billing. None: billing.* say
     /// billing isn't available here.
     pub billing: Option<Arc<billing::Billing>>,
+    /// Additional `Origin` values allowed on `/mcp` beside `PAYVY_PUBLIC_URL`
+    /// (`PAYVY_MCP_ALLOWED_ORIGINS`).
+    pub mcp_allowed_origins: Arc<Vec<String>>,
+    /// Per-address sliding-window rate limiter for `/oauth/register` and `/oauth/token`.
+    pub oauth_limiter: Arc<oauth::RateLimiter>,
 }
 
 /// Paying through the customer's bank: the key bank tokens are sealed with,
@@ -225,7 +266,19 @@ impl AppState {
             web_dir: None,
             ledger: None,
             billing: None,
+            mcp_allowed_origins: Arc::new(
+                oauth::DEFAULT_MCP_ALLOWED_ORIGINS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            ),
+            oauth_limiter: Arc::new(oauth::RateLimiter::default()),
         }
+    }
+
+    pub fn with_mcp_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.mcp_allowed_origins = Arc::new(origins);
+        self
     }
 
     pub fn with_storage(mut self, storage: payvy_storage::Storage) -> Self {
@@ -327,10 +380,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/commands/{name}", post(run_command))
         .route("/api/documents/{id}/file", get(document_file))
         .route("/api/documents/{id}/cover", get(document_cover))
-        .route("/mcp", post(mcp::handle))
         // A 25 MB document arrives as about 34 MB of base64 in JSON.
         .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+    let mcp_routes = Router::new()
+        .route(
+            "/mcp",
+            post(mcp::handle)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_method_not_allowed),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            authenticate_mcp,
+        ));
     // Signed by the mail front end instead of an API key; see `inbound`.
     let webhooks = Router::new()
         .route("/webhooks/email", post(inbound::webhook))
@@ -346,9 +410,11 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .merge(authed)
+        .merge(mcp_routes)
         .merge(operator_routes)
         .merge(webhooks)
         .merge(auth::routes())
+        .merge(oauth::routes())
         .with_state(state);
     match web_dir {
         // The app routes in the browser, so any other path gets index.html.
@@ -358,6 +424,144 @@ pub fn router(state: AppState) -> Router {
         ),
         None => api,
     }
+}
+
+async fn mcp_method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        Json(json!({
+            "error": {
+                "code": "method_not_allowed",
+                "message": "Use POST /mcp."
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn mcp_unauthorized(state: &AppState) -> Response {
+    let mut res = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": { "code": "unauthorized", "message": "Invalid or missing bearer token" }
+        })),
+    )
+        .into_response();
+    if let Some(auth) = state.auth.as_ref() {
+        let header_val = format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            auth.public_url
+        );
+        if let Ok(v) = axum::http::HeaderValue::from_str(&header_val) {
+            res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+        }
+    }
+    res
+}
+
+async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    // GET and DELETE /mcp answer 405 before auth.
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::DELETE
+    ) {
+        return mcp_method_not_allowed().await;
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let Ok(origin) = origin.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": { "code": "forbidden", "message": "Origin not allowed" }
+                })),
+            )
+                .into_response();
+        };
+        let allowed_public = state
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.public_url.eq_ignore_ascii_case(origin));
+        let allowed_extra = state
+            .mcp_allowed_origins
+            .iter()
+            .any(|o| o.eq_ignore_ascii_case(origin));
+        if !allowed_public && !allowed_extra {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": { "code": "forbidden", "message": "Origin not allowed" }
+                })),
+            )
+                .into_response();
+        }
+    }
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    if let Some(ref k) = given
+        && state.is_operator_key(k)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "code": "forbidden",
+                    "message": "operator credential cannot be used on company endpoints"
+                }
+            })),
+        )
+            .into_response();
+    }
+    // Sessions cannot authenticate /mcp; only API keys or OAuth access tokens.
+    let Some(token) = given else {
+        return mcp_unauthorized(&state);
+    };
+    let actor = if state.is_admin_key(&token) {
+        Some(Actor::administrator(payvy_store::DEFAULT_ORG, "admin"))
+    } else {
+        let hash = hash_key(&token);
+        match state.store.actor_for_key_hash(&hash).await {
+            Ok(Some((org_id, key_id, name, kind))) => Some(Actor {
+                org_id,
+                name,
+                kind,
+                bootstrap: false,
+                key_id: Some(key_id),
+                connection_id: None,
+                scopes: None,
+            }),
+            Ok(None) if state.auth.is_some() => {
+                let now = (state.clock)();
+                match state.store.actor_for_access_token_hash(&hash, now).await {
+                    Ok(Some(oa)) => Some(Actor::connection(
+                        oa.org_id,
+                        oa.connection_id,
+                        oa.actor,
+                        oa.scopes,
+                    )),
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::error!("oauth token lookup: {e:#}");
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::error!("api key lookup: {e:#}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    };
+    let Some(actor) = actor else {
+        return mcp_unauthorized(&state);
+    };
+    req.extensions_mut().insert(actor);
+    next.run(req).await
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -406,6 +610,8 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 kind,
                 bootstrap: false,
                 key_id: Some(key_id),
+                connection_id: None,
+                scopes: None,
             }),
             Err(e) => {
                 tracing::error!("api key lookup: {e:#}");

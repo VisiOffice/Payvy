@@ -117,6 +117,22 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
     let id = store::remove_person(&mut cx.tx, cx.org, &actor, cx.now, &cx.actor.name)
         .await?
         .ok_or(CommandError::NotFound("person"))?;
+    let revoked_conns = store::revoke_connections_approved_by(
+        &mut cx.tx,
+        cx.org,
+        &actor,
+        "system:approver_removed",
+        cx.now,
+    )
+    .await?;
+    for conn_id in revoked_conns {
+        cx.emit(
+            "connection.revoked",
+            conn_id,
+            json!({ "connection_id": conn_id, "reason": "approver_removed", "approver": actor }),
+        )
+        .await?;
+    }
     cx.emit("person.removed", id, json!({ "actor": actor }))
         .await?;
     Ok(
@@ -320,6 +336,24 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
         approver_strand_refusal(cx, &actor).await?;
     }
     store::set_actor_roles(&mut cx.tx, cx.org, &actor, &roles).await?;
+    if before.contains(&Role::Admin) && !roles.contains(&Role::Admin) {
+        let revoked_conns = store::revoke_connections_approved_by(
+            &mut cx.tx,
+            cx.org,
+            &actor,
+            "system:approver_lost_admin",
+            cx.now,
+        )
+        .await?;
+        for conn_id in revoked_conns {
+            cx.emit(
+                "connection.revoked",
+                conn_id,
+                json!({ "connection_id": conn_id, "reason": "approver_lost_admin", "approver": actor }),
+            )
+            .await?;
+        }
+    }
     cx.emit(
         "person.roles_changed",
         person.id,

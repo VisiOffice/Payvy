@@ -37,6 +37,7 @@ const ApprovalSettings = lazy(() => import('./pages/ApprovalSettings').then((m) 
 const VendorPage = lazy(() => import('./pages/Vendor').then((m) => ({ default: m.VendorPage })));
 const PurchaseOrderSettings = lazy(() => import('./pages/PurchaseOrderSettings').then((m) => ({ default: m.PurchaseOrderSettings })));
 const AgentSettings = lazy(() => import('./pages/AgentSettings').then((m) => ({ default: m.AgentSettings })));
+const ConnectAuthorize = lazy(() => import('./pages/ConnectAuthorize').then((m) => ({ default: m.ConnectAuthorize })));
 const LedgerSettings = lazy(() => import('./pages/LedgerSettings').then((m) => ({ default: m.LedgerSettings })));
 const PurchaseOrders = lazy(() => import('./pages/PurchaseOrders').then((m) => ({ default: m.PurchaseOrders })));
 const DocumentReview = lazy(() =>
@@ -186,6 +187,7 @@ export function App() {
           <Route path="/settings/notifications" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="notification.configure"><NotificationSettings /></Access></Suspense>} />
           <Route path="/settings/purchase-orders" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="po.configure"><PurchaseOrderSettings /></Access></Suspense>} />
           <Route path="/settings/agents" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="agent_key.create"><AgentSettings /></Access></Suspense>} />
+          <Route path="/connect/authorize" element={<Suspense fallback={<Spinner label="Loading" />}><ConnectAuthorize /></Suspense>} />
           <Route path="/settings/ledger" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="ledger.configure"><LedgerSettings /></Access></Suspense>} />
           <Route
             path="/settings/approvals"

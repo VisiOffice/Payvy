@@ -23,6 +23,7 @@ pub(crate) use ledger::{JobOutcome, execute_job};
 pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
 mod agents;
+pub(crate) mod connections;
 mod notifications;
 mod org;
 mod payee_invites;
@@ -168,6 +169,12 @@ pub async fn run(
     }
     let roles = crate::permissions::roles(&mut tx, actor).await?;
     if !crate::permissions::allowed(actor, &roles, spec) {
+        if actor.is_read_only() {
+            return Err(CommandError::Forbidden(format!(
+                "{} requires the prepare scope (this connection is read-only)",
+                spec.name
+            )));
+        }
         return Err(CommandError::Forbidden(format!(
             "{} requires the {} role",
             spec.name,
@@ -339,6 +346,9 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "agent_key.list" => agents::list(cx).await,
         "agent_key.create" => agents::create(cx, parse(input)?).await,
         "agent_key.revoke" => agents::revoke(cx, parse(input)?).await,
+        "connection.list" => connections::list(cx).await,
+        "connection.approve" => connections::approve(cx, parse(input)?).await,
+        "connection.revoke" => connections::revoke(cx, parse(input)?).await,
         "person.list" => people::list(cx).await,
         "person.add" => people::add(cx, parse(input)?).await,
         "person.set_roles" => people::set_roles(cx, parse(input)?).await,
@@ -554,8 +564,13 @@ impl<'a> Cx<'a> {
         &mut self,
         kind: &str,
         entity: Uuid,
-        payload: Value,
+        mut payload: Value,
     ) -> Result<(), CommandError> {
+        if let Some(conn_id) = self.actor.connection_id
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.entry("connection_id").or_insert_with(|| json!(conn_id));
+        }
         let actor = self.actor.name.clone();
         self.emit_as(&actor, kind, entity, payload).await
     }

@@ -13,7 +13,7 @@ use super::{CommandError, Cx, people::valid_actor};
 
 /// Names Payvy's own workers act under. An agent key can't take one, so
 /// the record never mixes a customer's agent with Payvy's.
-const RESERVED: [&str; 7] = [
+pub(crate) const RESERVED: [&str; 7] = [
     "bank",
     "email",
     "ledger",

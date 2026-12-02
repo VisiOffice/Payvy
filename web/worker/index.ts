@@ -10,10 +10,16 @@ function error(status: number, message: string) {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (!/^\/(api|auth|mcp)(\/|$)/.test(url.pathname)) return error(404, 'Not found');
-    // Preserve the browser's same-origin session boundary, including sign-in.
+    if (!/^\/(api|auth|mcp|oauth|\.well-known)(\/|$)/.test(url.pathname)) return error(404, 'Not found');
+    // Preserve the browser's same-origin session boundary on /api and /auth.
+    // /mcp and /oauth never use session cookies; Rust checks PAYVY_MCP_ALLOWED_ORIGINS on /mcp.
     const origin = request.headers.get('Origin');
-    if (!['GET', 'HEAD'].includes(request.method) && origin && origin !== url.origin) {
+    if (
+      /^\/(api|auth)(\/|$)/.test(url.pathname) &&
+      !['GET', 'HEAD'].includes(request.method) &&
+      origin &&
+      origin !== url.origin
+    ) {
       return error(403, 'Cross-origin requests are not allowed');
     }
     let backend: URL;
