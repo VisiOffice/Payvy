@@ -13,6 +13,7 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { Spinner } from '@astryxdesign/core/Spinner';
@@ -130,8 +131,47 @@ function McpTab() {
 
   return (
     <VStack gap={4}>
-      <Text type="supporting">For an AI agent that works in Payvy itself, such as Claude with Payvy added as an MCP server. It reads invoices, enters bills and prepares payments under its own name; approving and paying stay with people.</Text>
-      {error && <Banner status="error" title="Couldn't load agent keys" description={error} />}
+      <Text type="supporting">AI agents that work in Payvy under their own name. They read invoices, enter bills and prepare payments; approving and paying stay with people.</Text>
+      {error && <Banner status="error" title="Couldn't load agents" description={error} />}
+      <Card>
+        <VStack gap={3}>
+          <Text weight="semibold">Connect an AI app</Text>
+          <Text type="supporting">Add this address as a connector in your AI app, then sign in to Payvy and choose what it may do. No key to copy.</Text>
+          <HStack gap={2} vAlign="end" wrap="wrap">
+            <div style={{ flex: '1 1 20rem', minWidth: 0 }}>
+              <TextInput label="Server address" value={mcp} onChange={() => {}} isReadOnly />
+            </div>
+            <Button label="Copy address" variant="secondary" onClick={() => copy(mcp, 'Address')} />
+          </HStack>
+        </VStack>
+      </Card>
+      {connections && connections.length > 0 && (
+        <Card>
+          <List hasDividers edge="bleed">
+            {connections.map(c => (
+              <ListItem key={c.id} itemKey={c.id}
+                label={
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Text weight="semibold">{c.client_name}</Text>
+                    <Text type="supporting">({c.actor})</Text>
+                    <Badge label={c.scopes.includes('prepare') ? 'Read + Prepare' : 'Read only'} variant={c.scopes.includes('prepare') ? 'info' : 'neutral'} />
+                    {c.revoked_at && <Badge label="Revoked" variant="neutral" />}
+                  </HStack>
+                }
+                description={`${c.redirect_host} · approved by ${c.approved_by} on ${date(c.approved_at)} · last used ${c.last_used_at ? date(c.last_used_at) : 'never'}${c.revoked_at ? ` · revoked ${date(c.revoked_at)}` : ''}`}
+                endContent={!c.revoked_at && <Button label="Revoke" aria-label={`Revoke connection for ${c.actor}`} size="sm" variant="ghost" onClick={() => setRevokingConn(c)} />}
+              />
+            ))}
+          </List>
+        </Card>
+      )}
+      {connections && connections.length === 0 && <Text type="supporting">No apps connected yet.</Text>}
+
+
+      <VStack gap={1}>
+        <Heading level={2}>Keys for software</Heading>
+        <Text type="supporting">For scripts and your own systems that can't sign in through a browser. A key works until you revoke it.</Text>
+      </VStack>
       {made && (
         <Card>
           <VStack gap={3}>
@@ -145,9 +185,9 @@ function McpTab() {
             </HStack>
             <HStack gap={2} vAlign="end" wrap="wrap">
               <div style={{ flex: '1 1 20rem', minWidth: 0 }}>
-                <TextInput label="MCP server URL" value={mcp} onChange={() => {}} isReadOnly />
+                <TextInput label="Server address" value={mcp} onChange={() => {}} isReadOnly />
               </div>
-              <Button label="Copy URL" variant="secondary" onClick={() => copy(mcp, 'URL')} />
+              <Button label="Copy address" aria-label="Copy address for this key" variant="secondary" onClick={() => copy(mcp, 'Address')} />
             </HStack>
             <Text type="supporting">Send the key as a header: Authorization: Bearer &lt;key&gt;.</Text>
             <Button label="I've saved it" variant="ghost" onClick={() => setMade(null)} />
@@ -156,7 +196,7 @@ function McpTab() {
       )}
       <Card>
         <VStack gap={3}>
-          <Text weight="semibold">New agent key</Text>
+          <Text weight="semibold">New key</Text>
           <TextInput label="Agent name" value={name} onChange={setName} placeholder="acme-agent"
             description="What the agent's work is recorded under: lowercase letters, digits, . _ -" />
           <HStack>
@@ -178,33 +218,7 @@ function McpTab() {
           </List>
         </Card>
       )}
-      {keys && keys.length === 0 && <Text type="supporting">No agent keys yet.</Text>}
-
-      <VStack gap={2}>
-        <Text weight="semibold">Connections</Text>
-        <Text type="supporting">AI clients connected by signing in to {mcp}. Each connection acts as an agent and can be revoked at any time.</Text>
-      </VStack>
-      {connections && connections.length > 0 && (
-        <Card>
-          <List hasDividers edge="bleed">
-            {connections.map(c => (
-              <ListItem key={c.id} itemKey={c.id}
-                label={
-                  <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Text weight="semibold">{c.client_name}</Text>
-                    <Text type="supporting">({c.actor})</Text>
-                    <Badge label={c.scopes.includes('prepare') ? 'Read + Prepare' : 'Read only'} variant={c.scopes.includes('prepare') ? 'info' : 'neutral'} />
-                    {c.revoked_at && <Badge label="Revoked" variant="neutral" />}
-                  </HStack>
-                }
-                description={`${c.redirect_host} · approved by ${c.approved_by} on ${date(c.approved_at)} · last used ${c.last_used_at ? date(c.last_used_at) : 'never'}${c.revoked_at ? ` · revoked ${date(c.revoked_at)}` : ''}`}
-                endContent={!c.revoked_at && <Button label="Revoke" aria-label={`Revoke connection for ${c.actor}`} size="sm" variant="ghost" onClick={() => setRevokingConn(c)} />}
-              />
-            ))}
-          </List>
-        </Card>
-      )}
-      {connections && connections.length === 0 && <Text type="supporting">No agent connections yet.</Text>}
+      {keys && keys.length === 0 && <Text type="supporting">No keys yet.</Text>}
 
       <AlertDialog
         isOpen={revoking !== null}
@@ -436,7 +450,7 @@ export function AgentSettings() {
       <VStack gap={4}>
         <TabList value={tab} onChange={(v) => setParams(v === 'reading' ? {} : { tab: v }, { replace: true })} hasDivider role="tablist">
           <Tab value="reading" label="Reading invoices" panelId="agents-reading" />
-          <Tab value="mcp" label="MCP agents" panelId="agents-mcp" />
+          <Tab value="mcp" label="Connected agents" panelId="agents-mcp" />
         </TabList>
         <div role="tabpanel" id={tab === 'reading' ? 'agents-reading' : 'agents-mcp'}>
           {tab === 'reading' ? <ReadingTab /> : <McpTab />}
