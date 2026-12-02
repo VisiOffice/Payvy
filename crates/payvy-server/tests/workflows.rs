@@ -104,7 +104,12 @@ async fn quarry_workflow_end_to_end() {
         .collect();
     assert_eq!(
         kinds,
-        ["remittance.not_sent", "bill.paid", "bill.signalled", "bill.created"]
+        [
+            "remittance.not_sent",
+            "bill.paid",
+            "bill.signalled",
+            "bill.created"
+        ]
     );
     db.drop().await;
 }
