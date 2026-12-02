@@ -8,12 +8,13 @@ import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { DateInput } from '@astryxdesign/core/DateInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { HStack } from '@astryxdesign/core/HStack';
+import { Link } from '@astryxdesign/core/Link';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { preview, run } from '../api/client';
+import { ApiError, preview, run } from '../api/client';
 import { date, money } from '../money';
 import { useCan } from '../permissions';
 import { billStatus } from '../status';
@@ -95,9 +96,26 @@ interface Row {
   outsidePlan?: OutsidePlan | null;
   outsideWarning?: OutsideWarning | null;
   message?: string;
-  /** The plan refused a bank payment; releasing to pay another way still works. */
-  noPayments?: boolean;
+  /** Payvy can't send this one, but releasing to pay another way still works. */
+  why?: CantSend;
 }
+
+type CantSend = 'no_plan' | 'no_payee' | 'ramp';
+
+/** Why the bank payment was refused, when paying another way gets past it. */
+function cantSend(e: unknown): CantSend | undefined {
+  if (planRefusedPayments(e)) return 'no_plan';
+  if (!(e instanceof ApiError) || e.code !== 'conflict') return undefined;
+  if (e.message.includes('Ramp payments are not enabled')) return 'ramp';
+  if (e.message.includes('payee')) return 'no_payee';
+  return undefined;
+}
+
+const CANT_SEND: Record<CantSend, string> = {
+  no_plan: 'Not on your plan',
+  no_payee: 'No bank details for this vendor',
+  ramp: "Ramp payments aren't set up",
+};
 
 function RowLine({ row, detail }: { row: Row; detail: string }) {
   const l = row.listed;
@@ -117,7 +135,7 @@ function rowDetail(row: Row): string {
   switch (row.phase) {
     case 'previewing': return 'Checking what will happen…';
     case 'ready': return row.message ?? 'Ready';
-    case 'refused': return row.noPayments ? "Won't be included unless you pay it another way" : `Won't be included: ${row.message ?? 'refused'}`;
+    case 'refused': return row.why ? CANT_SEND[row.why] : `Won't be included: ${row.message ?? 'refused'}`;
     case 'committing': return 'Working…';
     case 'done': return row.message ?? 'Done';
     case 'failed': return `Failed: ${row.message ?? 'failed'}`;
@@ -161,7 +179,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         } catch (e) {
           if (!active) return;
           setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id
-            ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e), noPayments: planRefusedPayments(e) } : r));
+            ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e), why: cantSend(e) } : r));
         }
       }
     })();
@@ -173,8 +191,14 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const payees = new Set(ready.map((r) => r.plan?.to).filter(Boolean)).size;
   const sendsNothing = ready.filter((r) => !r.plan).length;
   const previewing = rows.some((r) => r.phase === 'previewing');
-  const noPayments = rows.some((r) => r.phase === 'refused' && r.noPayments);
-  const hasPayElsewhereRefusal = noPayments || rows.some((r) => r.phase === 'refused' && r.message && (r.message.includes('payee') || r.message.includes('Ramp payments are not enabled')));
+  const cant = rows.filter((r) => r.phase === 'refused' && r.why);
+  const reasons = new Set(cant.map((r) => r.why));
+  const noPayee = new Map(cant.filter((r) => r.why === 'no_payee').map((r) => [r.listed.bill.vendor_id, r.listed.bill.vendor_name]));
+  const cantTitle = reasons.size > 1 ? "Payvy can't send some of these payments"
+    : reasons.has('no_plan') ? NO_PAYMENTS_TITLE
+    : reasons.has('ramp') ? "Ramp payments aren't set up"
+    : noPayee.size === 1 ? `No bank details in Payvy for ${[...noPayee.values()][0]}`
+    : `No bank details in Payvy for ${noPayee.size} vendors`;
 
   async function commitAll() {
     setRunning(true);
@@ -210,16 +234,17 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
     <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
       <DialogHeader title={`Release ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} subtitle="Each bill is previewed and released on its own, as from its own page" onOpenChange={(open) => !open && close()} />
       <VStack gap={4} padding={4}>
-        {noPayments && !payElsewhere && (
+        {cant.length > 0 && !payElsewhere && (
           <VStack gap={2}>
-            <Banner status="warning" title={NO_PAYMENTS_TITLE} description="You can release these bills, pay them another way, then mark them paid." />
-            <BillingLink />
+            <Banner status="warning" title={cantTitle} description="To release them anyway, tick the box and pay another way." />
+            <CheckboxInput label="Pay these another way" value={payElsewhere} onChange={setPayElsewhere} />
+            {reasons.has('no_plan') && <BillingLink />}
+            {[...noPayee.entries()].slice(0, 3).map(([id, name]) => (
+              <Link key={id} href={`/vendors/${id}`}>Add bank details for {name}</Link>
+            ))}
           </VStack>
         )}
-        {hasPayElsewhereRefusal && !payElsewhere && (
-          <CheckboxInput label="Pay these another way (release all without sending through the bank)" value={payElsewhere} onChange={setPayElsewhere} />
-        )}
-        {payElsewhere && <Text type="supporting">Releasing to pay another way applies to the whole selection.</Text>}
+        {payElsewhere && <Text type="supporting">Paying another way: nothing is sent through the bank for any of these.</Text>}
         <VStack gap={2}>
           {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
         </VStack>

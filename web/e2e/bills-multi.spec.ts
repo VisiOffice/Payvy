@@ -133,14 +133,14 @@ test('a plan without payments offers releasing to pay another way, with a link t
   await page.getByRole('button', { name: 'Release…' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByText("Your plan doesn't include paying through Payvy", { exact: true })).toBeVisible();
-  await expect(dialog.getByText("Won't be included unless you pay it another way", { exact: true })).toHaveCount(2);
+  await expect(dialog.getByText('Not on your plan', { exact: true })).toHaveCount(2);
   await expect(dialog.getByText(/bill\.mark_paid/)).toHaveCount(0);
-  await expect(dialog.getByRole('link', { name: 'Check your plan in Billing' })).toHaveAttribute('href', '/settings/billing');
+  await expect(dialog.getByRole('link', { name: 'Want Payvy to send payments? See plans' })).toHaveAttribute('href', '/settings/billing');
   await expect(dialog.getByRole('button', { name: 'Release 0 bills' })).toBeDisabled();
 
   // Ticking it swaps the checkbox for a note, so click and look for the note.
-  await dialog.getByLabel(/Pay these another way/).click();
-  await expect(dialog.getByText('Releasing to pay another way applies to the whole selection.', { exact: true })).toBeVisible();
+  await dialog.getByLabel('Pay these another way').click();
+  await expect(dialog.getByText('Paying another way: nothing is sent through the bank for any of these.', { exact: true })).toBeVisible();
   await expect(dialog.getByText("Your plan doesn't include paying through Payvy", { exact: true })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
   await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
@@ -148,6 +148,36 @@ test('a plan without payments offers releasing to pay another way, with a link t
   for (const id of ids) {
     const detail = await agent<{ bill: { released_at: string | null } }>('bill.get', { bill_id: id });
     expect(detail.bill.released_at).not.toBeNull();
+  }
+});
+
+test('a vendor with no payee gets a short reason, a link to its page, and paying another way', async ({ page }) => {
+  const name = 'Multi No Payee Vendor';
+  const v = await vendor(name);
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  try {
+    for (const n of [1, 2]) {
+      await bill({ vendor_id: v, invoice_number: `NY-${n}`, invoice_date: '2026-11-01', amount_cents: 11_109 });
+    }
+    const before = (await transfers()).length;
+
+    await page.goto('/bills');
+    await page.getByLabel('Search bills').fill(name);
+    for (const n of [1, 2]) await selectBox(page, `NY-${n}`).check();
+    await page.getByRole('button', { name: 'Release…' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText(`No bank details in Payvy for ${name}`, { exact: true })).toBeVisible();
+    await expect(dialog.getByText('No bank details for this vendor', { exact: true })).toHaveCount(2);
+    await expect(dialog.getByText(/propose_payee|pay_elsewhere/)).toHaveCount(0);
+    await expect(dialog.getByRole('link', { name: `Add bank details for ${name}` })).toHaveAttribute('href', `/vendors/${v}`);
+
+    await dialog.getByLabel('Pay these another way').click();
+    await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
+    await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
+    await dialog.getByRole('button', { name: 'Done' }).click();
+    expect((await transfers()).length).toBe(before);
+  } finally {
+    await personCommand(page, 'bank.disconnect', { provider: 'mercury' });
   }
 });
 

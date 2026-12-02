@@ -25,6 +25,7 @@ interface BillRow extends Record<string, unknown> {
 export interface Listed {
   bill: {
     id: string;
+    vendor_id: string;
     vendor_name: string;
     invoice_number: string;
     due_date: string | null;

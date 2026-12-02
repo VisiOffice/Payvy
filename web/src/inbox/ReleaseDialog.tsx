@@ -52,7 +52,7 @@ export function BillingLink() {
   const { me } = useSession();
   const can = useCan();
   if (!me.plan?.billing || !can('billing.checkout')) return null;
-  return <Link href="/settings/billing">Check your plan in Billing</Link>;
+  return <Link href="/settings/billing">Want Payvy to send payments? See plans</Link>;
 }
 
 export interface OutsidePlan {
