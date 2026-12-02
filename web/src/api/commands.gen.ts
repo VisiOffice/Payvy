@@ -715,6 +715,22 @@ export interface PoSourceRevokeInput {
   authorization_id: string;
 }
 
+export interface PoSourceAddVendorsInput {
+  authorization_id: string;
+  /**
+   * @minItems 1
+   */
+  vendor_ids: [string, ...string[]];
+}
+
+export interface PoSourceRemoveVendorsInput {
+  authorization_id: string;
+  /**
+   * @minItems 1
+   */
+  vendor_ids: [string, ...string[]];
+}
+
 export interface PoImportInput {
   vendor_id: string;
   po_number: string;
@@ -1632,6 +1648,8 @@ export interface CommandInputs {
   "po.source_authorize": PoSourceAuthorizeInput;
   "po.source_list": PoSourceListInput;
   "po.source_revoke": PoSourceRevokeInput;
+  "po.source_add_vendors": PoSourceAddVendorsInput;
+  "po.source_remove_vendors": PoSourceRemoveVendorsInput;
   "po.import": PoImportInput;
   "po.vendor_settings": PoVendorSettingsInput;
   "po.set_vendor_settings": PoSetVendorSettingsInput;
@@ -1783,6 +1801,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.source_authorize": { tier: "routine", personOnly: true, summary: "Authorize one agent key, by its key id, to create, revise, activate, and externally close or cancel purchase orders for one source and named vendors, up to a per-PO amount. The source is stored here. The owner is the person recorded on those POs when the sync names none, and activated_by is the admin who grants this. Over the limit, a PO stays a draft. Another key with the same actor name is not this grant. Revoke with po.source_revoke. An operator key cannot grant it." },
   "po.source_list": { tier: "read", personOnly: false, summary: "List standing purchase-order authorizations (po.source_authorize): source, agent key, named vendors, per-PO limit, owner, who granted it, and whether it or its key was revoked. Standing ones first." },
   "po.source_revoke": { tier: "routine", personOnly: true, summary: "Revoke a standing purchase-order authorization. Later syncs stop activating POs under it. POs already activated stay as they are." },
+  "po.source_add_vendors": { tier: "routine", personOnly: true, summary: "Add vendors to a standing purchase-order authorization (po.source_authorize), so its key may send POs for them too. All-or-nothing: a vendor already named on this authorization, or on another standing authorization of the same source, refuses the whole call. Returns the authorization as po.source_list shows it." },
+  "po.source_remove_vendors": { tier: "routine", personOnly: true, summary: "Remove vendors from a standing purchase-order authorization: its key can no longer create, revise, activate, close or cancel that vendor's POs for the source; POs already sent and their allocations stand. Removing the last vendor is refused: revoke the authorization instead. Returns the authorization as po.source_list shows it, plus removed_po_count: how many of the source's POs that are not closed or canceled belong to the removed vendors." },
   "po.import": { tier: "routine", personOnly: false, summary: "Import a purchase order from another system by external source/id (idempotent). Always lands as a draft: a person activates it with po.activate. opening_consumed_cents records amounts already billed in the source system and is not counted twice on a re-import. Once a source has a standing authorization, only that key can import an id under it." },
   "po.vendor_settings": { tier: "read", personOnly: false, summary: "A vendor's purchase-order settings: whether its bills require a PO, and its overage caps (dollar and/or percentage in basis points). Caps are pinned onto each PO revision when it is made." },
   "po.set_vendor_settings": { tier: "routine", personOnly: true, summary: "Set a vendor's purchase-order settings (person only): whether its bills require a PO, and overage caps. Zero overage is the default; an absent cap is not configured, a cap of 0 is zero. Existing PO revisions keep the allowance pinned on them." },

@@ -5,6 +5,7 @@
 // (po.set_vendor_settings). Caps are pinned onto each PO revision when it
 // is made, so changing them here never rewrites an existing PO.
 import { useCallback, useEffect, useState } from 'react';
+import { AlertDialog } from '@astryxdesign/core/AlertDialog';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -48,6 +49,14 @@ interface VendorPo {
   overage_percent_bp: number | null;
 }
 
+interface Sender {
+  id: string;
+  source: string;
+  vendors: { id: string; name: string }[];
+  revoked_at: string | null;
+  key_revoked: boolean;
+}
+
 interface VendorPolicy {
   vendor_id: string;
   version: number;
@@ -71,6 +80,10 @@ export function VendorPoSettings({
   const [data, setData] = useState<VendorPo | null>(null);
   const [policy, setPolicy] = useState<VendorPolicy | null>(null);
   const [retiring, setRetiring] = useState<FieldExample | null>(null);
+  const [senders, setSenders] = useState<Sender[] | null>(null);
+  const [removingSender, setRemovingSender] = useState<Sender | null>(null);
+  const canListSenders = useCan()('po.source_list');
+  const canEditSenders = useCan()('po.source_add_vendors');
   const canPolicy = useCan()('po.policy_set');
   const [capDollars, setCapDollars] = useState('');
   const [capPercent, setCapPercent] = useState('');
@@ -86,6 +99,10 @@ export function VendorPoSettings({
       if (!settings.enabled) return;
       const v = (await run<VendorPo>('po.vendor_settings', { vendor_id: vendorId })).result;
       setData(v);
+      if (canListSenders) {
+        const s = (await run<{ authorizations: Sender[] }>('po.source_list', {})).result;
+        setSenders(s.authorizations.filter(a => !a.revoked_at && !a.key_revoked));
+      }
       setPolicy((await run<VendorPolicy>('po.policy_get', { vendor_id: vendorId })).result);
       setCapDollars(v.overage_cents_cap == null ? '' : dollars(v.overage_cents_cap));
       setCapPercent(v.overage_percent_bp == null ? '' : String(v.overage_percent_bp / 100));
@@ -93,8 +110,24 @@ export function VendorPoSettings({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [vendorId]);
+  }, [vendorId, canListSenders]);
   useEffect(() => { void load(); }, [load]);
+
+  async function changeSender(sender: Sender, add: boolean) {
+    setBusy(true);
+    try {
+      await run(add ? 'po.source_add_vendors' : 'po.source_remove_vendors', {
+        authorization_id: sender.id, vendor_ids: [vendorId] as [string],
+      });
+      toast({ body: add ? `${sender.source} can now send purchase orders for this vendor` : `Removed this vendor from ${sender.source}` });
+      setRemovingSender(null);
+      await load();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   // Purchase orders off for the company: this vendor has no PO rules to show.
   if (on === false) return null;
@@ -194,6 +227,27 @@ export function VendorPoSettings({
             {!canSet && <Text type="supporting">Only an admin changes these settings.</Text>}
           </VStack>
         </Card>
+        {senders && senders.length > 0 && (
+          <Card>
+            <VStack gap={3}>
+              <Text weight="semibold">Systems that can send purchase orders for this vendor</Text>
+              {senders.map((s) => {
+                const included = s.vendors.some((v) => v.id === vendorId);
+                return (
+                  <HStack key={s.id} gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                    <Text>
+                      {s.source}{' '}
+                      <Text type="supporting">{included ? '· can send for this vendor' : '· does not cover this vendor'}</Text>
+                    </Text>
+                    {canEditSenders && (included
+                      ? <Button label="Remove" aria-label={`Remove this vendor from ${s.source}`} variant="ghost" size="sm" isDisabled={busy} onClick={() => setRemovingSender(s)} />
+                      : <Button label="Add" aria-label={`Add this vendor to ${s.source}`} variant="secondary" size="sm" isDisabled={busy} clickAction={() => changeSender(s, true)} />)}
+                  </HStack>
+                );
+              })}
+            </VStack>
+          </Card>
+        )}
         {policy && (
           <Card>
             <VStack gap={3}>
@@ -275,6 +329,15 @@ export function VendorPoSettings({
           </VStack>
         </Card>
       </VStack>
+      <AlertDialog
+        isOpen={removingSender !== null}
+        onOpenChange={(open) => !open && !busy && setRemovingSender(null)}
+        title={`Remove this vendor from ${removingSender?.source ?? 'this system'}?`}
+        description="Its key will no longer create or change this vendor's purchase orders for that source. POs it already sent stay as they are."
+        actionLabel="Remove"
+        isActionLoading={busy}
+        onAction={() => removingSender && changeSender(removingSender, false)}
+      />
       {retiring && (
         <ReasonDialog
           title={`Retire example “${retiring.quote}”`}

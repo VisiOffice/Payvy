@@ -522,6 +522,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["authorization_id"],"properties":{"authorization_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
+        name: "po.source_add_vendors",
+        summary: "Add vendors to a standing purchase-order authorization (po.source_authorize), so its key may send POs for them too. All-or-nothing: a vendor already named on this authorization, or on another standing authorization of the same source, refuses the whole call. Returns the authorization as po.source_list shows it.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["authorization_id","vendor_ids"],"properties":{"authorization_id":{"type":"string","format":"uuid"},"vendor_ids":{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
+        name: "po.source_remove_vendors",
+        summary: "Remove vendors from a standing purchase-order authorization: its key can no longer create, revise, activate, close or cancel that vendor's POs for the source; POs already sent and their allocations stand. Removing the last vendor is refused: revoke the authorization instead. Returns the authorization as po.source_list shows it, plus removed_po_count: how many of the source's POs that are not closed or canceled belong to the removed vendors.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["authorization_id","vendor_ids"],"properties":{"authorization_id":{"type":"string","format":"uuid"},"vendor_ids":{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
         name: "po.import",
         summary: "Import a purchase order from another system by external source/id (idempotent). Always lands as a draft: a person activates it with po.activate. opening_consumed_cents records amounts already billed in the source system and is not counted twice on a re-import. Once a source has a standing authorization, only that key can import an id under it.",
         tier: RiskTier::Routine,

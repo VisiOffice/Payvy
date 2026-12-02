@@ -2412,6 +2412,38 @@ async fn ensure_can_create(
     if standing_auth(cx, vendor_id, source).await?.is_some() {
         return Ok(());
     }
+    if cx.actor.kind == store::ActorKind::Agent {
+        // Lock this key's authorizations for the source first: a
+        // concurrent add/remove of vendors then settles before or after
+        // this whole transaction, never in the middle of it.
+        let mine = match cx.actor.key_id {
+            Some(key_id) => po_store::lock_auths_for_key_source(&mut cx.tx, key_id, source).await?,
+            None => Vec::new(),
+        };
+        if !mine.is_empty() {
+            // The key is right; the vendor is not named on its list. The
+            // `po_source_vendor:` prefix is the stable detail a sending
+            // system branches on (as `po_already_declared:` is).
+            let name = store::get_vendor(&mut cx.tx, vendor_id)
+                .await?
+                .map_or_else(|| vendor_id.to_string(), |v| v.name);
+            return Err(CommandError::Conflict(format!(
+                "po_source_vendor: source {source} isn't authorized to send purchase orders for {name}; an Admin can add the vendor in Settings > Purchase orders"
+            )));
+        }
+        if po_store::source_has_active_auth(&mut cx.tx, source).await? {
+            return Err(CommandError::Conflict(
+                "po_source: only the authorized key can create a purchase order for this source"
+                    .into(),
+            ));
+        }
+        if feed {
+            return Err(CommandError::Conflict(format!(
+                "po_source: no system is authorized to send purchase orders for source {source}; an Admin can grant one in Settings > Purchase orders"
+            )));
+        }
+        return Ok(());
+    }
     if feed || po_store::source_has_active_auth(&mut cx.tx, source).await? {
         return Err(CommandError::Conflict(
             "po_source: only the authorized key can create a purchase order for this source".into(),
@@ -2760,9 +2792,12 @@ pub async fn source_authorize(
         return Err(CommandError::NotFound("vendor"));
     }
     let taken = po_store::vendors_already_authorized(&mut cx.tx, &source, &vendor_ids).await?;
-    if !taken.is_empty() {
+    if let Some(first) = taken.first() {
+        let name = store::get_vendor(&mut cx.tx, *first)
+            .await?
+            .map_or_else(|| first.to_string(), |v| v.name);
         return Err(CommandError::Conflict(format!(
-            "source {source} is already authorized for a named vendor; revoke that authorization first"
+            "source {source} is already authorized for {name}; add vendors to the existing authorization in Settings > Purchase orders, or revoke that authorization first"
         )));
     }
     let id = po_store::insert_source_auth(
@@ -2840,6 +2875,143 @@ pub async fn source_revoke(cx: &mut Cx<'_>, input: SourceRevoke) -> Result<Value
         "owner": auth.owner,
         "authorized_by": auth.authorized_by,
         "outcome": if changed { "revoked" } else { "unchanged" },
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceVendors {
+    authorization_id: Uuid,
+    vendor_ids: Vec<Uuid>,
+}
+
+/// The authorization as `po.source_list` shows it, after a change.
+async fn auth_listing(cx: &mut Cx<'_>, id: Uuid) -> Result<Value, CommandError> {
+    let all = po_store::list_source_auths(&mut cx.tx).await?;
+    let one = all
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or(CommandError::NotFound("authorization"))?;
+    serde_json::to_value(one).map_err(|e| CommandError::Internal(e.into()))
+}
+
+/// Lock the vendors (in the order `source_authorize` locks them), then
+/// the authorization, and refuse unless it is standing: not revoked, and
+/// its key not revoked.
+async fn standing_locked(
+    cx: &mut Cx<'_>,
+    input: &SourceVendors,
+) -> Result<(po_store::SourceAuth, Vec<Uuid>), CommandError> {
+    if input.vendor_ids.is_empty() {
+        return Err(CommandError::Invalid("name at least one vendor".into()));
+    }
+    let mut vendor_ids = input.vendor_ids.clone();
+    vendor_ids.sort();
+    vendor_ids.dedup();
+    if po_store::lock_vendors(&mut cx.tx, &vendor_ids).await? != vendor_ids.len() {
+        return Err(CommandError::NotFound("vendor"));
+    }
+    let auth = po_store::lock_source_auth(&mut cx.tx, input.authorization_id)
+        .await?
+        .ok_or(CommandError::NotFound("authorization"))?;
+    if auth.revoked_at.is_some() {
+        return Err(CommandError::Conflict(format!(
+            "the authorization for source {} was revoked; grant a new one in Settings > Purchase orders",
+            auth.source
+        )));
+    }
+    if !store::live_agent_key(&mut cx.tx, cx.org, auth.key_id).await? {
+        return Err(CommandError::Conflict(format!(
+            "the agent key on the authorization for source {} was revoked; grant a new one in Settings > Purchase orders",
+            auth.source
+        )));
+    }
+    Ok((auth, vendor_ids))
+}
+
+async fn vendor_name(cx: &mut Cx<'_>, id: Uuid) -> Result<String, CommandError> {
+    Ok(store::get_vendor(&mut cx.tx, id)
+        .await?
+        .map_or_else(|| id.to_string(), |v| v.name))
+}
+
+pub async fn source_add_vendors(
+    cx: &mut Cx<'_>,
+    input: SourceVendors,
+) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let (auth, vendor_ids) = standing_locked(cx, &input).await?;
+    let current = po_store::auth_vendor_ids(&mut cx.tx, auth.id).await?;
+    for id in &vendor_ids {
+        if current.contains(id) {
+            return Err(CommandError::Conflict(format!(
+                "{} is already named on this authorization",
+                vendor_name(cx, *id).await?
+            )));
+        }
+    }
+    let others =
+        po_store::vendors_on_other_auth(&mut cx.tx, &auth.source, auth.id, &vendor_ids).await?;
+    if let Some((vendor_id, other_id)) = others.first() {
+        return Err(CommandError::Conflict(format!(
+            "{} is already named on authorization {other_id} for source {}; add it there, or remove it there first",
+            vendor_name(cx, *vendor_id).await?,
+            auth.source
+        )));
+    }
+    // All-or-nothing: every refusal above returns before any insert.
+    po_store::add_auth_vendors(&mut cx.tx, cx.org, auth.id, &vendor_ids).await?;
+    let after = po_store::auth_vendor_ids(&mut cx.tx, auth.id).await?;
+    cx.emit(
+        "po.source_vendors_added",
+        auth.id,
+        json!({
+            "authorization_id": auth.id, "source": auth.source,
+            "vendor_ids": vendor_ids, "vendors_after": after,
+        }),
+    )
+    .await?;
+    Ok(json!({ "authorization": auth_listing(cx, auth.id).await? }))
+}
+
+pub async fn source_remove_vendors(
+    cx: &mut Cx<'_>,
+    input: SourceVendors,
+) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let (auth, vendor_ids) = standing_locked(cx, &input).await?;
+    let current = po_store::auth_vendor_ids(&mut cx.tx, auth.id).await?;
+    for id in &vendor_ids {
+        if !current.contains(id) {
+            return Err(CommandError::Conflict(format!(
+                "{} isn't named on this authorization",
+                vendor_name(cx, *id).await?
+            )));
+        }
+    }
+    if current.len() <= vendor_ids.len() {
+        return Err(CommandError::Conflict(format!(
+            "that would leave source {} with no vendors; revoke the authorization instead",
+            auth.source
+        )));
+    }
+    let removed_po_count =
+        po_store::count_open_pos_of_vendors(&mut cx.tx, &auth.source, &vendor_ids).await?;
+    po_store::remove_auth_vendors(&mut cx.tx, auth.id, &vendor_ids).await?;
+    let after = po_store::auth_vendor_ids(&mut cx.tx, auth.id).await?;
+    cx.emit(
+        "po.source_vendors_removed",
+        auth.id,
+        json!({
+            "authorization_id": auth.id, "source": auth.source,
+            "vendor_ids": vendor_ids, "vendors_after": after,
+            "removed_po_count": removed_po_count,
+        }),
+    )
+    .await?;
+    Ok(json!({
+        "authorization": auth_listing(cx, auth.id).await?,
+        "removed_po_count": removed_po_count,
     }))
 }
 
