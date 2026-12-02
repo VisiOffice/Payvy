@@ -1162,7 +1162,7 @@ async fn attempt_limits_reject_with_chosen_po_person_only_and_rls() {
     )
     .await
     .unwrap();
-    let e = commit(
+    let e = confirm(
         &db.state,
         &other_admin,
         "po.suggestion_reject",
@@ -1172,8 +1172,24 @@ async fn attempt_limits_reject_with_chosen_po_person_only_and_rls() {
     .unwrap_err();
     assert!(matches!(e, CommandError::NotFound(_)), "{e}");
 
-    // 11. Reject with `chosen_po_id` applies that match and keeps the rejected row.
-    let rej = commit(
+    // 11a. po.suggestion_reject is Confirmed: a commit without a token is refused.
+    let e = commit(
+        &db.state,
+        &robert,
+        "po.suggestion_reject",
+        json!({
+            "suggestion_id": suggestion_id,
+            "reason": "wrong job site",
+            "chosen_po_id": po2
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, CommandError::NeedsConfirmation(_)), "{e}");
+
+    // 11b. Reject with `chosen_po_id` via preview -> confirm_token applies that
+    // match and keeps the rejected row.
+    let rej = confirm(
         &db.state,
         &robert,
         "po.suggestion_reject",
@@ -1192,6 +1208,265 @@ async fn attempt_limits_reject_with_chosen_po_person_only_and_rls() {
         "wrong job site"
     );
     assert_eq!(rej["result"]["applied"]["allocations"][0]["po_id"], po2);
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn worker_pass_does_not_starve_newer_eligible_bill_behind_skipped_bills() {
+    let Some((db, fake)) = db_with_model().await else {
+        return;
+    };
+    enable_pos(&db).await;
+    let robert = person("robert");
+    let v_plain = vendor(&db.state, &robert, "Plain Vendor").await;
+    commit(
+        &db.state,
+        &robert,
+        "po.policy_set",
+        json!({ "vendor_id": v_plain, "matching": "plain", "reason": "manual" }),
+    )
+    .await
+    .unwrap();
+    active_po(
+        &db,
+        &v_plain,
+        "PO-PLAIN",
+        100_000,
+        Some("100 Plain St"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+
+    let v = vendor(&db.state, &robert, "Busy Vendor").await;
+    let po_id = active_po(
+        &db,
+        &v,
+        "PO-BUSY-1",
+        500_000,
+        Some("120 Main St"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+
+    // 1. 10 older bills with pinned `plain` policy (excluded in SQL).
+    for i in 0..10 {
+        let doc = insert_bare_doc(&db, &format!("plain-{i}.pdf")).await;
+        commit(
+            &db.state,
+            &robert,
+            "bill.create",
+            json!({
+                "vendor_id": v_plain,
+                "invoice_number": format!("PL-{i}"),
+                "invoice_date": "2026-11-01",
+                "amount_cents": 10_000,
+                "document_id": doc
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 2. 10 older bills with no document (excluded in SQL).
+    for i in 0..10 {
+        commit(
+            &db.state,
+            &robert,
+            "bill.create",
+            json!({
+                "vendor_id": v,
+                "invoice_number": format!("NODOC-{i}"),
+                "invoice_date": "2026-11-02",
+                "amount_cents": 10_000
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 3. 55 older bills (> PER_TICK = 50) that were already attempted for the
+    //    current candidate set (5 at the 3-attempt cap excluded in SQL, 50 with
+    //    1 attempt skipped as `already_attempted_for_candidates`).
+    let first_doc = upload_pdf(&db, "seed.pdf", &["Busy Vendor", "No address here"]).await;
+    let first_bill = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "SEED-0",
+            "invoice_date": "2026-11-03",
+            "amount_cents": 10_000,
+            "document_id": first_doc
+        }),
+    )
+    .await
+    .unwrap();
+    let first_bill_id: Uuid = first_bill["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    fake.answer(StatusCode::OK, claude_says(&json!({ "locations": [] })));
+    let seed_res = commit(
+        &db.state,
+        &agent("workflow"),
+        "po.match_suggest",
+        json!({ "bill_id": first_bill_id }),
+    )
+    .await
+    .unwrap();
+    let fingerprint = seed_res["result"]["suggestion"]["candidate_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seed_calls = fake.calls();
+    assert_eq!(seed_calls, 1);
+
+    let tried_at = *db.clock.lock().unwrap();
+    for i in 0..55 {
+        let doc = insert_bare_doc(&db, &format!("tried-{i}.pdf")).await;
+        let b = commit(
+            &db.state,
+            &robert,
+            "bill.create",
+            json!({
+                "vendor_id": v,
+                "invoice_number": format!("TRIED-{i}"),
+                "invoice_date": "2026-11-04",
+                "amount_cents": 10_000,
+                "document_id": doc
+            }),
+        )
+        .await
+        .unwrap();
+        let bid: Uuid = b["result"]["bill"]["id"].as_str().unwrap().parse().unwrap();
+        let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+        let ev = json!({ "locations": [], "discarded_ungrounded": 0 });
+        let attempts = if i < 5 { 3 } else { 1 };
+        for _ in 0..attempts {
+            store::purchase_orders::insert_po_match_suggestion(
+                &mut tx,
+                store::DEFAULT_ORG,
+                &store::purchase_orders::NewPoMatchSuggestion {
+                    bill_id: bid,
+                    po_id: None,
+                    verified: false,
+                    evidence: &ev,
+                    reason: None,
+                    status: "superseded",
+                    decided_by: None,
+                    decided_at: None,
+                    candidate_fingerprint: &fingerprint,
+                    provider: Some("anthropic"),
+                    model: Some("claude-sonnet-5-5"),
+                    reading_id: None,
+                    error: None,
+                    created_by: "workflow",
+                    created_at: tried_at,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    // 4. Advance clock and add 1 newer eligible bill (with an older stale
+    //    fingerprint and newer `created_at` so it sorts AFTER all 50+ older
+    //    tried bills, verifying cursor paging reaches it within two passes).
+    db.advance(1);
+    let eligible_doc = upload_pdf(
+        &db,
+        "eligible.pdf",
+        &["Busy Vendor", "Deliver to: 120 Main St", "Total $500.00"],
+    )
+    .await;
+    let eligible = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "ELIG-1",
+            "invoice_date": "2026-11-15",
+            "amount_cents": 50_000,
+            "document_id": eligible_doc
+        }),
+    )
+    .await
+    .unwrap();
+    let eligible_id: Uuid = eligible["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let newer_tried_at = *db.clock.lock().unwrap();
+    let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+    let ev = json!({ "locations": [], "discarded_ungrounded": 0 });
+    store::purchase_orders::insert_po_match_suggestion(
+        &mut tx,
+        store::DEFAULT_ORG,
+        &store::purchase_orders::NewPoMatchSuggestion {
+            bill_id: eligible_id,
+            po_id: None,
+            verified: false,
+            evidence: &ev,
+            reason: None,
+            status: "superseded",
+            decided_by: None,
+            decided_at: None,
+            candidate_fingerprint: "stale-fingerprint",
+            provider: Some("anthropic"),
+            model: Some("claude-sonnet-5-5"),
+            reading_id: None,
+            error: None,
+            created_by: "workflow",
+            created_at: newer_tried_at,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Queue exactly ONE fake-model answer for the newer eligible bill.
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "service_address", "quote": "120 Main St", "page": 1 }]
+        })),
+    );
+
+    // Within two passes, the newer eligible bill gets its suggestion and the
+    // fake model is called only once (beyond the seed call).
+    let p1 = payvy_server::payment_worker::suggest_po_matches(&db.state)
+        .await
+        .unwrap();
+    let p2 = payvy_server::payment_worker::suggest_po_matches(&db.state)
+        .await
+        .unwrap();
+    assert_eq!(p1 + p2, 1);
+    assert_eq!(fake.calls() - seed_calls, 1);
+
+    let detail = commit(
+        &db.state,
+        &robert,
+        "bill.get",
+        json!({ "bill_id": eligible_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        detail["result"]["purchase_orders"]["suggestion"]["status"],
+        "open"
+    );
+    assert_eq!(
+        detail["result"]["purchase_orders"]["suggestion"]["po_id"],
+        po_id
+    );
 
     db.drop().await;
 }

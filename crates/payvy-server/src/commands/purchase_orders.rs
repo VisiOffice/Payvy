@@ -3620,10 +3620,14 @@ pub async fn match_retry(cx: &mut Cx<'_>, input: MatchRetry) -> Result<Value, Co
     let bill = store::get_bill(&mut cx.tx, input.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
-    if bill.state != payvy_domain::bills::State::Open {
+    if bill.state != payvy_domain::bills::State::Open || bill.released_at.is_some() {
         return Err(CommandError::Conflict(format!(
-            "bill is {}; only open bills can be matched",
-            bill.state.as_str()
+            "bill is {}; only open, unreleased bills can be matched",
+            if bill.released_at.is_some() {
+                "released"
+            } else {
+                bill.state.as_str()
+            }
         )));
     }
     if !po_store::allocations_for_bill(&mut cx.tx, bill.id)
@@ -3928,7 +3932,7 @@ pub async fn example_retire(cx: &mut Cx<'_>, input: ExampleRetire) -> Result<Val
 
 // ── Phase 2: model-located PO hints and suggestions ──────────────────────────
 
-const MAX_SUGGEST_ATTEMPTS: usize = 3;
+use payvy_domain::purchase_orders::MAX_SUGGEST_ATTEMPTS;
 const MAX_PROMPT_EXAMPLES: usize = 5;
 
 async fn reader_unavailable_note(cx: &mut Cx<'_>) -> Result<Option<String>, CommandError> {
@@ -4053,10 +4057,14 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
     let bill = store::get_bill(&mut cx.tx, input.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
-    if bill.state != payvy_domain::bills::State::Open {
+    if bill.state != payvy_domain::bills::State::Open || bill.released_at.is_some() {
         return Err(CommandError::Conflict(format!(
-            "bill is {}; only open bills can be matched",
-            bill.state.as_str()
+            "bill is {}; only open, unreleased bills can be matched",
+            if bill.released_at.is_some() {
+                "released"
+            } else {
+                bill.state.as_str()
+            }
         )));
     }
     if !po_store::allocations_for_bill(&mut cx.tx, bill.id)
@@ -4320,6 +4328,7 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
     if bill.state != payvy_domain::bills::State::Open
+        || bill.released_at.is_some()
         || !po_store::allocations_for_bill(&mut cx.tx, bill.id)
             .await?
             .is_empty()

@@ -729,10 +729,12 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
   async function rejectSuggestion(suggestionId: string, chosenPoId?: string) {
     setSuggestionBusy(true);
     try {
-      await run('po.suggestion_reject', {
+      const input = {
         suggestion_id: suggestionId,
         ...(chosenPoId ? { chosen_po_id: chosenPoId } : {}),
-      });
+      };
+      const p = await previewCommand('po.suggestion_reject', input);
+      await run('po.suggestion_reject', input, p.confirm_token);
       toast({ body: chosenPoId ? 'Reserved against chosen purchase order' : 'Dismissed PO suggestion' });
       setChoosingOther(false);
       onChange();

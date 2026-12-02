@@ -598,6 +598,7 @@ pub fn diagnose_auto_match(
 // ── Model-located PO hints (Phase 2) ────────────────────────────────────────
 
 pub const LOCATE_PROMPT_VERSION: &str = "po-locate-v1-2026-12-01";
+pub const MAX_SUGGEST_ATTEMPTS: usize = 3;
 
 /// System instructions for the PO-hint locator call. The model only locates
 /// verbatim printed text; Payvy grounds it and runs the existing plain rule.

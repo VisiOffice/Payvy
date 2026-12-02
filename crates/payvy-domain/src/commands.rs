@@ -643,8 +643,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "po.suggestion_reject",
-        summary: "Reject an open PO match suggestion (person only), optionally with a reason and/or chosen_po_id to apply a different PO instead.",
-        tier: RiskTier::Routine,
+        summary: "Reject an open PO match suggestion (person only, confirmed), optionally with a reason and/or chosen_po_id to apply a different PO instead.",
+        tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","required":["suggestion_id"],"properties":{"suggestion_id":{"type":"string","format":"uuid"},"reason":{"type":"string"},"chosen_po_id":{"type":"string","format":"uuid"}}}"#,

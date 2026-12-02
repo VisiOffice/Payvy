@@ -597,8 +597,8 @@
       "name": "po.suggestion_reject",
       "permission": "prepare",
       "person_only": true,
-      "summary": "Reject an open PO match suggestion (person only), optionally with a reason and/or chosen_po_id to apply a different PO instead.",
-      "tier": "routine"
+      "summary": "Reject an open PO match suggestion (person only, confirmed), optionally with a reason and/or chosen_po_id to apply a different PO instead.",
+      "tier": "confirmed"
     },
     {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\",\"authorized_excess_cents\",\"reason\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"authorized_excess_cents\":{\"type\":\"integer\",\"minimum\":0},\"reason\":{\"type\":\"string\"}}}",

@@ -389,7 +389,7 @@ can ask the configured extraction model to locate printed text on the invoice.
   - `plain`: no model call (Phase 1 only).
   - `suggest` (default): verified and unverified results are stored in `po_match_suggestions` for a
     person to accept (`po.suggestion_accept`, Confirmed, person-only) or reject
-    (`po.suggestion_reject`, person-only, with optional `reason` and `chosen_po_id`). Accepting
+    (`po.suggestion_reject`, Confirmed, person-only, with optional `reason` and `chosen_po_id`). Accepting
     reserves via `po.match_apply` and saves grounded matching quotes as `vendor_field_examples`
     (`source: suggestion_accepted`).
   - `auto`: a verified location reserves immediately as `workflow` (`rule: "model_located"`, quote

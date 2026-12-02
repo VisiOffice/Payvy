@@ -1929,31 +1929,76 @@ pub async fn supersede_open_po_match_suggestion(tx: &mut Tx, bill_id: Uuid) -> a
     Ok(())
 }
 
-/// Open, unallocated bills with no open suggestion whose vendor has at least
-/// one active PO, oldest first, for the background suggestion worker.
-pub async fn bills_needing_po_suggestion(tx: &mut Tx, limit: i64) -> anyhow::Result<Vec<Uuid>> {
+/// Cursor for paging `bills_needing_po_suggestion` across worker ticks:
+/// `(last_tried_at, received_at, bill_id)`.
+pub type PoSuggestionCursor = (Option<DateTime<Utc>>, DateTime<Utc>, Uuid);
+
+/// Open, unallocated bills with a filed document, no open suggestion, fewer
+/// than `max_attempts` prior attempts, a non-`plain` pinned matching policy
+/// (no pin reads default `'suggest'`), and at least one active PO on their
+/// vendor. Ordered never-tried first (`last_tried_at ASC NULLS FIRST`), then
+/// oldest `received_at`, then `id`. `after` advances past already-seen rows
+/// across ticks so skipped bills never starve newer ones.
+pub async fn bills_needing_po_suggestion(
+    tx: &mut Tx,
+    limit: i64,
+    max_attempts: i64,
+    after: Option<PoSuggestionCursor>,
+) -> anyhow::Result<Vec<(Uuid, Option<DateTime<Utc>>, DateTime<Utc>)>> {
+    let has_after = after.is_some();
+    let after_tried = after.and_then(|(t, _, _)| t);
+    let after_received = after.map(|(_, r, _)| r);
+    let after_id = after.map(|(_, _, id)| id);
     let rows = sqlx::query(
-        "SELECT b.id \
-         FROM bills b \
-         WHERE b.state = 'open' \
-           AND b.released_at IS NULL \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM po_allocations a \
-               WHERE a.bill_id = b.id AND a.state <> 'released' \
-           ) \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM po_match_suggestions s \
-               WHERE s.bill_id = b.id AND s.status = 'open' \
-           ) \
-           AND EXISTS ( \
-               SELECT 1 FROM purchase_orders p \
-               WHERE p.vendor_id = b.vendor_id AND p.status = 'active' \
-           ) \
-         ORDER BY b.received_at ASC, b.id ASC \
+        "WITH candidates AS ( \
+             SELECT b.id, \
+                    b.received_at, \
+                    (SELECT MAX(s.created_at) FROM po_match_suggestions s WHERE s.bill_id = b.id) AS last_tried_at \
+             FROM bills b \
+             WHERE b.state = 'open' \
+               AND b.released_at IS NULL \
+               AND EXISTS (SELECT 1 FROM documents d WHERE d.bill_id = b.id) \
+               AND COALESCE((SELECT p.matching FROM vendor_po_policies p WHERE p.id = b.policy_version_id), 'suggest') <> 'plain' \
+               AND (SELECT COUNT(*) FROM po_match_suggestions s WHERE s.bill_id = b.id) < $2 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM po_allocations a \
+                   WHERE a.bill_id = b.id AND a.state <> 'released' \
+               ) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM po_match_suggestions s \
+                   WHERE s.bill_id = b.id AND s.status = 'open' \
+               ) \
+               AND EXISTS ( \
+                   SELECT 1 FROM purchase_orders p \
+                   WHERE p.vendor_id = b.vendor_id AND p.status = 'active' \
+               ) \
+         ) \
+         SELECT id, last_tried_at, received_at \
+         FROM candidates \
+         WHERE NOT $3::boolean \
+            OR ( \
+                CASE \
+                    WHEN $4::timestamptz IS NULL THEN \
+                        last_tried_at IS NOT NULL \
+                        OR (received_at, id) > ($5::timestamptz, $6::uuid) \
+                    ELSE \
+                        last_tried_at IS NOT NULL \
+                        AND (last_tried_at, received_at, id) > ($4::timestamptz, $5::timestamptz, $6::uuid) \
+                END \
+            ) \
+         ORDER BY last_tried_at ASC NULLS FIRST, received_at ASC, id ASC \
          LIMIT $1",
     )
     .bind(limit)
+    .bind(max_attempts)
+    .bind(has_after)
+    .bind(after_tried)
+    .bind(after_received)
+    .bind(after_id)
     .fetch_all(&mut **tx)
     .await?;
-    Ok(rows.into_iter().map(|r| r.get("id")).collect())
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("last_tried_at"), r.get("received_at")))
+        .collect())
 }
