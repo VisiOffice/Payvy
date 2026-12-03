@@ -182,6 +182,13 @@ the same check on demand; `payment.list` shows them):
 | Failed, cancelled, rejected | `failed` / `cancelled` / `rejected` | back to waiting for release, with the reason |
 | ACH returned (watched for 14 days after sending) | `returned` | reopened, waiting for release |
 
+The money is the truth, not the request. A transaction made from a request decides whatever the
+request says, and Payvy checks each listed transaction's `requestId` itself. A request the bank
+closed (cancelled, rejected) with no transaction under it is believed only after the account is
+searched for the one transaction carrying this payment's note ("Payvy bill …"), recipient and
+exact amount: the bank can close a request while the money goes out as a transaction that
+doesn't name it. One match is the payment; several is unclear and changes nothing.
+
 A payment recorded as failed, cancelled or rejected is final for the checker: Payvy does not ask
 about it again. If that record is wrong (the bank changed its answer, or an earlier lookup was
 refused), a person runs `payment.recheck { "payment_id": "…" }`, also on the bill's Activity tab
