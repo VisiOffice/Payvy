@@ -23,6 +23,7 @@ import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
 import { billStatus, eventLabel } from '../status';
 import { ReasonDialog } from '../inbox/ReasonDialog';
+import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill as BillT } from '../inbox/types';
 import { DueText } from '../Due';
@@ -73,6 +74,10 @@ interface Detail {
   /** While it waits for approval: whether you can give it, and who else can. */
   approval?: ApprovalTurn | null;
   can_release: boolean;
+  dispute?: Dispute | null;
+  invoiced_cents?: number;
+  disputed_cents?: number;
+  payable_cents?: number;
   card_on_file?: {
     card: { last_four: string; nickname: string | null } | null;
     ambiguous_cards: { last_four: string; nickname: string | null }[];
@@ -180,7 +185,7 @@ export function BillPage() {
   const [read, setRead] = useState<Read | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
-  const [open, setOpen] = useState<'release' | 'reject' | null>(null);
+  const [open, setOpen] = useState<'release' | 'reject' | 'dispute' | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const onCopyRef = useRef<((text: string) => void) | null>(null);
   const toast = useToast();
@@ -382,10 +387,18 @@ export function BillPage() {
           )}
           {status === 'awaiting_release' && detail.can_release && <Allowed command="bill.release"><Button label="Pay…" variant="primary" onClick={() => setOpen('release')} /></Allowed>}
           <Allowed command="bill.reject"><Button label="Reject" variant="ghost" onClick={() => setOpen('reject')} /></Allowed>
+          {!detail.dispute || detail.dispute.status === 'closed' ? (
+            <Allowed command="bill.dispute"><Button label="Pay a different amount" variant="ghost" onClick={() => setOpen('dispute')} /></Allowed>
+          ) : null}
         </HStack>
       )}
       {status === 'awaiting_approval' && detail.approval && !detail.approval.can_approve && (
         <Banner status="info" title="Waiting on someone else" description={waitingOnOthers(detail.approval)} />
+      )}
+
+      {detail.dispute && (
+        <DisputeCard dispute={detail.dispute} invoiced={detail.invoiced_cents ?? b.amount_cents}
+          documents={detail.documents} onChanged={() => void load()} />
       )}
 
       <TabList value={tab} onChange={selectTab} hasDivider role="tablist">
@@ -409,6 +422,13 @@ export function BillPage() {
                 )}
               </MetadataListItem>
               {b.memo && <MetadataListItem label="Memo">{b.memo}</MetadataListItem>}
+              {detail.dispute && (
+                <>
+                  <MetadataListItem label="Invoiced">{money(detail.invoiced_cents ?? b.amount_cents)}</MetadataListItem>
+                  <MetadataListItem label="Disputed">{money(detail.disputed_cents ?? 0)}</MetadataListItem>
+                  <MetadataListItem label="To pay">{money(detail.payable_cents ?? b.amount_cents)}</MetadataListItem>
+                </>
+              )}
               {detail.card_on_file?.card && (
                 <MetadataListItem label="Card on file">
                   ••{detail.card_on_file.card.last_four}
@@ -616,6 +636,11 @@ export function BillPage() {
         <div className="payvy-page payvy-page-narrow">{side}</div>
       )}
 
+      {open === 'dispute' && (
+        <DisputeDialog billId={b.id} invoiced={detail.invoiced_cents ?? b.amount_cents}
+          payableNow={detail.payable_cents ?? b.amount_cents} documents={detail.documents}
+          onClose={() => setOpen(null)} onDone={() => { setOpen(null); void load(); }} />
+      )}
       {open === 'release' && (
         <ReleaseDialog
           bill={b}

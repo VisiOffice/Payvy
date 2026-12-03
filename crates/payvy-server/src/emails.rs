@@ -351,6 +351,8 @@ pub struct Remittance<'a> {
     pub card_last_four: Option<&'a str>,
     /// What a person typed as the payment reference (outside kind only).
     pub reference: Option<&'a str>,
+    /// A dispute on this bill: (invoiced cents, withheld cents, reason).
+    pub dispute: Option<(i64, i64, &'a str)>,
 }
 
 /// The frame for mail that carries no link at all: the wordmark, the
@@ -403,6 +405,11 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
         _ => format!("{} sent a payment to {}.", r.company, r.vendor),
     };
     lines.push(format!("Amount: {}", money(r.amount_cents)));
+    if let Some((invoiced, withheld, reason)) = r.dispute {
+        lines.push(format!("Invoiced: {}", money(invoiced)));
+        lines.push(format!("Withheld as disputed: {}", money(withheld)));
+        lines.push(format!("Dispute reason: {reason}"));
+    }
     match r.kind {
         "card" => {
             if let Some(last_four) = r.card_last_four.filter(|s| !s.is_empty()) {
@@ -681,6 +688,7 @@ mod tests {
                     bank_memo: Some("Invoice INV-1042"),
                     card_last_four: None,
                     reference: None,
+                    dispute: None,
                 }),
             ),
         ] {
@@ -710,6 +718,7 @@ mod remittance_tests {
             bank_memo: Some("Invoice INV-1042"),
             card_last_four: None,
             reference: None,
+            dispute: None,
         })
     }
 
@@ -753,6 +762,7 @@ mod remittance_tests {
             bank_memo: None,
             card_last_four: Some("4242"),
             reference: None,
+            dispute: None,
         });
         assert!(card.text.contains("charged the card on file"));
         assert!(card.text.contains("ending 4242"));
@@ -772,6 +782,7 @@ mod remittance_tests {
             bank_memo: None,
             card_last_four: None,
             reference: Some("CHK-77"),
+            dispute: None,
         });
         assert!(outside.subject.contains("recorded as paid"));
         assert!(outside.text.contains("recorded this invoice as paid"));
@@ -796,6 +807,7 @@ mod remittance_tests {
             bank_memo: Some("Invoice INV-1"),
             card_last_four: None,
             reference: None,
+            dispute: None,
         });
         let html = escaped.html.unwrap();
         assert!(!html.contains("<script>"));

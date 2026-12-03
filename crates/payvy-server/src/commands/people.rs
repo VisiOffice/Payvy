@@ -238,6 +238,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 payable_by_override: false,
                 declared_paid_outside: None,
                 card_conflict: None,
+                disputed: None,
                 auto_pay_limit: limits.for_vendor(bill.vendor_id),
                 now: cx.now,
             },

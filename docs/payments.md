@@ -344,3 +344,5 @@ a bill paid when one plainly pays it. See [cards.md](cards.md).
 - Ramp and Brex.
 - Paying through Rho (its current API doesn't offer it to us), and stored
   Rho transaction sync for reconciliation matching.
+
+A disputed bill pays its payable amount (the invoiced amount less what a dispute withholds), never the invoiced amount. See `docs/disputes.md`.

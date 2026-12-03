@@ -11,6 +11,8 @@ mod invoice_reviews;
 pub use invoice_reviews::*;
 mod ledger;
 pub use ledger::*;
+mod disputes;
+pub use disputes::*;
 mod notifications;
 mod oauth;
 mod remittances;

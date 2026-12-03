@@ -82,6 +82,8 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         })
         .collect();
     let card = super::cards::on_file(cx, v.id).await?;
+    let (od_count, od_total) = store::open_dispute_totals(&mut cx.tx, v.id).await?;
+    let open_disputes = json!({ "count": od_count, "total_cents": od_total });
     let mut cards_list = Vec::new();
     for k in store::cards::active_vendor_cards(&mut cx.tx, v.id).await? {
         cards_list.push(super::cards::described_card(cx, &k).await?);
@@ -101,7 +103,8 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
     Ok(
         json!({ "vendor": v, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
-               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges, "field_examples": field_examples }),
+               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges,
+               "open_disputes": open_disputes, "field_examples": field_examples }),
     )
 }
 

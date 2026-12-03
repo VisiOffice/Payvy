@@ -357,6 +357,13 @@ pub fn release_refusal(overridden_by: Option<&str>, who: &str) -> Option<&'stati
         .then_some("You permitted this bill's PO exception, so someone else must release it.")
 }
 
+/// Whoever opened a bill's dispute can't be the one who releases it:
+/// the same separation as for an override.
+pub fn dispute_release_refusal(opened_by: Option<&str>, who: &str) -> Option<&'static str> {
+    (opened_by == Some(who))
+        .then_some("You opened this bill's dispute, so someone else must release it.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +423,7 @@ mod tests {
                     payable_by_override: false,
                     declared_paid_outside: None,
                     card_conflict: None,
+                    disputed: None,
                     now: at(),
                     auto_pay_limit: crate::workflow::AutoPayLimit::effective(None, None),
                 },

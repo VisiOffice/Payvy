@@ -42,6 +42,7 @@ async fn evaluate_with_outside(
     // automatic pay step, so it is never ready_to_pay.
     let payable_by_override = super::purchase_orders::payable_by_override(cx, bill).await?;
     let card_conflict = super::cards::card_conflict(cx, bill).await?;
+    let disputed = dispute_reason(cx, bill).await?;
     Ok(workflow::evaluate(
         workflow,
         &Facts {
@@ -54,6 +55,7 @@ async fn evaluate_with_outside(
             payable_by_override,
             declared_paid_outside,
             card_conflict,
+            disputed,
             auto_pay_limit,
             now: cx.now,
         },
@@ -273,7 +275,11 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         }
         None => None,
     };
+    let dispute = store::current_for_bill(&mut cx.tx, bill.id).await?;
+    let (disputed_cents, payable_cents) = payable(cx, &bill).await?;
     Ok(json!({
+        "dispute": dispute, "invoiced_cents": bill.amount_cents,
+        "disputed_cents": disputed_cents, "payable_cents": payable_cents,
         "arrivals": arrivals,
         "received_count": received_count,
         "pending_revision": pending_revision,
@@ -740,6 +746,15 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             .map(|s| s.bill_id)
             .collect();
     let builtin = Workflow::builtin_default();
+    let disputed_map = store::disputed_for_bills(
+        &mut cx.tx,
+        &all_ids,
+        &bills
+            .iter()
+            .map(|b| (b.id, b.amount_cents))
+            .collect::<Vec<_>>(),
+    )
+    .await?;
 
     let mut out = Vec::new();
     for bill in &bills {
@@ -833,7 +848,12 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         let outside_payment =
             super::purchase_orders::bill_outside_payment_summary_from(cx, bill, &outside_state)
                 .await?;
+        let (row_disputed, row_payable) = disputed_map
+            .get(&bill.id)
+            .copied()
+            .unwrap_or((0, bill.amount_cents));
         let mut item = json!({ "bill": bill, "progress": progress.map(|p| p.status),
+            "disputed_cents": row_disputed, "payable_cents": row_payable,
             "can_release": releaseable, "overridden_by": overridden_by,
             "received_count": received_count,
             "pending_revision_amount_cents": pending_amount,
@@ -879,6 +899,41 @@ async fn pending_revision(
 /// An undecided revision stops payment: the amount that would leave is
 /// exactly what is in dispute. (mark_paid only warns, like a PO exception:
 /// it records a payment that already happened.)
+/// (disputed cents still withheld, what Payvy pays) for a bill, from
+/// its disputes. One helper; every payer and matcher uses it.
+pub(super) async fn payable(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+) -> Result<(payvy_domain::Cents, payvy_domain::Cents), CommandError> {
+    let disputed = store::counting_disputed_cents(&mut cx.tx, bill.id).await?;
+    Ok((
+        disputed,
+        payvy_domain::bills::payable_cents(bill.amount_cents, disputed),
+    ))
+}
+
+/// Why a disputed bill waits for a person at an automatic pay step, or
+/// None: an open dispute counts, and so does one closed as written off
+/// or credited (the bill was or will be paid short by decision).
+pub(super) async fn dispute_reason(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+) -> Result<Option<String>, CommandError> {
+    let Some(d) = store::current_for_bill(&mut cx.tx, bill.id).await? else {
+        return Ok(None);
+    };
+    let counts = d.status == "open"
+        || matches!(d.outcome.as_deref(), Some("written_off") | Some("credited"));
+    if !counts {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{} of this bill is disputed: {}",
+        workflow::dollars(d.disputed_cents),
+        d.reason
+    )))
+}
+
 async fn ensure_no_pending_revision(cx: &mut Cx<'_>, bill: &Bill) -> Result<(), CommandError> {
     if let Some(a) = pending_revision(cx, bill.id).await? {
         return Err(CommandError::Conflict(format!(
@@ -902,6 +957,18 @@ async fn decide_revision(
         CommandError::Conflict("no revised invoice is waiting for a decision".into())
     })?;
     if accept {
+        // A dispute must stay partial: accepting an amount at or below
+        // what is disputed can't stand over the dispute.
+        let open_dispute = store::open_for_bill(&mut cx.tx, bill.id).await?;
+        if let Some(d) = &open_dispute
+            && d.disputed_cents >= arrival.amount_cents
+        {
+            return Err(CommandError::Conflict(format!(
+                "this bill has {} disputed, at or over the revised amount {}; close the dispute first (bill.dispute_close)",
+                workflow::dollars(d.disputed_cents),
+                workflow::dollars(arrival.amount_cents)
+            )));
+        }
         // Q8: allocations may not exceed the bill, wherever its amount
         // changes. An override voids itself on a changed amount (its
         // fingerprint no longer matches); allocations are reversed by an
@@ -935,6 +1002,23 @@ async fn decide_revision(
             cx.now,
         )
         .await?;
+        // A copy at exactly the payable amount is the corrected
+        // invoice: accepting it closes the dispute as corrected.
+        if let Some(d) = &open_dispute
+            && arrival.amount_cents
+                == payvy_domain::bills::payable_cents(bill.amount_cents, d.disputed_cents)
+        {
+            store::close_dispute(&mut cx.tx, d.id, "corrected", None, &cx.actor.name, cx.now)
+                .await?;
+            cx.emit(
+                "bill.dispute_closed",
+                bill.id,
+                json!({ "bill_id": bill.id, "dispute_id": d.id, "outcome": "corrected",
+                        "disputed_cents": d.disputed_cents, "closed_by": cx.actor.name,
+                        "via": "bill.revision_accept" }),
+            )
+            .await?;
+        }
         cx.emit(
             "bill.revision_accepted",
             bill.id,
@@ -976,6 +1060,206 @@ pub async fn revision_reject(
     input: RevisionDecision,
 ) -> Result<Value, CommandError> {
     decide_revision(cx, input.bill_id, false).await
+}
+
+// ── Disputes ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisputeOpen {
+    bill_id: Uuid,
+    disputed_cents: i64,
+    reason: String,
+    evidence_document_id: Option<Uuid>,
+}
+
+/// Dispute part of a bill: the bill keeps the invoiced amount and
+/// Payvy pays the rest. Person-only; opening or closing uses the
+/// permission bill.approve uses (the people who sign off on bills).
+pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, CommandError> {
+    let reason = text(Some(input.reason))
+        .ok_or_else(|| CommandError::Invalid("a reason is required".into()))?;
+    let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
+    if bill.released_at.is_some() || matches!(progress.status, Status::Released { .. }) {
+        return Err(CommandError::Conflict(
+            "this bill has already been released".into(),
+        ));
+    }
+    let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
+    if payments.iter().any(|p| super::payments::is_live(&p.status)) {
+        return Err(CommandError::Conflict(
+            "this bill has a live payment".into(),
+        ));
+    }
+    ensure_no_pending_revision(cx, &bill).await?;
+    if !payvy_domain::bills::dispute_is_partial(bill.amount_cents, input.disputed_cents) {
+        return Err(CommandError::Invalid(format!(
+            "a dispute withholds part of a bill: at least a cent and less than the invoiced {}; refusing the whole invoice is bill.reject",
+            workflow::dollars(bill.amount_cents)
+        )));
+    }
+    if let Some(doc_id) = input.evidence_document_id {
+        store::get_document(&mut cx.tx, doc_id)
+            .await?
+            .ok_or(CommandError::NotFound("evidence document"))?;
+    }
+    if store::open_for_bill(&mut cx.tx, bill.id).await?.is_some() {
+        return Err(CommandError::Conflict(
+            "this bill already has an open dispute; close it as withdrawn to change it".into(),
+        ));
+    }
+    let dispute = store::open_dispute(
+        &mut cx.tx,
+        cx.org,
+        bill.id,
+        input.disputed_cents,
+        &reason,
+        input.evidence_document_id,
+        &cx.actor.name,
+        cx.now,
+    )
+    .await?;
+    let (_, payable_now) = payable(cx, &bill).await?;
+    super::purchase_orders::resize_allocations(cx, &bill, payable_now, "dispute opened").await?;
+    cx.emit(
+        "bill.dispute_opened",
+        bill.id,
+        json!({ "bill_id": bill.id, "dispute_id": dispute.id,
+                "invoiced_cents": bill.amount_cents, "disputed_cents": input.disputed_cents,
+                "payable_cents": payable_now, "reason": reason,
+                "evidence_document_id": input.evidence_document_id, "opened_by": cx.actor.name }),
+    )
+    .await?;
+    detail(cx, bill.id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisputeClose {
+    dispute_id: Uuid,
+    outcome: String,
+    note: Option<String>,
+}
+
+pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value, CommandError> {
+    if !["withdrawn", "corrected", "credited", "written_off"].contains(&input.outcome.as_str()) {
+        return Err(CommandError::Invalid(
+            "outcome is withdrawn, corrected, credited or written_off".into(),
+        ));
+    }
+    let note = text(input.note);
+    if matches!(input.outcome.as_str(), "credited" | "written_off") && note.is_none() {
+        return Err(CommandError::Invalid(format!(
+            "a {} dispute needs a note saying what happened",
+            input.outcome
+        )));
+    }
+    let dispute = store::lock_dispute(&mut cx.tx, input.dispute_id)
+        .await?
+        .ok_or(CommandError::NotFound("dispute"))?;
+    if dispute.status == "closed" {
+        return Err(CommandError::Conflict(
+            "this dispute is already closed".into(),
+        ));
+    }
+    let bill = store::get_bill(&mut cx.tx, dispute.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+
+    // Withdrawing before payment raises what is paid again: allocations
+    // grow back first (or the close refuses, clearly). Approvals are
+    // untouched, exactly as when bill.revision_accept raises an amount:
+    // evaluation over the restored amount re-engages any amount-gated
+    // step, and approvals already given on other steps stand.
+    let paid_short = bill.state == State::Paid;
+    if input.outcome == "withdrawn" && !paid_short {
+        let counting_after =
+            store::counting_disputed_cents(&mut cx.tx, bill.id).await? - dispute.disputed_cents;
+        let target = payvy_domain::bills::payable_cents(bill.amount_cents, counting_after);
+        super::purchase_orders::resize_allocations(cx, &bill, target, "dispute withdrawn").await?;
+    }
+    let closed = store::close_dispute(
+        &mut cx.tx,
+        dispute.id,
+        &input.outcome,
+        note.as_deref(),
+        &cx.actor.name,
+        cx.now,
+    )
+    .await?
+    .ok_or(CommandError::NotFound("dispute"))?;
+
+    // Withdrawn after the bill was paid short: the remainder is a new
+    // bill of its own, through the vendor's workflow like any bill. No
+    // second payment is ever attached to the original bill.
+    let mut remainder_bill_id = None;
+    if input.outcome == "withdrawn" && paid_short {
+        let created = create(
+            cx,
+            Create {
+                vendor_id: bill.vendor_id,
+                invoice_number: format!("{}-BAL", bill.invoice_number),
+                invoice_date: cx.now.date_naive(),
+                due_date: None,
+                amount_cents: dispute.disputed_cents,
+                memo: Some(format!(
+                    "Balance of invoice {} after a withdrawn dispute",
+                    bill.invoice_number
+                )),
+                external_ref: None,
+                lines: vec![],
+                allow_duplicate: false,
+                document_id: None,
+                extraction_id: None,
+                review_id: None,
+                po_number: None,
+                service_address: bill.service_address.clone(),
+                pages: None,
+                expected_version: None,
+            },
+        )
+        .await?;
+        let new_id = created["bill"]["id"].as_str().map(str::to_owned);
+        if let Some(id_str) = &new_id
+            && let Ok(new_uuid) = id_str.parse::<Uuid>()
+        {
+            cx.emit(
+                "bill.balance_created",
+                new_uuid,
+                json!({ "bill_id": new_uuid, "original_bill_id": bill.id,
+                        "dispute_id": dispute.id, "amount_cents": dispute.disputed_cents }),
+            )
+            .await?;
+        }
+        remainder_bill_id = new_id;
+    }
+
+    cx.emit(
+        "bill.dispute_closed",
+        bill.id,
+        json!({ "bill_id": bill.id, "dispute_id": dispute.id, "outcome": input.outcome,
+                "disputed_cents": dispute.disputed_cents, "note": note,
+                "closed_by": cx.actor.name, "remainder_bill_id": remainder_bill_id }),
+    )
+    .await?;
+    let _ = closed;
+    detail(cx, bill.id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisputesIn {
+    vendor_id: Option<Uuid>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+/// Disputes across bills, for the vendor page and reporting.
+pub async fn disputes(cx: &mut Cx<'_>, input: DisputesIn) -> Result<Value, CommandError> {
+    let limit = input.limit.unwrap_or(100).clamp(1, 500);
+    let rows =
+        store::list_disputes(&mut cx.tx, input.vendor_id, input.status.as_deref(), limit).await?;
+    Ok(json!({ "disputes": rows }))
 }
 
 // ── Workflow facts ──────────────────────────────────────────────────────────
@@ -1150,6 +1434,14 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     ensure_no_pending_revision(cx, &bill).await?;
     super::purchase_orders::ensure_payable(cx, &bill).await?;
     super::purchase_orders::ensure_not_overrider(cx, &bill).await?;
+    // Whoever opened the dispute doesn't release the bill (the same
+    // separation as for an override).
+    if let Some(open) = store::open_for_bill(&mut cx.tx, bill.id).await?
+        && let Some(why) =
+            payvy_domain::duties::dispute_release_refusal(Some(&open.opened_by), &cx.actor.name)
+    {
+        return Err(CommandError::Forbidden(why.into()));
+    }
     // With a paying bank connected, a release pays through it, to the payee a
     // person accepted for this vendor. With no paying bank — Rho connected
     // or none — a release records that it will be paid elsewhere, exactly
@@ -1229,7 +1521,10 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         _ => None,
     };
     store::release_bill(&mut cx.tx, bill.id, &cx.actor.name, cx.now).await?;
-    let plan = pay.as_ref().map(|(c, p)| payments::plan(&bill, c, p));
+    let (_, release_payable) = payable(cx, &bill).await?;
+    let plan = pay
+        .as_ref()
+        .map(|(c, p)| payments::plan_for(c, p, release_payable));
     let card_plan = card
         .as_ref()
         .filter(|_| !input.pay_elsewhere && outside_decl.is_none())
@@ -1310,7 +1605,9 @@ pub(super) async fn settle_by_declaration(
     let bill = store::get_bill(&mut cx.tx, bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
-    if bill.state != State::Open || bill.amount_cents != decl.amount_cents {
+    // The declaration settles what the bill will pay, not the invoice.
+    let (_, payable_now) = payable(cx, &bill).await?;
+    if bill.state != State::Open || payable_now != decl.amount_cents {
         return Ok(false);
     }
     if !super::purchase_orders::is_outside_payment_effective(cx, &bill, decl).await? {
@@ -1342,12 +1639,15 @@ pub(super) async fn settle_by_declaration(
     )
     .await?;
     store::purchase_orders::set_outside_payment_bill(&mut cx.tx, decl.id, bill.id).await?;
+    let (disputed_cents, payable_cents) = payable(cx, &bill).await?;
     cx.emit(
         "bill.paid",
         bill.id,
         json!({
             "bill_id": bill.id,
-            "amount_cents": bill.amount_cents,
+            "amount_cents": payable_cents,
+            "invoiced_cents": bill.amount_cents,
+            "disputed_cents": disputed_cents,
             "paid_on": paid_on,
             "method": bill_method,
             "declared_method": decl.method,
@@ -1381,7 +1681,9 @@ pub(super) async fn settle_by_card(
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
     // Matched while pending and posted for a different amount: a person looks.
-    if bill.state != State::Open || bill.amount_cents != charge.amount_cents {
+    // The charge pays what the bill will pay (the payable amount).
+    let (_, payable_now) = payable(cx, &bill).await?;
+    if bill.state != State::Open || payable_now != charge.amount_cents {
         return Ok(false);
     }
     let (bill, _, progress) = open_bill(cx, bill_id).await?;
@@ -1409,11 +1711,13 @@ pub(super) async fn settle_by_card(
         Some(&charge.transaction_id),
     )
     .await?;
+    let (disputed_cents, payable_cents) = payable(cx, &bill).await?;
     cx.emit_as(
         super::cards::MATCHER,
         "bill.paid",
         bill.id,
-        json!({ "bill_id": bill.id, "amount_cents": bill.amount_cents, "paid_on": paid_on,
+        json!({ "bill_id": bill.id, "amount_cents": payable_cents, "invoiced_cents": bill.amount_cents,
+                "disputed_cents": disputed_cents, "paid_on": paid_on,
                 "method": "card", "reference": charge.transaction_id, "via": "card",
                 "charge_id": charge.id, "card": format!("••{}", charge.last_four) }),
     )
@@ -1512,7 +1816,8 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
             ))
         })?;
     store::release_bill(&mut cx.tx, bill.id, "workflow", cx.now).await?;
-    let plan = payments::plan(&bill, &c, &payee);
+    let (_, auto_payable) = payable(cx, &bill).await?;
+    let plan = payments::plan_for(&c, &payee, auto_payable);
     cx.emit(
         "bill.auto_released",
         bill.id,
@@ -1604,10 +1909,13 @@ pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, Comman
         reference.as_deref(),
     )
     .await?;
+    let (disputed_cents, payable_cents) = payable(cx, &bill).await?;
     cx.emit(
         "bill.paid",
         bill.id,
-        json!({ "bill_id": bill.id, "amount_cents": bill.amount_cents, "paid_on": input.paid_on,
+        json!({ "bill_id": bill.id, "amount_cents": payable_cents,
+                "invoiced_cents": bill.amount_cents, "disputed_cents": disputed_cents,
+                "paid_on": input.paid_on,
                 "method": input.method, "reference": reference }),
     )
     .await?;

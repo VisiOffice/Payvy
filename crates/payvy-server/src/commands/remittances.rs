@@ -413,13 +413,29 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             bill.paid_reference.as_deref().map(redact_reference),
         ),
     };
+    let paid_cents = match r.kind.as_str() {
+        "bank" => store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
+            .await?
+            .map_or(bill.amount_cents, |p| p.amount_cents),
+        _ => super::bills::payable(cx, &bill).await?.1,
+    };
+    let dispute = match store::current_for_bill(&mut cx.tx, bill.id).await? {
+        Some(d)
+            if (d.status == "open"
+                || matches!(d.outcome.as_deref(), Some("written_off") | Some("credited")))
+                && d.disputed_cents > 0 =>
+        {
+            Some((bill.amount_cents, d.disputed_cents, d.reason.clone()))
+        }
+        _ => None,
+    };
     let mail = crate::emails::remittance(&crate::emails::Remittance {
         to: &r.email,
         reply_to: settings.reply_to.as_deref(),
         kind: &r.kind,
         company: &company.name,
         vendor: &vendor.name,
-        amount_cents: bill.amount_cents,
+        amount_cents: paid_cents,
         method: &method,
         on,
         invoice_number: &bill.invoice_number,
@@ -428,6 +444,9 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         bank_memo: r.bank_memo.as_deref(),
         card_last_four: card_last_four.as_deref(),
         reference: reference.as_deref(),
+        dispute: dispute
+            .as_ref()
+            .map(|(inv, withheld, reason)| (*inv, *withheld, reason.as_str())),
     });
     if cx.preview {
         return Ok(json!({ "remittance": r, "subject": mail.subject, "would_send": true }));

@@ -281,3 +281,38 @@ mod tests {
         );
     }
 }
+
+/// What Payvy pays on a bill: the invoiced amount less what a dispute
+/// withholds. `disputed_cents` is the open dispute's cents, or those of
+/// a dispute closed as written_off or credited (the caller sums the
+/// disputes that still count; a withdrawn or corrected dispute counts
+/// nothing). Derived, never stored.
+pub fn payable_cents(amount_cents: Cents, disputed_cents: Cents) -> Cents {
+    amount_cents - disputed_cents
+}
+
+/// A dispute is partial: it withholds some, never all, of a bill.
+pub fn dispute_is_partial(amount_cents: Cents, disputed_cents: Cents) -> bool {
+    disputed_cents > 0 && disputed_cents < amount_cents
+}
+
+#[cfg(test)]
+mod dispute_tests {
+    use super::*;
+
+    #[test]
+    fn payable_is_the_invoiced_amount_less_what_still_counts() {
+        assert_eq!(payable_cents(45_500, 0), 45_500);
+        assert_eq!(payable_cents(45_500, 2_000), 43_500);
+    }
+
+    #[test]
+    fn a_dispute_is_partial_only() {
+        assert!(!dispute_is_partial(45_500, 0));
+        assert!(!dispute_is_partial(45_500, -100));
+        assert!(dispute_is_partial(45_500, 1));
+        assert!(dispute_is_partial(45_500, 45_499));
+        assert!(!dispute_is_partial(45_500, 45_500));
+        assert!(!dispute_is_partial(45_500, 45_501));
+    }
+}

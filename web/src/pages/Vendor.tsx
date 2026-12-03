@@ -27,6 +27,7 @@ import { VendorAutoPayLimit } from './AutoPaySettings';
 import { VendorPoSettings, type FieldExample } from './VendorPoSettings';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
 import { VendorRemittance } from './VendorRemittance';
+import { OpenDisputes } from '../bills/OpenDisputes';
 import type { Listed } from '../bills/BillsTable';
 import { VendorActivity } from '../bills/VendorActivity';
 import { METHOD } from '../inbox/types';
@@ -218,6 +219,8 @@ export function VendorPage() {
                 setBills(r.result.bills);
               }} />
             </VStack>
+
+            <OpenDisputes vendorId={id} bills={bills} />
 
             <VStack gap={3} maxWidth={560}>
               <Heading level={2}>Account numbers</Heading>
