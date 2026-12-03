@@ -135,6 +135,59 @@ pub(super) async fn submit(
     apply(cx, row, bill, outcome).await
 }
 
+/// What Payvy writes on every payment it asks for; it names the bill.
+fn note(bill: &Bill) -> String {
+    format!("Payvy bill {}", bill.id)
+}
+
+/// Asks the bank where a payment it already has stands. A request the bank
+/// closed (cancelled, rejected) with no transaction under its id is not
+/// yet proof that nothing was paid: the money can go out as a transaction
+/// that doesn't name the request. So before that answer is believed, the
+/// account is searched for the one transaction carrying this payment's
+/// note, recipient and amount; if it is there, it is the answer.
+async fn observe(
+    cx: &mut Cx<'_>,
+    c: &store::BankConnection,
+    row: &PaymentRow,
+    bill: &Bill,
+) -> Result<Result<Observed, BankError>, CommandError> {
+    let client = bank::mercury(cx, c)?;
+    let seen = client
+        .status(
+            &c.account_id,
+            row.transaction_id.as_deref(),
+            row.request_id.as_deref(),
+        )
+        .await;
+    let closed_request =
+        matches!(&seen, Ok(o) if o.status.did_not_pay() && o.transaction_id.is_none());
+    if !closed_request {
+        return Ok(seen);
+    }
+    let Some(payee) = store::get_payee(&mut cx.tx, row.payee_id).await? else {
+        return Ok(seen);
+    };
+    Ok(
+        match client
+            .find_noted(
+                &c.account_id,
+                &note(bill),
+                &payee.recipient_id,
+                row.amount_cents,
+            )
+            .await
+        {
+            Ok(Some(mut made)) => {
+                made.request_id = made.request_id.or(row.request_id.clone());
+                Ok(made)
+            }
+            Ok(None) => seen,
+            Err(e) => Err(e),
+        },
+    )
+}
+
 async fn send(
     cx: &Cx<'_>,
     c: &store::BankConnection,
@@ -156,7 +209,7 @@ async fn send(
                 amount_cents: row.amount_cents,
                 method,
                 idempotency_key: &row.idempotency_key,
-                note: &format!("Payvy bill {}", bill.id),
+                note: &note(bill),
                 memo: &format!("Invoice {}", bill.invoice_number),
             },
         )
@@ -323,17 +376,10 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
         // payment that failed: `apply` reads a refusal as "nothing was
         // created", which is true only of a submission, and would reopen a
         // bill whose money is on its way.
-        bank::mercury(cx, &c)?
-            .status(
-                &c.account_id,
-                row.transaction_id.as_deref(),
-                row.request_id.as_deref(),
-            )
-            .await
-            .map_err(|e| match e {
-                BankError::Refused(m) | BankError::Unauthorized(m) => BankError::Unclear(m),
-                unclear => unclear,
-            })
+        observe(cx, &c, &row, &bill).await?.map_err(|e| match e {
+            BankError::Refused(m) | BankError::Unauthorized(m) => BankError::Unclear(m),
+            unclear => unclear,
+        })
     };
     let updated = apply(cx, row, &bill, outcome).await?;
     let changed = updated.status != before;
@@ -376,20 +422,13 @@ pub async fn recheck(cx: &mut Cx<'_>, input: Recheck) -> Result<Value, CommandEr
     let c = store::get_connection(&mut cx.tx, row.connection_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("payment {} has no connection", row.id))?;
-    let observed = bank::mercury(cx, &c)?
-        .status(
-            &c.account_id,
-            row.transaction_id.as_deref(),
-            row.request_id.as_deref(),
-        )
-        .await
-        .map_err(|e| {
+    let observed = observe(cx, &c, &row, &bill).await?.map_err(|e| {
             let (BankError::Unauthorized(m) | BankError::Refused(m) | BankError::Unclear(m)) = e;
             CommandError::Conflict(format!(
                 "the bank didn't answer the lookup, so nothing changed; the bank token may not be allowed to read this payment ({})",
-                payvy_pay::redact_numbers(&m)
-            ))
-        })?;
+            payvy_pay::redact_numbers(&m)
+        ))
+    })?;
     if observed.status.did_not_pay() {
         return Err(CommandError::Conflict(format!(
             "the bank still reports this payment as {}; nothing changed",

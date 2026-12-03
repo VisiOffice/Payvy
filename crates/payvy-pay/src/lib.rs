@@ -325,22 +325,28 @@ fn observed_transaction(t: &Value) -> Observed {
     }
 }
 
-fn observed_request(r: &Value) -> Observed {
+fn observed_request(r: &Value) -> Result<Observed, BankError> {
     let status = match r["status"].as_str().unwrap_or("") {
         "pendingApproval" => Status::AwaitingBankApproval,
         // Approved: Mercury now makes the transaction; it shows up under
         // the request's id.
         "approved" => Status::Pending,
         "rejected" => Status::Rejected,
-        _ => Status::Cancelled,
+        "cancelled" => Status::Cancelled,
+        // A status Payvy doesn't know says nothing about the money.
+        other => {
+            return Err(BankError::Unclear(format!(
+                "the bank reports a payment request status Payvy doesn't know: {other:?}"
+            )));
+        }
     };
-    Observed {
+    Ok(Observed {
         status,
         transaction_id: None,
         request_id: r["requestId"].as_str().map(str::to_owned),
         failure: (status == Status::Rejected).then(|| "rejected by an approver in Mercury".into()),
         link: None,
-    }
+    })
 }
 
 impl Mercury {
@@ -568,10 +574,10 @@ impl Mercury {
             .await?;
         // 409: this key was used already; the body is what it made.
         if (200..300).contains(&status) || status == 409 {
-            return Ok(match mode {
-                Mode::Direct => observed_transaction(&body),
+            return match mode {
+                Mode::Direct => Ok(observed_transaction(&body)),
                 Mode::Request => observed_request(&body),
-            });
+            };
         }
         Err(Self::error(status, &body))
     }
@@ -797,8 +803,9 @@ impl Mercury {
         // transaction it became is still readable, so look there either way.
         let request = match self.get(&format!("/request-send-money/{r}")).await {
             Ok(body) => {
-                let request = observed_request(&body);
-                if request.status != Status::Pending {
+                let request = observed_request(&body)?;
+                // Still waiting for an approver: nothing has been made.
+                if request.status == Status::AwaitingBankApproval {
                     return Ok(request);
                 }
                 Ok(request)
@@ -806,20 +813,65 @@ impl Mercury {
             Err(e @ (BankError::Refused(_) | BankError::Unauthorized(_))) => Err(e),
             Err(unclear) => return Err(unclear),
         };
+        // The money is the truth, not the request: a transaction made from
+        // this request decides, whatever the request itself says. Mercury is
+        // asked to filter, and the answer is checked here, so a filter the
+        // bank ignores can never hand back someone else's transaction.
         let found = self
             .get(&format!(
-                "/account/{account_id}/transactions?requestId={r}&limit=10"
+                "/account/{account_id}/transactions?requestId={r}&limit=500"
             ))
             .await?;
-        match found["transactions"].as_array().and_then(|t| t.first()) {
+        let made = found["transactions"]
+            .as_array()
+            .and_then(|all| all.iter().find(|t| t["requestId"].as_str() == Some(r)));
+        match made {
             Some(t) => {
                 let mut o = observed_transaction(t);
                 o.request_id = Some(r.to_owned());
                 Ok(o)
             }
-            // Approved with no transaction yet, or the request can't be read
-            // and nothing has come of it so far.
+            // No transaction: the request's own status stands (approved with
+            // nothing made yet, rejected, cancelled), or the request can't
+            // be read and nothing has come of it so far.
             None => request,
+        }
+    }
+
+    /// The transaction for a payment Payvy asked for, found by what Payvy
+    /// wrote on it: the note (which names the bill), the recipient and the
+    /// amount, all exact. For a request the bank closed while the money went
+    /// out as a transaction that doesn't name the request. One match is the
+    /// payment; none is `None`; several is unclear, never a pick.
+    pub async fn find_noted(
+        &self,
+        account_id: &str,
+        note: &str,
+        recipient_id: &str,
+        amount_cents: i64,
+    ) -> Result<Option<Observed>, BankError> {
+        let found = self
+            .get(&format!("/account/{account_id}/transactions?limit=500"))
+            .await?;
+        let matches: Vec<&Value> = found["transactions"]
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter(|t| {
+                        t["note"].as_str() == Some(note)
+                            && t["counterpartyId"].as_str() == Some(recipient_id)
+                            && exact_cents(&t["amount"]).map(i64::abs) == Some(amount_cents)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        match matches.as_slice() {
+            [] => Ok(None),
+            [t] => Ok(Some(observed_transaction(t))),
+            _ => Err(BankError::Unclear(
+                "several transactions at the bank carry this payment's note, recipient and amount"
+                    .into(),
+            )),
         }
     }
 }
@@ -1160,7 +1212,11 @@ mod tests {
         assert_eq!(t("reversed"), Status::Returned);
         assert_eq!(t("blocked"), Status::Failed);
         assert_eq!(t("something-new"), Status::Failed);
-        let r = |s: &str| observed_request(&json!({ "requestId": "q", "status": s })).status;
+        let r = |s: &str| {
+            observed_request(&json!({ "requestId": "q", "status": s }))
+                .unwrap()
+                .status
+        };
         assert_eq!(r("pendingApproval"), Status::AwaitingBankApproval);
         assert_eq!(r("approved"), Status::Pending);
         assert_eq!(r("rejected"), Status::Rejected);

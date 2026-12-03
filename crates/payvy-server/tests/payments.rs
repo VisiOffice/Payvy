@@ -44,6 +44,8 @@ struct Bank0 {
     recipient_failure: Option<u16>,
     /// Reading a payment request back answers with this status.
     request_lookup_failure: Option<u16>,
+    /// The transaction list ignores its `requestId` filter, as a bank may.
+    ignore_request_filter: bool,
 }
 
 #[derive(Clone, Default)]
@@ -265,10 +267,13 @@ async fn by_request(
     Query(q): Query<HashMap<String, String>>,
 ) -> Reply {
     let b = f.0.lock().unwrap();
+    let wanted = q.get("requestId").map(String::as_str);
     let found: Vec<Value> = b
         .transactions
         .values()
-        .filter(|t| t["requestId"].as_str() == q.get("requestId").map(String::as_str))
+        .filter(|t| {
+            b.ignore_request_filter || wanted.is_none() || t["requestId"].as_str() == wanted
+        })
         .cloned()
         .collect();
     (StatusCode::OK, Json(json!({ "transactions": found })))
@@ -2101,5 +2106,128 @@ async fn a_recheck_leaves_a_bill_already_marked_paid_and_refuses_what_the_bank_n
         .filter(|e| e["kind"] == "bill.paid")
         .count();
     assert_eq!(paid_events, 1);
+    db.drop().await;
+}
+
+impl Fake {
+    /// Money sent from the account outside any request, as a person sending
+    /// it in the bank does.
+    fn sent_directly(&self, id: &str, note: &str, recipient: &str, amount: f64) {
+        self.0.lock().unwrap().transactions.insert(
+            id.to_owned(),
+            json!({ "id": id, "status": "sent", "amount": amount, "note": note,
+                    "counterpartyId": recipient, "counterpartyName": "King Environmental",
+                    "createdAt": "2027-01-15T00:00:00Z" }),
+        );
+    }
+
+    fn set_request(&self, id: &str, status: &str) {
+        self.0.lock().unwrap().requests.get_mut(id).unwrap()["status"] = json!(status);
+    }
+}
+
+/// Found in real use: the bank closed the request as cancelled while the
+/// money went out as a transaction that doesn't name the request. The
+/// transaction carrying the payment's note, recipient and amount is the
+/// answer; the closed request is not.
+#[tokio::test]
+async fn a_cancelled_request_whose_money_went_out_is_paid_not_failed() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "request").await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    release(&db, &b).await;
+    let note = format!("Payvy bill {b}");
+
+    fake.set_request("req-1", "cancelled");
+    // Near misses are not the payment: another amount, another recipient,
+    // another bill's note.
+    fake.sent_directly("txn-a", &note, KING, -458.99);
+    fake.sent_directly("txn-b", &note, "rcp-someone-else", -459.0);
+    fake.sent_directly(
+        "txn-c",
+        "Payvy bill 00000000-0000-0000-0000-000000000000",
+        KING,
+        -459.0,
+    );
+    fake.sent_directly("txn-real", &note, KING, -459.0);
+
+    assert_eq!(check(&db).await, 1);
+    let got = get_bill(&db, &b).await;
+    assert_eq!(got["payments"][0]["status"], "sent");
+    assert_eq!(got["payments"][0]["transaction_id"], "txn-real");
+    assert_eq!(got["payments"][0]["request_id"], "req-1");
+    assert_eq!(got["bill"]["state"], "paid");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_payment_wrongly_recorded_as_cancelled_is_corrected_by_a_recheck() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "request").await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    let out = release(&db, &b).await;
+    let payment = out["payments"][0]["id"].as_str().unwrap().to_owned();
+    let robert = person("robert");
+    let note = format!("Payvy bill {b}");
+
+    // Cancelled with nothing sent really is cancelled.
+    fake.set_request("req-1", "cancelled");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(
+        get_bill(&db, &b).await["payments"][0]["status"],
+        "cancelled"
+    );
+    assert_eq!(status(&db.state, &robert, &b).await, "awaiting_release");
+    let err = recheck(&db, &robert, &payment).await.unwrap_err();
+    assert!(format!("{err:?}").contains("still reports"), "{err:?}");
+
+    // Two transactions that both fit are never picked between.
+    fake.sent_directly("txn-1st", &note, KING, -459.0);
+    fake.sent_directly("txn-2nd", &note, KING, -459.0);
+    let err = recheck(&db, &robert, &payment).await.unwrap_err();
+    assert!(format!("{err:?}").contains("didn't answer"), "{err:?}");
+    assert_eq!(
+        get_bill(&db, &b).await["payments"][0]["status"],
+        "cancelled"
+    );
+    fake.0.lock().unwrap().transactions.remove("txn-2nd");
+
+    let r = recheck(&db, &robert, &payment).await.unwrap();
+    assert_eq!(r["result"]["payment"]["status"], "sent");
+    assert_eq!(r["result"]["payment"]["transaction_id"], "txn-1st");
+    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
+    db.drop().await;
+}
+
+/// A bank that ignores the request filter hands back the account's other
+/// transactions; none of them is this payment's.
+#[tokio::test]
+async fn a_transaction_list_that_ignores_the_filter_never_pays_a_bill_with_someone_elses_money() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "request").await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    release(&db, &b).await;
+
+    fake.0.lock().unwrap().ignore_request_filter = true;
+    fake.sent_directly("txn-unrelated", "rent", "rcp-landlord", -459.0);
+    fake.set_request("req-1", "approved");
+    check(&db).await;
+    let got = get_bill(&db, &b).await;
+    assert_eq!(got["payments"][0]["status"], "pending");
+    assert_eq!(got["payments"][0]["transaction_id"], json!(null));
+    assert_eq!(got["bill"]["state"], "open");
+
+    // Its own transaction, among the others, is found.
+    let txn = fake.approve("req-1");
+    fake.set_transaction(&txn, "sent");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(
+        get_bill(&db, &b).await["payments"][0]["transaction_id"],
+        txn.as_str()
+    );
+    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
     db.drop().await;
 }
