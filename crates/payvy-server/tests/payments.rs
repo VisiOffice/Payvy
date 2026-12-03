@@ -1985,7 +1985,7 @@ async fn a_person_rechecks_a_failed_payment_and_the_banks_answer_corrects_it() {
     let err = recheck(&db, &agent("claude-ap"), &payment)
         .await
         .unwrap_err();
-    assert!(matches!(err, CommandError::Forbidden(_)), "{err:?}");
+    assert!(matches!(err, CommandError::PersonOnly(_)), "{err:?}");
     fake.set_transaction("txn-1", "failed");
     let err = recheck(&db, &robert, &payment).await.unwrap_err();
     assert!(format!("{err:?}").contains("still reports"), "{err:?}");
