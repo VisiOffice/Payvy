@@ -1158,6 +1158,7 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     let connection = store::live_paying_connection(&mut cx.tx).await?;
     let card = match super::cards::resolve_bill(cx, &bill).await? {
         super::cards::Resolved::One(k) => Some(k),
+        super::cards::Resolved::Ambiguous(_) if input.pay_elsewhere => None,
         super::cards::Resolved::Ambiguous(_) => {
             let why = super::cards::card_conflict(cx, &bill)
                 .await?
@@ -1165,7 +1166,7 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
                     "several cards are scoped to this bill's purchase orders".into()
                 });
             return Err(CommandError::Conflict(format!(
-                "{why}; release refused, and nothing was sent"
+                "{why}; release it with pay_elsewhere: true to pay it another way, or scope the cards or change the bill's allocation so one card applies; nothing was sent"
             )));
         }
         super::cards::Resolved::None => None,

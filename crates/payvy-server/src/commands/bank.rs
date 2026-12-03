@@ -450,7 +450,17 @@ pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value
             "account_name": current.account_name, "mode": mode.as_str(),
             "note": "preview: the token was read against Mercury and nothing was changed" }));
     }
-    remove_webhook(cx, &current).await;
+    // Delete the old webhook with the NEW token: the usual reason to
+    // replace a token is that the old one is revoked or lacks a
+    // permission, so deleting with it would fail quietly and leave a
+    // stale webhook posting with a secret that is about to be
+    // overwritten. Fall back to the old token only if that fails;
+    // never fail the command.
+    if let Some(id) = &current.webhook_id
+        && client.delete_webhook(id).await.is_err()
+    {
+        remove_webhook(cx, &current).await;
+    }
     let sealed = bank.sealer.seal(cx.org, &sealed_as(current.id), token)?;
     let updated = store::update_connection_token(&mut cx.tx, current.id, &sealed, mode.as_str())
         .await?

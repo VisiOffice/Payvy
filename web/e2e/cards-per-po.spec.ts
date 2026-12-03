@@ -90,3 +90,37 @@ test('replacing the token keeps the accepted payee', async ({ page }) => {
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
   }
 });
+
+test('an ambiguous bill can be released to pay another way', async ({ page }) => {
+  test.setTimeout(90_000);
+  const settings = await personCommand<{ enabled: boolean }>(page, 'po.settings', {});
+  if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: true });
+  const v = await vendor('Ambiguous Card Vendor');
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  try {
+    const poA = await activePo(page, v, 'PO-AMB-A');
+    const poB = await activePo(page, v, 'PO-AMB-B');
+    await personCommand(page, 'vendor.link_card', { vendor_id: v, card_id: 'card-bins', po_ids: [poA] });
+    await personCommand(page, 'vendor.link_card', { vendor_id: v, card_id: 'card-fuel', po_ids: [poB] });
+    const b = await bill({ vendor_id: v, invoice_number: 'AMB-1', invoice_date: '2026-11-01', amount_cents: 60_000 });
+    await personCommand(page, 'po.match_apply', {
+      bill_id: b,
+      allocations: [
+        { po_id: poA, amount_cents: 30_000 },
+        { po_id: poB, amount_cents: 30_000 },
+      ],
+    }, true);
+
+    await page.goto(`/bills/${b}`);
+    await page.getByRole('button', { name: 'Pay…' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('Two cards could pay this bill')).toBeVisible();
+    await expect(dialog.getByText(/scoped to this bill's purchase orders/)).toBeVisible();
+    await dialog.getByRole('button', { name: 'Pay it another way' }).click();
+    await dialog.getByRole('button', { name: 'Release', exact: true }).click();
+    await expect(page.getByText('Released', { exact: true })).toBeVisible();
+  } finally {
+    await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
+    if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false }).catch(() => undefined);
+  }
+});

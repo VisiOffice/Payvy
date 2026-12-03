@@ -32,6 +32,10 @@ struct Bank0 {
     charges: Vec<Value>,
     next: usize,
     last_auth: Option<String>,
+    webhooks: Vec<String>,
+    deleted: Vec<(String, String)>,
+    next_wh: usize,
+    old_revoked: bool,
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +54,15 @@ impl Fake {
     }
     fn last_auth(&self) -> Option<String> {
         self.0.lock().unwrap().last_auth.clone()
+    }
+    fn revoke_old(&self) {
+        self.0.lock().unwrap().old_revoked = true;
+    }
+    fn deleted(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().deleted.clone()
+    }
+    fn live_webhooks(&self) -> Vec<String> {
+        self.0.lock().unwrap().webhooks.clone()
     }
 }
 
@@ -183,15 +196,8 @@ async fn db() -> Option<(TestDb, Fake)> {
         .route("/transactions", get(card_transactions))
         .route("/account/{account}/transactions", post(send))
         .route("/account/{account}/transaction/{id}", get(get_transaction))
-        .route(
-            "/webhooks",
-            post(|Json(body): Json<Value>| async move {
-                (
-                    StatusCode::OK,
-                    Json(json!({ "id": "wh-1", "secret": "whsec-acme", "url": body["url"] })),
-                )
-            }),
-        )
+        .route("/webhooks", post(create_webhook))
+        .route("/webhooks/{id}", axum::routing::delete(delete_webhook))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -202,8 +208,8 @@ async fn db() -> Option<(TestDb, Fake)> {
         mercury_production: base.clone(),
         mercury_sandbox: base.clone(),
         rho_production: base.clone(),
-        rho_sandbox: base,
-        webhook_base: None,
+        rho_sandbox: base.clone(),
+        webhook_base: Some(base),
         outbound_ips: vec![],
     });
     commit(
@@ -220,6 +226,31 @@ async fn db() -> Option<(TestDb, Fake)> {
         assert!(matches!(e, CommandError::Conflict(_)), "{e}");
     }
     Some((db, fake))
+}
+
+async fn create_webhook(State(f): State<Fake>, Json(body): Json<Value>) -> Reply {
+    let mut b = f.0.lock().unwrap();
+    b.next_wh += 1;
+    let id = format!("wh-{}", b.next_wh);
+    b.webhooks.push(id.clone());
+    (
+        StatusCode::OK,
+        Json(json!({ "id": id, "secret": "whsec-acme", "url": body["url"] })),
+    )
+}
+
+async fn delete_webhook(State(f): State<Fake>, h: HeaderMap, Path(id): Path<String>) -> Reply {
+    let a = auth(&h).unwrap_or_default();
+    let mut b = f.0.lock().unwrap();
+    if b.old_revoked && a == format!("Bearer {TOKEN}") {
+        return unauthorized();
+    }
+    if !known(&h) {
+        return unauthorized();
+    }
+    b.webhooks.retain(|w| w != &id);
+    b.deleted.push((id, a));
+    (StatusCode::OK, Json(json!({})))
 }
 
 async fn connect(db: &TestDb) {
@@ -735,5 +766,141 @@ async fn replacing_the_token_keeps_payees_and_cards() {
         !text.contains(TOKEN2) && !text.contains(TOKEN),
         "a token leaked into events"
     );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_bill_releases_to_pay_another_way() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let v = acme(&db).await;
+    let po_a = active_po(&db, &v, "PO-W1", 100_000).await;
+    let po_b = active_po(&db, &v, "PO-W2", 100_000).await;
+    link(&db, &v, CARD_A, Some(vec![&po_a])).await;
+    link(&db, &v, CARD_B, Some(vec![&po_b])).await;
+
+    async fn two_po_bill(db: &TestDb, v: &str, po_a: &str, po_b: &str, inv: &str) -> String {
+        let b = bill(&db.state, &agent("setup"), v, inv, 60_000).await;
+        confirm(
+            &db.state,
+            &agent("setup"),
+            "po.match_apply",
+            json!({
+                "bill_id": b,
+                "allocations": [
+                    { "po_id": po_a, "amount_cents": 30_000 },
+                    { "po_id": po_b, "amount_cents": 30_000 },
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+        b
+    }
+
+    // Pay elsewhere: released, nothing sent, then marked paid.
+    let b1 = two_po_bill(&db, &v, &po_a, &po_b, "inv-w1").await;
+    let rel = confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": b1, "pay_elsewhere": true }),
+    )
+    .await
+    .unwrap();
+    assert!(rel["result"]["payment_plan"].is_null(), "{rel}");
+    assert!(
+        fake.0.lock().unwrap().transactions.is_empty(),
+        "nothing was sent to the bank"
+    );
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.mark_paid",
+        json!({ "bill_id": b1, "paid_on": "2027-01-16", "method": "ach" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_bill(&db, &b1).await["bill"]["state"], "paid");
+
+    // A charge does not pair automatically with an ambiguous bill, but a
+    // person can still match it by hand.
+    let b2 = two_po_bill(&db, &v, &po_a, &po_b, "inv-w2").await;
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": b2, "pay_elsewhere": true }),
+    )
+    .await
+    .unwrap();
+    fake.charge("chg-w2", CARD_A, 600.0);
+    sync(&db).await;
+    let after_sync = get_bill(&db, &b2).await;
+    assert_eq!(
+        after_sync["bill"]["state"], "open",
+        "no automatic pairing: {after_sync}"
+    );
+    let vendor_view = commit(
+        &db.state,
+        &person("robert"),
+        "vendor.get",
+        json!({ "vendor_id": v }),
+    )
+    .await
+    .unwrap();
+    let charge_id = vendor_view["result"]["card_charges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["transaction_id"] == "chg-w2")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    commit(
+        &db.state,
+        &person("robert"),
+        "card.match_charge",
+        json!({ "charge_id": charge_id, "bill_id": b2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_bill(&db, &b2).await["bill"]["state"], "paid");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn replacing_a_token_deletes_the_old_webhook_with_the_new_token() {
+    let Some((db, fake)) = db().await else { return };
+    // Production environment: only production connections get a webhook.
+    commit(&db.state, &person("robert"), "bank.connect",
+           json!({ "provider": "mercury", "token": TOKEN, "environment": "production", "mode": "direct", "account_id": ACCOUNT })).await.unwrap();
+    assert_eq!(fake.live_webhooks(), ["wh-1".to_string()]);
+
+    // The old token is revoked at Mercury: deleting with it would fail.
+    fake.revoke_old();
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bank.replace_token",
+        json!({ "token": TOKEN2 }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        fake.deleted(),
+        [("wh-1".to_string(), format!("Bearer {TOKEN2}"))]
+    );
+    assert_eq!(
+        fake.live_webhooks(),
+        ["wh-2".to_string()],
+        "one webhook remains"
+    );
+    let after = commit(&db.state, &person("robert"), "bank.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(after["result"]["connection"]["webhook_id"], "wh-2");
     db.drop().await;
 }
