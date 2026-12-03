@@ -149,7 +149,9 @@ async fn over_period_flags_by_default_blocks_when_the_pinned_policy_requires_cov
         .await
         .unwrap();
 
-    // Only a person sets policy; a change is a new version; a no-op refuses.
+    // Only a person sets this policy (period_rule is the one agent
+    // exception, covered in po_period_rule.rs); a change is a new
+    // version; a no-op refuses.
     let e = commit(
         &db.state,
         &agent("claude-ap"),
@@ -158,7 +160,7 @@ async fn over_period_flags_by_default_blocks_when_the_pinned_policy_requires_cov
     )
     .await
     .unwrap_err();
-    assert!(matches!(e, CommandError::PersonOnly(_)), "{e}");
+    assert!(matches!(e, CommandError::Forbidden(_)), "{e}");
     let set = commit(
         &db.state,
         &robert,

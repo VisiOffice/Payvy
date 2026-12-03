@@ -629,6 +629,8 @@ pub struct PolicyVersion {
     pub paid_outside: String,
     /// plain | suggest | auto (payvy-domain::purchase_orders::PoMatching)
     pub matching: String,
+    /// invoice_date | nearest_start (payvy-domain::purchase_orders::PeriodRule)
+    pub period_rule: String,
     pub reason: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -644,6 +646,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
         quantity_matching: r.get("quantity_matching"),
         paid_outside: r.get("paid_outside"),
         matching: r.get("matching"),
+        period_rule: r.get("period_rule"),
         reason: r.get("reason"),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
@@ -652,7 +655,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
 
 macro_rules! policy_cols {
     () => {
-        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, reason, created_by, created_at"
+        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at"
     };
 }
 
@@ -693,6 +696,7 @@ pub async fn set_policy(
     quantity_matching: &str,
     paid_outside: &str,
     matching: &str,
+    period_rule: &str,
     reason: Option<&str>,
     by: &str,
     now: DateTime<Utc>,
@@ -719,9 +723,9 @@ pub async fn set_policy(
     .get("v");
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, reason, created_by, created_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11)",
+        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12)",
     )
-    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(reason).bind(by).bind(now)
+    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(period_rule).bind(reason).bind(by).bind(now)
     .execute(&mut **tx)
     .await?;
     policy_by_id(tx, id)

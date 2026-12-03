@@ -120,6 +120,8 @@ interface Detail {
       reason?: string;
       candidate_count?: number;
       po_number?: string | null;
+      other_po_number?: string | null;
+      unbilled_cents?: number | null;
       rule?: string;
     } | null;
     suggestion?: PoSuggestion | null;
@@ -671,6 +673,12 @@ function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>
       return `${d.po_number ? `PO ${d.po_number}` : 'The matching PO'} doesn't cover this invoice's date.`;
     case 'not_covered':
       return `${d.po_number ? `PO ${d.po_number}` : 'The matching PO'} doesn't have enough unbilled amount to cover this bill.`;
+    case 'outside_lead':
+      return `${d.po_number ? `PO ${d.po_number}` : 'The nearest PO'} starts nearest this invoice's date, but the bill is dated more than 14 days before its period.`;
+    case 'nearest_tie':
+      return `POs ${d.po_number ?? ''} and ${d.other_po_number ?? ''} start equally near this invoice's date; a person decides.`;
+    case 'nearest_no_room':
+      return `${d.po_number ? `PO ${d.po_number}` : 'The nearest PO'} is the period this bill belongs to but has only ${money(d.unbilled_cents ?? 0)} unbilled; a person decides.`;
     case 'purchase_orders_off':
       return 'Purchase orders are turned off for this company.';
     case 'no_active_po':
@@ -895,6 +903,10 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         return "This PO's service period does not cover the invoice date.";
       case 'not_covered':
         return "This PO's unbilled amount does not cover the whole bill.";
+      case 'outside_lead':
+        return 'The bill is dated more than 14 days before this period starts.';
+      case 'nearest_no_room':
+        return 'The nearest period has no room for the whole bill.';
       case 'several_candidates':
         return 'More than one active PO fits this invoice.';
       case 'conflicting_locations':
