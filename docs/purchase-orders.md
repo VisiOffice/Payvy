@@ -112,7 +112,8 @@ registry, pinned on the bill like the rest; the Purchase orders tab, or
    way under `nearest_start` only — else its service address), a PO **can
    take** the bill when the invoice date is on or after 14 days before its
    period starts (`LEAD_DAYS`) and on or before its period ends. A PO with
-   no period start is judged by the invoice-date rule under either policy.
+   no period start is judged by the invoice-date rule under either policy; beside
+   another PO that can take the bill it is never the nearer one, so a person decides.
 2. The bill belongs to the PO whose period starts nearest the invoice date.
    A tie is not an answer: nothing is matched and a person decides.
 3. That one PO must cover the whole bill from its unbilled amount. If it

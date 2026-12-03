@@ -460,9 +460,15 @@ fn pick(
         if takes.is_empty() {
             return Pick::None;
         }
+        // A PO with no period start has no start to be near. Beside
+        // another PO that can take the bill it is not a plainer answer
+        // than that one, so a person decides.
+        if takes.len() > 1 && takes.iter().any(|&i| candidates[i].period_start.is_none()) {
+            return Pick::Tie(takes);
+        }
         let distance = |i: usize| match candidates[i].period_start {
             Some(s) => (s - invoice_date).num_days().abs(),
-            // In its period (or none) under either rule: as near as can be.
+            // The only PO that can take it.
             None => 0,
         };
         let nearest = takes.iter().map(|&i| distance(i)).min().unwrap_or(0);
@@ -644,8 +650,7 @@ pub enum MatchDiagnosis {
     },
 }
 
-/// Explains why `auto_match` would match or not match a bill against the
-/// vendor's active POs. Mirrors `auto_match` without changing its rule.
+/// A not-matched diagnosis naming at most one PO.
 fn nm(
     reason: NotMatchedReason,
     candidate_count: usize,
@@ -813,7 +818,7 @@ pub fn diagnose_auto_match(
     }
 }
 
-// ── Model-located// ── Model-located PO hints (Phase 2) ────────────────────────────────────────
+// ── Model-located PO hints (Phase 2) ────────────────────────────────────────
 
 pub const LOCATE_PROMPT_VERSION: &str = "po-locate-v1-2026-12-01";
 pub const MAX_SUGGEST_ATTEMPTS: usize = 3;
@@ -1826,6 +1831,70 @@ mod nearest_tests {
 
     fn within(c: &mut AutoCandidate<'_>, invoice: chrono::NaiveDate) {
         c.in_period = !outside_period(c.period_start, c.period_end, invoice);
+    }
+
+    #[test]
+    fn an_undated_po_beside_a_dated_one_is_for_a_person() {
+        // An open-ended PO with no period start, and a period PO starting
+        // two days before the invoice: neither is the plainer answer.
+        let invoice = d(2027, 2, 3);
+        let mut dated = period("P1", (2027, 2, 1), Some((2027, 2, 28)), 10_000);
+        within(&mut dated, invoice);
+        let open = AutoCandidate {
+            po_number: "OPEN",
+            vendor_reference: Some("CONTRACT-1"),
+            service_address: Some("1 Site Rd"),
+            unbilled_cents: 10_000,
+            in_period: true,
+            period_start: None,
+            period_end: None,
+        };
+        let both = [dated, open];
+        for (reference, address) in [(None, Some("1 Site Rd")), (Some("CONTRACT-1"), None)] {
+            assert_eq!(
+                auto_match(
+                    10_000,
+                    reference,
+                    address,
+                    invoice,
+                    PeriodRule::NearestStart,
+                    &both
+                ),
+                None
+            );
+            let diag = diagnose_auto_match(
+                true,
+                10_000,
+                reference,
+                address,
+                invoice,
+                PeriodRule::NearestStart,
+                &both,
+            );
+            assert!(
+                matches!(
+                    diag,
+                    MatchDiagnosis::NotMatched {
+                        reason: NotMatchedReason::NearestTie,
+                        candidate_count: 2,
+                        ..
+                    }
+                ),
+                "{diag:?}"
+            );
+        }
+        // Alone, the undated PO still takes a bill in its period.
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                invoice,
+                PeriodRule::NearestStart,
+                &both[1..]
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
     }
 
     #[test]
