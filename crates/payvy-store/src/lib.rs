@@ -2702,6 +2702,77 @@ pub async fn list_payments(
     Ok(rows.iter().map(payment).collect())
 }
 
+/// One line of what a vendor has been paid: a payment sent through the
+/// bank, a charge on a card on file, or a bill recorded as paid another way.
+#[derive(Debug, Clone, Serialize)]
+pub struct VendorPayment {
+    /// `bank`, `card` or `outside`.
+    pub kind: String,
+    /// The payment's, the charge's or (for `outside`) the bill's id.
+    pub id: Uuid,
+    pub at: DateTime<Utc>,
+    pub amount_cents: Cents,
+    pub method: Option<String>,
+    /// The payment's or charge's own status; `dismissed` for a charge a
+    /// person set aside; `recorded` for `outside`.
+    pub status: String,
+    pub bill_id: Option<Uuid>,
+    pub invoice_number: Option<String>,
+    pub card_last_four: Option<String>,
+    pub link: Option<String>,
+}
+
+/// Newest first. A bill paid by a sent bank payment or a posted card charge
+/// shows as that payment or charge, never a second time as `outside`.
+pub async fn vendor_payments(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+    limit: i64,
+) -> anyhow::Result<Vec<VendorPayment>> {
+    let rows = sqlx::query(
+        "SELECT kind, id, at, amount_cents, method, status, bill_id, invoice_number, card_last_four, link FROM (
+           SELECT 'bank' AS kind, p.id, p.created_at AS at, p.amount_cents, p.method, p.status,
+                  p.bill_id, b.invoice_number, NULL::text AS card_last_four, p.link
+             FROM payments p JOIN bills b ON b.id = p.bill_id
+            WHERE b.vendor_id = $1
+           UNION ALL
+           SELECT 'card', c.id, c.charged_at, c.amount_cents, 'card',
+                  CASE WHEN c.dismissed_at IS NOT NULL THEN 'dismissed' ELSE c.status END,
+                  c.bill_id, b.invoice_number, vc.last_four, c.link
+             FROM card_charges c
+             JOIN vendor_cards vc ON vc.id = c.vendor_card_id
+             LEFT JOIN bills b ON b.id = c.bill_id
+            WHERE c.vendor_id = $1
+           UNION ALL
+           SELECT 'outside', b.id, b.paid_on::timestamp AT TIME ZONE 'UTC', b.amount_cents, b.paid_method,
+                  'recorded', b.id, b.invoice_number, NULL::text, NULL::text
+             FROM bills b
+            WHERE b.vendor_id = $1 AND b.state = 'paid' AND b.paid_on IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.bill_id = b.id AND p.status = 'sent')
+              AND NOT EXISTS (SELECT 1 FROM card_charges c WHERE c.bill_id = b.id AND c.status = 'posted')
+         ) t ORDER BY at DESC, id LIMIT $2",
+    )
+    .bind(vendor_id)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| VendorPayment {
+            kind: r.get("kind"),
+            id: r.get("id"),
+            at: r.get("at"),
+            amount_cents: r.get("amount_cents"),
+            method: r.get("method"),
+            status: r.get("status"),
+            bill_id: r.get("bill_id"),
+            invoice_number: r.get("invoice_number"),
+            card_last_four: r.get("card_last_four"),
+            link: r.get("link"),
+        })
+        .collect())
+}
+
 /// Payments to ask the bank about: those still going, and sent ones young
 /// enough to come back as an ACH return.
 pub async fn payments_to_check(

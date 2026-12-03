@@ -1,5 +1,5 @@
 import { Allowed, useCan } from '../permissions';
-// One vendor: Overview (bills and account numbers), Payment (paid to, card on
+// One vendor: Overview (bills, payments and account numbers), Payment (paid to, card on
 // file, auto-pay limit), Purchase orders (when enabled), and Workflow.
 import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
@@ -8,7 +8,6 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { BreadcrumbItem, Breadcrumbs } from '@astryxdesign/core/Breadcrumbs';
 import { Card } from '@astryxdesign/core/Card';
-import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
@@ -28,8 +27,8 @@ import { VendorAutoPayLimit } from './AutoPaySettings';
 import { VendorPoSettings, type FieldExample } from './VendorPoSettings';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
 import { VendorRemittance } from './VendorRemittance';
-import { BillsTable, type Listed } from '../bills/BillsTable';
-import { BulkBar } from '../bills/BulkActions';
+import type { Listed } from '../bills/BillsTable';
+import { VendorActivity } from '../bills/VendorActivity';
 import { METHOD } from '../inbox/types';
 import { date } from '../money';
 import { describeStep, type Current } from '../workflow';
@@ -79,7 +78,6 @@ export function VendorPage() {
   const [location, setLocation] = useState('');
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   const loadVendor = useCallback(async () => {
     const r = await run<VendorDetail>('vendor.get', { vendor_id: id });
@@ -214,18 +212,11 @@ export function VendorPage() {
         <div role="tabpanel" id="vendor-overview">
           <VStack gap={6}>
             <VStack gap={3}>
-              <Heading level={2}>Bills</Heading>
-              {!bills && <Spinner label="Loading bills" />}
-              {bills && bills.length === 0 && <EmptyState title="No bills from this vendor yet" />}
-              {bills && bills.length > 0 && <>
-                <BulkBar bills={bills.filter(b => selectedIds.has(b.bill.id))} onClear={() => setSelectedIds(new Set())}
-                  onDone={async () => {
-                    setSelectedIds(new Set());
-                    const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
-                    setBills(r.result.bills);
-                  }} />
-                <BillsTable bills={bills} showVendor={false} selectedIds={selectedIds} onSelectedIdsChange={setSelectedIds} />
-              </>}
+              <Heading level={2}>Bills and payments</Heading>
+              <VendorActivity vendorId={id} bills={bills} onReloadBills={async () => {
+                const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
+                setBills(r.result.bills);
+              }} />
             </VStack>
 
             <VStack gap={3} maxWidth={560}>

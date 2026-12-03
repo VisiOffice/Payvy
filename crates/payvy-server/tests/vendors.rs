@@ -153,3 +153,61 @@ async fn an_account_number_recorded_by_mistake_is_removed() {
     .unwrap();
     db.drop().await;
 }
+
+#[tokio::test]
+async fn a_vendors_payments_list_what_was_paid_and_how() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.state;
+    let (robert, ap_agent) = (person("robert"), agent("claude-ap"));
+    let v = vendor(s, &ap_agent, "King Environmental").await;
+    let other = vendor(s, &ap_agent, "Someone Else").await;
+
+    let none = commit(s, &ap_agent, "vendor.payments", json!({"vendor_id": v}))
+        .await
+        .unwrap();
+    assert_eq!(none["result"]["payments"], json!([]));
+
+    // An open bill is not a payment; one recorded as paid another way is.
+    common::bill(s, &ap_agent, &v, "INV-1", 10_000).await;
+    let paid = common::bill(s, &ap_agent, &v, "INV-2", 25_000).await;
+    common::confirm(
+        s,
+        &robert,
+        "bill.mark_paid",
+        json!({"bill_id": paid, "paid_on": "2027-01-20", "method": "check"}),
+    )
+    .await
+    .unwrap();
+
+    let r = commit(s, &ap_agent, "vendor.payments", json!({"vendor_id": v}))
+        .await
+        .unwrap();
+    let list = r["result"]["payments"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["kind"], "outside");
+    assert_eq!(list[0]["status"], "recorded");
+    assert_eq!(list[0]["method"], "check");
+    assert_eq!(list[0]["amount_cents"], 25_000);
+    assert_eq!(list[0]["bill_id"], paid.as_str());
+    assert_eq!(list[0]["invoice_number"], "INV-2");
+    assert!(list[0]["at"].as_str().unwrap().starts_with("2027-01-20"));
+
+    // Another vendor's list is its own.
+    let r = commit(s, &ap_agent, "vendor.payments", json!({"vendor_id": other}))
+        .await
+        .unwrap();
+    assert_eq!(r["result"]["payments"], json!([]));
+
+    let err = commit(
+        s,
+        &ap_agent,
+        "vendor.payments",
+        json!({"vendor_id": "00000000-0000-0000-0000-000000000000"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::NotFound(_)), "{err:?}");
+    db.drop().await;
+}

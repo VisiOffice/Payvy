@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { agent, vendor } from './api';
+import { agent, bill, vendor } from './api';
 
 test('a person adds a vendor before its first bill and lands on its page', async ({ page }) => {
   const name = `Added ahead ${Date.now()}`;
@@ -58,4 +58,49 @@ test('a person edits a vendor and manages its account numbers', async ({ page })
   );
   expect(detail.vendor).toMatchObject({ name: fixed, email: 'ar@fixed.example', terms_days: 45 });
   expect(detail.accounts).toHaveLength(0);
+});
+
+test("a vendor's page lists its bills and payments together, narrowed by kind and search", async ({ page }) => {
+  const id = await vendor(`Bills And Payments ${Date.now()}`);
+  await bill({ vendor_id: id, invoice_number: 'VBP-OPEN', invoice_date: '2026-11-10', amount_cents: 12_500 });
+  const paid = await bill({ vendor_id: id, invoice_number: 'VBP-PAID', invoice_date: '2026-11-01', amount_cents: 40_000 });
+  const headers = { 'x-payvy-client': 'web' };
+  const input = { bill_id: paid, paid_on: '2026-11-15', method: 'check' };
+  const preview = await page.request.post('/api/commands/bill.mark_paid', { headers, data: { mode: 'preview', input } });
+  expect(preview.ok(), await preview.text()).toBeTruthy();
+  const token = ((await preview.json()) as { confirm_token: string }).confirm_token;
+  const done = await page.request.post('/api/commands/bill.mark_paid', { headers, data: { mode: 'commit', input, confirm_token: token } });
+  expect(done.ok(), await done.text()).toBeTruthy();
+
+  await page.goto(`/vendors/${id}`);
+  await expect(page.getByRole('heading', { name: 'Bills and payments' })).toBeVisible();
+  // Two bills and the one payment, each naming its invoice.
+  await expect(page.locator('tbody tr')).toHaveCount(3);
+  const payment = page.locator('tbody tr', { hasText: 'Check, paid outside Payvy' });
+  await expect(payment).toContainText('VBP-PAID');
+  await expect(payment).toContainText('$400.00');
+  await expect(payment).toContainText('Nov 15, 2026');
+  await expect(payment).toContainText('Recorded as paid');
+
+  const show = page.getByRole('combobox', { name: 'Show' });
+  await show.click();
+  await page.getByRole('option', { name: 'Payments', exact: true }).click();
+  await expect(page.locator('tbody tr')).toHaveCount(1);
+  await expect(page.locator('tbody tr')).toContainText('VBP-PAID');
+
+  // Bills alone can be selected for bulk actions.
+  await show.click();
+  await page.getByRole('option', { name: 'Bills', exact: true }).click();
+  await expect(page.locator('tbody tr')).toHaveCount(2);
+  await expect(page.getByRole('checkbox', { name: /invoice VBP-OPEN$/ })).toBeVisible();
+
+  await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('vbp-open');
+  await expect(page.locator('tbody tr')).toHaveCount(1);
+  await show.click();
+  await page.getByRole('option', { name: 'Bills and payments' }).click();
+  await expect(page.locator('tbody tr')).toHaveCount(1);
+  await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('125.00');
+  await expect(page.locator('tbody tr')).toContainText('VBP-OPEN');
+  await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('no such thing');
+  await expect(page.getByRole('heading', { name: 'Nothing matches' })).toBeVisible();
 });
