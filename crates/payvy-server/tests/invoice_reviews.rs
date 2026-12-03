@@ -356,6 +356,7 @@ async fn changed_pages_and_removed_source_rows_cannot_sneak_through() {
                 checks: &json!(checks),
                 vendor_match: &json!({"result":"no_match"}),
                 invoices: None,
+                page_kinds: None,
             }),
             created_at: (db.state.clock)(),
             created_by: "reader",

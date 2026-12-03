@@ -41,7 +41,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
             continue;
         };
         let mut tx = state.store.begin(org).await?;
-        let ids = store::documents_to_extract(
+        let queued = store::documents_to_extract(
             &mut tx,
             (state.clock)(),
             chrono::Duration::minutes(15),
@@ -51,35 +51,46 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
         )
         .await?;
         tx.rollback().await?;
-        let mut queue: std::collections::VecDeque<uuid::Uuid> = ids.into();
-        while let Some(id) = queue.pop_front() {
+        let mut queue: std::collections::VecDeque<store::DocumentToExtract> = queued.into();
+        let mut reread_this_tick: std::collections::HashSet<uuid::Uuid> =
+            std::collections::HashSet::new();
+        while let Some(item) = queue.pop_front() {
             let actor = Actor::agent(org, ACTOR);
             let mode = Mode::Commit {
                 confirm_token: None,
             };
-            match commands::run(
-                state,
-                &actor,
-                "document.extract",
-                json!({ "document_id": id }),
-                mode,
-            )
-            .await
-            {
+            let input = if item.again {
+                json!({ "document_id": item.id, "again": true })
+            } else {
+                json!({ "document_id": item.id })
+            };
+            match commands::run(state, &actor, "document.extract", input, mode).await {
                 Ok(out) => {
                     done += 1;
+                    // When a vendor page rule hid pages after a non-clean
+                    // reading, read the remaining visible pages once now.
+                    if out["result"]["page_rules"]["reread_needed"].as_bool() == Some(true)
+                        && !item.again
+                        && reread_this_tick.insert(item.id)
+                    {
+                        queue.push_back(store::DocumentToExtract {
+                            id: item.id,
+                            again: true,
+                        });
+                    }
                     // A file of several invoices was split: read each part
                     // now. Parts are never split again, so this ends.
                     let parts = out["result"]["split"]["to_read"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|v| v.as_str()?.parse::<uuid::Uuid>().ok());
+                        .filter_map(|v| v.as_str()?.parse::<uuid::Uuid>().ok())
+                        .map(|id| store::DocumentToExtract { id, again: false });
                     queue.extend(parts);
                 }
                 // Read meanwhile by someone else, or filed or trashed.
                 Err(CommandError::Conflict(_)) => {}
-                Err(e) => tracing::warn!(document = %id, "document reader: {e}"),
+                Err(e) => tracing::warn!(document = %item.id, "document reader: {e}"),
             }
         }
     }

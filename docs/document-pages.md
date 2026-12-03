@@ -89,6 +89,47 @@ other pages belong to other documents." Rotation doesn't reach the model, and a 
 the instruction, which is why the checks still decide (a part that reads as two invoices fails
 `one_invoice`). "Read again" reads with the current pages.
 
+## Page kinds and vendor page rules
+
+Some vendors attach non-invoice pages (an account statement, a remittance slip, printed terms or a
+cover sheet) to every invoice file. Instead of guessing which pages to hide globally, Payvy lets a
+person teach it per vendor.
+
+- **Page kinds.** Every reading classifies the pages it read in `page_kinds`: `invoice`,
+  `statement` (including continuation pages with totals or aging, even with a payment stub),
+  `remittance` (only a payment slip belonging to no statement), `terms`, `cover`, or `other`.
+  `extraction::page_kinds` accepts the list only when every page belongs to the document and no
+  page is listed twice; invalid lists are ignored and omitted pages have no kind. `extraction::invoices`
+  also drops any group composed solely of non-invoice pages so a statement is never split off as a
+  fake bill.
+- **Per-vendor rules (`vendor_page_rules`).** Person-only (`vendor.page_rule_add`,
+  `vendor.page_rule_retire`, `Permission::Prepare`; agents can read rules on `vendor.get` and
+  cannot add or retire them). Allowed kinds are `statement`, `remittance`, `terms` and `cover` —
+  never `invoice` and never `other` (enforced at both the command and the database CHECK). Managed
+  on `/vendors/:id?tab=rules`.
+- **When a rule applies.** When a reading is recorded (`document.extract` or
+  `document.submit_reading`), in the same transaction, `extraction::pages_to_hide_by_rules` hides
+  matching visible pages as the agent `workflow` (`document.arranged`, `by_rule = true`) only when
+  **all** of these hold:
+  1. the reading is not stale and matched exactly one existing vendor (plain match),
+  2. the vendor has active page rules,
+  3. the document is in the inbox and not locked or trashed,
+  4. candidate pages are visible pages whose kind matches an active rule, excluding any page a
+     person previously restored on this document,
+  5. hiding the candidates leaves at least one visible page of kind `invoice`, and
+  6. none of the candidates is in a suggested invoice group (`extraction::invoices`).
+  If any condition fails, nothing is hidden and no error is recorded.
+- **Clean vs. non-clean readings.** If every check passed and (in v2) no evidence points at a
+  just-hidden page, the reading is stamped with the new arrangement version (`reading_predates_hiding: true`)
+  so no second model call is spent. Otherwise the pages are still hidden and the reading stays out
+  of date; where the background reader is on, it re-reads the remaining visible pages once and stops.
+- **Offering a rule.** After a person creates a bill having left pages out (by hiding them or by
+  unticking them), if every left-out page has an allowed kind (resolved from the most recent reading
+  of that document that included each page, so it survives Hide → Read again) and the vendor has no
+  active rule for it yet, the app offers once to always hide that kind for the vendor. Rule-hidden
+  pages show "Hidden by a vendor rule" with **Show** in the page strip, and restoring one stops
+  later readings from re-hiding it.
+
 ## Splitting (step 2)
 
 Bill.com shows a multi-page PDF as "Pending Pages" with a checkbox per page: you tick the pages

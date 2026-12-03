@@ -128,6 +128,7 @@ async fn attach_reading(db: &TestDb, bill_id: &str, draft: Value, source_pages: 
                 checks: &json!([]),
                 vendor_match: &json!({}),
                 invoices: None,
+                page_kinds: None,
             }),
             created_at: now,
             created_by: "reader",

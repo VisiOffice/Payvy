@@ -66,6 +66,17 @@ Conventions follow Visirent (`~/Code/visirent`).
   (Claude Messages API, OpenAI-compatible chat completions); don't add a provider-specific schema.
   An extraction never creates a bill: `bill.create` with `extraction_id` does, and records what was
   corrected. When the prompt or schema changes, run `payvy extract-eval fixtures/invoices`.
+- **Vendor page rules hide non-invoice pages only with a person's say-so** (`vendor_page_rules`,
+  `vendor.page_rule_add`/`vendor.page_rule_retire`, person-only `Prepare`). Each reading classifies
+  pages in `page_kinds` (`invoice`, `statement`, `remittance`, `terms`, `cover`, `other`); rules
+  allow only `statement`, `remittance`, `terms` and `cover` (never `invoice` or `other`, enforced
+  at command and DB CHECK). `extraction::invoices` drops groups made solely of non-invoice pages.
+  On a plain single-vendor match, `extraction::pages_to_hide_by_rules` hides matching visible pages
+  as agent `workflow` only when at least one visible `invoice` page remains, no candidate is in a
+  suggested invoice group, and any page a person restored is excluded. Clean readings (all checks
+  pass, and in v2 no evidence on hidden pages) are stamped to the new arrangement version; dirty
+  readings stay out of date so the background reader re-reads once and stops. See
+  `docs/document-pages.md`.
 - **Payvy never moves money; the customer's bank does** (`payvy-pay`, `commands/bank.rs`,
   `commands/payments.rs`). Store the bank's recipient id and the last four digits, never an
   account or routing number. Bank tokens are sealed with `PAYVY_SECRETS_KEY` (`secrets.rs`) and

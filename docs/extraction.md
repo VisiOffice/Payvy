@@ -8,7 +8,10 @@ with it.
 ## What happens
 
 1. **The model reads the page.** It fills in one fixed schema and copies amounts exactly as
-   printed ("1,234.56"), with no arithmetic. The same schema goes to every provider.
+   printed ("1,234.56"), with no arithmetic. The same schema goes to every provider. For each page
+   it reads, it also reports `page_kinds` (`invoice`, `statement`, `remittance`, `terms`, `cover`
+   or `other`), used by per-vendor page rules (`docs/document-pages.md`) and to keep non-invoice
+   pages out of `invoices` groups.
 2. **Payvy checks it.** Amounts become cents, or the field fails if they can't be read exactly. The
    lines must add up to the total, with or without the tax. Subtotal plus tax must equal the total.
    The due date can't be before the invoice date. The document must be an invoice, not a statement,

@@ -330,6 +330,8 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "vendor.set_remittance_mode" => vendors::set_remittance_mode(cx, parse(input)?).await,
         "vendor.create" => vendors::create(cx, parse(input)?).await,
         "vendor.update" => vendors::update(cx, parse(input)?).await,
+        "vendor.page_rule_add" => vendors::page_rule_add(cx, parse(input)?).await,
+        "vendor.page_rule_retire" => vendors::page_rule_retire(cx, parse(input)?).await,
         "vendor.link_external" => vendors::link_external(cx, parse(input)?).await,
         "vendor.remove_account" => vendors::remove_account(cx, parse(input)?).await,
         "vendor.list" => vendors::list(cx).await,
