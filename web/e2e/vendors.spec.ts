@@ -78,7 +78,7 @@ test("a vendor's page lists its bills and payments together, narrowed by kind an
   }
 
   await page.goto(`/vendors/${id}`);
-  await expect(page.getByRole('heading', { name: 'Bills and payments' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Bills and payments', exact: true })).toBeVisible();
   // Two bills and the one payment, each naming its invoice.
   await expect(page.locator('tbody tr')).toHaveCount(3);
   const payment = page.locator('tbody tr', { hasText: 'Check, paid outside Payvy' });
