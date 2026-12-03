@@ -208,7 +208,10 @@ mod resolution_tests {
         let b = card(false, &["po-b"]);
         // No cards at all, and cards but none that fit and no general.
         assert_eq!(resolve::<String>(&[], &ids(&["po-a"])), Resolution::None);
-        assert_eq!(resolve(std::slice::from_ref(&a), &ids(&["po-b"])), Resolution::None);
+        assert_eq!(
+            resolve(std::slice::from_ref(&a), &ids(&["po-b"])),
+            Resolution::None
+        );
         assert_eq!(resolve(std::slice::from_ref(&a), &[]), Resolution::None);
         // The general card takes any bill no scoped card claims.
         assert_eq!(
