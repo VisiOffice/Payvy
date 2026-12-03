@@ -3,8 +3,9 @@
 use base64::Engine;
 use payvy_domain::bills::State;
 use payvy_domain::documents::{self as rules};
+use payvy_domain::extraction::PageClassification;
 use payvy_domain::pages::{self, PageRef};
-use payvy_store::{self as store, Arrangement, NewDocument};
+use payvy_store::{self as store, ActorKind, Arrangement, NewDocument};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -217,14 +218,19 @@ async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Value, CommandE
                     "bill_id": part.bill_id, "pages": pages })
         })
         .collect();
+    let current_arrangement = arranged(versions.first(), count);
+    let effective_page_kinds = latest_page_kinds(current_arrangement.as_deref(), &extraction_rows);
+    let rule_hidden = rule_hidden_pages(current_arrangement.as_deref(), &history);
     let pages = json!({
         "count": count,
         "version": version,
         "arrangement_id": versions.first().map(|a| a.id),
-        "arrangement": arranged(versions.first(), count),
+        "arrangement": current_arrangement,
         "locked": locked.is_some(),
         "locked_reason": locked,
         "versions": versions,
+        "page_kinds": effective_page_kinds,
+        "rule_hidden": rule_hidden,
     });
     let bill_batch = super::bill_batches::latest(cx, doc.id).await?;
     Ok(
@@ -274,10 +280,85 @@ pub(super) async fn page_count(
     Ok(count)
 }
 
+/// For each page in the document's current arrangement, returns its kind from
+/// the most recent `read` extraction of this document that classified that
+/// page. Survives Hide -> Read again where the latest reading only saw the
+/// remaining visible pages.
+fn latest_page_kinds(
+    arrangement: Option<&[PageRef]>,
+    extractions: &[store::Extraction],
+) -> Vec<PageClassification> {
+    let Some(arrangement) = arrangement else {
+        return Vec::new();
+    };
+    let parsed: Vec<Vec<PageClassification>> = extractions
+        .iter()
+        .filter(|e| e.status == "read")
+        .filter_map(|e| {
+            e.page_kinds
+                .as_ref()
+                .and_then(|v| serde_json::from_value::<Vec<PageClassification>>(v.clone()).ok())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for p in arrangement {
+        for kinds in &parsed {
+            if let Some(found) = kinds.iter().find(|k| k.page == p.page) {
+                out.push(*found);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Currently hidden pages whose most recent hide came from a vendor page rule.
+fn rule_hidden_pages(arrangement: Option<&[PageRef]>, history: &[store::Event]) -> Vec<Value> {
+    let Some(arrangement) = arrangement else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in arrangement.iter().filter(|p| p.hidden) {
+        // History is newest first; the most recent `hidden` change for this
+        // page determines whether it is currently hidden by a rule or by hand.
+        for ev in history.iter().filter(|e| e.kind == "document.arranged") {
+            let hid_this = ev.payload["changes"].as_array().is_some_and(|changes| {
+                changes.iter().any(|c| {
+                    c["change"].as_str() == Some("hidden")
+                        && c["page"].as_u64() == Some(u64::from(p.page))
+                })
+            });
+            if !hid_this {
+                continue;
+            }
+            if let Some(rules) = ev.payload["page_rules"].as_array() {
+                for r in rules {
+                    let matched = r["pages"]
+                        .as_array()
+                        .is_some_and(|ps| ps.iter().any(|n| n.as_u64() == Some(u64::from(p.page))));
+                    if matched {
+                        out.push(json!({
+                            "page": p.page,
+                            "page_kind": r["page_kind"],
+                            "rule_id": r["rule_id"],
+                        }));
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Why this document's pages can't change, if they can't. A filed
 /// document's pages lock once its bill has any approval or is no longer
 /// open: approvers approved what they saw.
-async fn lock(cx: &mut Cx<'_>, doc: &store::Document) -> Result<Option<String>, CommandError> {
+pub(super) async fn lock(
+    cx: &mut Cx<'_>,
+    doc: &store::Document,
+) -> Result<Option<String>, CommandError> {
     if doc.status == "trashed" {
         return Ok(Some(
             "This document was set aside as not a bill, so its pages can't change".into(),
@@ -361,11 +442,16 @@ pub async fn arrange(cx: &mut Cx<'_>, input: Arrange) -> Result<Value, CommandEr
         &cx.actor.name,
     )
     .await?;
+    let actor_kind = match cx.actor.kind {
+        ActorKind::Person => "person",
+        ActorKind::Agent => "agent",
+    };
     cx.emit(
         "document.arranged",
         doc.id,
         json!({ "document_id": doc.id, "arrangement_id": row.id, "version": row.version,
-                "previous_version": version, "changes": changes, "summary": summary }),
+                "previous_version": version, "changes": changes, "summary": summary,
+                "actor_kind": actor_kind }),
     )
     .await?;
     // Not locked, so a bill it is filed with is open and unapproved: it

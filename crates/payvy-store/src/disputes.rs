@@ -23,6 +23,20 @@ pub struct Dispute {
     pub opened_at: DateTime<Utc>,
     pub closed_by: Option<String>,
     pub closed_at: Option<DateTime<Utc>>,
+    /// The bill made for the withheld part when the dispute was
+    /// withdrawn after this bill had been paid short.
+    pub remainder_bill_id: Option<Uuid>,
+}
+
+impl Dispute {
+    /// Whether this dispute still reduces what its bill pays: open,
+    /// closed as written off or credited, or withdrawn after the bill
+    /// was paid short (the rest is then a bill of its own).
+    pub fn counts(&self) -> bool {
+        self.status == "open"
+            || matches!(self.outcome.as_deref(), Some("written_off" | "credited"))
+            || self.remainder_bill_id.is_some()
+    }
 }
 
 fn dispute(r: &PgRow) -> Dispute {
@@ -39,6 +53,7 @@ fn dispute(r: &PgRow) -> Dispute {
         opened_at: r.get("opened_at"),
         closed_by: r.get("closed_by"),
         closed_at: r.get("closed_at"),
+        remainder_bill_id: r.get("remainder_bill_id"),
     }
 }
 
@@ -56,7 +71,7 @@ pub async fn open_dispute(
     let row = sqlx::query(concat!(
         "INSERT INTO bill_disputes (id, org_id, bill_id, disputed_cents, reason, evidence_document_id, status, opened_by, opened_at) ",
         "VALUES ($1,$2,$3,$4,$5,$6,'open',$7,$8) RETURNING ",
-        "id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at"
+        "id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id"
     ))
     .bind(Uuid::new_v4())
     .bind(org)
@@ -72,7 +87,7 @@ pub async fn open_dispute(
 }
 
 pub async fn dispute_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Dispute>> {
-    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at FROM bill_disputes WHERE id=$1")
+    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id FROM bill_disputes WHERE id=$1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -80,7 +95,7 @@ pub async fn dispute_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Dispu
 }
 
 pub async fn lock_dispute(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Dispute>> {
-    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at FROM bill_disputes WHERE id=$1 FOR UPDATE")
+    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id FROM bill_disputes WHERE id=$1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -88,7 +103,16 @@ pub async fn lock_dispute(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Disput
 }
 
 pub async fn open_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<Dispute>> {
-    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at FROM bill_disputes WHERE bill_id=$1 AND status='open'")
+    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id FROM bill_disputes WHERE bill_id=$1 AND status='open'")
+        .bind(bill_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.as_ref().map(dispute))
+}
+
+/// The dispute that still reduces what this bill pays, if any.
+pub async fn counting_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<Dispute>> {
+    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id FROM bill_disputes WHERE bill_id=$1 AND (status='open' OR outcome IN ('written_off','credited') OR remainder_bill_id IS NOT NULL) ORDER BY (status='open') DESC, opened_at DESC LIMIT 1")
         .bind(bill_id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -97,19 +121,19 @@ pub async fn open_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<
 
 /// The open dispute, else the most recently closed one.
 pub async fn current_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<Dispute>> {
-    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at FROM bill_disputes WHERE bill_id=$1 ORDER BY (status='open') DESC, opened_at DESC LIMIT 1")
+    let row = sqlx::query("SELECT id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id FROM bill_disputes WHERE bill_id=$1 ORDER BY (status='open') DESC, opened_at DESC LIMIT 1")
         .bind(bill_id)
         .fetch_optional(&mut **tx)
         .await?;
     Ok(row.as_ref().map(dispute))
 }
 
-/// Cents that still reduce what this bill pays: the open dispute's,
-/// plus any closed as written_off or credited.
+/// Cents that still reduce what this bill pays (see `Dispute::counts`).
+/// A bill has at most one such dispute.
 pub async fn counting_disputed_cents(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COALESCE(sum(disputed_cents),0)::bigint FROM bill_disputes \
-         WHERE bill_id=$1 AND (status='open' OR outcome IN ('written_off','credited'))",
+         WHERE bill_id=$1 AND (status='open' OR outcome IN ('written_off','credited') OR remainder_bill_id IS NOT NULL)",
     )
     .bind(bill_id)
     .fetch_one(&mut **tx)
@@ -124,7 +148,7 @@ pub async fn disputed_for_bills(
 ) -> anyhow::Result<std::collections::HashMap<Uuid, (i64, i64)>> {
     let rows = sqlx::query(
         "SELECT bill_id, COALESCE(sum(disputed_cents),0)::bigint AS disputed FROM bill_disputes \
-         WHERE bill_id = ANY($1) AND (status='open' OR outcome IN ('written_off','credited')) GROUP BY bill_id",
+         WHERE bill_id = ANY($1) AND (status='open' OR outcome IN ('written_off','credited') OR remainder_bill_id IS NOT NULL) GROUP BY bill_id",
     )
     .bind(bill_ids)
     .fetch_all(&mut **tx)
@@ -152,7 +176,7 @@ pub async fn close_dispute(
 ) -> anyhow::Result<Option<Dispute>> {
     let row = sqlx::query(concat!(
         "UPDATE bill_disputes SET status='closed', outcome=$2, note=$3, closed_by=$4, closed_at=$5 WHERE id=$1 RETURNING ",
-        "id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at"
+        "id, bill_id, disputed_cents, reason, evidence_document_id, status, outcome, note, opened_by, opened_at, closed_by, closed_at, remainder_bill_id"
     ))
     .bind(id)
     .bind(outcome)
@@ -171,7 +195,7 @@ pub async fn list_disputes(
     limit: i64,
 ) -> anyhow::Result<Vec<Dispute>> {
     let rows = sqlx::query(
-        "SELECT d.id, d.bill_id, d.disputed_cents, d.reason, d.evidence_document_id, d.status, d.outcome, d.note, d.opened_by, d.opened_at, d.closed_by, d.closed_at \
+        "SELECT d.id, d.bill_id, d.disputed_cents, d.reason, d.evidence_document_id, d.status, d.outcome, d.note, d.opened_by, d.opened_at, d.closed_by, d.closed_at, d.remainder_bill_id \
          FROM bill_disputes d JOIN bills b ON b.id = d.bill_id \
          WHERE ($1::uuid IS NULL OR b.vendor_id=$1) AND ($2::text IS NULL OR d.status=$2) \
          ORDER BY d.opened_at DESC, d.id DESC LIMIT $3",
@@ -195,4 +219,20 @@ pub async fn open_dispute_totals(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result
     .fetch_one(&mut **tx)
     .await?;
     Ok((row.get("n"), row.get("total")))
+}
+
+/// Records the bill made for the withheld part of a dispute withdrawn
+/// after its bill was paid short. From then on the dispute counts
+/// again: the original bill was paid less than invoiced.
+pub async fn set_dispute_remainder(
+    tx: &mut Tx,
+    id: Uuid,
+    remainder_bill_id: Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE bill_disputes SET remainder_bill_id=$2 WHERE id=$1")
+        .bind(id)
+        .bind(remainder_bill_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }

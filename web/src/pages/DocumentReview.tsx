@@ -36,6 +36,7 @@ import {
   type SuggestedInvoice,
 } from '../documents/types';
 import { PageStrip } from '../documents/PageStrip';
+import { buildPageRuleOffers, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { SplitView } from '../documents/SplitView';
 import { BatchProgress } from '../documents/BatchProgress';
 import { describePages, historyLine, PAGE_EVENTS } from '../documents/pages';
@@ -160,7 +161,7 @@ interface ListedBill {
  * aside calls `onDone` instead of leaving the inbox. I/P/L still switch a
  * file of several invoices.
  */
-export function DocumentReview({ id: given, embedded = false, onDone }: { id?: string; embedded?: boolean; onDone?: () => void } = {}) {
+export function DocumentReview({ id: given, embedded = false, onDone }: { id?: string; embedded?: boolean; onDone?: (offers?: PageRuleOfferItem[]) => void } = {}) {
   const can = useCan();
   const params = useParams<{ id: string }>();
   const id = given ?? params.id;
@@ -387,7 +388,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   // In the invoice cards, "Create N bills" is the one way to make them all;
   // one invoice is reviewed from its card.
   const cards = groups.length > 1 && splitMode !== 'pages';
-  const thumbnailsOpen = thumbnails ?? (visible.length > 1 && visible.length <= FEW_PAGES);
+  const totalPages = detail.pages.arrangement?.length ?? 0;
+  const hasRuleHidden = (detail.pages.rule_hidden?.length ?? 0) > 0;
+  const thumbnailsOpen = thumbnails ?? ((visible.length > 1 || hasRuleHidden) && totalPages <= FEW_PAGES);
   function tick(page: number, on: boolean) {
     setSelected((s) => {
       const next = new Set(s);
@@ -494,7 +497,37 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
       } else {
         toast({ body: partial ? 'Bill created. The other pages stay in To review.' : 'Bill created' });
       }
-      if (onDone) onDone(); else navigate(`/bills/${r.result.bill.id}`);
+      let offers: PageRuleOfferItem[] = [];
+      if (can('vendor.page_rule_add') && detail) {
+        const ruleHiddenSet = new Set((detail.pages.rule_hidden ?? []).map((h) => h.page));
+        const personHidden = (detail.pages.arrangement ?? [])
+          .filter((p) => p.hidden && !ruleHiddenSet.has(p.page))
+          .map((p) => p.page);
+        const unticked = partial ? visible.filter((p) => !selected.has(p)) : [];
+        if (personHidden.length > 0 || unticked.length > 0) {
+          try {
+            const vr = await run<{ vendor: { name: string }; page_rules?: { page_kind: string }[] }>('vendor.get', {
+              vendor_id: form.vendor_id,
+            });
+            const vendorName =
+              vr.result.vendor.name ||
+              vendors.find((v) => v.id === form.vendor_id)?.name ||
+              'this vendor';
+            offers = buildPageRuleOffers({
+              vendorId: form.vendor_id,
+              vendorName,
+              hiddenPages: personHidden,
+              untickedPages: unticked,
+              pageKinds: detail.pages.page_kinds ?? [],
+              existingRuleKinds: (vr.result.page_rules ?? []).map((pr) => pr.page_kind),
+            });
+          } catch {
+            // Never block or fail bill creation if checking rules fails.
+          }
+        }
+      }
+      if (onDone) onDone(offers.length ? offers : undefined);
+      else navigate(`/bills/${r.result.bill.id}`, offers.length ? { state: { pageRuleOffers: offers } } : undefined);
     } catch (e) {
       toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
     }

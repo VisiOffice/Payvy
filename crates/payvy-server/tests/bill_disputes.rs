@@ -690,6 +690,28 @@ async fn withdraw_after_payment_creates_a_linked_balance_bill() {
     )
     .await
     .unwrap();
+    // Released at the reduced amount and not yet paid: withdrawing now
+    // would say the full amount was paid when 435 was sent.
+    let early = commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute_close",
+        json!({ "dispute_id": d, "outcome": "withdrawn" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(early.to_string().contains("released"), "{early}");
+    // Only an accepted corrected invoice closes a dispute as corrected.
+    let by_hand = commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute_close",
+        json!({ "dispute_id": d, "outcome": "corrected" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(by_hand.to_string().contains("revision_accept"), "{by_hand}");
+
     fake.set_status("txn-1", "sent");
     db.advance(1);
     payment_worker::tick(&db.state).await.unwrap();
@@ -703,10 +725,14 @@ async fn withdraw_after_payment_creates_a_linked_balance_bill() {
     )
     .await
     .unwrap();
-    // The original stays paid with its one payment.
+    // The original stays paid with its one payment, and still reads as
+    // paid short: the rest is the balance bill's.
     let got = get_bill(db, &b).await;
     assert_eq!(got["bill"]["state"], "paid");
     assert_eq!(got["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(got["payable_cents"], 43_500);
+    assert_eq!(got["disputed_cents"], 2_000);
+    assert!(got["dispute"]["remainder_bill_id"].is_string());
     // A new bill for the remainder, derived number, runs the workflow.
     let list = commit(
         &db.state,
@@ -724,6 +750,36 @@ async fn withdraw_after_payment_creates_a_linked_balance_bill() {
         .expect("a balance bill");
     assert_eq!(balance["bill"]["amount_cents"], 2_000);
     assert_eq!(balance["bill"]["state"], "open");
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn a_written_off_part_is_never_disputed_twice() {
+    let Some(s) = db().await else { return };
+    let db = &s.db;
+    let v = acme(db).await;
+    let b = bill(&db.state, &agent("setup"), &v, "INV-D10", 45_500).await;
+    let d = dispute(db, &b, 30_000, "never agreed").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute_close",
+        json!({ "dispute_id": d, "outcome": "written_off", "note": "vendor agreed by phone" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_bill(db, &b).await["payable_cents"], 15_500);
+    // A second 300 would leave the bill paying less than nothing.
+    let again = commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute",
+        json!({ "bill_id": b, "disputed_cents": 30_000, "reason": "again" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(again.to_string().contains("written off"), "{again}");
+    assert_eq!(get_bill(db, &b).await["payable_cents"], 15_500);
     s.db.drop().await;
 }
 

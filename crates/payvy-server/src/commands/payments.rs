@@ -311,12 +311,13 @@ async fn apply(
                 updated.transaction_id.as_deref(),
             )
             .await?;
-            let (disputed_cents, payable_cents) = super::bills::payable(cx, bill).await?;
+            // What the bank sent, from the payment itself.
             cx.emit(
                 "bill.paid",
                 bill.id,
-                json!({ "bill_id": bill.id, "amount_cents": payable_cents,
-                        "invoiced_cents": bill.amount_cents, "disputed_cents": disputed_cents,
+                json!({ "bill_id": bill.id, "amount_cents": updated.amount_cents,
+                        "invoiced_cents": bill.amount_cents,
+                        "disputed_cents": bill.amount_cents - updated.amount_cents,
                         "paid_on": paid_on,
                         "method": updated.method, "reference": updated.transaction_id,
                         "payment_id": row.id, "via": "bank" }),

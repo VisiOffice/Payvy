@@ -14,8 +14,13 @@ company. What Payvy pays is **derived, never stored**:
 
 ```
 payable = invoiced − (the open dispute's cents, or those of a dispute
-                     closed as written_off or credited)
+                     closed as written_off or credited, or withdrawn
+                     after the bill was paid short)
 ```
+
+Only one dispute reduces a bill at a time: a bill with part written off
+or credited can't be disputed again, so what it pays is never withheld
+twice over.
 
 One pure function (`payvy_domain::bills::payable_cents`) and one
 server helper (`bills::payable`) that every payer and matcher uses. A
@@ -33,10 +38,16 @@ dispute is always partial: refusing a whole invoice is `bill.reject`.
   the bill was paid short, the bill stays paid and a **new bill** is
   created for the remainder (invoice number `<original>-BAL`), through
   the vendor's workflow like any bill, linked to the original by its
-  `bill.balance_created` and `bill.dispute_closed` events. No second
-  payment is ever attached to the original bill.
-- **corrected** — the vendor sent a corrected invoice (usually set by
-  Payvy itself, see resends; a person may set it too).
+  `bill.balance_created` and `bill.dispute_closed` events and by the
+  dispute's `remainder_bill_id`. No second payment is ever attached to
+  the original bill, which goes on reading as paid short: the rest is
+  the balance bill's. Between release and payment a withdrawal is
+  refused: the reduced amount is already on its way, so withdraw once
+  the bill is paid.
+- **corrected** — the vendor sent a corrected invoice. Only accepting
+  that invoice on the bill sets this (see resends), because that is what
+  lowers the bill's own amount; `bill.dispute_close` refuses it. If the
+  vendor agreed without sending one, use credited or written_off.
 - **credited** — the vendor issued a credit. A note is required.
 - **written_off** — the vendor let it go or it is being left. A note is
   required.

@@ -2144,6 +2144,16 @@ pub(super) async fn resize_allocations(
                     cx.now,
                 )
                 .await?;
+                cx.emit(
+                    "po.allocation_resized",
+                    a.po_id,
+                    json!({
+                        "allocation_id": a.id, "bill_id": bill.id,
+                        "from_cents": a.amount_cents, "to_cents": a.amount_cents - excess,
+                        "reason": reason,
+                    }),
+                )
+                .await?;
                 excess = 0;
             }
         }
@@ -2167,6 +2177,15 @@ pub(super) async fn resize_allocations(
         ));
     }
     let po = must_po(cx, pos[0]).await?;
+    // A suspended or closed PO takes no new allocation, here either.
+    if po.status != "active" {
+        return Err(CommandError::Conflict(format!(
+            "PO {} is {}; it can't take the {} increase, so match the bill by hand",
+            po.po_number,
+            po.status,
+            payvy_domain::workflow::dollars(need)
+        )));
+    }
     let amounts = po_store::amounts(&mut cx.tx, &po).await?;
     if amounts.available_cents() < need {
         return Err(CommandError::Conflict(format!(
@@ -2191,6 +2210,14 @@ pub(super) async fn resize_allocations(
         None,
         None,
         cx.now,
+    )
+    .await?;
+    cx.emit(
+        "po.allocation_resized",
+        po.id,
+        json!({
+            "bill_id": bill.id, "from_cents": current, "to_cents": target, "reason": reason,
+        }),
     )
     .await?;
     Ok(())

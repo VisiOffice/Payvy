@@ -419,16 +419,9 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             .map_or(bill.amount_cents, |p| p.amount_cents),
         _ => super::bills::payable(cx, &bill).await?.1,
     };
-    let dispute = match store::current_for_bill(&mut cx.tx, bill.id).await? {
-        Some(d)
-            if (d.status == "open"
-                || matches!(d.outcome.as_deref(), Some("written_off") | Some("credited")))
-                && d.disputed_cents > 0 =>
-        {
-            Some((bill.amount_cents, d.disputed_cents, d.reason.clone()))
-        }
-        _ => None,
-    };
+    let dispute = store::counting_for_bill(&mut cx.tx, bill.id)
+        .await?
+        .map(|d| (bill.amount_cents, d.disputed_cents, d.reason));
     let mail = crate::emails::remittance(&crate::emails::Remittance {
         to: &r.email,
         reply_to: settings.reply_to.as_deref(),

@@ -30,11 +30,19 @@ export interface Dispute {
   closed_at: string | null;
 }
 
+// How a person closes a dispute. A corrected invoice closes it by
+// itself when it is accepted on the bill.
 const OUTCOME_LABEL: Record<string, string> = {
   withdrawn: 'Withdrawn (the full amount is owed again)',
-  corrected: 'Corrected (a corrected invoice arrived)',
   credited: 'Credited (the vendor issued a credit)',
   written_off: 'Written off (the vendor let it go)',
+};
+
+const CLOSED_AS: Record<string, string> = {
+  withdrawn: 'withdrawn',
+  corrected: 'a corrected invoice was accepted',
+  credited: 'credited by the vendor',
+  written_off: 'written off',
 };
 
 export function DisputeCard({ dispute, invoiced, documents, onChanged }: {
@@ -57,7 +65,7 @@ export function DisputeCard({ dispute, invoiced, documents, onChanged }: {
     setError(null);
     try {
       await run('bill.dispute_close', {
-        dispute_id: dispute!.id, outcome: outcome as "withdrawn" | "corrected" | "credited" | "written_off",
+        dispute_id: dispute!.id, outcome: outcome as 'withdrawn' | 'credited' | 'written_off',
         ...(note.trim() ? { note: note.trim() } : {}),
       });
       setClosing(false);
@@ -79,7 +87,7 @@ export function DisputeCard({ dispute, invoiced, documents, onChanged }: {
         <Text type="supporting">
           Opened by {dispute.opened_by} on {date(dispute.opened_at)}
           {dispute.status === 'closed' && dispute.outcome
-            ? ` · closed by ${dispute.closed_by} on ${date(dispute.closed_at)}: ${OUTCOME_LABEL[dispute.outcome] ?? dispute.outcome}${dispute.note ? ` — ${dispute.note}` : ''}`
+            ? ` · closed by ${dispute.closed_by} on ${date(dispute.closed_at)}: ${CLOSED_AS[dispute.outcome] ?? dispute.outcome}${dispute.note ? ` — ${dispute.note}` : ''}`
             : ''}
         </Text>
         {evidence && <Link href={`/documents/${evidence.id}`}>Evidence: {evidence.filename}</Link>}
@@ -93,11 +101,9 @@ export function DisputeCard({ dispute, invoiced, documents, onChanged }: {
             <Selector label="How it was settled" value={outcome} onChange={setOutcome}
               options={Object.entries(OUTCOME_LABEL).map(([value, label]) => ({ value, label }))} />
             {outcome === 'withdrawn' && (
-              <Text type="supporting">If the bill was already paid short, a new bill is created for the rest.</Text>
+              <Text type="supporting">The full amount is owed again. If the bill was already paid short, a new bill is created for the rest.</Text>
             )}
-            {(needsNote || true) && (
-              <TextInput label={needsNote ? 'Note (required)' : 'Note (optional)'} value={note} onChange={setNote} />
-            )}
+            <TextInput label={needsNote ? 'Note (required)' : 'Note (optional)'} value={note} onChange={setNote} />
             {error && <Banner status="error" title={error} />}
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={() => setClosing(false)} />

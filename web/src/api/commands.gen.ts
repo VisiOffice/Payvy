@@ -244,6 +244,15 @@ export interface VendorUpdateInput {
   terms_days?: number | null;
 }
 
+export interface VendorPageRuleAddInput {
+  vendor_id: string;
+  page_kind: "statement" | "remittance" | "terms" | "cover";
+}
+
+export interface VendorPageRuleRetireInput {
+  rule_id: string;
+}
+
 export interface VendorListInput {}
 
 export interface VendorGetInput {
@@ -555,7 +564,7 @@ export interface BillDisputeInput {
 
 export interface BillDisputeCloseInput {
   dispute_id: string;
-  outcome: "withdrawn" | "corrected" | "credited" | "written_off";
+  outcome: "withdrawn" | "credited" | "written_off";
   note?: string;
 }
 
@@ -1330,7 +1339,7 @@ export interface DocumentSubmitReadingInput {
      */
     invoice_number: string | null;
     /**
-     * Only when the file holds more than one invoice: each one, with its pages. Empty otherwise
+     * Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never statement, remittance, terms or cover pages). Empty otherwise
      */
     invoices: {
       invoice_number: string | null;
@@ -1358,6 +1367,16 @@ export interface DocumentSubmitReadingInput {
      * Anything a careful bookkeeper should know before paying, or null
      */
     notes: string | null;
+    /**
+     * One entry per page read: the page number in the file (first page is 1) and what kind of page it is
+     */
+    page_kinds: {
+      kind: "invoice" | "statement" | "remittance" | "terms" | "cover" | "other";
+      /**
+       * Page number of the file, the first page is 1
+       */
+      page: number;
+    }[];
     /**
      * Payments and credits since the last invoice, exactly as printed, sign included, or null when not printed
      */
@@ -1741,6 +1760,8 @@ export interface CommandInputs {
   "vendor.create": VendorCreateInput;
   "vendor.link_external": VendorLinkExternalInput;
   "vendor.update": VendorUpdateInput;
+  "vendor.page_rule_add": VendorPageRuleAddInput;
+  "vendor.page_rule_retire": VendorPageRuleRetireInput;
   "vendor.list": VendorListInput;
   "vendor.get": VendorGetInput;
   "vendor.payments": VendorPaymentsInput;
@@ -1911,6 +1932,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.create": { tier: "routine", personOnly: false, summary: "Create a vendor." },
   "vendor.link_external": { tier: "routine", personOnly: true, summary: "Link a vendor to its id in another system, once per source. The same link again changes nothing. A different id for this vendor, or this id already on another vendor, is refused. An admin does this once, by hand." },
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email or payment terms. Send null to clear email or terms; leave a field out to keep it. Only a person can change name or email, since they decide which invoices match the vendor and where payment-detail invitations go." },
+  "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
+  "vendor.page_rule_retire": { tier: "routine", personOnly: true, summary: "Retire an active vendor page rule so future readings stop hiding that kind of page for the vendor. Person-only. Already-hidden pages on existing documents stay as they are." },
   "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person." },
   "vendor.get": { tier: "read", personOnly: false, summary: "A vendor with its account numbers, the workflow its bills follow and any open workflow proposals." },
   "vendor.payments": { tier: "read", personOnly: false, summary: "What has been paid to a vendor, newest first: payments sent through the bank, charges on its cards on file, and bills recorded as paid another way. Each names the bill it paid, if any." },
@@ -1930,7 +1953,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment." },
-  "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest), corrected (a corrected invoice arrived), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). Closing a closed dispute is an error." },
+  "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
   "bill.disputes": { tier: "read", personOnly: false, summary: "Disputes across bills, newest first: who opened each, why, and how it closed. Filter by vendor and open/closed status." },
   "bill.revision_accept": { tier: "routine", personOnly: true, summary: "Accept a revised invoice stacked on this bill (person only): the latest copy's amount and lines become the payable ones, and the bill can be paid again. The prior version stays in the bill's stack, not payable. This prepares the bill; it is not approval." },
   "bill.revision_reject": { tier: "routine", personOnly: true, summary: "Reject a revised invoice stacked on this bill (person only): the bill keeps the amount it already carries, the revised copy stays in its stack, and the bill can be paid again." },

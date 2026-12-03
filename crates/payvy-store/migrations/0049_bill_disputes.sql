@@ -15,7 +15,11 @@ CREATE TABLE bill_disputes (
     opened_by text NOT NULL,
     opened_at timestamptz NOT NULL,
     closed_by text,
-    closed_at timestamptz
+    closed_at timestamptz,
+    -- The bill made for the withheld part when the dispute was withdrawn
+    -- after this bill had been paid short.
+    remainder_bill_id uuid REFERENCES bills(id),
+    CHECK ((status = 'open') = (outcome IS NULL))
 );
 CREATE UNIQUE INDEX bill_disputes_one_open_per_bill
     ON bill_disputes (org_id, bill_id) WHERE status = 'open';

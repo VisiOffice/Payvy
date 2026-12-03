@@ -919,14 +919,9 @@ pub(super) async fn dispute_reason(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<Option<String>, CommandError> {
-    let Some(d) = store::current_for_bill(&mut cx.tx, bill.id).await? else {
+    let Some(d) = store::counting_for_bill(&mut cx.tx, bill.id).await? else {
         return Ok(None);
     };
-    let counts = d.status == "open"
-        || matches!(d.outcome.as_deref(), Some("written_off") | Some("credited"));
-    if !counts {
-        return Ok(None);
-    }
     Ok(Some(format!(
         "{} of this bill is disputed: {}",
         workflow::dollars(d.disputed_cents),
@@ -959,15 +954,25 @@ async fn decide_revision(
     if accept {
         // A dispute must stay partial: accepting an amount at or below
         // what is disputed can't stand over the dispute.
-        let open_dispute = store::open_for_bill(&mut cx.tx, bill.id).await?;
+        // The dispute that reduces this bill: the open one, or one
+        // already closed as written off or credited.
+        let open_dispute = store::counting_for_bill(&mut cx.tx, bill.id).await?;
         if let Some(d) = &open_dispute
             && d.disputed_cents >= arrival.amount_cents
         {
-            return Err(CommandError::Conflict(format!(
-                "this bill has {} disputed, at or over the revised amount {}; close the dispute first (bill.dispute_close)",
-                workflow::dollars(d.disputed_cents),
-                workflow::dollars(arrival.amount_cents)
-            )));
+            return Err(CommandError::Conflict(if d.status == "open" {
+                format!(
+                    "this bill has {} disputed, at or over the revised amount {}; close the dispute first (bill.dispute_close)",
+                    workflow::dollars(d.disputed_cents),
+                    workflow::dollars(arrival.amount_cents)
+                )
+            } else {
+                format!(
+                    "{} of this bill is withheld by a closed dispute, at or over the revised amount {}; reject this copy, or reject the bill",
+                    workflow::dollars(d.disputed_cents),
+                    workflow::dollars(arrival.amount_cents)
+                )
+            }));
         }
         // Q8: allocations may not exceed the bill, wherever its amount
         // changes. An override voids itself on a changed amount (its
@@ -1008,8 +1013,18 @@ async fn decide_revision(
             && arrival.amount_cents
                 == payvy_domain::bills::payable_cents(bill.amount_cents, d.disputed_cents)
         {
-            store::close_dispute(&mut cx.tx, d.id, "corrected", None, &cx.actor.name, cx.now)
-                .await?;
+            // Also one already written off or credited: the bill now
+            // charges the corrected amount, so nothing is withheld
+            // from it any more.
+            store::close_dispute(
+                &mut cx.tx,
+                d.id,
+                "corrected",
+                d.note.as_deref(),
+                &cx.actor.name,
+                cx.now,
+            )
+            .await?;
             cx.emit(
                 "bill.dispute_closed",
                 bill.id,
@@ -1103,10 +1118,22 @@ pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, Comma
             .await?
             .ok_or(CommandError::NotFound("evidence document"))?;
     }
-    if store::open_for_bill(&mut cx.tx, bill.id).await?.is_some() {
-        return Err(CommandError::Conflict(
-            "this bill already has an open dispute; close it as withdrawn to change it".into(),
-        ));
+    // One dispute at a time reduces a bill, so what it pays can never
+    // be withheld twice over.
+    if let Some(d) = store::counting_for_bill(&mut cx.tx, bill.id).await? {
+        return Err(CommandError::Conflict(if d.status == "open" {
+            "this bill already has an open dispute; close it as withdrawn to change it".into()
+        } else {
+            format!(
+                "{} of this bill was already {}; it can't be disputed again",
+                workflow::dollars(d.disputed_cents),
+                if d.outcome.as_deref() == Some("credited") {
+                    "credited"
+                } else {
+                    "written off"
+                }
+            )
+        }));
     }
     let dispute = store::open_dispute(
         &mut cx.tx,
@@ -1144,7 +1171,7 @@ pub struct DisputeClose {
 pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value, CommandError> {
     if !["withdrawn", "corrected", "credited", "written_off"].contains(&input.outcome.as_str()) {
         return Err(CommandError::Invalid(
-            "outcome is withdrawn, corrected, credited or written_off".into(),
+            "outcome is withdrawn, credited or written_off".into(),
         ));
     }
     let note = text(input.note);
@@ -1172,6 +1199,22 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
     // evaluation over the restored amount re-engages any amount-gated
     // step, and approvals already given on other steps stand.
     let paid_short = bill.state == State::Paid;
+    // Only accepting the corrected invoice closes a dispute as
+    // corrected: that is what lowers the bill's own amount. Closed by
+    // hand, the bill would go back to paying the amount in dispute.
+    if input.outcome == "corrected" {
+        return Err(CommandError::Invalid(
+            "a dispute closes as corrected when the corrected invoice is accepted on the bill (bill.revision_accept); if the vendor agreed without sending one, close it as credited or written_off".into(),
+        ));
+    }
+    // Released and not yet paid: the reduced amount is already on its
+    // way (or promised elsewhere). Raising what the bill pays now would
+    // record a payment that was never sent.
+    if input.outcome == "withdrawn" && !paid_short && bill.released_at.is_some() {
+        return Err(CommandError::Conflict(
+            "this bill has been released at the reduced amount; withdraw the dispute once it is paid, and a bill for the rest is created".into(),
+        ));
+    }
     if input.outcome == "withdrawn" && !paid_short {
         let counting_after =
             store::counting_disputed_cents(&mut cx.tx, bill.id).await? - dispute.disputed_cents;
@@ -1220,8 +1263,13 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
         )
         .await?;
         let new_id = created["bill"]["id"].as_str().map(str::to_owned);
-        if let Some(id_str) = &new_id
-            && let Ok(new_uuid) = id_str.parse::<Uuid>()
+        let new_uuid = new_id
+            .as_deref()
+            .and_then(|s| s.parse::<Uuid>().ok())
+            .ok_or_else(|| anyhow::anyhow!("the balance bill was created without an id"))?;
+        // The original stays paid short: the dispute keeps reducing
+        // it, and the rest is the new bill.
+        store::set_dispute_remainder(&mut cx.tx, dispute.id, new_uuid).await?;
         {
             cx.emit(
                 "bill.balance_created",

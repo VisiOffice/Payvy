@@ -33,7 +33,16 @@ account, handwriting, two invoices in one file, a total that doesn't match the l
 in `notes`. \
 If the file holds more than one invoice, fill in the fields from the first one and list every \
 invoice in `invoices`: the page numbers of the file it is printed on (the first page is 1), and \
-its invoice number and total as printed. For a single invoice, leave `invoices` empty.";
+its invoice number and total as printed. For a single invoice, leave `invoices` empty. Only \
+`invoice` pages belong in `invoices`; never list a `statement`, `remittance`, `terms` or `cover` \
+page there. \
+For each page you read, add an entry to `page_kinds` with its page number in the file (first page \
+is 1) and `kind`: an `invoice` page carries this invoice's charges (an invoice with a tear-off \
+payment stub at the bottom is `invoice`); a `statement` page lists several invoices or an account \
+balance, including its continuation pages (e.g. \"Page 2 of 2\" with only totals or an aging \
+strip, even with a payment stub at the top, is `statement`, not `remittance`); a `remittance` \
+page is only a payment slip that belongs to no statement; `terms` are printed conditions; `cover` \
+is a cover letter or fax sheet; anything unsure is `other`.";
 
 /// The model's answer, as printed on the document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +89,176 @@ pub struct Read {
     /// empty for one invoice (older answers don't have it).
     #[serde(default)]
     pub invoices: Option<Vec<ReadInvoice>>,
+    /// What kind each page of the file is, as the reader saw it. Absent or
+    /// empty in older answers and fakes.
+    #[serde(default)]
+    pub page_kinds: Option<Vec<ReadPageKind>>,
+}
+
+/// What kind one page of a document is, as the reader classified it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageKind {
+    Invoice,
+    Statement,
+    Remittance,
+    Terms,
+    Cover,
+    Other,
+}
+
+impl PageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PageKind::Invoice => "invoice",
+            PageKind::Statement => "statement",
+            PageKind::Remittance => "remittance",
+            PageKind::Terms => "terms",
+            PageKind::Cover => "cover",
+            PageKind::Other => "other",
+        }
+    }
+
+    /// Kinds a vendor page rule is allowed to hide. Never `invoice`, never
+    /// `other`.
+    pub fn is_rule_kind(self) -> bool {
+        matches!(
+            self,
+            PageKind::Statement | PageKind::Remittance | PageKind::Terms | PageKind::Cover
+        )
+    }
+
+    /// Parses a vendor page rule kind. Refuses `invoice`, `other` and anything
+    /// unknown.
+    pub fn parse_rule_kind(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "statement" => Ok(PageKind::Statement),
+            "remittance" => Ok(PageKind::Remittance),
+            "terms" => Ok(PageKind::Terms),
+            "cover" => Ok(PageKind::Cover),
+            "invoice" | "other" => Err(format!(
+                "page rules can't hide {s} pages; allowed kinds are statement, remittance, terms or cover"
+            )),
+            other => Err(format!(
+                "unknown page_kind {other:?}; allowed kinds are statement, remittance, terms or cover"
+            )),
+        }
+    }
+}
+
+/// One page's kind as the reader reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPageKind {
+    /// Page number of the file, from 1. Signed so an out-of-range answer is
+    /// rejected by validation rather than failing the whole reading.
+    pub page: i64,
+    pub kind: PageKind,
+}
+
+/// One page's accepted kind after checking against the document's pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageClassification {
+    /// Page number in the original file, from 1.
+    pub page: u32,
+    pub kind: PageKind,
+}
+
+/// Accepts the reader's `page_kinds` only when every entry names one of the
+/// document's current pages (`pages`) and no page is listed twice. Pages the
+/// reader didn't list simply have no kind. Returns entries in the document's
+/// page order; invalid lists are rejected with the reason.
+pub fn page_kinds(read: &Read, pages: &[u32]) -> Result<Vec<PageClassification>, String> {
+    let entries = read.page_kinds.as_deref().unwrap_or_default();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen: Vec<u32> = Vec::with_capacity(entries.len());
+    let mut out: Vec<PageClassification> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let page = u32::try_from(entry.page)
+            .ok()
+            .filter(|p| pages.contains(p))
+            .ok_or_else(|| format!("page {} isn't one of this document's pages", entry.page))?;
+        if seen.contains(&page) {
+            return Err(format!(
+                "page {page} is listed more than once in page_kinds"
+            ));
+        }
+        seen.push(page);
+        out.push(PageClassification {
+            page,
+            kind: entry.kind,
+        });
+    }
+    out.sort_by_key(|c| pages.iter().position(|q| *q == c.page));
+    Ok(out)
+}
+
+/// Which pages a vendor's active page rules should hide on a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRuleDecision {
+    /// Page numbers of the original to hide, in the arrangement's order.
+    pub pages: Vec<u32>,
+    /// Each page to hide paired with the kind whose rule matched it.
+    pub by_page: Vec<PageClassification>,
+}
+
+/// Pure decision for applying a vendor's active page rules after a reading.
+///
+/// Hides visible pages whose accepted kind is named by an active rule, minus
+/// any page a person previously restored on this document, provided that:
+/// - at least one page would be hidden,
+/// - none of the pages to hide is in a suggested invoice group, and
+/// - hiding them leaves at least one visible page of kind `invoice`.
+///
+/// Never hides `invoice` or `other` pages even if passed in `rules`.
+pub fn pages_to_hide_by_rules(
+    arrangement: &[crate::pages::PageRef],
+    kinds: &[PageClassification],
+    rules: &[PageKind],
+    invoice_groups: &[Suggested],
+    restored_by_person: &[u32],
+) -> Option<PageRuleDecision> {
+    let active_rules: Vec<PageKind> = rules.iter().copied().filter(|k| k.is_rule_kind()).collect();
+    if active_rules.is_empty() || kinds.is_empty() {
+        return None;
+    }
+    let kind_of = |page: u32| kinds.iter().find(|c| c.page == page).map(|c| c.kind);
+
+    let mut by_page = Vec::new();
+    for p in arrangement {
+        if p.hidden || restored_by_person.contains(&p.page) {
+            continue;
+        }
+        if let Some(kind) = kind_of(p.page)
+            && active_rules.contains(&kind)
+        {
+            by_page.push(PageClassification { page: p.page, kind });
+        }
+    }
+    if by_page.is_empty() {
+        return None;
+    }
+
+    let hide_pages: Vec<u32> = by_page.iter().map(|c| c.page).collect();
+    if hide_pages
+        .iter()
+        .any(|p| invoice_groups.iter().any(|g| g.pages.contains(p)))
+    {
+        return None;
+    }
+
+    let leaves_invoice = arrangement.iter().any(|p| {
+        !p.hidden && !hide_pages.contains(&p.page) && kind_of(p.page) == Some(PageKind::Invoice)
+    });
+    if !leaves_invoice {
+        return None;
+    }
+
+    Some(PageRuleDecision {
+        pages: hide_pages,
+        by_page,
+    })
 }
 
 /// One invoice of several in a file, as the model saw it.
@@ -109,11 +288,22 @@ pub struct Suggested {
 /// document shows them). Empty for one invoice or none. Refused, with the
 /// reason, unless every group is non-empty, names only the document's
 /// pages, and no page is in two groups.
+///
+/// Any group made solely of pages whose accepted `page_kinds` classification
+/// is not `invoice` (for example a statement listed alongside an invoice) is
+/// dropped before deciding whether more than one invoice is present.
 pub fn invoices(read: &Read, pages: &[u32]) -> Result<Vec<Suggested>, String> {
     let groups = read.invoices.as_deref().unwrap_or_default();
     if groups.len() < 2 {
         return Ok(Vec::new());
     }
+    let accepted_kinds = page_kinds(read, pages).unwrap_or_default();
+    let kind_of = |page: u32| {
+        accepted_kinds
+            .iter()
+            .find(|c| c.page == page)
+            .map(|c| c.kind)
+    };
     let mut seen: Vec<u32> = Vec::new();
     let mut out = Vec::with_capacity(groups.len());
     for (i, g) in groups.iter().enumerate() {
@@ -132,6 +322,14 @@ pub fn invoices(read: &Read, pages: &[u32]) -> Result<Vec<Suggested>, String> {
             seen.push(page);
             mine.push(page);
         }
+        // Drop groups made solely of pages classified as non-invoice so a
+        // statement or remittance page is never split off as a fake invoice.
+        if mine
+            .iter()
+            .all(|&p| kind_of(p).is_some_and(|k| k != PageKind::Invoice))
+        {
+            continue;
+        }
         // In the document's order, whatever order the model listed them.
         mine.sort_by_key(|p| pages.iter().position(|q| q == p));
         out.push(Suggested {
@@ -140,6 +338,9 @@ pub fn invoices(read: &Read, pages: &[u32]) -> Result<Vec<Suggested>, String> {
             total: clean(&g.total),
             total_cents: clean(&g.total).and_then(|t| parse_money(&t).ok()),
         });
+    }
+    if out.len() < 2 {
+        return Ok(Vec::new());
     }
     Ok(out)
 }
@@ -303,7 +504,7 @@ pub fn schema() -> Value {
         "invoices".into(),
         json!({
             "type": "array",
-            "description": "Only when the file holds more than one invoice: each one, with its pages. Empty otherwise",
+            "description": "Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never statement, remittance, terms or cover pages). Empty otherwise",
             "items": {
                 "type": "object",
                 "properties": {
@@ -312,6 +513,22 @@ pub fn schema() -> Value {
                     "total": { "anyOf": [{ "type": "string" }, { "type": "null" }], "description": "Exactly as printed" }
                 },
                 "required": ["pages", "invoice_number", "total"],
+                "additionalProperties": false
+            }
+        }),
+    );
+    properties.insert(
+        "page_kinds".into(),
+        json!({
+            "type": "array",
+            "description": "One entry per page read: the page number in the file (first page is 1) and what kind of page it is",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "page": { "type": "integer", "description": "Page number of the file, the first page is 1" },
+                    "kind": { "type": "string", "enum": ["invoice", "statement", "remittance", "terms", "cover", "other"] }
+                },
+                "required": ["page", "kind"],
                 "additionalProperties": false
             }
         }),
@@ -1594,6 +1811,280 @@ mod tests {
         assert_eq!(
             bal.detail,
             "Carries a $5.00 credit from earlier invoices ($100.00 previous less $105.00 payments); this invoice is $111.09 leaving $106.09 due"
+        );
+    }
+
+    #[test]
+    fn page_kinds_validator_checks_membership_and_uniqueness() {
+        let mut r = invoice();
+        // Absent or empty parses cleanly as empty.
+        assert_eq!(page_kinds(&r, &[1, 2, 3]), Ok(vec![]));
+        r.page_kinds = Some(vec![]);
+        assert_eq!(page_kinds(&r, &[1, 2, 3]), Ok(vec![]));
+
+        // Valid subset, returned in the document's page order.
+        r.page_kinds = Some(vec![
+            ReadPageKind {
+                page: 3,
+                kind: PageKind::Invoice,
+            },
+            ReadPageKind {
+                page: 1,
+                kind: PageKind::Statement,
+            },
+        ]);
+        assert_eq!(
+            page_kinds(&r, &[1, 2, 3]),
+            Ok(vec![
+                PageClassification {
+                    page: 1,
+                    kind: PageKind::Statement
+                },
+                PageClassification {
+                    page: 3,
+                    kind: PageKind::Invoice
+                },
+            ])
+        );
+
+        // Out-of-range, zero/negative, or page not in document rejected.
+        r.page_kinds = Some(vec![ReadPageKind {
+            page: 4,
+            kind: PageKind::Statement,
+        }]);
+        assert!(page_kinds(&r, &[1, 2, 3]).is_err());
+
+        r.page_kinds = Some(vec![ReadPageKind {
+            page: 0,
+            kind: PageKind::Statement,
+        }]);
+        assert!(page_kinds(&r, &[1, 2, 3]).is_err());
+
+        r.page_kinds = Some(vec![ReadPageKind {
+            page: -1,
+            kind: PageKind::Statement,
+        }]);
+        assert!(page_kinds(&r, &[1, 2, 3]).is_err());
+
+        // Duplicate page rejected.
+        r.page_kinds = Some(vec![
+            ReadPageKind {
+                page: 1,
+                kind: PageKind::Statement,
+            },
+            ReadPageKind {
+                page: 1,
+                kind: PageKind::Invoice,
+            },
+        ]);
+        assert!(page_kinds(&r, &[1, 2, 3]).is_err());
+
+        // Rule kind parsing enforces never invoice, never other.
+        assert_eq!(
+            PageKind::parse_rule_kind("statement"),
+            Ok(PageKind::Statement)
+        );
+        assert_eq!(
+            PageKind::parse_rule_kind("remittance"),
+            Ok(PageKind::Remittance)
+        );
+        assert_eq!(PageKind::parse_rule_kind("terms"), Ok(PageKind::Terms));
+        assert_eq!(PageKind::parse_rule_kind("cover"), Ok(PageKind::Cover));
+        assert!(PageKind::parse_rule_kind("invoice").is_err());
+        assert!(PageKind::parse_rule_kind("other").is_err());
+        assert!(PageKind::parse_rule_kind("bogus").is_err());
+    }
+
+    #[test]
+    fn invoices_drops_groups_made_only_of_non_invoice_pages() {
+        let mut r = invoice();
+        r.page_kinds = Some(vec![
+            ReadPageKind {
+                page: 1,
+                kind: PageKind::Statement,
+            },
+            ReadPageKind {
+                page: 2,
+                kind: PageKind::Statement,
+            },
+            ReadPageKind {
+                page: 3,
+                kind: PageKind::Invoice,
+            },
+        ]);
+        r.invoices = Some(vec![
+            ReadInvoice {
+                pages: vec![1, 2],
+                invoice_number: None,
+                total: s("1,222.25"),
+            },
+            ReadInvoice {
+                pages: vec![3],
+                invoice_number: s("3896099"),
+                total: s("99.00"),
+            },
+        ]);
+        // Dropping the statement-only group leaves one invoice, so empty.
+        assert_eq!(invoices(&r, &[1, 2, 3]), Ok(vec![]));
+
+        // Two real invoices plus a statement group: only the two invoices remain.
+        r.page_kinds = Some(vec![
+            ReadPageKind {
+                page: 1,
+                kind: PageKind::Statement,
+            },
+            ReadPageKind {
+                page: 2,
+                kind: PageKind::Invoice,
+            },
+            ReadPageKind {
+                page: 3,
+                kind: PageKind::Invoice,
+            },
+        ]);
+        r.invoices = Some(vec![
+            ReadInvoice {
+                pages: vec![1],
+                invoice_number: None,
+                total: s("500.00"),
+            },
+            ReadInvoice {
+                pages: vec![2],
+                invoice_number: s("INV-1"),
+                total: s("200.00"),
+            },
+            ReadInvoice {
+                pages: vec![3],
+                invoice_number: s("INV-2"),
+                total: s("300.00"),
+            },
+        ]);
+        let found = invoices(&r, &[1, 2, 3]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].pages, vec![2]);
+        assert_eq!(found[1].pages, vec![3]);
+
+        // A group mixing a statement and an invoice page is kept (not solely non-invoice).
+        r.invoices = Some(vec![
+            ReadInvoice {
+                pages: vec![1, 2],
+                invoice_number: s("INV-1"),
+                total: s("200.00"),
+            },
+            ReadInvoice {
+                pages: vec![3],
+                invoice_number: s("INV-2"),
+                total: s("300.00"),
+            },
+        ]);
+        let found = invoices(&r, &[1, 2, 3]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].pages, vec![1, 2]);
+    }
+
+    #[test]
+    fn pages_to_hide_by_rules_covers_full_decision_table() {
+        use crate::pages::PageRef;
+        let p = |page: u32, hidden: bool| PageRef {
+            page,
+            rotation: 0,
+            hidden,
+        };
+        let k = |page: u32, kind: PageKind| PageClassification { page, kind };
+        let arr3 = vec![p(1, false), p(2, false), p(3, false)];
+        let kinds3 = vec![
+            k(1, PageKind::Statement),
+            k(2, PageKind::Statement),
+            k(3, PageKind::Invoice),
+        ];
+
+        // No rule -> None.
+        assert_eq!(pages_to_hide_by_rules(&arr3, &kinds3, &[], &[], &[]), None);
+
+        // Rule with no matching pages -> None.
+        assert_eq!(
+            pages_to_hide_by_rules(&arr3, &kinds3, &[PageKind::Terms], &[], &[]),
+            None
+        );
+
+        // Disallowed rule kinds (invoice, other) are ignored.
+        assert_eq!(
+            pages_to_hide_by_rules(
+                &arr3,
+                &kinds3,
+                &[PageKind::Invoice, PageKind::Other],
+                &[],
+                &[]
+            ),
+            None
+        );
+
+        // Happy path: statement rule hides pages 1 and 2, leaves invoice page 3.
+        let decision =
+            pages_to_hide_by_rules(&arr3, &kinds3, &[PageKind::Statement], &[], &[]).unwrap();
+        assert_eq!(decision.pages, vec![1, 2]);
+
+        // Would leave no visible invoice page (all statement pages) -> None.
+        let only_statements = vec![
+            k(1, PageKind::Statement),
+            k(2, PageKind::Statement),
+            k(3, PageKind::Other),
+        ];
+        assert_eq!(
+            pages_to_hide_by_rules(&arr3, &only_statements, &[PageKind::Statement], &[], &[]),
+            None
+        );
+
+        // Invoice page already hidden -> hiding statement pages leaves no visible invoice -> None.
+        let inv_hidden = vec![p(1, false), p(2, false), p(3, true)];
+        assert_eq!(
+            pages_to_hide_by_rules(&inv_hidden, &kinds3, &[PageKind::Statement], &[], &[]),
+            None
+        );
+
+        // Page in a suggested invoice group -> None.
+        let groups = vec![Suggested {
+            pages: vec![2, 3],
+            invoice_number: s("INV-1"),
+            total: s("99.00"),
+            total_cents: Some(9_900),
+        }];
+        assert_eq!(
+            pages_to_hide_by_rules(&arr3, &kinds3, &[PageKind::Statement], &groups, &[]),
+            None
+        );
+
+        // Restored by a person: excluded from candidates; other candidates still hidden.
+        let decision =
+            pages_to_hide_by_rules(&arr3, &kinds3, &[PageKind::Statement], &[], &[1]).unwrap();
+        assert_eq!(decision.pages, vec![2]);
+
+        // All candidates restored -> None.
+        assert_eq!(
+            pages_to_hide_by_rules(&arr3, &kinds3, &[PageKind::Statement], &[], &[1, 2]),
+            None
+        );
+
+        // Several kinds: statement + terms, with terms page restored -> statement still hidden.
+        let arr4 = vec![p(1, false), p(2, false), p(3, false), p(4, false)];
+        let kinds4 = vec![
+            k(1, PageKind::Statement),
+            k(2, PageKind::Invoice),
+            k(3, PageKind::Terms),
+            k(4, PageKind::Cover),
+        ];
+        let decision = pages_to_hide_by_rules(
+            &arr4,
+            &kinds4,
+            &[PageKind::Statement, PageKind::Terms, PageKind::Cover],
+            &[],
+            &[3],
+        )
+        .unwrap();
+        assert_eq!(decision.pages, vec![1, 4]);
+        assert_eq!(
+            decision.by_page,
+            vec![k(1, PageKind::Statement), k(4, PageKind::Cover)]
         );
     }
 }

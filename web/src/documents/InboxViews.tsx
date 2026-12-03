@@ -5,6 +5,7 @@ import { Link } from '@astryxdesign/core/Link';
 import { useNavigate } from 'react-router';
 import { Allowed } from '../permissions';
 import { date, dueLabel, money } from '../money';
+import type { PageRuleOfferItem } from './PageRuleOffer';
 import { CHECK } from './checks';
 import type { Doc, SplitFrom } from './types';
 
@@ -274,7 +275,7 @@ const DocumentReview = lazy(() => import('../pages/DocumentReview').then((m) => 
  * cursor in the review's first field. When a bill is made or a file set
  * aside, the list reloads and the next one is in front of you.
  */
-export function InboxSide({ docs, onDone }: { docs: Row[]; onDone: () => void }) {
+export function InboxSide({ docs, onDone }: { docs: Row[]; onDone: (offers?: PageRuleOfferItem[]) => void }) {
   const focusReview = () => {
     const field = document.querySelector<HTMLElement>('.payvy-inbox-side-pane .payvy-review-body input, .payvy-inbox-side-pane .payvy-review-body [role="combobox"]');
     field?.focus();

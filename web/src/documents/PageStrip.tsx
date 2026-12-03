@@ -130,6 +130,8 @@ export function PageStrip({
 
   const locked = pages.locked;
   const hidden = arrangement.filter((p) => p.hidden).length;
+  const ruleHiddenByPage = new Map((pages.rule_hidden ?? []).map((r) => [r.page, r]));
+  const ruleHiddenCount = arrangement.filter((p) => p.hidden && ruleHiddenByPage.has(p.page)).length;
   const visible = arrangement.length - hidden;
 
   async function save(next: PageRef[], focusLabel: string) {
@@ -168,6 +170,7 @@ export function PageStrip({
         <span className="payvy-pages-count">
           {arrangement.length} {arrangement.length === 1 ? 'page' : 'pages'}
           {hidden > 0 && ` · ${hidden} hidden`}
+          {ruleHiddenCount > 0 && ` (${ruleHiddenCount} by vendor rule)`}
         </span>
         {locked && pages.locked_reason && (
           <span className="payvy-pages-locked" role="note">
@@ -217,14 +220,16 @@ export function PageStrip({
         {arrangement.map((p, i) => {
           const page = loaded.kind === 'ready' ? loaded.pages[p.page - 1] : undefined;
           const label = `Page ${p.page}`;
+          const ruleHidden = p.hidden ? ruleHiddenByPage.get(p.page) : undefined;
           return (
             <li
               key={p.page}
               className="payvy-page-thumb"
               data-current={current === p.page || undefined}
               data-hidden={p.hidden || undefined}
+              data-rule-hidden={ruleHidden ? true : undefined}
               data-dragging={dragging === i || undefined}
-              aria-label={`${label}${p.hidden ? ', hidden' : ''}${p.rotation ? `, rotated ${p.rotation}°` : ''}`}
+              aria-label={`${label}${ruleHidden ? ', hidden by a vendor rule' : p.hidden ? ', hidden' : ''}${p.rotation ? `, rotated ${p.rotation}°` : ''}`}
               tabIndex={-1}
               draggable={!disabled}
               onDragStart={(e) => {
@@ -271,9 +276,14 @@ export function PageStrip({
                   <span className="payvy-page-thumb-number">{label}</span>
                 </div>
               ) : (
-                <span className="payvy-page-thumb-number">
-                  {p.hidden ? `${label} · hidden` : label}
-                </span>
+                <>
+                  <span className="payvy-page-thumb-number">
+                    {ruleHidden ? label : p.hidden ? `${label} · hidden` : label}
+                  </span>
+                  {ruleHidden && (
+                    <span className="payvy-page-thumb-rule">Hidden by a vendor rule</span>
+                  )}
+                </>
               )}
               <div className="payvy-page-thumb-actions">
                 <Button
@@ -310,13 +320,13 @@ export function PageStrip({
                 />
                 {p.hidden ? (
                   <Button
-                    label={`Restore page ${p.page}`}
+                    label={ruleHidden ? `Show page ${p.page}` : `Restore page ${p.page}`}
                     size="sm"
                     variant="secondary"
                     isDisabled={disabled}
                     clickAction={() => save(update(arrangement, i, { hidden: false }), `Hide page ${p.page}`)}
                   >
-                    Restore
+                    {ruleHidden ? 'Show' : 'Restore'}
                   </Button>
                 ) : (
                   <Button

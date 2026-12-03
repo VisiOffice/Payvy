@@ -2,7 +2,7 @@
 // a document next to what was read from it.
 import type { Highlight } from '../viewer/DocumentViewer';
 import { dateForms } from '../viewer/match';
-import type { DocumentEvent, Pages } from './pages';
+import type { DocumentEvent, PageClassification, Pages } from './pages';
 
 export interface Doc {
   id: string;
@@ -130,6 +130,8 @@ export interface ExtractionSummary {
   };
   /** Several invoices in one file: where each is. Empty for one. */
   invoices: SuggestedInvoice[];
+  /** Accepted per-page classifications from this reading. */
+  page_kinds?: PageClassification[];
   ready: boolean;
   failed_checks: string[];
   bill_input: BillInput | null;

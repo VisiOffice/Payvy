@@ -304,6 +304,38 @@ function readGila(pages: number[] | null): Read {
   return gila(number(i), total(i));
 }
 
+/**
+ * Statement-first 3-page fixture (vendor-page-rules.spec.ts): pages 1–2 are
+ * statement pages and page 3 is the invoice. When asked to read only page 3
+ * (after hiding pages 1–2 and pressing Read again), page_kinds contains only
+ * page 3 so tests verify the offer survives re-reading.
+ */
+function readStatementBundle(file: string, pages: number[] | null): Read {
+  const vendorName = file.includes('Untick Box') ? 'Untick Box Storage' : 'Canyon Box Storage';
+  const match = file.match(/CB-\d+/);
+  const invoiceNumber = match ? match[0] : 'CB-101';
+  const pageKinds = pages
+    ? pages.map((p) => ({ page: p, kind: p === 3 ? 'invoice' : 'statement' }))
+    : [
+        { page: 1, kind: 'statement' },
+        { page: 2, kind: 'statement' },
+        { page: 3, kind: 'invoice' },
+      ];
+  return {
+    ...blank,
+    kind: 'invoice',
+    vendor_name: vendorName,
+    invoice_number: invoiceNumber,
+    invoice_date: '2026-11-25',
+    due_date: '2026-12-25',
+    currency: 'USD',
+    total: '99.00',
+    lines: [{ description: 'Storage container rental', amount: '99.00' }],
+    invoices: [],
+    page_kinds: pageKinds,
+  };
+}
+
 /** The pages the server asked for ("Read only pages 1, 2 of this file"), or null for all. */
 function pagesAsked(body: { messages?: { content?: unknown }[] }): number[] | null {
   for (const m of body.messages ?? []) {
@@ -373,6 +405,8 @@ export function startFakeModel(port: number): Promise<http.Server> {
         ? readSaguaro(pagesAsked(body))
         : file.includes('Gila Freight Lines')
         ? readGila(pagesAsked(body))
+        : file.includes('Canyon Box') || file.includes('Untick Box')
+        ? readStatementBundle(file, pagesAsked(body))
         : (READS.find(([needle]) => file.includes(needle))?.[1] ?? blank);
       if (file.includes('V2-UI')) {
         read = {...blank, kind:'invoice',vendor_name:'Richer review vendor',invoice_number:'V2-UI',invoice_date:'2026-11-11',currency:'USD',total:'30.86',

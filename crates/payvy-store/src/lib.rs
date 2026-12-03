@@ -1571,11 +1571,12 @@ pub struct Arrangement {
     pub pages: Vec<PageRef>,
     pub created_at: DateTime<Utc>,
     pub created_by: String,
+    pub by_rule: bool,
 }
 
 macro_rules! arrangement_cols {
     () => {
-        "id, document_id, version, pages, created_at, created_by"
+        "id, document_id, version, pages, created_at, created_by, by_rule"
     };
 }
 
@@ -1588,6 +1589,7 @@ fn arrangement(r: &PgRow) -> anyhow::Result<Arrangement> {
         pages: serde_json::from_value(pages)?,
         created_at: r.get("created_at"),
         created_by: r.get("created_by"),
+        by_rule: r.get("by_rule"),
     })
 }
 
@@ -1646,9 +1648,23 @@ pub async fn insert_arrangement(
     at: DateTime<Utc>,
     by: &str,
 ) -> anyhow::Result<Arrangement> {
+    insert_arrangement_with_rule(tx, org_id, document_id, version, pages, at, by, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_arrangement_with_rule(
+    tx: &mut Tx,
+    org_id: Uuid,
+    document_id: Uuid,
+    version: i32,
+    pages: &[PageRef],
+    at: DateTime<Utc>,
+    by: &str,
+    by_rule: bool,
+) -> anyhow::Result<Arrangement> {
     let row = sqlx::query(concat!(
-        "INSERT INTO document_arrangements (id, org_id, document_id, version, pages, created_at, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+        "INSERT INTO document_arrangements (id, org_id, document_id, version, pages, created_at, created_by, by_rule)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
         arrangement_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -1658,6 +1674,7 @@ pub async fn insert_arrangement(
     .bind(serde_json::to_value(pages)?)
     .bind(at)
     .bind(by)
+    .bind(by_rule)
     .fetch_one(&mut **tx)
     .await?;
     arrangement(&row)
@@ -1927,11 +1944,13 @@ pub struct Extraction {
     /// The invoices it found, when the file holds several and their pages
     /// checked out.
     pub invoices: Option<serde_json::Value>,
+    /// Accepted per-page classifications (`[{page, kind}]`).
+    pub page_kinds: Option<serde_json::Value>,
 }
 
 macro_rules! extraction_cols {
     () => {
-        "id, document_id, status, provider, model, answer, draft, checks, vendor_match, error, created_at, created_by, arrangement_version, invoices, analysis"
+        "id, document_id, status, provider, model, answer, draft, checks, vendor_match, error, created_at, created_by, arrangement_version, invoices, page_kinds, analysis"
     };
 }
 
@@ -1952,6 +1971,7 @@ fn extraction(r: &PgRow) -> Extraction {
         created_by: r.get("created_by"),
         arrangement_version: r.get("arrangement_version"),
         invoices: r.get("invoices"),
+        page_kinds: r.get("page_kinds"),
     }
 }
 
@@ -1973,6 +1993,8 @@ pub struct ExtractionRead<'a> {
     pub vendor_match: &'a serde_json::Value,
     /// Several invoices found in the file; None for one.
     pub invoices: Option<&'a serde_json::Value>,
+    /// Accepted per-page classifications; None when empty or absent.
+    pub page_kinds: Option<&'a serde_json::Value>,
 }
 
 pub async fn insert_extraction(
@@ -1986,8 +2008,8 @@ pub async fn insert_extraction(
     };
     let row = sqlx::query(concat!(
         "INSERT INTO extractions (id, org_id, document_id, status, provider, model, answer, draft, checks,
-                                  vendor_match, error, created_at, created_by, arrangement_version, invoices)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING ",
+                                  vendor_match, error, created_at, created_by, arrangement_version, invoices, page_kinds)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING ",
         extraction_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -2005,9 +2027,25 @@ pub async fn insert_extraction(
     .bind(new.created_by)
     .bind(new.arrangement_version)
     .bind(read.and_then(|r| r.invoices))
+    .bind(read.and_then(|r| r.page_kinds))
     .fetch_one(&mut **tx)
     .await?;
     Ok(extraction(&row))
+}
+
+/// Stamps an extraction's `arrangement_version` to a newer version after a
+/// vendor page rule hid pages while a clean reading stands.
+pub async fn stamp_extraction_arrangement_version(
+    tx: &mut Tx,
+    id: Uuid,
+    arrangement_version: i32,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE extractions SET arrangement_version = $2 WHERE id = $1")
+        .bind(id)
+        .bind(arrangement_version)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub async fn get_extraction(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Extraction>> {
@@ -2055,9 +2093,20 @@ pub async fn latest_extractions(
     Ok(rows.iter().map(extraction).collect())
 }
 
-/// Inbox documents no model has read yet, oldest first. A document that
-/// failed `max_failures` times is left for a person; after a failure it
-/// waits `retry_after` before the next try.
+/// One inbox document queued for the background reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentToExtract {
+    pub id: Uuid,
+    /// True when a vendor page rule hid pages after a non-clean reading, so
+    /// the document needs one re-read (`again: true`) at the new arrangement.
+    pub again: bool,
+}
+
+/// Inbox documents no model has read yet, plus documents whose latest
+/// arrangement was created by a vendor page rule and has not been read at
+/// that version yet, oldest first. A document that failed `max_failures`
+/// times is left for a person; after a failure it waits `retry_after` before
+/// the next try.
 pub async fn documents_to_extract(
     tx: &mut Tx,
     now: DateTime<Utc>,
@@ -2065,18 +2114,31 @@ pub async fn documents_to_extract(
     max_failures: i64,
     limit: i64,
     received_since: Option<DateTime<Utc>>,
-) -> anyhow::Result<Vec<Uuid>> {
+) -> anyhow::Result<Vec<DocumentToExtract>> {
     let rows = sqlx::query(
-        "SELECT d.id FROM documents d
+        "SELECT d.id, (x.reads > 0) AS again FROM documents d
          LEFT JOIN LATERAL (
              SELECT count(*) FILTER (WHERE e.status = 'read') AS reads,
                     count(*) FILTER (WHERE e.status = 'failed') AS failures,
-                    max(e.created_at) AS last
+                    max(e.created_at) FILTER (WHERE e.status = 'failed') AS last_failed,
+                    max(e.arrangement_version) FILTER (WHERE e.status = 'read') AS max_read_version
              FROM extractions e WHERE e.document_id = d.id
          ) x ON true
-         WHERE d.status = 'inbox' AND x.reads = 0 AND x.failures < $3
-           AND (x.last IS NULL OR x.last < $1 - $2)
+         LEFT JOIN LATERAL (
+             SELECT a.version, a.by_rule
+             FROM document_arrangements a
+             WHERE a.document_id = d.id
+             ORDER BY a.version DESC
+             LIMIT 1
+         ) a ON true
+         WHERE d.status = 'inbox'
+           AND x.failures < $3
+           AND (x.last_failed IS NULL OR x.last_failed < $1 - $2)
            AND ($5::timestamptz IS NULL OR d.received_at >= $5)
+           AND (
+               x.reads = 0
+               OR (a.by_rule IS TRUE AND COALESCE(x.max_read_version, -1) < a.version)
+           )
          ORDER BY d.received_at, d.id LIMIT $4",
     )
     .bind(now)
@@ -2086,7 +2148,127 @@ pub async fn documents_to_extract(
     .bind(received_since)
     .fetch_all(&mut **tx)
     .await?;
-    Ok(rows.iter().map(|r| r.get("id")).collect())
+    Ok(rows
+        .iter()
+        .map(|r| DocumentToExtract {
+            id: r.get("id"),
+            again: r.get("again"),
+        })
+        .collect())
+}
+
+// ── Vendor page rules ───────────────────────────────────────────────────────
+
+/// A person-configured rule that hides pages of a given kind on files matched
+/// to a vendor.
+#[derive(Debug, Clone, Serialize)]
+pub struct VendorPageRule {
+    pub id: Uuid,
+    pub vendor_id: Uuid,
+    pub page_kind: String,
+    pub status: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub retired_by: Option<String>,
+    pub retired_at: Option<DateTime<Utc>>,
+}
+
+macro_rules! vendor_page_rule_cols {
+    () => {
+        "id, vendor_id, page_kind, status, created_by, created_at, retired_by, retired_at"
+    };
+}
+
+fn vendor_page_rule(r: &PgRow) -> VendorPageRule {
+    VendorPageRule {
+        id: r.get("id"),
+        vendor_id: r.get("vendor_id"),
+        page_kind: r.get("page_kind"),
+        status: r.get("status"),
+        created_by: r.get("created_by"),
+        created_at: r.get("created_at"),
+        retired_by: r.get("retired_by"),
+        retired_at: r.get("retired_at"),
+    }
+}
+
+/// Active page rules for a vendor, oldest first.
+pub async fn active_vendor_page_rules(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+) -> anyhow::Result<Vec<VendorPageRule>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        vendor_page_rule_cols!(),
+        " FROM vendor_page_rules WHERE vendor_id = $1 AND status = 'active' ORDER BY created_at, page_kind"
+    ))
+    .bind(vendor_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(vendor_page_rule).collect())
+}
+
+pub async fn get_vendor_page_rule(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<VendorPageRule>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        vendor_page_rule_cols!(),
+        " FROM vendor_page_rules WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_page_rule))
+}
+
+/// Inserts an active vendor page rule. Returns `None` if an active rule for
+/// `(vendor_id, page_kind)` already exists.
+pub async fn insert_vendor_page_rule(
+    tx: &mut Tx,
+    org_id: Uuid,
+    vendor_id: Uuid,
+    page_kind: &str,
+    by: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<Option<VendorPageRule>> {
+    let row = sqlx::query(concat!(
+        "INSERT INTO vendor_page_rules (id, org_id, vendor_id, page_kind, status, created_by, created_at)
+         VALUES ($1, $2, $3, $4, 'active', $5, $6)
+         ON CONFLICT (org_id, vendor_id, page_kind) WHERE status = 'active' DO NOTHING
+         RETURNING ",
+        vendor_page_rule_cols!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(vendor_id)
+    .bind(page_kind)
+    .bind(by)
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_page_rule))
+}
+
+/// Retires an active vendor page rule. Returns `None` if it does not exist or
+/// is already retired.
+pub async fn retire_vendor_page_rule(
+    tx: &mut Tx,
+    id: Uuid,
+    by: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<Option<VendorPageRule>> {
+    let row = sqlx::query(concat!(
+        "UPDATE vendor_page_rules
+         SET status = 'retired', retired_by = $2, retired_at = $3
+         WHERE id = $1 AND status = 'active'
+         RETURNING ",
+        vendor_page_rule_cols!()
+    ))
+    .bind(id)
+    .bind(by)
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_page_rule))
 }
 
 /// Every vendor with its email and account numbers, for matching.

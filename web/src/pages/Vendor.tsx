@@ -25,6 +25,7 @@ import { RampPayee } from './RampPayee';
 import { VendorDialog } from './VendorDialog';
 import { VendorAutoPayLimit } from './AutoPaySettings';
 import { VendorPoSettings, type FieldExample } from './VendorPoSettings';
+import { VendorRules, type VendorPageRule } from './VendorRules';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
 import { VendorRemittance } from './VendorRemittance';
 import { OpenDisputes } from '../bills/OpenDisputes';
@@ -36,7 +37,7 @@ import { describeStep, type Current } from '../workflow';
 import { Builder, loadPeople } from '../workflows/Builder';
 import type { PersonOption } from '../workflows/StepEditor';
 
-type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'workflow';
+type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never' };
@@ -48,6 +49,7 @@ interface VendorDetail {
   cards: CardOnFile[];
   card_charges: CardCharge[];
   field_examples?: FieldExample[];
+  page_rules?: VendorPageRule[];
   payees: {
     id: string;
     recipient_name: string;
@@ -116,17 +118,21 @@ export function VendorPage() {
       ? 'payment'
       : rawTab === 'purchase-orders' && poEnabled
         ? 'purchase-orders'
-        : rawTab === 'workflow'
-          ? 'workflow'
-          : rawTab === 'overview'
-            ? 'overview'
-            : hash === '#workflow'
-              ? 'workflow'
-              : hash === '#auto-pay'
-                ? 'payment'
-                : hash === '#purchase-orders' && poEnabled
-                  ? 'purchase-orders'
-                  : 'overview';
+        : rawTab === 'rules'
+          ? 'rules'
+          : rawTab === 'workflow'
+            ? 'workflow'
+            : rawTab === 'overview'
+              ? 'overview'
+              : hash === '#workflow'
+                ? 'workflow'
+                : hash === '#auto-pay'
+                  ? 'payment'
+                  : hash === '#rules'
+                    ? 'rules'
+                    : hash === '#purchase-orders' && poEnabled
+                      ? 'purchase-orders'
+                      : 'overview';
 
   function selectTab(next: string) {
     const url = next === 'overview' ? `/vendors/${id}` : `/vendors/${id}?tab=${next}`;
@@ -201,6 +207,7 @@ export function VendorPage() {
           endContent={paymentAttention > 0 ? <Badge label={String(paymentAttention)} variant="warning" /> : undefined}
         />
         {poEnabled && <Tab value="purchase-orders" label="Purchase orders" panelId="vendor-purchase-orders" />}
+        <Tab value="rules" label="Rules" panelId="vendor-rules" />
         <Tab
           value="workflow"
           label="Workflow"
@@ -341,6 +348,17 @@ export function VendorPage() {
       {tab === 'purchase-orders' && poEnabled && (
         <div role="tabpanel" id="vendor-purchase-orders">
           <VendorPoSettings vendorId={vendor.id} examples={detail.field_examples ?? []} onExamplesChanged={loadVendor} />
+        </div>
+      )}
+
+      {tab === 'rules' && (
+        <div role="tabpanel" id="vendor-rules">
+          <VendorRules
+            vendorId={vendor.id}
+            rules={detail.page_rules ?? []}
+            people={people}
+            onChanged={loadVendor}
+          />
         </div>
       )}
 
