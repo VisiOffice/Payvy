@@ -141,12 +141,52 @@ impl PoMatching {
     }
 }
 
+/// Which service period a bill belongs to, by its invoice date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeriodRule {
+    /// The period the invoice date falls in (the default; exactly the
+    /// behaviour before this policy existed).
+    InvoiceDate,
+    /// The period starting nearest the invoice date, among the POs a
+    /// bill's identifier names that can take it (see `LEAD_DAYS`): for
+    /// vendors that invoice ahead of the period they bill.
+    NearestStart,
+}
+
+impl PeriodRule {
+    fn invoice_date() -> Self {
+        PeriodRule::InvoiceDate
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeriodRule::InvoiceDate => "invoice_date",
+            PeriodRule::NearestStart => "nearest_start",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "invoice_date" => PeriodRule::InvoiceDate,
+            "nearest_start" => PeriodRule::NearestStart,
+            _ => return None,
+        })
+    }
+}
+
+/// How far before a period starts an invoice may be dated and still
+/// belong to it under `nearest_start`.
+pub const LEAD_DAYS: i64 = 14;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Policies {
     pub over_period: OverPeriod,
     pub quantity_matching: QuantityMatching,
     pub paid_outside: PaidOutside,
     pub matching: PoMatching,
+    #[serde(default = "PeriodRule::invoice_date")]
+    pub period_rule: PeriodRule,
 }
 
 impl Default for Policies {
@@ -158,6 +198,7 @@ impl Default for Policies {
             quantity_matching: QuantityMatching::FlagOnly,
             paid_outside: PaidOutside::PersonConfirms,
             matching: PoMatching::Suggest,
+            period_rule: PeriodRule::InvoiceDate,
         }
     }
 }
@@ -319,6 +360,133 @@ pub struct AutoCandidate<'a> {
     /// The bill's invoice date is inside the PO's service period (or the
     /// PO has none).
     pub in_period: bool,
+    pub period_start: Option<chrono::NaiveDate>,
+    pub period_end: Option<chrono::NaiveDate>,
+}
+
+/// Whether a PO can take a bill dated `invoice_date` under a period
+/// rule: by the window alone, never the room. Under `nearest_start` a
+/// dated PO takes a bill from `LEAD_DAYS` before its period starts to
+/// its period end; a PO with no period start is judged by the
+/// invoice-date rule under either policy.
+pub fn can_take(
+    period_start: Option<chrono::NaiveDate>,
+    period_end: Option<chrono::NaiveDate>,
+    in_period: bool,
+    invoice_date: chrono::NaiveDate,
+    rule: PeriodRule,
+) -> bool {
+    match rule {
+        PeriodRule::InvoiceDate => in_period,
+        PeriodRule::NearestStart => match period_start {
+            Some(start) => {
+                invoice_date >= start - chrono::Duration::days(LEAD_DAYS)
+                    && period_end.is_none_or(|e| invoice_date <= e)
+            }
+            None => in_period,
+        },
+    }
+}
+
+/// Whether an allocation to this PO is out of period for the bill,
+/// under the bill's pinned period rule. Under `nearest_start`, an
+/// allocation the PO can take (see `can_take`) is not out of period.
+pub fn allocation_outside(
+    period_start: Option<chrono::NaiveDate>,
+    period_end: Option<chrono::NaiveDate>,
+    invoice_date: chrono::NaiveDate,
+    rule: PeriodRule,
+) -> bool {
+    match rule {
+        PeriodRule::InvoiceDate => outside_period(period_start, period_end, invoice_date),
+        PeriodRule::NearestStart => !can_take(
+            period_start,
+            period_end,
+            !outside_period(period_start, period_end, invoice_date),
+            invoice_date,
+            rule,
+        ),
+    }
+}
+
+/// What the nearest-period rule finds among the narrowed candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pick {
+    One(usize),
+    Tie(Vec<usize>),
+    NoRoom(usize),
+    None,
+}
+
+/// The pick, shared by `auto_match`, `diagnose_auto_match` and the
+/// located-hint check. `narrowed` are the candidate indexes the
+/// identifier (printed reference, or the service address) named.
+fn pick(
+    narrowed: &[usize],
+    candidates: &[AutoCandidate<'_>],
+    bill_cents: Cents,
+    invoice_date: chrono::NaiveDate,
+    rule: PeriodRule,
+) -> Pick {
+    if rule == PeriodRule::InvoiceDate {
+        // Exactly today's rule.
+        let [one] = narrowed[..] else {
+            return Pick::None;
+        };
+        let c = &candidates[one];
+        if !c.in_period {
+            return Pick::None;
+        }
+        if bill_cents > 0 && c.unbilled_cents >= bill_cents {
+            Pick::One(one)
+        } else {
+            Pick::NoRoom(one)
+        }
+    } else {
+        let takes: Vec<usize> = narrowed
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let c = &candidates[i];
+                can_take(
+                    c.period_start,
+                    c.period_end,
+                    c.in_period,
+                    invoice_date,
+                    rule,
+                )
+            })
+            .collect();
+        if takes.is_empty() {
+            return Pick::None;
+        }
+        // A PO with no period start has no start to be near. Beside
+        // another PO that can take the bill it is not a plainer answer
+        // than that one, so a person decides.
+        if takes.len() > 1 && takes.iter().any(|&i| candidates[i].period_start.is_none()) {
+            return Pick::Tie(takes);
+        }
+        let distance = |i: usize| match candidates[i].period_start {
+            Some(s) => (s - invoice_date).num_days().abs(),
+            // The only PO that can take it.
+            None => 0,
+        };
+        let nearest = takes.iter().map(|&i| distance(i)).min().unwrap_or(0);
+        let nearest: Vec<usize> = takes
+            .into_iter()
+            .filter(|&i| distance(i) == nearest)
+            .collect();
+        match nearest[..] {
+            [one] => {
+                if bill_cents > 0 && candidates[one].unbilled_cents >= bill_cents {
+                    Pick::One(one)
+                } else {
+                    Pick::NoRoom(one)
+                }
+            }
+            _ => Pick::Tie(nearest),
+        }
+    }
 }
 
 /// Why a bill went against a PO without a person choosing it.
@@ -406,10 +574,12 @@ pub fn auto_match(
     bill_cents: Cents,
     po_reference: Option<&str>,
     service_address: Option<&str>,
+    invoice_date: chrono::NaiveDate,
+    rule: PeriodRule,
     candidates: &[AutoCandidate<'_>],
 ) -> Option<(usize, AutoRule)> {
     let reference = po_reference.map(reference_key).filter(|r| !r.is_empty());
-    let (found, rule): (Vec<usize>, _) = if let Some(r) = reference {
+    let (narrowed, auto_rule): (Vec<usize>, _) = if let Some(r) = reference {
         let hits = candidates
             .iter()
             .enumerate()
@@ -426,17 +596,17 @@ pub fn auto_match(
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                c.in_period && c.service_address.and_then(street_key) == Some(key.clone())
+                (rule == PeriodRule::NearestStart || c.in_period)
+                    && c.service_address.and_then(street_key) == Some(key.clone())
             })
             .map(|(i, _)| i)
             .collect();
         (hits, AutoRule::ServiceAddress)
     };
-    let [one] = found[..] else {
-        return None;
-    };
-    let c = &candidates[one];
-    (c.in_period && bill_cents > 0 && c.unbilled_cents >= bill_cents).then_some((one, rule))
+    match pick(&narrowed, candidates, bill_cents, invoice_date, rule) {
+        Pick::One(one) => Some((one, auto_rule)),
+        _ => None,
+    }
 }
 
 /// Why an open bill with no allocation did not automatically match a PO.
@@ -451,6 +621,12 @@ pub enum NotMatchedReason {
     SeveralCandidates,
     NotInPeriod,
     NotCovered,
+    /// nearest_start: no candidate can take this date.
+    OutsideLead,
+    /// nearest_start: two periods start equally near the invoice date.
+    NearestTie,
+    /// nearest_start: the nearest period has no room for the whole bill.
+    NearestNoRoom,
 }
 
 /// Structured explanation of what the plain automatic-matching rule found
@@ -467,7 +643,26 @@ pub enum MatchDiagnosis {
         candidate_count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         po_number: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        other_po_number: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unbilled_cents: Option<Cents>,
     },
+}
+
+/// A not-matched diagnosis naming at most one PO.
+fn nm(
+    reason: NotMatchedReason,
+    candidate_count: usize,
+    po_number: Option<String>,
+) -> MatchDiagnosis {
+    MatchDiagnosis::NotMatched {
+        reason,
+        candidate_count,
+        po_number,
+        other_po_number: None,
+        unbilled_cents: None,
+    }
 }
 
 /// Explains why `auto_match` would match or not match a bill against the
@@ -477,32 +672,22 @@ pub fn diagnose_auto_match(
     bill_cents: Cents,
     po_reference: Option<&str>,
     service_address: Option<&str>,
+    invoice_date: chrono::NaiveDate,
+    rule: PeriodRule,
     candidates: &[AutoCandidate<'_>],
 ) -> MatchDiagnosis {
     if !po_enabled {
-        return MatchDiagnosis::NotMatched {
-            reason: NotMatchedReason::PurchaseOrdersOff,
-            candidate_count: 0,
-            po_number: None,
-        };
+        return nm(NotMatchedReason::PurchaseOrdersOff, 0, None);
     }
     if candidates.is_empty() {
-        return MatchDiagnosis::NotMatched {
-            reason: NotMatchedReason::NoActivePo,
-            candidate_count: 0,
-            po_number: None,
-        };
+        return nm(NotMatchedReason::NoActivePo, 0, None);
     }
     let reference = po_reference.map(reference_key).filter(|r| !r.is_empty());
     let addr_key = service_address.and_then(street_key);
     if reference.is_none() && addr_key.is_none() {
-        return MatchDiagnosis::NotMatched {
-            reason: NotMatchedReason::NoHints,
-            candidate_count: candidates.len(),
-            po_number: None,
-        };
+        return nm(NotMatchedReason::NoHints, candidates.len(), None);
     }
-    if let Some(r) = reference {
+    let (narrowed, auto_rule, named_none) = if let Some(r) = reference {
         let hits: Vec<usize> = candidates
             .iter()
             .enumerate()
@@ -512,86 +697,124 @@ pub fn diagnose_auto_match(
             })
             .map(|(i, _)| i)
             .collect();
-        return match hits[..] {
-            [] => MatchDiagnosis::NotMatched {
-                reason: NotMatchedReason::PoNumberNamesNone,
-                candidate_count: 0,
-                po_number: None,
-            },
+        (
+            hits,
+            AutoRule::PoNumber,
+            NotMatchedReason::PoNumberNamesNone,
+        )
+    } else {
+        let key = addr_key.expect("checked above");
+        let hits: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.service_address.and_then(street_key).as_deref() == Some(key.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        (
+            hits,
+            AutoRule::ServiceAddress,
+            NotMatchedReason::AddressNamesNone,
+        )
+    };
+    if narrowed.is_empty() {
+        return nm(named_none, 0, None);
+    }
+    if rule == PeriodRule::InvoiceDate {
+        // Exactly today's explanations.
+        let in_period: Vec<usize> = narrowed
+            .iter()
+            .copied()
+            .filter(|&i| candidates[i].in_period)
+            .collect();
+        let effective = if auto_rule == AutoRule::PoNumber {
+            narrowed.clone()
+        } else {
+            in_period.clone()
+        };
+        return match effective[..] {
+            [] => nm(
+                NotMatchedReason::NotInPeriod,
+                narrowed.len(),
+                (narrowed.len() == 1).then(|| candidates[narrowed[0]].po_number.to_owned()),
+            ),
             [one] => {
                 let c = &candidates[one];
-                if !c.in_period {
-                    MatchDiagnosis::NotMatched {
-                        reason: NotMatchedReason::NotInPeriod,
-                        candidate_count: 1,
-                        po_number: Some(c.po_number.to_owned()),
-                    }
+                if auto_rule == AutoRule::PoNumber && !c.in_period {
+                    nm(
+                        NotMatchedReason::NotInPeriod,
+                        1,
+                        Some(c.po_number.to_owned()),
+                    )
                 } else if bill_cents <= 0 || c.unbilled_cents < bill_cents {
-                    MatchDiagnosis::NotMatched {
-                        reason: NotMatchedReason::NotCovered,
-                        candidate_count: 1,
-                        po_number: Some(c.po_number.to_owned()),
-                    }
+                    nm(
+                        NotMatchedReason::NotCovered,
+                        1,
+                        Some(c.po_number.to_owned()),
+                    )
                 } else {
                     MatchDiagnosis::Matched {
                         po_number: c.po_number.to_owned(),
-                        rule: AutoRule::PoNumber.as_str().to_owned(),
+                        rule: auto_rule.as_str().to_owned(),
                     }
                 }
             }
-            _ => MatchDiagnosis::NotMatched {
-                reason: NotMatchedReason::SeveralCandidates,
-                candidate_count: hits.len(),
-                po_number: None,
-            },
+            _ => nm(NotMatchedReason::SeveralCandidates, effective.len(), None),
         };
     }
-    let key = addr_key.expect("checked above");
-    let addr_hits: Vec<usize> = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.service_address.and_then(street_key).as_deref() == Some(key.as_str()))
-        .map(|(i, _)| i)
-        .collect();
-    if addr_hits.is_empty() {
-        return MatchDiagnosis::NotMatched {
-            reason: NotMatchedReason::AddressNamesNone,
-            candidate_count: 0,
-            po_number: None,
-        };
-    }
-    let in_period_hits: Vec<usize> = addr_hits
-        .iter()
-        .copied()
-        .filter(|&i| candidates[i].in_period)
-        .collect();
-    match in_period_hits[..] {
-        [] => MatchDiagnosis::NotMatched {
-            reason: NotMatchedReason::NotInPeriod,
-            candidate_count: addr_hits.len(),
-            po_number: (addr_hits.len() == 1)
-                .then(|| candidates[addr_hits[0]].po_number.to_owned()),
+    // nearest_start: share the pick, naming what it found.
+    match pick(&narrowed, candidates, bill_cents, invoice_date, rule) {
+        Pick::One(one) => MatchDiagnosis::Matched {
+            po_number: candidates[one].po_number.to_owned(),
+            rule: auto_rule.as_str().to_owned(),
         },
-        [one] => {
-            let c = &candidates[one];
-            if bill_cents <= 0 || c.unbilled_cents < bill_cents {
-                MatchDiagnosis::NotMatched {
-                    reason: NotMatchedReason::NotCovered,
-                    candidate_count: 1,
-                    po_number: Some(c.po_number.to_owned()),
-                }
-            } else {
-                MatchDiagnosis::Matched {
-                    po_number: c.po_number.to_owned(),
-                    rule: AutoRule::ServiceAddress.as_str().to_owned(),
-                }
+        Pick::Tie(tied) => MatchDiagnosis::NotMatched {
+            reason: NotMatchedReason::NearestTie,
+            candidate_count: tied.len(),
+            po_number: Some(candidates[tied[0]].po_number.to_owned()),
+            other_po_number: tied.get(1).map(|&i| candidates[i].po_number.to_owned()),
+            unbilled_cents: None,
+        },
+        Pick::NoRoom(one) => MatchDiagnosis::NotMatched {
+            reason: NotMatchedReason::NearestNoRoom,
+            candidate_count: 1,
+            po_number: Some(candidates[one].po_number.to_owned()),
+            other_po_number: None,
+            unbilled_cents: Some(candidates[one].unbilled_cents),
+        },
+        Pick::None => {
+            // No candidate can take this date: name the period starting
+            // nearest it (dated candidates only), or fall back to the
+            // invoice-date explanation when none is dated.
+            let dated: Vec<usize> = narrowed
+                .iter()
+                .copied()
+                .filter(|&i| candidates[i].period_start.is_some())
+                .collect();
+            if dated.is_empty() {
+                return nm(
+                    NotMatchedReason::NotInPeriod,
+                    narrowed.len(),
+                    (narrowed.len() == 1).then(|| candidates[narrowed[0]].po_number.to_owned()),
+                );
+            }
+            let nearest = dated
+                .into_iter()
+                .min_by_key(|&i| {
+                    (candidates[i].period_start.unwrap() - invoice_date)
+                        .num_days()
+                        .abs()
+                })
+                .unwrap();
+            MatchDiagnosis::NotMatched {
+                reason: NotMatchedReason::OutsideLead,
+                candidate_count: narrowed.len(),
+                po_number: Some(candidates[nearest].po_number.to_owned()),
+                other_po_number: None,
+                unbilled_cents: None,
             }
         }
-        _ => MatchDiagnosis::NotMatched {
-            reason: NotMatchedReason::SeveralCandidates,
-            candidate_count: in_period_hits.len(),
-            po_number: None,
-        },
     }
 }
 
@@ -694,16 +917,22 @@ fn reason_as_str(r: NotMatchedReason) -> &'static str {
         NotMatchedReason::SeveralCandidates => "several_candidates",
         NotMatchedReason::NotInPeriod => "not_in_period",
         NotMatchedReason::NotCovered => "not_covered",
+        NotMatchedReason::OutsideLead => "outside_lead",
+        NotMatchedReason::NearestTie => "nearest_tie",
+        NotMatchedReason::NearestNoRoom => "nearest_no_room",
     }
 }
 
 /// Checks model-located quotes against the document's text and the existing
 /// plain `auto_match` rule. Ungrounded quotes are discarded and counted.
 /// Conflicting verified POs yield nothing verified.
+#[allow(clippy::too_many_arguments)]
 pub fn check_located_hints(
     bill_cents: Cents,
     existing_po_reference: Option<&str>,
     existing_service_address: Option<&str>,
+    invoice_date: chrono::NaiveDate,
+    rule: PeriodRule,
     locations: &[LocatedHint],
     candidates: &[AutoCandidate<'_>],
     source_pages: &[crate::invoice_evidence::SourcePage],
@@ -752,7 +981,8 @@ pub fn check_located_hints(
             "service_address" => (existing_po_reference, Some(loc.quote.as_str())),
             _ => unreachable!(),
         };
-        if let Some((idx, _)) = auto_match(bill_cents, po_ref, addr, candidates) {
+        if let Some((idx, _)) = auto_match(bill_cents, po_ref, addr, invoice_date, rule, candidates)
+        {
             checked.push(CheckedLocation {
                 field: loc.field.clone(),
                 quote: loc.quote.clone(),
@@ -765,9 +995,21 @@ pub fn check_located_hints(
             });
             continue;
         }
-        match diagnose_auto_match(true, bill_cents, po_ref, addr, candidates) {
+        match diagnose_auto_match(
+            true,
+            bill_cents,
+            po_ref,
+            addr,
+            invoice_date,
+            rule,
+            candidates,
+        ) {
             MatchDiagnosis::NotMatched {
-                reason: r @ (NotMatchedReason::NotInPeriod | NotMatchedReason::NotCovered),
+                reason:
+                    r @ (NotMatchedReason::NotInPeriod
+                    | NotMatchedReason::NotCovered
+                    | NotMatchedReason::OutsideLead
+                    | NotMatchedReason::NearestNoRoom),
                 po_number: Some(pn),
                 ..
             } => {
@@ -860,6 +1102,10 @@ pub fn check_located_hints(
 mod tests {
     use super::*;
 
+    fn d(y: i32, m: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
     fn cand<'a>(number: &'a str, address: Option<&'a str>, unbilled: Cents) -> AutoCandidate<'a> {
         AutoCandidate {
             po_number: number,
@@ -867,6 +1113,8 @@ mod tests {
             service_address: address,
             unbilled_cents: unbilled,
             in_period: true,
+            period_start: None,
+            period_end: None,
         }
     }
 
@@ -897,25 +1145,73 @@ mod tests {
         ];
         // The address names one PO that covers the bill.
         assert_eq!(
-            auto_match(75_000, None, Some("8932 Beverlywood St"), &pos),
+            auto_match(
+                75_000,
+                None,
+                Some("8932 Beverlywood St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
             Some((0, AutoRule::ServiceAddress))
         );
         // More than the PO has left: a person decides.
         assert_eq!(
-            auto_match(75_001, None, Some("8932 Beverlywood St"), &pos),
+            auto_match(
+                75_001,
+                None,
+                Some("8932 Beverlywood St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
             None
         );
         // No address, or one no PO has: nothing.
-        assert_eq!(auto_match(75_000, None, None, &pos), None);
-        assert_eq!(auto_match(75_000, None, Some("1 Elm St"), &pos), None);
+        assert_eq!(
+            auto_match(
+                75_000,
+                None,
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
+            None
+        );
+        assert_eq!(
+            auto_match(
+                75_000,
+                None,
+                Some("1 Elm St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
+            None
+        );
         // The printed PO number wins, however it's punctuated.
         assert_eq!(
-            auto_match(10_000, Some("q 2"), Some("8932 Beverlywood St"), &pos),
+            auto_match(
+                10_000,
+                Some("q 2"),
+                Some("8932 Beverlywood St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
             Some((1, AutoRule::PoNumber))
         );
         // A printed number that names no PO never falls back to the address.
         assert_eq!(
-            auto_match(10_000, Some("Q-9"), Some("8932 Beverlywood St"), &pos),
+            auto_match(
+                10_000,
+                Some("Q-9"),
+                Some("8932 Beverlywood St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
             None
         );
 
@@ -927,21 +1223,55 @@ mod tests {
         ];
         periods[0].in_period = false;
         assert_eq!(
-            auto_match(40_000, None, Some(bev), &periods),
+            auto_match(
+                40_000,
+                None,
+                Some(bev),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &periods
+            ),
             Some((1, AutoRule::ServiceAddress))
         );
         periods[0].in_period = true;
-        assert_eq!(auto_match(40_000, None, Some(bev), &periods), None);
+        assert_eq!(
+            auto_match(
+                40_000,
+                None,
+                Some(bev),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &periods
+            ),
+            None
+        );
 
         // The vendor's own reference for a PO matches too, but not out of period.
         let mut referenced = [cand("Q-3", None, 20_000)];
         referenced[0].vendor_reference = Some("LB-778");
         assert_eq!(
-            auto_match(20_000, Some("LB 778"), None, &referenced),
+            auto_match(
+                20_000,
+                Some("LB 778"),
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &referenced
+            ),
             Some((0, AutoRule::PoNumber))
         );
         referenced[0].in_period = false;
-        assert_eq!(auto_match(20_000, Some("LB-778"), None, &referenced), None);
+        assert_eq!(
+            auto_match(
+                20_000,
+                Some("LB-778"),
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &referenced
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1144,27 +1474,57 @@ mod tests {
         let c1 = cand("PO-1", Some(main_st), 75_000);
 
         assert_eq!(
-            diagnose_auto_match(false, 50_000, Some("PO-1"), None, std::slice::from_ref(&c1)),
+            diagnose_auto_match(
+                false,
+                50_000,
+                Some("PO-1"),
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                std::slice::from_ref(&c1)
+            ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::PurchaseOrdersOff,
                 candidate_count: 0,
                 po_number: None,
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
-            diagnose_auto_match(true, 50_000, Some("PO-1"), None, &[]),
+            diagnose_auto_match(
+                true,
+                50_000,
+                Some("PO-1"),
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &[]
+            ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::NoActivePo,
                 candidate_count: 0,
                 po_number: None,
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
-            diagnose_auto_match(true, 50_000, None, None, std::slice::from_ref(&c1)),
+            diagnose_auto_match(
+                true,
+                50_000,
+                None,
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                std::slice::from_ref(&c1)
+            ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::NoHints,
                 candidate_count: 1,
                 po_number: None,
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
@@ -1173,12 +1533,16 @@ mod tests {
                 50_000,
                 Some("PO-999"),
                 Some(main_st),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
                 std::slice::from_ref(&c1)
             ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::PoNumberNamesNone,
                 candidate_count: 0,
                 po_number: None,
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
@@ -1187,12 +1551,16 @@ mod tests {
                 50_000,
                 None,
                 Some("100 Other St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
                 std::slice::from_ref(&c1)
             ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::AddressNamesNone,
                 candidate_count: 0,
                 po_number: None,
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
@@ -1201,34 +1569,66 @@ mod tests {
                 50_000,
                 None,
                 Some(main_st),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
                 &[c1.clone(), cand("PO-2", Some(main_st), 75_000)]
             ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::SeveralCandidates,
                 candidate_count: 2,
                 po_number: None,
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         let mut out_period = c1.clone();
         out_period.in_period = false;
         assert_eq!(
-            diagnose_auto_match(true, 50_000, None, Some(main_st), &[out_period]),
+            diagnose_auto_match(
+                true,
+                50_000,
+                None,
+                Some(main_st),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &[out_period]
+            ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::NotInPeriod,
                 candidate_count: 1,
                 po_number: Some("PO-1".into()),
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
-            diagnose_auto_match(true, 80_000, Some("PO-1"), None, std::slice::from_ref(&c1)),
+            diagnose_auto_match(
+                true,
+                80_000,
+                Some("PO-1"),
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                std::slice::from_ref(&c1)
+            ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::NotCovered,
                 candidate_count: 1,
                 po_number: Some("PO-1".into()),
+                other_po_number: None,
+                unbilled_cents: None,
             }
         );
         assert_eq!(
-            diagnose_auto_match(true, 50_000, None, Some("120 MAIN ST."), &[c1]),
+            diagnose_auto_match(
+                true,
+                50_000,
+                None,
+                Some("120 MAIN ST."),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &[c1]
+            ),
             MatchDiagnosis::Matched {
                 po_number: "PO-1".into(),
                 rule: "service_address".into(),
@@ -1266,6 +1666,8 @@ mod tests {
             service_address: Some("120 Main Street, Mesa AZ"),
             unbilled_cents: 100_000,
             in_period: true,
+            period_start: None,
+            period_end: None,
         };
         let c2 = AutoCandidate {
             po_number: "PO-2",
@@ -1273,6 +1675,8 @@ mod tests {
             service_address: Some("200 Elm St"),
             unbilled_cents: 100_000,
             in_period: true,
+            period_start: None,
+            period_end: None,
         };
         let c_out = AutoCandidate {
             po_number: "PO-OUT",
@@ -1280,6 +1684,8 @@ mod tests {
             service_address: Some("99 Oak Ave"),
             unbilled_cents: 100_000,
             in_period: false,
+            period_start: None,
+            period_end: None,
         };
         let c_small = AutoCandidate {
             po_number: "PO-SMALL",
@@ -1287,6 +1693,8 @@ mod tests {
             service_address: Some("50 Pine Rd"),
             unbilled_cents: 10_000,
             in_period: true,
+            period_start: None,
+            period_end: None,
         };
         let all = [c1, c2, c_out, c_small];
 
@@ -1295,6 +1703,8 @@ mod tests {
             50_000,
             None,
             None,
+            d(2027, 1, 15),
+            PeriodRule::InvoiceDate,
             &[LocatedHint {
                 field: "service_address".into(),
                 quote: "120 Main St".into(),
@@ -1312,6 +1722,8 @@ mod tests {
             50_000,
             None,
             None,
+            d(2027, 1, 15),
+            PeriodRule::InvoiceDate,
             &[LocatedHint {
                 field: "po_reference".into(),
                 quote: "PO-1".into(),
@@ -1329,6 +1741,8 @@ mod tests {
             50_000,
             None,
             None,
+            d(2027, 1, 15),
+            PeriodRule::InvoiceDate,
             &[
                 LocatedHint {
                     field: "service_address".into(),
@@ -1353,6 +1767,8 @@ mod tests {
             50_000,
             None,
             None,
+            d(2027, 1, 15),
+            PeriodRule::InvoiceDate,
             &[LocatedHint {
                 field: "service_address".into(),
                 quote: "99 Oak Ave".into(),
@@ -1370,6 +1786,8 @@ mod tests {
             50_000,
             None,
             None,
+            d(2027, 1, 15),
+            PeriodRule::InvoiceDate,
             &[LocatedHint {
                 field: "service_address".into(),
                 quote: "50 Pine Rd".into(),
@@ -1381,5 +1799,429 @@ mod tests {
         assert!(!r.verified);
         assert_eq!(r.candidate_index, Some(3));
         assert_eq!(r.reason.as_deref(), Some("not_covered"));
+    }
+}
+
+#[cfg(test)]
+mod nearest_tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn period<'a>(
+        number: &'a str,
+        start: (i32, u32, u32),
+        end: Option<(i32, u32, u32)>,
+        unbilled: Cents,
+    ) -> AutoCandidate<'a> {
+        let s = d(start.0, start.1, start.2);
+        let e = end.map(|x| d(x.0, x.1, x.2));
+        AutoCandidate {
+            po_number: number,
+            vendor_reference: Some("CONTRACT-1"),
+            service_address: Some("1 Site Rd"),
+            unbilled_cents: unbilled,
+            in_period: false, // set by caller where it matters
+            period_start: Some(s),
+            period_end: e,
+        }
+    }
+
+    fn within(c: &mut AutoCandidate<'_>, invoice: chrono::NaiveDate) {
+        c.in_period = !outside_period(c.period_start, c.period_end, invoice);
+    }
+
+    #[test]
+    fn an_undated_po_beside_a_dated_one_is_for_a_person() {
+        // An open-ended PO with no period start, and a period PO starting
+        // two days before the invoice: neither is the plainer answer.
+        let invoice = d(2027, 2, 3);
+        let mut dated = period("P1", (2027, 2, 1), Some((2027, 2, 28)), 10_000);
+        within(&mut dated, invoice);
+        let open = AutoCandidate {
+            po_number: "OPEN",
+            vendor_reference: Some("CONTRACT-1"),
+            service_address: Some("1 Site Rd"),
+            unbilled_cents: 10_000,
+            in_period: true,
+            period_start: None,
+            period_end: None,
+        };
+        let both = [dated, open];
+        for (reference, address) in [(None, Some("1 Site Rd")), (Some("CONTRACT-1"), None)] {
+            assert_eq!(
+                auto_match(
+                    10_000,
+                    reference,
+                    address,
+                    invoice,
+                    PeriodRule::NearestStart,
+                    &both
+                ),
+                None
+            );
+            let diag = diagnose_auto_match(
+                true,
+                10_000,
+                reference,
+                address,
+                invoice,
+                PeriodRule::NearestStart,
+                &both,
+            );
+            assert!(
+                matches!(
+                    diag,
+                    MatchDiagnosis::NotMatched {
+                        reason: NotMatchedReason::NearestTie,
+                        candidate_count: 2,
+                        ..
+                    }
+                ),
+                "{diag:?}"
+            );
+        }
+        // Alone, the undated PO still takes a bill in its period.
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                invoice,
+                PeriodRule::NearestStart,
+                &both[1..]
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+    }
+
+    #[test]
+    fn the_worked_table_lands_on_their_own_pos() {
+        // One container at one address, $99 per 28-day period.
+        let p15 = period("P15", (2026, 11, 3), Some((2026, 11, 30)), 9_900);
+        let p16 = period("P16", (2026, 12, 1), Some((2026, 12, 28)), 9_900);
+        let all = [p15, p16];
+        // 11/05 is 2 days from P15's start and outside P16's lead.
+        assert_eq!(
+            auto_match(
+                9_900,
+                None,
+                Some("1 Site Rd"),
+                d(2026, 11, 5),
+                PeriodRule::NearestStart,
+                &all
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+        // 11/25 is 22 days from P15 and 6 from P16.
+        assert_eq!(
+            auto_match(
+                9_900,
+                None,
+                Some("1 Site Rd"),
+                d(2026, 11, 25),
+                PeriodRule::NearestStart,
+                &all
+            ),
+            Some((1, AutoRule::ServiceAddress))
+        );
+        // Whichever arrives first: after P15 is spent, 11/05 still belongs to
+        // P15's period by date but it has no room, so nothing matches it and
+        // P16 is not fallen through to (11/05 is outside P16's lead anyway).
+        let spent = [
+            period("P15", (2026, 11, 3), Some((2026, 11, 30)), 0),
+            all[1].clone(),
+        ];
+        assert_eq!(
+            auto_match(
+                9_900,
+                None,
+                Some("1 Site Rd"),
+                d(2026, 11, 25),
+                PeriodRule::NearestStart,
+                &spent
+            ),
+            Some((1, AutoRule::ServiceAddress))
+        );
+    }
+
+    #[test]
+    fn lead_boundaries_ties_and_no_room() {
+        let po = period("P1", (2027, 2, 1), Some((2027, 2, 28)), 10_000);
+        // Exactly LEAD_DAYS before: takes it. One day more: nothing.
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                d(2027, 1, 18),
+                PeriodRule::NearestStart,
+                std::slice::from_ref(&po)
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                d(2027, 1, 17),
+                PeriodRule::NearestStart,
+                std::slice::from_ref(&po)
+            ),
+            None
+        );
+        let diag = diagnose_auto_match(
+            true,
+            10_000,
+            None,
+            Some("1 Site Rd"),
+            d(2027, 1, 17),
+            PeriodRule::NearestStart,
+            std::slice::from_ref(&po),
+        );
+        assert!(
+            matches!(
+                diag,
+                MatchDiagnosis::NotMatched {
+                    reason: NotMatchedReason::OutsideLead,
+                    ..
+                }
+            ),
+            "{diag:?}"
+        );
+
+        // After the period started (in period), nearest still takes it.
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                d(2027, 2, 10),
+                PeriodRule::NearestStart,
+                std::slice::from_ref(&po)
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+
+        // A tie: two periods start equally near.
+        let a = period("PA", (2027, 2, 9), Some((2027, 3, 8)), 10_000);
+        let b = period("PB", (2027, 1, 24), Some((2027, 2, 20)), 10_000);
+        let tied = [a, b];
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                d(2027, 2, 1),
+                PeriodRule::NearestStart,
+                &tied
+            ),
+            None
+        );
+        let diag = diagnose_auto_match(
+            true,
+            10_000,
+            None,
+            Some("1 Site Rd"),
+            d(2027, 2, 1),
+            PeriodRule::NearestStart,
+            &tied,
+        );
+        assert!(
+            matches!(
+                diag,
+                MatchDiagnosis::NotMatched {
+                    reason: NotMatchedReason::NearestTie,
+                    ..
+                }
+            ),
+            "{diag:?}"
+        );
+
+        // Nearest has no room while another has: nothing matched.
+        let full = period("PF", (2027, 2, 1), Some((2027, 2, 28)), 5_000);
+        let room = period("PR", (2027, 3, 1), Some((2027, 3, 31)), 10_000);
+        let both = [full, room];
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                d(2027, 2, 10),
+                PeriodRule::NearestStart,
+                &both
+            ),
+            None
+        );
+        let diag = diagnose_auto_match(
+            true,
+            10_000,
+            None,
+            Some("1 Site Rd"),
+            d(2027, 2, 10),
+            PeriodRule::NearestStart,
+            &both,
+        );
+        match diag {
+            MatchDiagnosis::NotMatched {
+                reason: NotMatchedReason::NearestNoRoom,
+                po_number,
+                unbilled_cents,
+                ..
+            } => {
+                assert_eq!(po_number.as_deref(), Some("PF"));
+                assert_eq!(unbilled_cents, Some(5_000));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_start_no_end_and_shared_reference() {
+        // No period_start: judged by the invoice-date rule under both.
+        let mut no_start = period("PN", (2027, 1, 1), Some((2027, 12, 31)), 10_000);
+        no_start.period_start = None;
+        within(&mut no_start, d(2027, 6, 1));
+        for rule in [PeriodRule::InvoiceDate, PeriodRule::NearestStart] {
+            assert_eq!(
+                auto_match(
+                    10_000,
+                    None,
+                    Some("1 Site Rd"),
+                    d(2027, 6, 1),
+                    rule,
+                    std::slice::from_ref(&no_start)
+                ),
+                Some((0, AutoRule::ServiceAddress)),
+                "{rule:?}"
+            );
+        }
+        // No period_end: no upper bound under nearest_start.
+        let open = period("PO", (2027, 2, 1), None, 10_000);
+        assert_eq!(
+            auto_match(
+                10_000,
+                None,
+                Some("1 Site Rd"),
+                d(2027, 6, 1),
+                PeriodRule::NearestStart,
+                std::slice::from_ref(&open)
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+
+        // Several POs sharing one vendor reference.
+        let p15 = period("P15", (2026, 11, 3), Some((2026, 11, 30)), 9_900);
+        let p16 = period("P16", (2026, 12, 1), Some((2026, 12, 28)), 9_900);
+        let all = [p15, p16];
+        // Under nearest_start the shared reference narrows by the rule:
+        assert_eq!(
+            auto_match(
+                9_900,
+                Some("CONTRACT-1"),
+                None,
+                d(2026, 11, 25),
+                PeriodRule::NearestStart,
+                &all
+            ),
+            Some((1, AutoRule::PoNumber))
+        );
+        // Under invoice_date several named POs match nothing (in_period
+        // flags here say the older behaviour: invoice 11/25 is in P15).
+        let mut inv = all.clone();
+        inv[0].in_period = true;
+        assert_eq!(
+            auto_match(
+                9_900,
+                Some("CONTRACT-1"),
+                None,
+                d(2026, 11, 25),
+                PeriodRule::InvoiceDate,
+                &inv
+            ),
+            None
+        );
+        // A reference naming no PO matches nothing and never falls back
+        // to the address, under either rule.
+        for rule in [PeriodRule::InvoiceDate, PeriodRule::NearestStart] {
+            assert_eq!(
+                auto_match(
+                    9_900,
+                    Some("CONTRACT-9"),
+                    Some("1 Site Rd"),
+                    d(2026, 11, 25),
+                    rule,
+                    &all
+                ),
+                None,
+                "{rule:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod nearest_located_tests {
+    use super::*;
+    use crate::invoice_evidence::SourcePage;
+
+    fn d(y: i32, m: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn located_hints_follow_nearest_start() {
+        let pages = vec![SourcePage {
+            page: 1,
+            method: "native_text".into(),
+            text: Some("Deliver to: 1 Site Rd".into()),
+        }];
+        let mk =
+            |number: &'static str, start: (i32, u32, u32), end: (i32, u32, u32)| AutoCandidate {
+                po_number: number,
+                vendor_reference: None,
+                service_address: Some("1 Site Rd"),
+                unbilled_cents: 9_900,
+                in_period: false,
+                period_start: Some(d(start.0, start.1, start.2)),
+                period_end: Some(d(end.0, end.1, end.2)),
+            };
+        let all = [
+            mk("P15", (2026, 11, 3), (2026, 11, 30)),
+            mk("P16", (2026, 12, 1), (2026, 12, 28)),
+        ];
+        let locs = [LocatedHint {
+            field: "service_address".into(),
+            quote: "1 Site Rd".into(),
+            page: 1,
+        }];
+        // Under nearest_start the grounded address verifies against P16
+        // for an 11/25 invoice; under invoice_date it verifies nothing.
+        let r = check_located_hints(
+            9_900,
+            None,
+            None,
+            d(2026, 11, 25),
+            PeriodRule::NearestStart,
+            &locs,
+            &all,
+            &pages,
+        );
+        assert!(r.verified, "{r:?}");
+        assert_eq!(r.candidate_index, Some(1));
+        let r = check_located_hints(
+            9_900,
+            None,
+            None,
+            d(2026, 11, 25),
+            PeriodRule::InvoiceDate,
+            &locs,
+            &all,
+            &pages,
+        );
+        assert!(!r.verified);
     }
 }

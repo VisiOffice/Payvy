@@ -99,6 +99,52 @@ A printed PO number that names no PO matches nothing, even at a known
 address. Two candidates, a partial cover or nothing printed is left for a
 person, exactly as before.
 
+### Which period a bill belongs to: `period_rule`
+
+By default (`invoice_date`) a bill belongs to the period its invoice date
+falls in, exactly as above. A vendor whose invoices are dated ahead of the
+period they bill can be set to `nearest_start` (a per-vendor policy in the
+registry, pinned on the bill like the rest; the Purchase orders tab, or
+`po.policy_set`):
+
+1. Among the POs the bill's identifier names (its printed PO number or
+   vendor reference — several POs sharing one reference are narrowed this
+   way under `nearest_start` only — else its service address), a PO **can
+   take** the bill when the invoice date is on or after 14 days before its
+   period starts (`LEAD_DAYS`) and on or before its period ends. A PO with
+   no period start is judged by the invoice-date rule under either policy; beside
+   another PO that can take the bill it is never the nearer one, so a person decides.
+2. The bill belongs to the PO whose period starts nearest the invoice date.
+   A tie is not an answer: nothing is matched and a person decides.
+3. That one PO must cover the whole bill from its unbilled amount. If it
+   can't, **nothing is matched** — never the next nearest, never the
+   earliest with room. The caps are what stop a second payment for the
+   same period, and a full PO is exactly the signal a person needs.
+
+Worked example, one container at one address, $99 per 28-day period:
+
+| PO | Period | Invoice dated | Goes to |
+|---|---|---|---|
+| P15 | 11/03 – 11/30 | 11/05 | P15 (2 days from its start; outside P16's lead) |
+| P16 | 12/01 – 12/28 | 11/25 | P16 (6 days from its start, 22 from P15's) |
+
+The bill says why when it doesn't match: no PO can take this date (naming
+the nearest period), two periods start equally near (naming both), or the
+nearest period has no room (naming it and what is left). An allocation to a
+PO that can take the bill under the bill's pinned rule is not out of period
+for `over_period` either.
+
+Set the policy **before** entering that vendor's bills: a bill pins its
+policy at creation, so changing it does not re-match bills already entered
+(`po.match_retry` uses the pin too); earlier bills are matched by hand.
+
+`period_rule` is the one policy an agent may set: it chooses between a
+vendor's own POs and cannot raise a cap, skip an approval, or create cover
+that no PO gives. An agent's `po.policy_set` naming any other policy is
+refused outright, and an agent must give a reason (recorded on the version
+and its event, with the agent's name). Every other policy stays person-only
+Admin.
+
 It runs when a bill is created (`bill.create`, which takes `po_number` and
 `service_address`, or reads them from the extraction) and whenever a PO
 becomes active or is sent again (`po.activate`, `po.reactivate`,

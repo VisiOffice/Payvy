@@ -116,7 +116,9 @@ Conventions follow Visirent (`~/Code/visirent`).
   `over_available` when no active PO has room for the rest, else `uncovered`; caps are
   unchanged. A PO can be suspended (`po.suspend`/`po.reactivate`, person-only Admin):
   allocations stand, new ones refused, its bills carry `suspended_po` until reactivated
-  or overridden. Agents may not set policy. See `docs/purchase-orders.md`.
+  or overridden. Agents may not set policy, except `period_rule` (nearest_start): an agent
+  may set only that field, with a reason, and naming any other policy refuses the call.
+  See `docs/purchase-orders.md`.
 - **An overridden bill never auto-pays.** A bill payable only because of overrides
   (`Facts::payable_by_override`, computed from `bill_exceptions` + valid overrides)
   evaluates to `awaiting_release` with a reason, never `ready_to_pay`, at any
@@ -125,7 +127,10 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Automatic PO matching takes only a plain answer** (`purchase_orders::auto_match`,
   `auto_match_bill`). A bill's printed PO number, else its service address in
   period, must name exactly one active PO of its vendor whose unbilled amount
-  (never the allowance) covers the whole bill. It runs on `bill.create` and when
+  (never the allowance) covers the whole bill. Under the pinned `period_rule`
+  policy `nearest_start` (never the default, never a guess), the identifier
+  narrows to the PO whose period starts nearest the invoice date among those
+  that can take it (14 days' lead), with no tie-break and no fall-through. It runs on `bill.create` and when
   a PO becomes active or is resent, reserves only, and is recorded as agent
   `workflow`. Under the pinned `matching` policy (`plain` / `suggest` default /
   `auto`), a model may locate verbatim printed text on the invoice

@@ -901,7 +901,7 @@ pub async fn set_vendor_settings(
 // ── The enumerated policy registry ───────────────────────────────────────
 
 use payvy_domain::purchase_orders::{
-    OverPeriod, PaidOutside, PoMatching, Policies, QuantityMatching,
+    OverPeriod, PaidOutside, PeriodRule, PoMatching, Policies, QuantityMatching,
 };
 
 fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
@@ -909,6 +909,7 @@ fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
         Some(v) => json!({ "vendor_id": vendor_id, "version": v.version,
             "over_period": v.over_period, "quantity_matching": v.quantity_matching,
             "paid_outside": v.paid_outside, "matching": v.matching,
+            "period_rule": v.period_rule,
             "reason": v.reason,
             "updated_by": v.created_by, "updated_at": v.created_at }),
         None => json!({ "vendor_id": vendor_id, "version": 0,
@@ -916,6 +917,7 @@ fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
             "quantity_matching": Policies::default().quantity_matching.as_str(),
             "paid_outside": Policies::default().paid_outside.as_str(),
             "matching": Policies::default().matching.as_str(),
+            "period_rule": Policies::default().period_rule.as_str(),
             "reason": null, "updated_by": null, "updated_at": null }),
     }
 }
@@ -928,6 +930,7 @@ pub struct PolicyIn {
     quantity_matching: Option<String>,
     paid_outside: Option<String>,
     matching: Option<String>,
+    period_rule: Option<String>,
     reason: Option<String>,
 }
 
@@ -944,6 +947,27 @@ pub async fn policy_get(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
 /// error, never a bare success.
 pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, CommandError> {
     ensure_enabled(cx).await?;
+    // The one named exception to "agents may not set policy": an agent
+    // may set period_rule, and only period_rule (with a reason). Naming
+    // any other policy, even with its current value, refuses the whole
+    // call and writes nothing.
+    if cx.actor.kind == store::ActorKind::Agent {
+        if input.over_period.is_some()
+            || input.quantity_matching.is_some()
+            || input.paid_outside.is_some()
+            || input.matching.is_some()
+        {
+            return Err(CommandError::Forbidden(
+                "agents may only set the period_rule policy; every other PO policy is a person's to set"
+                    .into(),
+            ));
+        }
+        if input.period_rule.is_some() && text(input.reason.clone()).is_none() {
+            return Err(CommandError::Invalid(
+                "an agent must give a reason for changing period_rule".into(),
+            ));
+        }
+    }
     store::get_vendor(&mut cx.tx, input.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
@@ -972,10 +996,17 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
             .ok_or_else(|| CommandError::Invalid("matching is plain, suggest, or auto".into()))?,
         None => cur_policies.matching,
     };
+    let next_period = match input.period_rule.as_deref() {
+        Some(s) => PeriodRule::parse(s).ok_or_else(|| {
+            CommandError::Invalid("period_rule is invoice_date or nearest_start".into())
+        })?,
+        None => cur_policies.period_rule,
+    };
     if next_over == cur_policies.over_period
         && next_qty == cur_policies.quantity_matching
         && next_paid_outside == cur_policies.paid_outside
         && next_matching == cur_policies.matching
+        && next_period == cur_policies.period_rule
     {
         return Err(CommandError::Conflict(
             "these policies are already in force for this vendor".into(),
@@ -990,6 +1021,7 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         next_qty.as_str(),
         next_paid_outside.as_str(),
         next_matching.as_str(),
+        next_period.as_str(),
         reason.as_deref(),
         &cx.actor.name,
         cx.now,
@@ -1002,11 +1034,13 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
                 "from": { "over_period": cur_policies.over_period.as_str(),
                           "quantity_matching": cur_policies.quantity_matching.as_str(),
                           "paid_outside": cur_policies.paid_outside.as_str(),
-                          "matching": cur_policies.matching.as_str() },
+                          "matching": cur_policies.matching.as_str(),
+                          "period_rule": cur_policies.period_rule.as_str() },
                 "to": { "over_period": next_over.as_str(),
                         "quantity_matching": next_qty.as_str(),
                         "paid_outside": next_paid_outside.as_str(),
-                        "matching": next_matching.as_str() }, "reason": reason }),
+                        "matching": next_matching.as_str(),
+                        "period_rule": next_period.as_str() }, "reason": reason }),
     )
     .await?;
     Ok(policy_view(input.vendor_id, Some(&v)))
@@ -1021,6 +1055,7 @@ fn policies_of(v: Option<&po_store::PolicyVersion>) -> Policies {
             paid_outside: PaidOutside::parse(&v.paid_outside)
                 .unwrap_or(PaidOutside::PersonConfirms),
             matching: PoMatching::parse(&v.matching).unwrap_or(PoMatching::Suggest),
+            period_rule: PeriodRule::parse(&v.period_rule).unwrap_or(PeriodRule::InvoiceDate),
         },
         None => Policies::default(),
     }
@@ -1049,13 +1084,17 @@ async fn over_period_allocations(
     bill: &store::Bill,
     allocs: &[po_store::Allocation],
 ) -> Result<Vec<(po_store::Allocation, po_store::PurchaseOrder)>, CommandError> {
+    // Judged by the bill's pinned period rule: under nearest_start an
+    // allocation the PO can take is not out of period.
+    let (policies, _) = policies_for_bill(cx, bill).await?;
     let mut out = Vec::new();
     for a in allocs {
         if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await?
-            && payvy_domain::purchase_orders::outside_period(
+            && payvy_domain::purchase_orders::allocation_outside(
                 po.period_start,
                 po.period_end,
                 bill.invoice_date,
+                policies.period_rule,
             )
         {
             out.push((a.clone(), po));
@@ -1241,10 +1280,12 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
         }
         let (qty_findings, _) = quantity_check(cx, &bill, &po).await?;
         let reference = input.po_number.as_deref();
-        let over_period = payvy_domain::purchase_orders::outside_period(
+        let (bill_policies, _) = policies_for_bill(cx, &bill).await?;
+        let over_period = payvy_domain::purchase_orders::allocation_outside(
             po.period_start,
             po.period_end,
             bill.invoice_date,
+            bill_policies.period_rule,
         );
         // A final period matches an invoice that still fits in what is left
         // when the service window fits. The address is on the PO for the
@@ -2138,12 +2179,17 @@ async fn place_bill(
                 po.period_end,
                 bill.invoice_date,
             ),
+            period_start: po.period_start,
+            period_end: po.period_end,
         })
         .collect();
+    let (bill_policies, _) = policies_for_bill(cx, &bill).await?;
     let Some((i, rule)) = payvy_domain::purchase_orders::auto_match(
         bill.amount_cents,
         bill.po_reference.as_deref(),
         bill.service_address.as_deref(),
+        bill.invoice_date,
+        bill_policies.period_rule,
         &candidates,
     ) else {
         return Ok(None);
@@ -3799,6 +3845,8 @@ async fn diagnose_bill(
             bill.amount_cents,
             bill.po_reference.as_deref(),
             bill.service_address.as_deref(),
+            bill.invoice_date,
+            payvy_domain::purchase_orders::PeriodRule::InvoiceDate,
             &[],
         ));
     }
@@ -3825,13 +3873,18 @@ async fn diagnose_bill(
                 po.period_end,
                 bill.invoice_date,
             ),
+            period_start: po.period_start,
+            period_end: po.period_end,
         })
         .collect();
+    let (bill_policies, _) = policies_for_bill(cx, bill).await?;
     Ok(payvy_domain::purchase_orders::diagnose_auto_match(
         true,
         bill.amount_cents,
         bill.po_reference.as_deref(),
         bill.service_address.as_deref(),
+        bill.invoice_date,
+        bill_policies.period_rule,
         &candidates,
     ))
 }
@@ -4653,6 +4706,8 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
                 po.period_end,
                 bill.invoice_date,
             ),
+            period_start: po.period_start,
+            period_end: po.period_end,
         })
         .collect();
 
@@ -4660,6 +4715,8 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         bill.amount_cents,
         bill.po_reference.as_deref(),
         bill.service_address.as_deref(),
+        bill.invoice_date,
+        policies.period_rule,
         &out.response.locations,
         &candidates,
         &source_pages,
