@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{CommandError, Cx, text, workflows};
+use super::{CommandError, Cx, requests, text, workflows};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,8 +36,47 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
     Ok(json!(v))
 }
 
+/// Every vendor, with company-wide access. A Vendor owner alone sees only
+/// the vendors they own, and only what isn't the company's business: no
+/// open bill totals or workflow details.
 pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
-    Ok(json!({ "vendors": store::list_vendors(&mut cx.tx).await? }))
+    if !requests::company_wide(cx) {
+        let mine = store::vendors_owned_by(&mut cx.tx, &cx.actor.name).await?;
+        let mut out = Vec::new();
+        for v in mine {
+            let setup = payment_setup(cx, v.id).await?;
+            out.push(owner_summary(&v, setup));
+        }
+        return Ok(json!({ "vendors": out, "scope": "owned" }));
+    }
+    Ok(json!({ "vendors": store::list_vendors(&mut cx.tx).await?, "scope": "company" }))
+}
+
+/// What a Vendor owner may see of their vendor.
+fn owner_summary(v: &store::Vendor, payment_setup: &str) -> Value {
+    json!({ "id": v.id, "name": v.name, "email": v.email, "terms_days": v.terms_days,
+            "owner_actor": v.owner_actor, "payment_setup": payment_setup })
+}
+
+/// Whether the vendor can be paid: an accepted payee (`ready`), an
+/// invitation out (`invite_pending`), or neither (`not_set`).
+async fn payment_setup(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<&'static str, CommandError> {
+    if store::active_payee(&mut cx.tx, vendor_id).await?.is_some() {
+        return Ok("ready");
+    }
+    let invites = store::vendor_payee_invites(&mut cx.tx, vendor_id).await?;
+    // An invitation is out until the vendor finishes it and a person
+    // accepts the payee it proposes.
+    Ok(
+        if invites
+            .iter()
+            .any(|i| matches!(i.status.as_str(), "unknown" | "created" | "completed"))
+        {
+            "invite_pending"
+        } else {
+            "not_set"
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -63,9 +102,17 @@ pub struct Get {
 }
 
 pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
-    let v = store::get_vendor(&mut cx.tx, input.vendor_id)
-        .await?
-        .ok_or(CommandError::NotFound("vendor"))?;
+    // Another owner's vendor is "not found", so ids can't be probed.
+    let v = requests::visible_vendor(cx, input.vendor_id).await?;
+    if !requests::company_wide(cx) {
+        let setup = payment_setup(cx, v.id).await?;
+        let extras = requests::vendor_extras(cx, v.id).await?;
+        return Ok(
+            json!({ "vendor": owner_summary(&v, setup), "documents": extras["documents"],
+                          "requests": extras["requests"], "scope": "owned" }),
+        );
+    }
+    let extras = requests::vendor_extras(cx, v.id).await?;
     let accounts = store::vendor_accounts(&mut cx.tx, v.id).await?;
     let workflow = workflows::current(cx, Some(v.id)).await?;
     let payees = store::vendor_payees(&mut cx.tx, v.id).await?;
@@ -102,7 +149,8 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
     Ok(
         json!({ "vendor": v, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
-               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges, "field_examples": field_examples, "page_rules": page_rules }),
+               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges, "field_examples": field_examples, "page_rules": page_rules,
+               "documents": extras["documents"], "requests": extras["requests"], "scope": "company" }),
     )
 }
 
@@ -156,6 +204,8 @@ pub struct Update {
     email: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     terms_days: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "present")]
+    owner_actor: Option<Option<String>>,
 }
 
 /// Changes a vendor's name, email or payment terms. Name and email decide
@@ -184,6 +234,21 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
     if terms_days.is_some_and(|d| !(0..=365).contains(&d)) {
         return Err(CommandError::Invalid("terms_days is 0 to 365".into()));
     }
+    let owner = match input.owner_actor {
+        Some(o) => text(o),
+        None => current.owner_actor.clone(),
+    };
+    if let Some(o) = &owner
+        && owner != current.owner_actor
+        && !store::requests::people_names(&mut cx.tx)
+            .await?
+            .iter()
+            .any(|(actor, _)| actor == o)
+    {
+        return Err(CommandError::Invalid(format!(
+            "{o} isn't a person in this company"
+        )));
+    }
 
     let mut changes = serde_json::Map::new();
     if name != current.name {
@@ -201,6 +266,12 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             json!({ "from": current.terms_days, "to": terms_days }),
         );
     }
+    if owner != current.owner_actor {
+        changes.insert(
+            "owner_actor".into(),
+            json!({ "from": current.owner_actor, "to": owner }),
+        );
+    }
     if changes.is_empty() {
         return Ok(json!(current));
     }
@@ -211,9 +282,19 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             "only a person can change a vendor's name or email: they decide which invoices match it and where payment-detail invitations go".into(),
         ));
     }
-    let v = store::update_vendor(&mut cx.tx, current.id, &name, email.as_deref(), terms_days)
+    if cx.actor.kind != ActorKind::Person && changes.contains_key("owner_actor") {
+        return Err(CommandError::Forbidden(
+            "only a person can change who owns a vendor: the owner sees the vendor and its requests".into(),
+        ));
+    }
+    let mut v = store::update_vendor(&mut cx.tx, current.id, &name, email.as_deref(), terms_days)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
+    if owner != current.owner_actor {
+        v = store::set_vendor_owner(&mut cx.tx, current.id, owner.as_deref())
+            .await?
+            .ok_or(CommandError::NotFound("vendor"))?;
+    }
     cx.emit(
         "vendor.updated",
         v.id,

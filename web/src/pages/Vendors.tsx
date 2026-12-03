@@ -23,7 +23,20 @@ export interface VendorSummary extends Record<string, unknown> {
   open_cents: number;
   own_workflow: boolean;
   workflow_proposals: number;
+  owner_actor?: string | null;
 }
+
+/** What a Vendor owner sees of their own vendors (vendor.list, scope owned). */
+interface OwnedVendor extends Record<string, unknown> {
+  id: string; name: string; email: string | null; terms_days: number | null;
+  payment_setup: 'ready' | 'invite_pending' | 'not_set';
+}
+const SETUP = { ready: 'Ready to pay', invite_pending: 'Invite sent', not_set: 'Not set up' } as const;
+const ownedColumns: TableColumn<OwnedVendor>[] = [
+  { key: 'name', header: 'Vendor', width: proportional(3), renderCell: (row) => <Link href={`/vendors/${row.id}`}>{row.name}</Link> },
+  { key: 'email', header: 'Billing email', width: proportional(2), renderCell: (row) => row.email ?? '—' },
+  { key: 'payment_setup', header: 'Payment details', width: pixel(160), renderCell: (row) => <Badge label={SETUP[row.payment_setup]} variant={row.payment_setup === 'ready' ? 'success' : 'neutral'} /> },
+];
 
 /** "Its own" or "The default", with any proposals waiting. */
 export function WorkflowCell({ v }: { v: VendorSummary }) {
@@ -66,13 +79,14 @@ const columns: TableColumn<VendorSummary>[] = [
 
 export function Vendors() {
   const [vendors, setVendors] = useState<VendorSummary[] | null>(null);
+  const [scope, setScope] = useState<'company' | 'owned'>('company');
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const navigate = useNavigate();
 
   useEffect(() => {
-    run<{ vendors: VendorSummary[] }>('vendor.list', {})
-      .then((r) => setVendors(r.result.vendors))
+    run<{ vendors: VendorSummary[]; scope?: 'company' | 'owned' }>('vendor.list', {})
+      .then((r) => { setVendors(r.result.vendors); setScope(r.result.scope ?? 'company'); })
       .catch((e) => setError(e.message));
   }, []);
 
@@ -80,15 +94,18 @@ export function Vendors() {
     <Page
       wide
       title="Vendors"
-      description="Who you pay, what's open with each, and how their bills are approved."
-      actions={vendors && <Allowed command="vendor.create"><Button label="Add vendor" variant="primary" onClick={() => setAdding(true)} /></Allowed>}
+      description={scope === 'owned' ? 'The vendors you own. To add one, start a request.' : "Who you pay, what's open with each, and how their bills are approved."}
+      actions={vendors && (scope === 'owned'
+        ? <Button label="New request" variant="primary" href="/requests" />
+        : <Allowed command="vendor.create"><Button label="Add vendor" variant="primary" onClick={() => setAdding(true)} /></Allowed>)}
     >
       {error && <Banner status="error" title="Couldn't load vendors" description={error} />}
       {!vendors && !error && <Spinner label="Loading vendors" />}
       {vendors && vendors.length === 0 && (
         <EmptyState title="No vendors yet" description="Vendors are added as their bills come in, or add one now to set it up ahead of time." />
       )}
-      {vendors && vendors.length > 0 && <div className="payvy-table payvy-grid"><Table data={vendors} columns={columns} idKey="id" hasHover /></div>}
+      {vendors && vendors.length > 0 && scope === 'company' && <div className="payvy-table payvy-grid"><Table data={vendors} columns={columns} idKey="id" hasHover /></div>}
+      {vendors && vendors.length > 0 && scope === 'owned' && <div className="payvy-table payvy-grid"><Table data={vendors as unknown as OwnedVendor[]} columns={ownedColumns} idKey="id" hasHover /></div>}
       {adding && <VendorDialog onClose={() => setAdding(false)} onSaved={(v) => navigate(`/vendors/${v.id}`)} />}
     </Page>
   );

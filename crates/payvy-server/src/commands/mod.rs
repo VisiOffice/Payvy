@@ -34,6 +34,7 @@ mod ramp;
 mod ramp_health;
 mod reader_key;
 mod remittances;
+mod requests;
 mod usage;
 mod vendors;
 mod workflows;
@@ -477,6 +478,25 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "ledger.vendor_matches" => ledger::vendor_matches(cx, parse(input)?).await,
         "ledger.link_vendor" => ledger::link_vendor(cx, parse(input)?).await,
         "usage.summary" => usage::summary(cx, parse(input)?).await,
+        "request_workflow.list" => requests::list_workflows(cx, parse(input)?).await,
+        "request_workflow.get" => requests::get_workflow(cx, parse(input)?).await,
+        "request_workflow.save" => requests::save_workflow(cx, parse(input)?).await,
+        "request_workflow.archive" => requests::archive_workflow(cx, parse(input)?).await,
+        "request.people" => {
+            let _: Empty = parse(input)?;
+            requests::people(cx).await
+        }
+        "request.create" => requests::create(cx, parse(input)?).await,
+        "request.update" => requests::update(cx, parse(input)?).await,
+        "request.upload_document" => requests::upload_document(cx, parse(input)?).await,
+        "request.submit" => requests::submit(cx, parse(input)?).await,
+        "request.withdraw" => requests::withdraw(cx, parse(input)?).await,
+        "request.list" => requests::list(cx, parse(input)?).await,
+        "request.get" => requests::get(cx, parse(input)?).await,
+        "request.approve" => requests::approve(cx, parse(input)?).await,
+        "request.complete" => requests::complete(cx, input.clone()).await,
+        "request.send_back" => requests::send_back(cx, parse(input)?).await,
+        "request.decline" => requests::decline(cx, parse(input)?).await,
         other => Err(CommandError::Unknown(other.to_owned())),
     }
 }
@@ -617,6 +637,11 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 }
+
+/// A command that takes no input.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
 fn parse<T: DeserializeOwned>(input: &Value) -> Result<T, CommandError> {
     serde_json::from_value(input.clone()).map_err(|e| CommandError::Invalid(e.to_string()))

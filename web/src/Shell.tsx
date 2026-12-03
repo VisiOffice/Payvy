@@ -15,6 +15,7 @@ const NAV = [
   { href: '/', label: 'Waiting on you', icon: 'inbox' },
   { href: '/inbox', label: 'Inbox', icon: 'documents' },
   { href: '/bills', label: 'All bills', icon: 'bills' },
+  { href: '/requests', label: 'Requests', icon: 'requests' },
   { href: '/vendors', label: 'Vendors', icon: 'vendors' },
   { href: '/purchase-orders', label: 'Purchase orders', icon: 'orders' },
 ] as const;
@@ -27,7 +28,7 @@ export const SETTINGS: { title: string; items: { href: string; label: string; co
     title: 'Company',
     items: [
       { href: '/settings/company', label: 'Company', command: 'org.update' },
-      { href: '/settings/people', label: 'People' },
+      { href: '/settings/people', label: 'People', command: 'person.list' },
       { href: '/settings/agents', label: 'Agents', command: 'agent_key.create' },
       { href: '/settings/billing', label: 'Billing', command: 'billing.checkout', hostedOnly: true },
       { href: '/settings/notifications', label: 'Notifications', command: 'notification.configure' },
@@ -37,7 +38,7 @@ export const SETTINGS: { title: string; items: { href: string; label: string; co
   {
     title: 'Paying',
     items: [
-      { href: '/settings/workflows', label: 'Workflows' },
+      { href: '/settings/workflows', label: 'Workflows', command: 'workflow.get' },
       { href: '/settings/approvals', label: 'Approvals', command: 'approval_rules.set' },
       { href: '/settings/bank', label: 'Bank', command: 'bank.connect' },
       { href: '/settings/auto-pay', label: 'Auto-pay limit', command: 'auto_pay.raise_limit' },
@@ -90,7 +91,10 @@ export function Shell({ children }: { children: ReactNode }) {
   const access = useAccessVersion();
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
-  const nav = NAV.filter(n => n.href !== '/purchase-orders' || me.features.purchase_orders);
+  // A Vendor owner alone sees Waiting on you, Requests and their Vendors.
+  const company = can('bill.list');
+  const nav = NAV.filter(n => (n.href !== '/purchase-orders' || me.features.purchase_orders)
+    && (company || ['/', '/requests', '/vendors'].includes(n.href)));
   // The first-run checklist stays in the menu until every step is done.
   const setup = useSetup();
   const starting = setup.loaded && !setup.failed && !setup.done;
@@ -160,7 +164,7 @@ export function Shell({ children }: { children: ReactNode }) {
             </button>}
             items={[
               { label: 'Settings', href: '/settings', endContent: shortcut('g', 's') },
-              { label: 'Invite and manage people', href: '/settings/people' },
+              ...(can('person.list') ? [{ label: 'Invite and manage people', href: '/settings/people' }] : []),
               ...switchItems,
             ]}
           /></div>}

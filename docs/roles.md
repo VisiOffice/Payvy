@@ -11,8 +11,9 @@ auto-pay limits, and separation of duties remain additional requirements.
 | AP clerk | Upload/read/arrange/set aside documents, create bills, maintain vendors/account numbers, propose payee mappings, import email, and report workflow signals. No approval, payment release, or configuration changes. |
 | Approver | Approve eligible assigned steps and reject open unpaid bills. No payment release. |
 | Payment releaser | Release eligible payments, mark released bills paid elsewhere, refresh payment status, invite/create recipients, and accept/decline payee changes. No workflow or bank-connection changes. |
+| Vendor owner | Start requests, and see only the vendors they own and the requests they asked for, own or are named on. No bills, banks, documents or company figures. See [requests.md](requests.md). |
 
-All roles can read company records, including invoices, vendors, people, bank
+Every role except Vendor owner can read company records, including invoices, vendors, people, bank
 read data, and events. This version does not restrict which bills someone can
 see, provide custom roles, or provide a separate read-only role. Add both
 Approver and Payment releaser when one person needs both capabilities.

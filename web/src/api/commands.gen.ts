@@ -242,6 +242,10 @@ export interface VendorUpdateInput {
    * Payment terms, e.g. 30 for net 30
    */
   terms_days?: number | null;
+  /**
+   * Who owns the relationship; a Vendor owner sees only vendors they own. Null clears it. Only a person can change it.
+   */
+  owner_actor?: string | null;
 }
 
 export interface VendorPageRuleAddInput {
@@ -983,21 +987,31 @@ export interface PersonAddInput {
    * Defaults to AP clerk. Admin includes all permissions.
    *
    * @minItems 1
-   * @maxItems 4
+   * @maxItems 5
    */
   roles?:
-    | ["admin" | "ap_clerk" | "approver" | "payment_releaser"]
-    | ["admin" | "ap_clerk" | "approver" | "payment_releaser", "admin" | "ap_clerk" | "approver" | "payment_releaser"]
+    | ["admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"]
     | [
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser"
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
       ]
     | [
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser"
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
+      ]
+    | [
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
+      ]
+    | [
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
       ];
   email: string;
   /**
@@ -1014,21 +1028,31 @@ export interface PersonSetRolesInput {
   actor: string;
   /**
    * @minItems 1
-   * @maxItems 4
+   * @maxItems 5
    */
   roles:
-    | ["admin" | "ap_clerk" | "approver" | "payment_releaser"]
-    | ["admin" | "ap_clerk" | "approver" | "payment_releaser", "admin" | "ap_clerk" | "approver" | "payment_releaser"]
+    | ["admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"]
     | [
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser"
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
       ]
     | [
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser",
-        "admin" | "ap_clerk" | "approver" | "payment_releaser"
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
+      ]
+    | [
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
+      ]
+    | [
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner",
+        "admin" | "ap_clerk" | "approver" | "payment_releaser" | "vendor_owner"
       ];
 }
 
@@ -1713,6 +1737,287 @@ export interface UsageSummaryInput {
   month?: string;
 }
 
+export interface RequestWorkflowListInput {
+  /**
+   * Admin only
+   */
+  include_archived?: boolean;
+}
+
+export interface RequestWorkflowGetInput {
+  /**
+   * A version or family id
+   */
+  workflow_id?: string;
+  /**
+   * Return the starter template instead
+   */
+  template?: "new_vendor";
+}
+
+export interface RequestWorkflowSaveInput {
+  /**
+   * Omit to create a new workflow
+   */
+  family_id?: string;
+  name: string;
+  description?: string;
+  outcome: "new_vendor" | "existing_vendor";
+  definition: {
+    require_amount?: boolean;
+    sections?: {
+      id: string;
+      title: string;
+      description?: string;
+      fields: {
+        /**
+         * a-z 0-9 _ -, unique in the workflow
+         */
+        id: string;
+        label: string;
+        help?: string;
+        required?: boolean;
+        type:
+          | "text"
+          | "long_text"
+          | "money"
+          | "number"
+          | "single_select"
+          | "yes_no"
+          | "date"
+          | "person"
+          | "file"
+          | "notice";
+        /**
+         * single_select
+         */
+        options?: string[];
+        /**
+         * file
+         */
+        doc_kind?: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+        /**
+         * notice: plain text
+         */
+        text?: string;
+        links?: {
+          label: string;
+          /**
+           * https:// only
+           */
+          url: string;
+        }[];
+        show_when?: {
+          field: string;
+          op: "eq" | "neq" | "in" | "gte" | "lt";
+          value: unknown;
+        };
+      }[];
+    }[];
+    /**
+     * @minItems 1
+     */
+    steps: [
+      {
+        id: string;
+        label: string;
+        /**
+         * actors who review this step; empty means any Admin or Payment releaser
+         */
+        approvers?: string[];
+        require?: "any" | "all";
+        /**
+         * requests expecting less skip the step
+         */
+        min_amount_cents?: number;
+        when?: {
+          field: string;
+          op: "eq" | "neq" | "in" | "gte" | "lt";
+          value: unknown;
+        };
+      },
+      ...{
+        id: string;
+        label: string;
+        /**
+         * actors who review this step; empty means any Admin or Payment releaser
+         */
+        approvers?: string[];
+        require?: "any" | "all";
+        /**
+         * requests expecting less skip the step
+         */
+        min_amount_cents?: number;
+        when?: {
+          field: string;
+          op: "eq" | "neq" | "in" | "gte" | "lt";
+          value: unknown;
+        };
+      }[]
+    ];
+    complete?: {
+      mode?: "auto" | "manual";
+      require_w9?: boolean;
+    };
+  };
+}
+
+export interface RequestWorkflowArchiveInput {
+  /**
+   * A version or family id
+   */
+  workflow_id: string;
+}
+
+export interface RequestPeopleInput {}
+
+export interface RequestCreateInput {
+  workflow_id: string;
+  /**
+   * Built-in fields. Never bank routing or account numbers: the vendor gives those through the payee invite.
+   */
+  core?: {
+    /**
+     * Who owns the vendor relationship; defaults to the requester
+     */
+    owner_actor?: string;
+    purpose?: string;
+    expected_amount_cents?: number;
+    spend_kind?: "one_time" | "recurring";
+    /**
+     * new_vendor
+     */
+    vendor_name?: string;
+    /**
+     * new_vendor: billing / remittance email
+     */
+    email?: string;
+    phone?: string;
+    website?: string;
+    terms_days?: number;
+    /**
+     * The customer number the vendor bills you under (not a bank account)
+     */
+    account_number?: string;
+    preferred_method?: "ach" | "check" | "domestic_wire" | "card" | "other";
+    /**
+     * existing_vendor: the vendor
+     */
+    vendor_id?: string;
+  };
+  /**
+   * Custom field id to answer
+   */
+  answers?: {
+    [k: string]: unknown | undefined;
+  };
+  submit?: boolean;
+}
+
+export interface RequestUpdateInput {
+  request_id: string;
+  /**
+   * Built-in fields. Never bank routing or account numbers: the vendor gives those through the payee invite.
+   */
+  core?: {
+    /**
+     * Who owns the vendor relationship; defaults to the requester
+     */
+    owner_actor?: string;
+    purpose?: string;
+    expected_amount_cents?: number;
+    spend_kind?: "one_time" | "recurring";
+    /**
+     * new_vendor
+     */
+    vendor_name?: string;
+    /**
+     * new_vendor: billing / remittance email
+     */
+    email?: string;
+    phone?: string;
+    website?: string;
+    terms_days?: number;
+    /**
+     * The customer number the vendor bills you under (not a bank account)
+     */
+    account_number?: string;
+    preferred_method?: "ach" | "check" | "domestic_wire" | "card" | "other";
+    /**
+     * existing_vendor: the vendor
+     */
+    vendor_id?: string;
+  };
+  /**
+   * Custom field id to answer
+   */
+  answers?: {
+    [k: string]: unknown | undefined;
+  };
+}
+
+export interface RequestUploadDocumentInput {
+  request_id: string;
+  filename: string;
+  content_base64: string;
+  kind: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+  /**
+   * The file field it answers
+   */
+  field_id?: string;
+}
+
+export interface RequestSubmitInput {
+  request_id: string;
+}
+
+export interface RequestWithdrawInput {
+  request_id: string;
+}
+
+export interface RequestListInput {
+  lifecycle?: "draft" | "submitted" | "sent_back" | "completed" | "declined" | "withdrawn";
+  /**
+   * Only requests you asked for or own
+   */
+  mine?: boolean;
+  limit?: number;
+}
+
+export interface RequestGetInput {
+  request_id: string;
+}
+
+export interface RequestApproveInput {
+  request_id: string;
+  /**
+   * The active step, so a stale screen can't approve the wrong one
+   */
+  step_id: string;
+  note?: string;
+}
+
+export interface RequestCompleteInput {
+  request_id: string;
+  vendor_name?: string;
+  email?: string;
+  terms_days?: number;
+  /**
+   * Give the vendor a bill workflow whose first step is its owner's approval
+   */
+  owner_approves_bills?: boolean;
+}
+
+export interface RequestSendBackInput {
+  request_id: string;
+  note: string;
+}
+
+export interface RequestDeclineInput {
+  request_id: string;
+  reason: string;
+}
+
 export interface CommandInputs {
   "invoice_review.settings": InvoiceReviewSettingsInput;
   "invoice_review.configure": InvoiceReviewConfigureInput;
@@ -1876,6 +2181,22 @@ export interface CommandInputs {
   "ledger.void": LedgerVoidInput;
   "event.list": EventListInput;
   "usage.summary": UsageSummaryInput;
+  "request_workflow.list": RequestWorkflowListInput;
+  "request_workflow.get": RequestWorkflowGetInput;
+  "request_workflow.save": RequestWorkflowSaveInput;
+  "request_workflow.archive": RequestWorkflowArchiveInput;
+  "request.people": RequestPeopleInput;
+  "request.create": RequestCreateInput;
+  "request.update": RequestUpdateInput;
+  "request.upload_document": RequestUploadDocumentInput;
+  "request.submit": RequestSubmitInput;
+  "request.withdraw": RequestWithdrawInput;
+  "request.list": RequestListInput;
+  "request.get": RequestGetInput;
+  "request.approve": RequestApproveInput;
+  "request.complete": RequestCompleteInput;
+  "request.send_back": RequestSendBackInput;
+  "request.decline": RequestDeclineInput;
 }
 
 export type CommandName = keyof CommandInputs;
@@ -2045,4 +2366,20 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "ledger.void": { tier: "confirmed", personOnly: true, summary: "Void the ledger's copy of a bill. Every posted payment is voided first, oldest first, including one the bank later returned. If a payment void is refused the bill stays posted. This cannot be undone, so it asks for confirmation. Only a person with admin may do this. Preview sends nothing." },
   "event.list": { tier: "read", personOnly: false, summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. The margin does not cover a transaction that stays open longer than the margin: it can still be passed over, so do not rely on the feed alone; also re-read (po.get) the POs you still hold as unpaid, on a schedule. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment." },
   "usage.summary": { tier: "read", personOnly: false, summary: "Monthly AI extraction usage and estimated cost for this organization in UTC." },
+  "request_workflow.list": { tier: "read", personOnly: false, summary: "List request workflows (intake forms with approval steps): active ones, and for an Admin archived ones too." },
+  "request_workflow.get": { tier: "read", personOnly: false, summary: "Read a request workflow's current definition; an Admin also gets its version history. Optionally the starter New Vendor template." },
+  "request_workflow.save": { tier: "routine", personOnly: true, summary: "Save a request workflow: a new one (version 1) or a new version of an existing family, which supersedes the active version. Requests in flight keep the version they started under." },
+  "request_workflow.archive": { tier: "routine", personOnly: true, summary: "Archive a request workflow so no new requests start under it. Requests in flight finish under their pinned version." },
+  "request.people": { tier: "read", personOnly: false, summary: "List people by actor and name only, for owner and person fields." },
+  "request.create": { tier: "routine", personOnly: false, summary: "Start a request under a workflow's active version, as a draft. A person may pass submit: true to submit it at once; an agent only prepares drafts." },
+  "request.update": { tier: "routine", personOnly: false, summary: "Change a draft's or sent-back request's answers. Fields left out keep their value; null clears one." },
+  "request.upload_document": { tier: "routine", personOnly: false, summary: "Attach a file (PDF or image) to a draft or sent-back request, for one of its file fields or as another document." },
+  "request.submit": { tier: "routine", personOnly: true, summary: "Submit your draft, or resubmit a request sent back to you (approvals start over). Checks every required visible field and upload." },
+  "request.withdraw": { tier: "routine", personOnly: true, summary: "Withdraw your own draft or open request." },
+  "request.list": { tier: "read", personOnly: false, summary: "List requests: yours, those you review, and for company-wide roles every submitted request." },
+  "request.get": { tier: "read", personOnly: false, summary: "Read one request: answers, attachments, approval progress, who may act, and (for company-wide roles) possible duplicate vendors." },
+  "request.approve": { tier: "routine", personOnly: true, summary: "Approve the step a request is on. You must be eligible for that step and not its requester. With an automatic final step, the last approval runs the outcome." },
+  "request.complete": { tier: "routine", personOnly: true, summary: "Complete an approved request: create the new vendor (optionally adjusting name, email and terms) or file the documents with the existing vendor." },
+  "request.send_back": { tier: "routine", personOnly: true, summary: "Send the request back to its requester for changes, with a note. Resubmitting starts approvals over." },
+  "request.decline": { tier: "routine", personOnly: true, summary: "Decline a request, with a reason. It closes for good." },
 };

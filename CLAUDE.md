@@ -216,6 +216,18 @@ Conventions follow Visirent (`~/Code/visirent`).
   lock before checking the caller, protect the last sign-in admin, and emit old/new roles.
   Removing someone revokes their person keys as well as sessions. Agent person-only gates
   remain unchanged. See `docs/roles.md` for migration and operator recovery.
+- **Requests are company-wide intake, decided like bills** (`payvy_domain::requests`,
+  `commands/requests.rs`, migration 0049). Request workflows are immutable versions an Admin
+  saves (`request_workflow.save`); a request pins its version at creation. Where a request
+  stands is derived (`requests::evaluate` over `request_approvals` of the current revision);
+  `lifecycle` records only what a person did (submit, send back, decline, withdraw, complete),
+  and a send-back starts a new revision whose approvals start over. Submit, approve, send back,
+  decline and complete are person-only; agents draft. Whoever asked for or owns a request never
+  reviews it. A request never asks for bank details (`Core` refuses unknown fields; `validate`
+  refuses bank words in custom fields): completing a new vendor hands off to
+  `vendor.invite_payee`. The Vendor owner role (`Role::reads_company` is false) sees only
+  vendors whose `owner_actor` it is and requests it is party to; every company read needs
+  `Permission::Read`, which it lacks. See `docs/requests.md`.
 - **Workflow emails are a durable outbox, not approvals** (`notification.*`, `notification_worker`).
   Company opt-in, current roles, pinned workflow, and duties determine recipients; recheck before
   claiming. Commit `sending` before non-idempotent provider HTTP, release all business locks,
