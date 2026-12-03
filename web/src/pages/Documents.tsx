@@ -14,6 +14,7 @@ import { run } from '../api/client';
 import { useSession } from '../session';
 import type { Doc } from '../documents/types';
 import { InboxBoard, InboxSide, InboxTable, typing, useInboxView, type Row, type View } from '../documents/InboxViews';
+import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { readWithin } from '../documents/Loading';
 import { ACCEPT, base64, chosen } from '../documents/upload';
 import { ReaderLocked } from '../documents/ReaderLocked';
@@ -133,6 +134,7 @@ export function Documents() {
   const [docs, setDocs] = useState<Row[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [pageRuleOffers, setPageRuleOffers] = useState<PageRuleOfferItem[]>([]);
   const [uploading, setUploading] = useState<{ title: string; detail: string } | null>(null);
   const canUpload = useCan()('document.upload');
   const accept = useRef<(files: File[]) => void>(() => {});
@@ -241,13 +243,16 @@ export function Documents() {
       description="This plan doesn't include Payvy's built-in reader, so documents here wait until your agent reads them over MCP or the API and creates the bills. You can also enter a bill by hand from any document."
       endContent={<ReaderLocked />}
     />}
+    {pageRuleOffers.length > 0 && (
+      <PageRuleOfferBanner offers={pageRuleOffers} onUpdate={setPageRuleOffers} />
+    )}
     {error && <Banner status="error" title="Couldn't load documents" description={error} endContent={<Button label="Try again" variant="secondary" onClick={() => load()} />} />}
     {!docs && !error && <div className="payvy-document-list-loading" aria-busy="true"><div role="status" className="payvy-loading-message"><Spinner size="sm" />Loading documents</div><div aria-hidden="true">{[0, 1, 2].map(i => <div className="payvy-document-row-placeholder" key={i}><span className="payvy-file-glyph" /><span className="payvy-skeleton" /><span className="payvy-skeleton" /></div>)}</div></div>}
     {visible && board && <InboxBoard docs={visible} filed={filed} undoSplit={undoSplit} />}
     {visible && !board && <section className="payvy-document-list" aria-label={LABEL[status]}>
       <div className="payvy-document-list-heading"><h2>{LABEL[status]}</h2><span>{visible.length} {visible.length === 1 ? 'document' : 'documents'}{docs!.length === 200 ? ' · latest 200 loaded' : ''}</span></div>
       {visible.length === 0 ? <EmptyState title={search ? 'No matching documents' : status === 'inbox' ? 'You’re all caught up' : 'Nothing here yet'} description={search ? 'Try another vendor, invoice number or filename.' : status === 'filed' ? 'Documents appear here after you create a bill.' : status === 'trashed' ? 'Documents you set aside stay here.' : 'Upload an invoice or email one to your email-in address.'} /> :
-        side && roomy ? <InboxSide docs={visible} onDone={() => { load(true); loadFiled(); }} /> : <InboxTable docs={visible} undoSplit={undoSplit} />}
+        side && roomy ? <InboxSide docs={visible} onDone={(offers) => { if (offers?.length) setPageRuleOffers(offers); load(true); loadFiled(); }} /> : <InboxTable docs={visible} undoSplit={undoSplit} />}
     </section>}
   </Page>;
 }

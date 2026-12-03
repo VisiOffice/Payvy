@@ -57,6 +57,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
         .await?
         .map_or(0, |a| a.version);
     let (doc_pages, hint) = super::documents::pages_to_read(cx, &doc).await?;
+    let selected_pages: Vec<u32> = hint.clone().unwrap_or_else(|| doc_pages.clone());
     if cx.preview {
         // Reading costs money and takes a while, so a preview says what
         // would happen instead.
@@ -95,7 +96,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
             .await
             .map_err(|e| format!("couldn't fetch the file: {e:#}"))?;
         let kind = doc_rules::check(&bytes).map_err(|e| e.to_string())?;
-        if v2 && (doc_pages.is_empty() || doc_pages.len() > 24) {
+        if v2 && (selected_pages.is_empty() || selected_pages.len() > 24) {
             return Err(
                 "Extraction v2 supports at most 24 selected pages. Split only at verified invoice boundaries; keep a single longer invoice intact for manual review. Automatic page batching is not available yet.".into(),
             );
@@ -131,8 +132,8 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
 
         let attempt = if v2 {
             let (attempt, pages) = tokio::join!(
-                extractor.read_pages_v2_tracked(&bytes, kind, &doc_pages),
-                crate::source_text::read(&bytes, kind, &doc_pages)
+                extractor.read_pages_v2_tracked(&bytes, kind, &selected_pages),
+                crate::source_text::read(&bytes, kind, &selected_pages)
             );
             source_pages = pages;
             attempt
@@ -199,12 +200,19 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     let stale =
         !current_read || current_version != arrangement_version || current.status != "inbox";
     store::finish_extraction_read(&mut cx.tx, doc.id, read_token).await?;
-    let mut analysis = json!({"schema_version":if v2 {2}else{1},"prompt_version":if v2 {evidence::PROMPT_VERSION}else{"invoice-v1-2026-12-01"},
+    let mut analysis = json!({"schema_version":if v2 {2}else{1},"prompt_version":if v2 {evidence::PROMPT_VERSION}else{"invoice-v1-2026-12-03"},
         "prompt_hash":hex::encode(Sha256::digest(if v2 {evidence::INSTRUCTIONS}else{rules::INSTRUCTIONS})),
         "schema_hash":hex::encode(Sha256::digest(serde_json::to_vec(&if v2 {rules::schema_v2()}else{rules::schema()}).unwrap())),
-        "source_sha256":doc.sha256,"selected_pages":doc_pages,"arrangement_version":arrangement_version,
+        "source_sha256":doc.sha256,"selected_pages":selected_pages,"arrangement_version":arrangement_version,
         "started_at":started_at,"completed_at":(cx.clock)(),"duration_ms":timer.elapsed().as_millis(),"stale":stale});
     let mut found = Vec::new();
+    struct RuleContext {
+        read: rules::Read,
+        checks: Vec<Check>,
+        matched: VendorMatch<Uuid>,
+        page_kinds: Vec<rules::PageClassification>,
+    }
+    let mut rule_ctx: Option<RuleContext> = None;
     let mut row = match read {
         Err(error) => {
             let row = store::insert_extraction(
@@ -238,7 +246,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                 let coverage_ok = out.read.coverage.as_ref().is_some_and(|c| {
                     let mut actual = c.pages_read.clone();
                     actual.sort_unstable();
-                    let mut expected = doc_pages.clone();
+                    let mut expected = selected_pages.clone();
                     expected.sort_unstable();
                     c.complete && actual == expected
                 });
@@ -284,9 +292,11 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                 checks,
                 matched,
                 invoices,
+                page_kinds,
             } = check_reading(cx, &doc, &out.read, &doc_pages, extra).await?;
             found = invoices;
             let invoices_json = (!found.is_empty()).then(|| json!(found));
+            let page_kinds_json = (!page_kinds.is_empty()).then(|| json!(page_kinds));
             let row = store::insert_extraction(
                 &mut cx.tx,
                 cx.org,
@@ -300,6 +310,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                         checks: &json!(checks),
                         vendor_match: &json!(matched),
                         invoices: invoices_json.as_ref(),
+                        page_kinds: page_kinds_json.as_ref(),
                     }),
                     created_at: cx.now,
                     created_by: &cx.actor.name,
@@ -315,13 +326,41 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                         "invoices": found.len().max(1) }),
             )
             .await?;
+            rule_ctx = Some(RuleContext {
+                read: out.read,
+                checks,
+                matched,
+                page_kinds,
+            });
             row
         }
     };
     store::set_extraction_analysis(&mut cx.tx, row.id, &analysis).await?;
     row.analysis = Some(analysis);
+    let mut effective_version = arrangement_version;
+    let mut applied_rules: Option<Value> = None;
+    if let Some(rc) = rule_ctx {
+        let (next_version, applied) = apply_page_rules(
+            cx,
+            &current,
+            &mut row,
+            &rc.read,
+            &rc.checks,
+            &rc.matched,
+            &rc.page_kinds,
+            &found,
+            v2,
+            stale,
+        )
+        .await?;
+        effective_version = next_version;
+        applied_rules = applied;
+    }
     let mut out = summary(&row);
     out["carried_balance"] = json!(extraction_carried_balance(cx, &row, doc.bill_id).await?);
+    if let Some(applied) = applied_rules {
+        out["page_rules"] = applied;
+    }
     // An agent's reading (the background reader's too) splits a file of
     // several invoices straight away, one document per invoice, under the
     // agent's name; it can be undone. A person on the page gets the
@@ -331,7 +370,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     // file claiming hundreds of invoices would become hundreds of documents,
     // each read again at a model call apiece. Past MAX_AUTO_SPLIT it stays
     // a suggestion for a person.
-    auto_split(cx, &doc, arrangement_version, &found, stale, &mut out).await?;
+    auto_split(cx, &current, effective_version, &found, stale, &mut out).await?;
     Ok(out)
 }
 
@@ -348,6 +387,7 @@ pub(super) struct Checked {
     pub checks: Vec<Check>,
     pub matched: VendorMatch<Uuid>,
     pub invoices: Vec<rules::Suggested>,
+    pub page_kinds: Vec<rules::PageClassification>,
 }
 
 pub(super) async fn check_reading(
@@ -368,6 +408,11 @@ pub(super) async fn check_reading(
     let candidates = store::vendor_candidates(&mut cx.tx).await?;
     let matched = rules::match_vendor(&draft, sender.as_deref(), &candidates);
     vendor_checks(cx, &draft, &matched, &mut checks).await?;
+    let page_kinds = if doc_pages.is_empty() {
+        Vec::new()
+    } else {
+        rules::page_kinds(read, doc_pages).unwrap_or_default()
+    };
     // Several invoices in one file: where each is, if the pages the reader
     // named are this document's, distinct and real.
     let invoices = if doc_pages.is_empty() {
@@ -384,7 +429,216 @@ pub(super) async fn check_reading(
         checks,
         matched,
         invoices: invoices.unwrap_or_default(),
+        page_kinds,
     })
+}
+
+/// The actor recorded when Payvy hides pages under a vendor page rule.
+pub(super) const PAGE_RULE_ACTOR: &str = "workflow";
+
+/// Applies a vendor's active page rules after a reading is recorded, in the
+/// same transaction. Returns the document's arrangement version after the
+/// check (unchanged when nothing was hidden) plus summary metadata for the
+/// command response when pages were hidden.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_page_rules(
+    cx: &mut Cx<'_>,
+    doc: &store::Document,
+    row: &mut Extraction,
+    read: &rules::Read,
+    checks: &[Check],
+    matched: &VendorMatch<Uuid>,
+    page_kinds: &[rules::PageClassification],
+    found: &[rules::Suggested],
+    v2: bool,
+    stale: bool,
+) -> Result<(i32, Option<Value>), CommandError> {
+    let current_arr = super::documents::current_arrangement(cx, doc.id).await?;
+    let current_version = current_arr.as_ref().map_or(0, |a| a.version);
+    if stale || doc.status != "inbox" || page_kinds.is_empty() {
+        return Ok((current_version, None));
+    }
+    if super::documents::lock(cx, doc).await?.is_some() {
+        return Ok((current_version, None));
+    }
+    let VendorMatch::Matched { vendor_id, .. } = matched else {
+        return Ok((current_version, None));
+    };
+    let active_rules = store::active_vendor_page_rules(&mut cx.tx, *vendor_id).await?;
+    if active_rules.is_empty() {
+        return Ok((current_version, None));
+    }
+    let Some(count) = super::documents::page_count(cx, doc).await? else {
+        return Ok((current_version, None));
+    };
+    let Some(current_pages) = super::documents::arranged(current_arr.as_ref(), Some(count)) else {
+        return Ok((current_version, None));
+    };
+
+    let restored = pages_restored_by_person(cx, doc.id).await?;
+    let rule_kinds: Vec<rules::PageKind> = active_rules
+        .iter()
+        .filter_map(|r| rules::PageKind::parse_rule_kind(&r.page_kind).ok())
+        .collect();
+    let Some(decision) =
+        rules::pages_to_hide_by_rules(&current_pages, page_kinds, &rule_kinds, found, &restored)
+    else {
+        return Ok((current_version, None));
+    };
+
+    let mut next_pages = current_pages.clone();
+    for p in &mut next_pages {
+        if decision.pages.contains(&p.page) {
+            p.hidden = true;
+        }
+    }
+    if payvy_domain::pages::validate_within(&next_pages, &current_pages, count).is_err() {
+        return Ok((current_version, None));
+    }
+    let changes = payvy_domain::pages::changes(&current_pages, &next_pages);
+    if changes.is_empty() {
+        return Ok((current_version, None));
+    }
+
+    let arr = store::insert_arrangement_with_rule(
+        &mut cx.tx,
+        cx.org,
+        doc.id,
+        current_version + 1,
+        &next_pages,
+        cx.now,
+        PAGE_RULE_ACTOR,
+        true,
+    )
+    .await?;
+
+    let checks_clean = checks.iter().all(|c| c.ok);
+    let v2_clean = !v2 || v2_evidence_avoids_hidden(read, row.analysis.as_ref(), &decision.pages);
+    let keep_reading = checks_clean && v2_clean;
+    if keep_reading {
+        store::stamp_extraction_arrangement_version(&mut cx.tx, row.id, arr.version).await?;
+        row.arrangement_version = arr.version;
+    }
+
+    let mut rule_payload = Vec::new();
+    let mut rule_names = Vec::new();
+    for rule in &active_rules {
+        let pages: Vec<u32> = decision
+            .by_page
+            .iter()
+            .filter(|c| c.kind.as_str() == rule.page_kind)
+            .map(|c| c.page)
+            .collect();
+        if !pages.is_empty() {
+            rule_names.push(rule.page_kind.clone());
+            rule_payload.push(json!({
+                "rule_id": rule.id,
+                "page_kind": rule.page_kind,
+                "pages": pages,
+            }));
+        }
+    }
+    let summary = format!(
+        "{} by vendor page rule ({})",
+        payvy_domain::pages::describe(&changes),
+        rule_names.join(", ")
+    );
+    let triggered_by = cx.actor.name.clone();
+    cx.emit_as(
+        PAGE_RULE_ACTOR,
+        "document.arranged",
+        doc.id,
+        json!({
+            "document_id": doc.id,
+            "arrangement_id": arr.id,
+            "version": arr.version,
+            "previous_version": current_version,
+            "changes": changes,
+            "summary": summary,
+            "actor_kind": "agent",
+            "triggered_by": triggered_by,
+            "vendor_id": vendor_id,
+            "extraction_id": row.id,
+            "page_rules": rule_payload,
+            "reading_predates_hiding": keep_reading,
+        }),
+    )
+    .await?;
+
+    Ok((
+        arr.version,
+        Some(json!({
+            "hidden_pages": decision.pages,
+            "rules": rule_payload,
+            "reading_kept": keep_reading,
+            "reread_needed": !keep_reading,
+        })),
+    ))
+}
+
+/// Pages a person previously restored on this document, from its
+/// `document.arranged` history.
+async fn pages_restored_by_person(
+    cx: &mut Cx<'_>,
+    document_id: Uuid,
+) -> Result<Vec<u32>, CommandError> {
+    let events = store::list_events_filtered(
+        &mut cx.tx,
+        Some(document_id),
+        &["document.arranged".to_owned()],
+        500,
+    )
+    .await?;
+    let mut restored = Vec::new();
+    for ev in events {
+        let is_person = match ev.payload["actor_kind"].as_str() {
+            Some("person") => true,
+            Some(_) => false,
+            // Legacy arrangements before actor_kind was recorded: treat any
+            // non-workflow arrangement without page_rules as a person's.
+            None => ev.actor != PAGE_RULE_ACTOR && ev.payload.get("page_rules").is_none(),
+        };
+        if !is_person {
+            continue;
+        }
+        if let Some(list) = ev.payload["changes"].as_array() {
+            for item in list {
+                if item["change"].as_str() == Some("restored")
+                    && let Some(p) = item["page"].as_u64().and_then(|n| u32::try_from(n).ok())
+                    && !restored.contains(&p)
+                {
+                    restored.push(p);
+                }
+            }
+        }
+    }
+    Ok(restored)
+}
+
+/// True when no v2 line evidence (raw or grounded in analysis) points at any
+/// page that was just hidden.
+fn v2_evidence_avoids_hidden(read: &rules::Read, analysis: Option<&Value>, hidden: &[u32]) -> bool {
+    for line in &read.lines {
+        if let Some(details) = &line.details
+            && details.evidence.iter().any(|ev| hidden.contains(&ev.page))
+        {
+            return false;
+        }
+    }
+    if let Some(rows) = analysis.and_then(|a| a["rows"].as_array()) {
+        for row in rows {
+            if let Some(items) = row.as_array() {
+                for item in items {
+                    if let Some(page) = item["page"].as_u64().and_then(|n| u32::try_from(n).ok())
+                        && hidden.contains(&page)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// An agent's reading (the background reader's too) splits a file of
@@ -512,6 +766,7 @@ pub(super) fn summary(row: &Extraction) -> Value {
     json!({
         "extraction": row,
         "invoices": row.invoices.clone().unwrap_or_else(|| json!([])),
+        "page_kinds": row.page_kinds.clone().unwrap_or_else(|| json!([])),
         "ready": ready,
         "review_required": review_required,
         "failed_checks": failed,

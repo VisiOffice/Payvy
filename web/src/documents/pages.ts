@@ -12,6 +12,20 @@ export interface ArrangementVersion {
   created_by: string;
 }
 
+/** What kind one page of a document is, as classified by the reader. */
+export type PageKind = 'invoice' | 'statement' | 'remittance' | 'terms' | 'cover' | 'other';
+
+export interface PageClassification {
+  page: number;
+  kind: PageKind;
+}
+
+export interface RuleHiddenPage {
+  page: number;
+  page_kind: string;
+  rule_id: string;
+}
+
 export interface Pages {
   /** Pages in the original; null when the file can't be read as a PDF. */
   count: number | null;
@@ -24,6 +38,10 @@ export interface Pages {
   locked_reason: string | null;
   /** Newest first. */
   versions: ArrangementVersion[];
+  /** Each page's kind from the most recent reading that included it. */
+  page_kinds?: PageClassification[];
+  /** Currently hidden pages whose most recent hide came from a vendor page rule. */
+  rule_hidden?: RuleHiddenPage[];
 }
 
 /** One difference between two arrangements, with the original's page numbers. */
@@ -83,6 +101,14 @@ export const PAGE_EVENTS = ['document.arranged', 'document.split', 'document.spl
 /** Who did it and what, for the page history: "robert moved page 3 to first". */
 export function historyLine(e: DocumentEvent, nameOf: (actor: string) => string = (a) => a): string {
   const what = e.payload.changes ? describe(e.payload.changes) : (e.payload.summary ?? 'rearranged the pages');
+  const rules = Array.isArray(e.payload.page_rules)
+    ? (e.payload.page_rules as { page_kind?: string }[])
+    : [];
+  if (rules.length > 0) {
+    const kinds = rules.map((r) => r.page_kind).filter((k): k is string => Boolean(k));
+    const detail = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
+    return `Hidden by a vendor rule: ${what}${detail}`;
+  }
   return `${nameOf(e.actor)} ${what}`;
 }
 

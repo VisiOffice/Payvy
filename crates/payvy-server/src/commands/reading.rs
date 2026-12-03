@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::extract::{Checked, auto_split, check_reading, extraction_carried_balance, summary};
+use super::extract::{
+    Checked, apply_page_rules, auto_split, check_reading, extraction_carried_balance, summary,
+};
 use super::{CommandError, Cx};
 
 /// The provider recorded on an agent's reading, beside the model it names.
@@ -90,8 +92,10 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
         checks,
         matched,
         invoices,
+        page_kinds,
     } = check_reading(cx, &doc, &reading, &doc_pages, Vec::new()).await?;
     let invoices_json = (!invoices.is_empty()).then(|| json!(invoices));
+    let page_kinds_json = (!page_kinds.is_empty()).then(|| json!(page_kinds));
     let answer = json!(reading);
     let mut row = store::insert_extraction(
         &mut cx.tx,
@@ -106,6 +110,7 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
                 checks: &json!(checks),
                 vendor_match: &json!(matched),
                 invoices: invoices_json.as_ref(),
+                page_kinds: page_kinds_json.as_ref(),
             }),
             created_at: cx.now,
             created_by: &cx.actor.name,
@@ -134,8 +139,24 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
                 "model": row.model, "ready": ready, "invoices": invoices.len().max(1) }),
     )
     .await?;
+    let (effective_version, applied_rules) = apply_page_rules(
+        cx,
+        &doc,
+        &mut row,
+        &reading,
+        &checks,
+        &matched,
+        &page_kinds,
+        &invoices,
+        false,
+        false,
+    )
+    .await?;
     let mut out = summary(&row);
     out["carried_balance"] = json!(extraction_carried_balance(cx, &row, doc.bill_id).await?);
-    auto_split(cx, &doc, arrangement_version, &invoices, false, &mut out).await?;
+    if let Some(applied) = applied_rules {
+        out["page_rules"] = applied;
+    }
+    auto_split(cx, &doc, effective_version, &invoices, false, &mut out).await?;
     Ok(out)
 }

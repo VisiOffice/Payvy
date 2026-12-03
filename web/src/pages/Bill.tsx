@@ -3,7 +3,7 @@ import { NotificationHistory } from '../notifications/History';
 import { RemittanceHistory } from '../notifications/RemittanceHistory';
 import { Allowed, useAccessVersion } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -30,6 +30,7 @@ import { date, money, cents as toCents, dollars } from '../money';
 import { DocumentViewer, type PageRef } from '../viewer/DocumentViewer';
 import { highlightsOf, type CarriedBalanceNotice, type DocumentDetail, type Read } from '../documents/types';
 import { ReadFields } from '../documents/ReadFields';
+import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { waitingOnOthers, type ApprovalTurn } from '../approval';
 import { usePageTitle } from '../title';
 
@@ -174,7 +175,11 @@ type BillTab = 'details' | 'purchase-orders' | 'activity';
 export function BillPage() {
   const access = useAccessVersion();
   const { id } = useParams<{ id: string }>();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const initialOffers = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers ?? [];
+  const [pageRuleOffers, setPageRuleOffers] = useState<PageRuleOfferItem[]>(initialOffers);
   const [detail, setDetail] = useState<Detail | null>(null);
   usePageTitle(detail ? `${detail.bill.vendor_name} ${detail.bill.invoice_number}` : 'Bill');
   const [read, setRead] = useState<Read | null>(null);
@@ -199,6 +204,17 @@ export function BillPage() {
         }
       })
       .catch((e) => setError(e.message));
+  }, [id]);
+  useEffect(() => {
+    const incoming = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers;
+    if (incoming && incoming.length > 0) {
+      setPageRuleOffers(incoming);
+      // Clear router state so reloading the bill doesn't re-show the one-time offer.
+      navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+    } else if (!incoming) {
+      setPageRuleOffers([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
   useEffect(() => { setOpen(null); load(); }, [load, access]);
 
@@ -349,6 +365,10 @@ export function BillPage() {
                     : 'Automatic payment is blocked because an unmatched outside-payment declaration exists on this PO; review the PO to resolve it.'
           }
         />
+      )}
+
+      {pageRuleOffers.length > 0 && (
+        <PageRuleOfferBanner offers={pageRuleOffers} onUpdate={setPageRuleOffers} />
       )}
 
       {detail.invoice_review_pages_changed && <Banner status="warning" title="Pages changed after line review" description="The source pages changed after this review was saved. The reviewed lines and bill amounts are unchanged. Check the current pages and page-change history before approving." />}

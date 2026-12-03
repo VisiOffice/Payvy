@@ -99,9 +99,10 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     });
     let field_examples =
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
+    let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
     Ok(
         json!({ "vendor": v, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
-               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges, "field_examples": field_examples }),
+               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges, "field_examples": field_examples, "page_rules": page_rules }),
     )
 }
 
@@ -433,4 +434,82 @@ pub async fn link_external(cx: &mut Cx<'_>, input: LinkExternal) -> Result<Value
         "external_id": external_id,
         "outcome": if same { "unchanged" } else { "linked" },
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddPageRule {
+    vendor_id: Uuid,
+    page_kind: String,
+}
+
+/// Adds an active page rule for a vendor (person-only via registry).
+pub async fn page_rule_add(cx: &mut Cx<'_>, input: AddPageRule) -> Result<Value, CommandError> {
+    let kind = payvy_domain::extraction::PageKind::parse_rule_kind(&input.page_kind)
+        .map_err(CommandError::Invalid)?;
+    let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let rule = store::insert_vendor_page_rule(
+        &mut cx.tx,
+        cx.org,
+        vendor.id,
+        kind.as_str(),
+        &cx.actor.name,
+        cx.now,
+    )
+    .await?
+    .ok_or_else(|| {
+        CommandError::Conflict(format!(
+            "{} already has an active rule for {} pages",
+            vendor.name,
+            kind.as_str()
+        ))
+    })?;
+    cx.emit(
+        "vendor.page_rule_added",
+        vendor.id,
+        json!({
+            "rule_id": rule.id,
+            "vendor_id": vendor.id,
+            "page_kind": rule.page_kind,
+        }),
+    )
+    .await?;
+    Ok(json!(rule))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetirePageRule {
+    rule_id: Uuid,
+}
+
+/// Retires an active vendor page rule (person-only via registry).
+pub async fn page_rule_retire(
+    cx: &mut Cx<'_>,
+    input: RetirePageRule,
+) -> Result<Value, CommandError> {
+    let existing = store::get_vendor_page_rule(&mut cx.tx, input.rule_id)
+        .await?
+        .ok_or(CommandError::NotFound("page rule"))?;
+    if existing.status != "active" {
+        return Err(CommandError::Conflict(
+            "this page rule is already retired".into(),
+        ));
+    }
+    let rule = store::retire_vendor_page_rule(&mut cx.tx, existing.id, &cx.actor.name, cx.now)
+        .await?
+        .ok_or_else(|| CommandError::Conflict("this page rule is already retired".into()))?;
+    cx.emit(
+        "vendor.page_rule_retired",
+        rule.vendor_id,
+        json!({
+            "rule_id": rule.id,
+            "vendor_id": rule.vendor_id,
+            "page_kind": rule.page_kind,
+        }),
+    )
+    .await?;
+    Ok(json!(rule))
 }

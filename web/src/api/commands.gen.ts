@@ -244,6 +244,15 @@ export interface VendorUpdateInput {
   terms_days?: number | null;
 }
 
+export interface VendorPageRuleAddInput {
+  vendor_id: string;
+  page_kind: "statement" | "remittance" | "terms" | "cover";
+}
+
+export interface VendorPageRuleRetireInput {
+  rule_id: string;
+}
+
 export interface VendorListInput {}
 
 export interface VendorGetInput {
@@ -1305,7 +1314,7 @@ export interface DocumentSubmitReadingInput {
      */
     invoice_number: string | null;
     /**
-     * Only when the file holds more than one invoice: each one, with its pages. Empty otherwise
+     * Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never statement, remittance, terms or cover pages). Empty otherwise
      */
     invoices: {
       invoice_number: string | null;
@@ -1333,6 +1342,16 @@ export interface DocumentSubmitReadingInput {
      * Anything a careful bookkeeper should know before paying, or null
      */
     notes: string | null;
+    /**
+     * One entry per page read: the page number in the file (first page is 1) and what kind of page it is
+     */
+    page_kinds: {
+      kind: "invoice" | "statement" | "remittance" | "terms" | "cover" | "other";
+      /**
+       * Page number of the file, the first page is 1
+       */
+      page: number;
+    }[];
     /**
      * Payments and credits since the last invoice, exactly as printed, sign included, or null when not printed
      */
@@ -1716,6 +1735,8 @@ export interface CommandInputs {
   "vendor.create": VendorCreateInput;
   "vendor.link_external": VendorLinkExternalInput;
   "vendor.update": VendorUpdateInput;
+  "vendor.page_rule_add": VendorPageRuleAddInput;
+  "vendor.page_rule_retire": VendorPageRuleRetireInput;
   "vendor.list": VendorListInput;
   "vendor.get": VendorGetInput;
   "vendor.payments": VendorPaymentsInput;
@@ -1883,6 +1904,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.create": { tier: "routine", personOnly: false, summary: "Create a vendor." },
   "vendor.link_external": { tier: "routine", personOnly: true, summary: "Link a vendor to its id in another system, once per source. The same link again changes nothing. A different id for this vendor, or this id already on another vendor, is refused. An admin does this once, by hand." },
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email or payment terms. Send null to clear email or terms; leave a field out to keep it. Only a person can change name or email, since they decide which invoices match the vendor and where payment-detail invitations go." },
+  "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
+  "vendor.page_rule_retire": { tier: "routine", personOnly: true, summary: "Retire an active vendor page rule so future readings stop hiding that kind of page for the vendor. Person-only. Already-hidden pages on existing documents stay as they are." },
   "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person." },
   "vendor.get": { tier: "read", personOnly: false, summary: "A vendor with its account numbers, the workflow its bills follow and any open workflow proposals." },
   "vendor.payments": { tier: "read", personOnly: false, summary: "What has been paid to a vendor, newest first: payments sent through the bank, charges on its cards on file, and bills recorded as paid another way. Each names the bill it paid, if any." },
