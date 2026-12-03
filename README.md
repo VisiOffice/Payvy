@@ -140,6 +140,11 @@ binary-only installations must install them separately. See the
 before enabling the pilot. Measure memory, latency and queueing with your invoice mix
 before increasing workload or OCR concurrency.
 
+## Contributing
+
+Fork, branch, and open a pull request against `main`: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Report a vulnerability privately as [SECURITY.md](SECURITY.md) describes, never in an issue.
+
 ## License
 
 [AGPL-3.0-only](LICENSE). Part of the [Visi](https://github.com/VisiOffice) suite; works on its
