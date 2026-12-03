@@ -62,6 +62,48 @@ fn fits(c: &OpenCharge, b: &OpenBill) -> bool {
     c.amount_cents == b.amount_cents && (-DAYS_BEFORE_INVOICE..=DAYS_AFTER_INVOICE).contains(&days)
 }
 
+/// A card on file, for resolution: whether it is the vendor's general
+/// card, and the purchase orders it is scoped to (empty when general).
+#[derive(Debug, Clone)]
+pub struct ScopedCard<T> {
+    pub general: bool,
+    pub po_ids: Vec<T>,
+}
+
+/// Which card a bill belongs to, from the cards on file and the POs the
+/// bill is allocated to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// The one card (its index in the input).
+    One(usize),
+    /// Several scoped cards fit: no card. Their indexes.
+    Ambiguous(Vec<usize>),
+    /// No card at all.
+    None,
+}
+
+/// The resolution rule, in order:
+/// 1. the distinct cards scoped to the POs the bill is allocated to —
+///    exactly one is the bill's card; more than one is ambiguous;
+/// 2. else the vendor's general card, if any;
+/// 3. else no card.
+pub fn resolve<T: PartialEq>(cards: &[ScopedCard<T>], bill_po_ids: &[T]) -> Resolution {
+    let scoped: Vec<usize> = cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.general && c.po_ids.iter().any(|p| bill_po_ids.contains(p)))
+        .map(|(i, _)| i)
+        .collect();
+    match scoped.len() {
+        1 => Resolution::One(scoped[0]),
+        n if n > 1 => Resolution::Ambiguous(scoped),
+        _ => match cards.iter().position(|c| c.general) {
+            Some(i) => Resolution::One(i),
+            None => Resolution::None,
+        },
+    }
+}
+
 /// The charge-to-bill pairs that are plain, as (charge index, bill index).
 /// A pair is plain only when that bill is the charge's one fit and that
 /// charge is the bill's one fit: same amount to the cent, invoice dated
@@ -142,5 +184,73 @@ mod tests {
         assert!(plain_matches(&[charge(75_000, "2026-11-05")], &b).is_empty());
         assert_eq!(plain_matches(&[charge(75_000, "2027-01-19")], &b).len(), 1);
         assert!(plain_matches(&[charge(75_000, "2027-01-20")], &b).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    fn card(general: bool, pos: &[&str]) -> ScopedCard<String> {
+        ScopedCard {
+            general,
+            po_ids: pos.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    fn ids(pos: &[&str]) -> Vec<String> {
+        pos.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_resolution_truth_table() {
+        let general = card(true, &[]);
+        let a = card(false, &["po-a"]);
+        let b = card(false, &["po-b"]);
+        // No cards at all, and cards but none that fit and no general.
+        assert_eq!(resolve::<String>(&[], &ids(&["po-a"])), Resolution::None);
+        assert_eq!(resolve(std::slice::from_ref(&a), &ids(&["po-b"])), Resolution::None);
+        assert_eq!(resolve(std::slice::from_ref(&a), &[]), Resolution::None);
+        // The general card takes any bill no scoped card claims.
+        assert_eq!(
+            resolve(std::slice::from_ref(&general), &ids(&["po-a"])),
+            Resolution::One(0)
+        );
+        assert_eq!(
+            resolve(&[general.clone(), a.clone()], &ids(&["po-b"])),
+            Resolution::One(0)
+        );
+        assert_eq!(
+            resolve(&[general.clone(), a.clone()], &[]),
+            Resolution::One(0)
+        );
+        // A scoped card beats the general card on its own PO.
+        assert_eq!(
+            resolve(&[general.clone(), a.clone()], &ids(&["po-a"])),
+            Resolution::One(1)
+        );
+        // Two scoped cards, each on its own PO.
+        assert_eq!(
+            resolve(&[a.clone(), b.clone()], &ids(&["po-a"])),
+            Resolution::One(0)
+        );
+        assert_eq!(
+            resolve(&[a.clone(), b.clone()], &ids(&["po-b"])),
+            Resolution::One(1)
+        );
+        // A bill on both POs is ambiguous, with or without a general card.
+        assert_eq!(
+            resolve(&[a.clone(), b.clone()], &ids(&["po-a", "po-b"])),
+            Resolution::Ambiguous(vec![0, 1])
+        );
+        assert_eq!(
+            resolve(&[general, a, b], &ids(&["po-a", "po-b"])),
+            Resolution::Ambiguous(vec![1, 2])
+        );
+        // The same card scoped to both of the bill's POs is one card.
+        let both = card(false, &["po-a", "po-b"]);
+        assert_eq!(
+            resolve(&[both], &ids(&["po-a", "po-b"])),
+            Resolution::One(0)
+        );
     }
 }

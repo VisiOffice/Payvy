@@ -415,6 +415,7 @@ mod tests {
                     release_by_person: false,
                     payable_by_override: false,
                     declared_paid_outside: None,
+                    card_conflict: None,
                     now: at(),
                     auto_pay_limit: crate::workflow::AutoPayLimit::effective(None, None),
                 },

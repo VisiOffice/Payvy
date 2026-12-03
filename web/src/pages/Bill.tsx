@@ -73,6 +73,10 @@ interface Detail {
   /** While it waits for approval: whether you can give it, and who else can. */
   approval?: ApprovalTurn | null;
   can_release: boolean;
+  card_on_file?: {
+    card: { last_four: string; nickname: string | null } | null;
+    ambiguous_cards: { last_four: string; nickname: string | null }[];
+  };
   payments: {
     id: string;
     status: string;
@@ -391,6 +395,18 @@ export function BillPage() {
                 )}
               </MetadataListItem>
               {b.memo && <MetadataListItem label="Memo">{b.memo}</MetadataListItem>}
+              {detail.card_on_file?.card && (
+                <MetadataListItem label="Card on file">
+                  ••{detail.card_on_file.card.last_four}
+                  {detail.card_on_file.card.nickname ? ` · ${detail.card_on_file.card.nickname}` : ''}
+                </MetadataListItem>
+              )}
+              {!!detail.card_on_file?.ambiguous_cards.length && (
+                <MetadataListItem label="Card on file">
+                  Several cards could pay this bill (
+                  {detail.card_on_file.ambiguous_cards.map((c) => `••${c.last_four}`).join(', ')}); a person decides
+                </MetadataListItem>
+              )}
               <MetadataListItem label="Entered by">{b.created_by}</MetadataListItem>
             </MetadataList>
 

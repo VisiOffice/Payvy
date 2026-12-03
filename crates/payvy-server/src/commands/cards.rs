@@ -10,7 +10,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use payvy_domain::cards::{ChargeStatus, OpenBill, OpenCharge, plain_matches};
+use payvy_domain::cards::{
+    ChargeStatus, OpenBill, OpenCharge, Resolution, ScopedCard, plain_matches, resolve,
+};
 use payvy_pay::{BankError, Card};
 use payvy_store::cards::{self as cards, NewVendorCard, SeenCharge, VendorCard};
 use payvy_store::{self as store, BankConnection};
@@ -55,21 +57,116 @@ async fn fetch_cards(cx: &Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, Comma
 /// What a vendor's card looks like to people and in events.
 pub(super) fn shown(k: &VendorCard) -> Value {
     json!({ "id": k.id, "last_four": k.last_four, "nickname": k.nickname, "kind": k.kind,
-            "charges_from": k.charges_from, "linked_by": k.linked_by, "linked_at": k.linked_at })
+            "charges_from": k.charges_from, "general": k.general,
+            "linked_by": k.linked_by, "linked_at": k.linked_at })
 }
 
-/// The vendor's card on file at the live paying connection, if it has one.
-/// A card linked under a replaced connection doesn't count.
+/// A card with the purchase orders it is scoped to, for showing a person.
+pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Value, CommandError> {
+    let pos = cards::card_pos(&mut cx.tx, k.id).await?;
+    let mut v = shown(k);
+    v["pos"] = json!(
+        pos.iter()
+            .map(|(id, number, address)| json!({
+        "po_id": id, "po_number": number, "service_address": address }))
+            .collect::<Vec<_>>()
+    );
+    Ok(v)
+}
+
+/// The vendor's active cards at the live paying connection.
+async fn live_cards(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Vec<VendorCard>, CommandError> {
+    let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
+        return Ok(Vec::new());
+    };
+    let all = cards::active_vendor_cards(&mut cx.tx, vendor_id).await?;
+    Ok(all
+        .into_iter()
+        .filter(|k| k.connection_id == c.id)
+        .collect())
+}
+
+/// Which card a bill belongs to, resolved live.
+#[derive(Debug)]
+pub(super) enum Resolved {
+    One(Box<VendorCard>),
+    Ambiguous(Vec<VendorCard>),
+    None,
+}
+
+pub(super) async fn resolve_bill(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+) -> Result<Resolved, CommandError> {
+    let live = live_cards(cx, bill.vendor_id).await?;
+    if live.is_empty() {
+        return Ok(Resolved::None);
+    }
+    let allocs = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let bill_pos: Vec<Uuid> = {
+        let mut seen = Vec::new();
+        for a in &allocs {
+            if !seen.contains(&a.po_id) {
+                seen.push(a.po_id);
+            }
+        }
+        seen
+    };
+    let mut scoped = Vec::new();
+    for k in &live {
+        scoped.push(ScopedCard {
+            general: k.general,
+            po_ids: cards::card_po_ids(&mut cx.tx, k.id).await?,
+        });
+    }
+    Ok(match resolve(&scoped, &bill_pos) {
+        Resolution::One(i) => Resolved::One(Box::new(live[i].clone())),
+        Resolution::Ambiguous(ix) => {
+            Resolved::Ambiguous(ix.into_iter().map(|i| live[i].clone()).collect())
+        }
+        Resolution::None => Resolved::None,
+    })
+}
+
+/// The reason a bill with several cards on its POs waits for a person,
+/// naming the cards and the POs, or None when it resolves plainly.
+pub(super) async fn card_conflict(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+) -> Result<Option<String>, CommandError> {
+    match resolve_bill(cx, bill).await? {
+        Resolved::Ambiguous(cards) => {
+            let allocs = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await?;
+            let mut numbers = Vec::new();
+            for a in &allocs {
+                if let Some(po) = store::purchase_orders::get_po(&mut cx.tx, a.po_id).await?
+                    && !numbers.contains(&po.po_number)
+                {
+                    numbers.push(po.po_number);
+                }
+            }
+            let names = cards
+                .iter()
+                .map(|k| format!("••{}", k.last_four))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            Ok(Some(format!(
+                "cards {names} are both scoped to this bill's purchase orders ({}); a person decides which card the vendor charges",
+                numbers.join(", ")
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The vendor's first card on file at the live paying connection, if
+/// it has one. A card linked under a replaced connection doesn't count.
+/// (Resolution of which card a bill belongs to is `resolve_bill`.)
 pub(super) async fn on_file(
     cx: &mut Cx<'_>,
     vendor_id: Uuid,
 ) -> Result<Option<VendorCard>, CommandError> {
-    let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
-        return Ok(None);
-    };
-    Ok(cards::active_vendor_card(&mut cx.tx, vendor_id)
-        .await?
-        .filter(|k| k.connection_id == c.id))
+    Ok(live_cards(cx, vendor_id).await?.into_iter().next())
 }
 
 /// What a release of a card vendor's bill does, for its preview and event.
@@ -146,6 +243,31 @@ pub struct Link {
     card_id: String,
     charges_from: Option<NaiveDate>,
     reason: Option<String>,
+    /// Purchase orders this card is scoped to. Without them the card is
+    /// the vendor's general card and replaces the previous one.
+    po_ids: Option<Vec<Uuid>>,
+}
+
+/// The POs named for a card scope: all of this vendor's, or a refusal.
+async fn scoped_pos(
+    cx: &mut Cx<'_>,
+    vendor: &store::Vendor,
+    po_ids: &[Uuid],
+) -> Result<Vec<store::purchase_orders::PurchaseOrder>, CommandError> {
+    let mut out = Vec::new();
+    for id in po_ids {
+        let po = store::purchase_orders::get_po(&mut cx.tx, *id)
+            .await?
+            .ok_or(CommandError::NotFound("purchase order"))?;
+        if po.vendor_id != vendor.id {
+            return Err(CommandError::Invalid(format!(
+                "purchase order {} belongs to another vendor; a card can only be scoped to {}'s own purchase orders",
+                po.po_number, vendor.name
+            )));
+        }
+        out.push(po);
+    }
+    Ok(out)
 }
 
 pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
@@ -188,10 +310,48 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             card.last_four
         )));
     }
-    let previous = cards::active_vendor_card(&mut cx.tx, vendor.id).await?;
+    let po_ids: Vec<Uuid> = {
+        let mut v: Vec<Uuid> = input.po_ids.clone().unwrap_or_default();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let scoped = !po_ids.is_empty();
+    if scoped {
+        for po in scoped_pos(cx, &vendor, &po_ids).await? {
+            if let Some(holder) = cards::card_for_po(&mut cx.tx, po.id).await? {
+                return Err(CommandError::Conflict(format!(
+                    "purchase order {} already has card ••{} on file; a purchase order has one card",
+                    po.po_number, holder.last_four
+                )));
+            }
+        }
+    }
+    let previous = if scoped {
+        None
+    } else {
+        if let Some(existing) = cards::vendor_card_by_card(&mut cx.tx, c.id, &card.id).await?
+            && existing.vendor_id == vendor.id
+        {
+            return Err(CommandError::Conflict(format!(
+                "card ••{} is already on file with {}",
+                card.last_four, vendor.name
+            )));
+        }
+        cards::general_vendor_card(&mut cx.tx, vendor.id).await?
+    };
     if let Some(p) = &previous
         && p.card_id == card.id
         && p.connection_id == c.id
+    {
+        return Err(CommandError::Conflict(format!(
+            "card ••{} is already on file with {}",
+            card.last_four, vendor.name
+        )));
+    }
+    if scoped
+        && let Some(existing) = cards::vendor_card_by_card(&mut cx.tx, c.id, &card.id).await?
+        && existing.vendor_id == vendor.id
     {
         return Err(CommandError::Conflict(format!(
             "card ••{} is already on file with {}",
@@ -222,12 +382,16 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             nickname: card.nickname.as_deref(),
             kind: &card.kind,
             charges_from,
+            general: !scoped,
             reason: reason.as_deref(),
             linked_by: &cx.actor.name,
             linked_at: cx.now,
         },
     )
     .await?;
+    if scoped {
+        cards::set_card_pos(&mut cx.tx, cx.org, linked.id, &po_ids).await?;
+    }
     let payee = store::active_payee(&mut cx.tx, vendor.id)
         .await?
         .filter(|p| p.connection_id == c.id);
@@ -235,6 +399,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         "vendor.card_linked",
         vendor.id,
         json!({ "vendor_id": vendor.id, "card": shown(&linked), "reason": reason,
+                "general": !scoped, "po_ids": po_ids,
                 "replaced": previous.as_ref().map(shown),
                 "transfers_stop": payee.is_some() }),
     )
@@ -251,29 +416,142 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
     }))
 }
 
+/// Refuse while an open bill that resolves to this card is released
+/// and not yet paid: changing the card under it would change what the
+/// release meant.
+async fn ensure_no_released_unpaid(cx: &mut Cx<'_>, card: &VendorCard) -> Result<(), CommandError> {
+    let bills = store::list_bills(
+        &mut cx.tx,
+        Some(payvy_domain::bills::State::Open),
+        Some(card.vendor_id),
+        None,
+        500,
+    )
+    .await?;
+    let mut held = Vec::new();
+    for bill in &bills {
+        if let Resolved::One(k) = resolve_bill(cx, bill).await?
+            && k.id == card.id
+            && super::bills::evaluated_status_name(cx, bill).await? == "released"
+        {
+            held.push(bill.invoice_number.clone());
+        }
+    }
+    if !held.is_empty() {
+        return Err(CommandError::Conflict(format!(
+            "card ••{} is the card for released bills {} that aren't paid yet; wait until they are paid, or match their charges first",
+            card.last_four,
+            held.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unlink {
     vendor_id: Uuid,
     reason: String,
+    /// Which card, when the vendor has several. Without it, the input
+    /// works as before when the vendor has exactly one card.
+    vendor_card_id: Option<Uuid>,
 }
 
 pub async fn unlink(cx: &mut Cx<'_>, input: Unlink) -> Result<Value, CommandError> {
     let reason = text(Some(input.reason))
         .ok_or_else(|| CommandError::Invalid("reason can't be empty".into()))?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
-    let k = cards::active_vendor_card(&mut cx.tx, input.vendor_id)
-        .await?
-        .ok_or(CommandError::NotFound("card on file for this vendor"))?;
+    let all = cards::active_vendor_cards(&mut cx.tx, input.vendor_id).await?;
+    let k = match input.vendor_card_id {
+        Some(id) => all
+            .iter()
+            .find(|k| k.id == id)
+            .ok_or(CommandError::NotFound("card on file for this vendor"))?,
+        None if all.len() == 1 => &all[0],
+        None if all.is_empty() => {
+            return Err(CommandError::NotFound("card on file for this vendor"));
+        }
+        None => {
+            return Err(CommandError::Conflict(format!(
+                "this vendor has {} cards on file; name the one to remove with vendor_card_id",
+                all.len()
+            )));
+        }
+    }
+    .clone();
+    ensure_no_released_unpaid(cx, &k).await?;
+    let old_pos = cards::card_po_ids(&mut cx.tx, k.id).await?;
     cards::remove_vendor_card(&mut cx.tx, k.id, &cx.actor.name, cx.now).await?;
     cx.emit(
         "vendor.card_removed",
         k.vendor_id,
-        json!({ "vendor_id": k.vendor_id, "card": shown(&k), "reason": reason }),
+        json!({ "vendor_id": k.vendor_id, "card": shown(&k), "reason": reason,
+                "from": { "general": k.general, "po_ids": old_pos }, "to": null }),
     )
     .await?;
     Ok(json!({ "removed": shown(&k),
                "note": "Charges already seen stay. Releasing this vendor's bills pays its payee again, if it has one." }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPos {
+    vendor_card_id: Uuid,
+    po_ids: Vec<Uuid>,
+}
+
+/// Change which purchase orders a card is scoped to. An empty list
+/// makes it the vendor's general card (refused when another general
+/// card is active); a non-empty list scopes it to those POs.
+pub async fn set_pos(cx: &mut Cx<'_>, input: SetPos) -> Result<Value, CommandError> {
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    let k = cards::vendor_card(&mut cx.tx, input.vendor_card_id)
+        .await?
+        .filter(|k| k.status == "active")
+        .ok_or(CommandError::NotFound("card on file"))?;
+    let vendor = store::get_vendor(&mut cx.tx, k.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    ensure_no_released_unpaid(cx, &k).await?;
+    let from =
+        json!({ "general": k.general, "po_ids": cards::card_po_ids(&mut cx.tx, k.id).await? });
+    let mut po_ids = input.po_ids.clone();
+    po_ids.sort();
+    po_ids.dedup();
+    if po_ids.is_empty() {
+        if let Some(other) = cards::general_vendor_card(&mut cx.tx, k.vendor_id).await?
+            && other.id != k.id
+        {
+            return Err(CommandError::Conflict(format!(
+                "card ••{} is already {}'s general card; unlink it first, or scope it to purchase orders",
+                other.last_four, vendor.name
+            )));
+        }
+        cards::set_card_general(&mut cx.tx, k.id).await?;
+    } else {
+        for po in scoped_pos(cx, &vendor, &po_ids).await? {
+            if let Some(holder) = cards::card_for_po(&mut cx.tx, po.id).await?
+                && holder.id != k.id
+            {
+                return Err(CommandError::Conflict(format!(
+                    "purchase order {} already has card ••{} on file; a purchase order has one card",
+                    po.po_number, holder.last_four
+                )));
+            }
+        }
+        cards::set_card_pos(&mut cx.tx, cx.org, k.id, &po_ids).await?;
+    }
+    let fresh = cards::vendor_card(&mut cx.tx, k.id)
+        .await?
+        .ok_or(CommandError::NotFound("card on file"))?;
+    cx.emit(
+        "vendor.card_scope_changed",
+        k.vendor_id,
+        json!({ "vendor_id": k.vendor_id, "card": shown(&fresh),
+                "from": from, "to": { "general": fresh.general, "po_ids": po_ids } }),
+    )
+    .await?;
+    Ok(json!({ "card": described_card(cx, &fresh).await? }))
 }
 
 // ── Reading charges and matching them ──────────────────────────────────────
@@ -405,32 +683,66 @@ async fn reversed(cx: &mut Cx<'_>, charge: &cards::CardCharge) -> Result<(), Com
 }
 
 /// Pairs this vendor's unmatched posted charges with its open bills, where
-/// plain. Returns how many it paired.
+/// plain. The rule runs per card: a charge's candidate bills are the open
+/// bills that resolve to the charge's card (bills that resolve to no card,
+/// or are ambiguous, are candidates for no automatic pairing).
 async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, CommandError> {
     let charges = cards::unmatched_posted_charges(&mut cx.tx, vendor_id).await?;
     if charges.is_empty() {
         return Ok(0);
     }
-    let bills = cards::bills_awaiting_a_charge(&mut cx.tx, vendor_id).await?;
-    let pairs = plain_matches(
-        &charges
-            .iter()
-            .map(|c| OpenCharge {
-                amount_cents: c.amount_cents,
-                charged_on: c.charged_at.date_naive(),
-            })
-            .collect::<Vec<_>>(),
-        &bills
-            .iter()
-            .map(|(_, cents, on)| OpenBill {
-                amount_cents: *cents,
-                invoice_date: *on,
-            })
-            .collect::<Vec<_>>(),
-    );
+    let open = cards::bills_awaiting_a_charge(&mut cx.tx, vendor_id).await?;
+    // Which card each open bill belongs to, resolved once.
+    let mut resolves: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+    for (bill_id, _, _) in &open {
+        let bill = store::get_bill(&mut cx.tx, *bill_id)
+            .await?
+            .ok_or(CommandError::NotFound("bill"))?;
+        resolves.insert(
+            *bill_id,
+            match resolve_bill(cx, &bill).await? {
+                Resolved::One(k) => Some(k.id),
+                _ => None,
+            },
+        );
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    {
+        // Index charges and bills per card, run the plain rule per card,
+        // then map back to positions in the full lists.
+        let mut by_card: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        for (ci, c) in charges.iter().enumerate() {
+            by_card.entry(c.vendor_card_id).or_default().push(ci);
+        }
+        for (card_id, cis) in by_card {
+            let bis: Vec<usize> = open
+                .iter()
+                .enumerate()
+                .filter(|(_, (bill_id, _, _))| resolves.get(bill_id) == Some(&Some(card_id)))
+                .map(|(bi, _)| bi)
+                .collect();
+            let sub = plain_matches(
+                &cis.iter()
+                    .map(|&ci| OpenCharge {
+                        amount_cents: charges[ci].amount_cents,
+                        charged_on: charges[ci].charged_at.date_naive(),
+                    })
+                    .collect::<Vec<_>>(),
+                &bis.iter()
+                    .map(|&bi| OpenBill {
+                        amount_cents: open[bi].1,
+                        invoice_date: open[bi].2,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for (sci, sbi) in sub {
+                pairs.push((cis[sci], bis[sbi]));
+            }
+        }
+    }
     for (ci, bi) in &pairs {
         let charge = &charges[*ci];
-        let bill_id = bills[*bi].0;
+        let bill_id = open[*bi].0;
         cards::set_charge_bill(
             &mut cx.tx,
             charge.id,
@@ -546,12 +858,17 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
         cards::set_charge_remittance_suppression(&mut cx.tx, charge.id, Some(&cx.actor.name))
             .await?;
     }
+    // A person may pair across cards; the event records that it did.
+    let crossed = match resolve_bill(cx, &bill).await? {
+        Resolved::One(k) => k.id != charge.vendor_card_id,
+        _ => true,
+    };
     cx.emit(
         "card.charge_matched",
         bill.id,
         json!({ "charge_id": charge.id, "bill_id": bill.id, "rule": "person",
                 "amount_cents": charge.amount_cents, "card": format!("••{}", charge.last_four),
-                "transaction_id": charge.transaction_id }),
+                "transaction_id": charge.transaction_id, "crossed_cards": crossed }),
     )
     .await?;
     let paid = settle_bill(cx, bill.id).await?;

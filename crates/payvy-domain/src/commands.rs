@@ -981,7 +981,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","required":["provider","token"],"properties":{"provider":{"type":"string","enum":["mercury","rho"]},"token":{"type":"string"},"environment":{"type":"string","enum":["production","sandbox"]},"mode":{"type":"string","enum":["request","direct"],"description":"Mercury only: how payments are sent. Rho is always read-only."},"account_id":{"type":"string","description":"The account to pay from (Mercury) or display (Rho), if there is more than one"}}}"#,
+        input_schema: r#"{"type":"object","required":["provider","token"],"properties":{"provider":{"type":"string","enum":["mercury","rho"]},"token":{"type":"string"},"environment":{"type":"string","enum":["production","sandbox"]},"mode":{"type":"string","enum":["request","direct"],"description":"Mercury only: how payments are sent. Rho is always read-only."},"account_id":{"type":"string","description":"The account to pay from (Mercury) or display (Rho), if there is more than one"},"replace":{"type":"boolean","description":"Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token"}}}"#,
+    },
+    CommandSpec {
+        name: "bank.replace_token",
+        summary: "Replace the live Mercury connection's API token with a new one, on the same connection: accepted payees and cards on file keep applying, and the webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["token"],"properties":{"token":{"type":"string"},"mode":{"type":"string","enum":["request","direct"],"description":"Also change how payments are sent; omit to keep the current way"}}}"#,
     },
     CommandSpec {
         name: "bank.get",
@@ -1050,11 +1058,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor.link_card",
-        summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). From then on releasing its bills sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. Replaces the vendor's previous card. One card per vendor.",
+        summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"}}}"#,
     },
     CommandSpec {
         name: "vendor.unlink_card",
@@ -1062,7 +1070,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["vendor_id","reason"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"reason":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","reason"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"reason":{"type":"string"},"vendor_card_id":{"type":"string","format":"uuid","description":"Which card, when the vendor has several; not needed when it has exactly one"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor.card_set_pos",
+        summary: "Change which purchase orders a card on file is scoped to. An empty list makes it the vendor's general card (refused when another general card is active); a non-empty list scopes it to those of the vendor's purchase orders (one active card per purchase order). Refused while an open bill that resolves to this card is released and unpaid.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["vendor_card_id","po_ids"],"properties":{"vendor_card_id":{"type":"string","format":"uuid"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
     },
     CommandSpec {
         name: "card.sync",

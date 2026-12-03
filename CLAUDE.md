@@ -135,15 +135,12 @@ Conventions follow Visirent (`~/Code/visirent`).
   and are saved in `vendor_field_examples` (`po.example_retire` retires wrong ones). See
   `docs/purchase-orders.md`.
 - **A card on file is charged by the vendor, never paid by Payvy** (`commands/cards.rs`,
-  `payvy_domain::cards`). A person links one of the company's cards to a vendor
-  (`vendor.link_card`; Payvy keeps the bank's card id and last four, never a number;
-  one card per vendor, one vendor per card). Releasing that vendor's bills sends no
-  transfer, even with a payee. `card.sync` (worker, agent `bank`) records the card's
-  charges and pairs a posted charge with a bill only when exactly one open bill of
-  that vendor has the same amount near the charge date and no other charge fits it;
-  the bill is marked paid (method `card`, the bank's transaction id) once released.
-  A reversed charge reopens its bill. Never widen the match; a person decides the
-  rest (`card.match_charge`, `card.dismiss_charge`). See `docs/cards.md`.
+  `payvy_domain::cards`). A person links the company's cards to a vendor (`vendor.link_card`,
+  `vendor.card_set_pos`; the bank's card id and last four only; several cards per vendor,
+  one vendor per card, each general or scoped to its POs). A bill resolves to one card by
+  its POs (`cards::resolve`); ambiguous bills wait for a person and never transfer. Releasing
+  a resolved bill sends no transfer. `card.sync` pairs per card, the plain rule unchanged;
+  a reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
 - **A payment declared outside Payvy blocks the bill, and a person's release settles it.**
   `po.declare_paid` records an outside payment on an active or suspended PO (`po_outside_payments`;
   a person passes `po_id`, the standing-authorization source key passes `external_source` +

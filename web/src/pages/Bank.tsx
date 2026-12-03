@@ -18,9 +18,10 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
-import { run } from '../api/client';
+import { preview, run } from '../api/client';
 import { date, money } from '../money';
 import { Page } from '../Page';
+import { Allowed } from '../permissions';
 import { RampConnection } from './RampConnection';
 import { RampHealth, type RampHealthState } from './RampHealth';
 
@@ -145,6 +146,7 @@ const MODE: Record<string, string> = {
 
 function PayingBank({ connection, outboundIps, onChange }: { connection: Connection | null; outboundIps: string[]; onChange: () => void }) {
   const [replacing, setReplacing] = useState(false);
+  const [tokenForm, setTokenForm] = useState(false);
   const c = connection;
   return (
     <VStack gap={3}>
@@ -178,7 +180,11 @@ function PayingBank({ connection, outboundIps, onChange }: { connection: Connect
             <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
               <Connected c={c} />
               <HStack gap={2}>
-
+                {c.provider === 'mercury' && (
+                  <Allowed command="bank.replace_token">
+                    <Button label="Replace token…" variant="ghost" onClick={() => setTokenForm(true)} />
+                  </Allowed>
+                )}
                 <Button label="Replace with Mercury" variant="ghost" onClick={() => setReplacing(true)} />
                 <Disconnect
                   c={c}
@@ -187,6 +193,9 @@ function PayingBank({ connection, outboundIps, onChange }: { connection: Connect
                 />
               </HStack>
             </HStack>
+            {tokenForm && c.provider === 'mercury' && (
+              <ReplaceToken c={c} onDone={() => { setTokenForm(false); onChange(); }} onCancel={() => setTokenForm(false)} />
+            )}
           </VStack>
         ) : (
           <VStack gap={4}>
@@ -242,6 +251,73 @@ function AllowedAddresses({ ips }: { ips: string[] }) {
           <Button label="Copy" variant="secondary" size="sm" onClick={() => void copy(ip)} />
         </HStack>
       ))}
+    </VStack>
+  );
+}
+
+function ReplaceToken({ c, onDone, onCancel }: { c: Connection; onDone: () => void; onCancel: () => void }) {
+  const [token, setToken] = useState('');
+  const [mode, setMode] = useState<'keep' | 'request' | 'direct'>('keep');
+  const [reviewed, setReviewed] = useState<string | null>(null);
+  const [confirmToken, setConfirmToken] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
+
+  async function review() {
+    setBusy(true);
+    setError(null);
+    try {
+      const input = { token, ...(mode === 'keep' ? {} : { mode }) };
+      const p = await preview<{ account_name: string }>('bank.replace_token', input);
+      setConfirmToken(p.confirm_token ?? null);
+      setReviewed(`The new token reaches ${p.result.account_name}. Payees and cards on file keep applying.`);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function replace() {
+    if (!confirmToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await run('bank.replace_token', { token, ...(mode === 'keep' ? {} : { mode }) }, confirmToken);
+      setToken('');
+      toast({ body: 'Token replaced; payees and cards on file keep applying' });
+      onDone();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <VStack gap={3}>
+      <Text weight="semibold">Replace the Mercury token</Text>
+      <Text type="supporting">
+        For {c.account_name}. Mercury can't add a permission to an existing token, so a new token is how this
+        connection gains one. Payees and cards on file belong to this connection and keep applying.
+      </Text>
+      <TextInput label="New Mercury API token" type="password" value={token}
+        onChange={(v) => { setToken(v); setReviewed(null); setConfirmToken(null); }} isDisabled={busy} />
+      <Selector label="Payments" value={mode} onChange={(v) => { setMode(v as typeof mode); setReviewed(null); setConfirmToken(null); }}
+        options={[
+          { value: 'keep', label: `Keep as now (${c.mode === 'direct' ? 'send at once' : 'approve in Mercury'})` },
+          { value: 'request', label: 'Approve each one in Mercury' },
+          { value: 'direct', label: 'Send at once' },
+        ]} isDisabled={busy} />
+      {reviewed && <Banner status="info" title={reviewed} />}
+      {error && <Banner status="error" title={error} />}
+      <HStack gap={2}>
+        {!reviewed
+          ? <Button label="Review" variant="secondary" isDisabled={busy || !token.trim()} clickAction={review} />
+          : <Button label="Replace token" variant="primary" isDisabled={busy} clickAction={replace} />}
+        <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={onCancel} />
+      </HStack>
     </VStack>
   );
 }
