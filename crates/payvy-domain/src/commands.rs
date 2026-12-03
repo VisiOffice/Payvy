@@ -627,7 +627,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "po.policy_get",
-        summary: "A vendor's PO policies in force (the enumerated registry): over_period (flag_only or require_full_cover), quantity_matching (flag_only or enforce), paid_outside (person_confirms or accept_from_source), and the version. Version 0 is the defaults: flag; do not silently match; person confirms outside payments.",
+        summary: "A vendor's PO policies in force (the enumerated registry): over_period (flag_only or require_full_cover), quantity_matching (flag_only or enforce), paid_outside (person_confirms or accept_from_source), period_rule (invoice_date or nearest_start), and the version. Version 0 is the defaults: flag; do not silently match; person confirms outside payments.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -635,11 +635,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "po.policy_set",
-        summary: "Set a vendor's PO policies (person only): a new immutable version supersedes the old; bills already created keep the version they pinned. Asking for what is already in force is refused. Agents may not set policy.",
+        summary: "Set a vendor's PO policies: a new immutable version supersedes the old; bills already created keep the version they pinned. Asking for what is already in force is refused. Person-only for every policy except one: an AGENT may set period_rule, and only period_rule (naming any other policy refuses the whole call), and must give a reason.",
         tier: RiskTier::Routine,
-        person_only: true,
+        person_only: false,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","required":["vendor_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"over_period":{"type":"string","enum":["flag_only","require_full_cover"]},"quantity_matching":{"type":"string","enum":["flag_only","enforce"],"description":"enforce: quantity_over and rate_mismatch block payment"},"paid_outside":{"type":"string","enum":["person_confirms","accept_from_source"],"description":"person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once"},"matching":{"type":"string","enum":["plain","suggest","auto"],"description":"plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once"},"reason":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"over_period":{"type":"string","enum":["flag_only","require_full_cover"]},"quantity_matching":{"type":"string","enum":["flag_only","enforce"],"description":"enforce: quantity_over and rate_mismatch block payment"},"paid_outside":{"type":"string","enum":["person_confirms","accept_from_source"],"description":"person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once"},"matching":{"type":"string","enum":["plain","suggest","auto"],"description":"plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once"},"period_rule":{"type":"string","enum":["invoice_date","nearest_start"],"description":"invoice_date (default): the period the invoice date falls in; nearest_start: the period starting nearest the invoice date, for vendors that invoice ahead. The only policy an agent may set"},"reason":{"type":"string"}}}"#,
     },
     CommandSpec {
         name: "po.declare_paid",

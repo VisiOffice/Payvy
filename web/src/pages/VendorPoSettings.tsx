@@ -63,6 +63,8 @@ interface VendorPolicy {
   quantity_matching: 'flag_only' | 'enforce';
   paid_outside: 'person_confirms' | 'accept_from_source';
   matching: 'plain' | 'suggest' | 'auto';
+  period_rule: 'invoice_date' | 'nearest_start';
+  reason: string | null;
   updated_by: string | null;
 }
 
@@ -282,6 +284,17 @@ export function VendorPoSettings({
                   { value: 'auto', label: 'Auto-reserve verified matches' },
                 ]}
               />
+              <Selector
+                label="Which period a bill belongs to"
+                value={policy.period_rule}
+                isDisabled={busy || !canPolicy}
+                onChange={(v) => void savePolicy({ period_rule: v as VendorPolicy['period_rule'] })}
+                description="Nearest: a bill dated up to 14 days before a period starts can belong to it, for vendors that invoice ahead. Set the policy before entering this vendor's bills; bills already entered keep the rule they were created under."
+                options={[
+                  { value: 'invoice_date', label: 'The period the invoice date falls in' },
+                  { value: 'nearest_start', label: 'The period starting nearest the invoice date (for vendors that invoice ahead)' },
+                ]}
+              />
               <Text type="supporting">
                 Policy version {policy.version === 0 ? '0 (the defaults; nobody has set a policy)' : policy.version}
                 {policy.updated_by ? `, set by ${policy.updated_by}` : ''}. Every bill keeps the policy version
@@ -352,7 +365,7 @@ export function VendorPoSettings({
     </section>
   );
 
-  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'quantity_matching' | 'paid_outside' | 'matching'>>) {
+  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'quantity_matching' | 'paid_outside' | 'matching' | 'period_rule'>>) {
     setBusy(true);
     try {
       const r = await run<VendorPolicy>('po.policy_set', { vendor_id: vendorId, ...patch });

@@ -830,6 +830,10 @@ export interface PoPolicySetInput {
    * plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once
    */
   matching?: "plain" | "suggest" | "auto";
+  /**
+   * invoice_date (default): the period the invoice date falls in; nearest_start: the period starting nearest the invoice date, for vendors that invoice ahead. The only policy an agent may set
+   */
+  period_rule?: "invoice_date" | "nearest_start";
   reason?: string;
 }
 
@@ -1930,8 +1934,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.import": { tier: "routine", personOnly: false, summary: "Import a purchase order from another system by external source/id (idempotent). Always lands as a draft: a person activates it with po.activate. opening_consumed_cents records amounts already billed in the source system and is not counted twice on a re-import. Once a source has a standing authorization, only that key can import an id under it." },
   "po.vendor_settings": { tier: "read", personOnly: false, summary: "A vendor's purchase-order settings: whether its bills require a PO, and its overage caps (dollar and/or percentage in basis points). Caps are pinned onto each PO revision when it is made." },
   "po.set_vendor_settings": { tier: "routine", personOnly: true, summary: "Set a vendor's purchase-order settings (person only): whether its bills require a PO, and overage caps. Zero overage is the default; an absent cap is not configured, a cap of 0 is zero. Existing PO revisions keep the allowance pinned on them." },
-  "po.policy_get": { tier: "read", personOnly: false, summary: "A vendor's PO policies in force (the enumerated registry): over_period (flag_only or require_full_cover), quantity_matching (flag_only or enforce), paid_outside (person_confirms or accept_from_source), and the version. Version 0 is the defaults: flag; do not silently match; person confirms outside payments." },
-  "po.policy_set": { tier: "routine", personOnly: true, summary: "Set a vendor's PO policies (person only): a new immutable version supersedes the old; bills already created keep the version they pinned. Asking for what is already in force is refused. Agents may not set policy." },
+  "po.policy_get": { tier: "read", personOnly: false, summary: "A vendor's PO policies in force (the enumerated registry): over_period (flag_only or require_full_cover), quantity_matching (flag_only or enforce), paid_outside (person_confirms or accept_from_source), period_rule (invoice_date or nearest_start), and the version. Version 0 is the defaults: flag; do not silently match; person confirms outside payments." },
+  "po.policy_set": { tier: "routine", personOnly: false, summary: "Set a vendor's PO policies: a new immutable version supersedes the old; bills already created keep the version they pinned. Asking for what is already in force is refused. Person-only for every policy except one: an AGENT may set period_rule, and only period_rule (naming any other policy refuses the whole call), and must give a reason." },
   "po.declare_paid": { tier: "routine", personOnly: false, summary: "Record that a purchase order (or one of its invoices) was paid outside Payvy (card by phone, check, cash, etc.). A person passes po_id; the agent key on the standing authorization passes external_source and external_id for its own source and vendors; any other agent is refused. Allowed on an active or suspended PO. An exact repeat is refused with po_already_declared:. Blocks automatic payment of matching bills right away; the bill is marked paid once the declaration is effective and a person releases it. Never put a card number, account number or routing number in reference (at most 64 characters: check number, auth code, or bank trace only)." },
   "po.confirm_paid": { tier: "routine", personOnly: true, summary: "Confirm a paid-outside declaration on a purchase order (person only, Pay permission). Refused for the person who declared it. Once confirmed, a paired bill that is already released is marked paid at once." },
   "po.withdraw_paid": { tier: "routine", personOnly: true, summary: "Withdraw a paid-outside declaration on a purchase order (person only, Pay permission), with a reason. Allowed only while no bill has been marked paid by it." },
