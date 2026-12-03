@@ -342,6 +342,78 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Recheck {
+    payment_id: Uuid,
+}
+
+/// A person asks the bank again about a payment recorded as not having
+/// gone. Payvy never looks at such a payment again on its own, so a record
+/// that was wrong (a lookup the bank refused, a status the bank later
+/// changed) stays wrong until someone asks. Only the bank's answer changes
+/// anything, and only away from "did not pay".
+pub async fn recheck(cx: &mut Cx<'_>, input: Recheck) -> Result<Value, CommandError> {
+    let row = store::get_payment(&mut cx.tx, input.payment_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment"))?;
+    let bill = store::get_bill(&mut cx.tx, row.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if !matches!(row.status.as_str(), "failed" | "cancelled" | "rejected") {
+        return Err(CommandError::Conflict(format!(
+            "this payment is {}; only one recorded as failed, cancelled or rejected is checked again",
+            row.status
+        )));
+    }
+    if row.request_id.is_none() && row.transaction_id.is_none() {
+        return Err(CommandError::Conflict(
+            "the bank never created this payment, so there is nothing to check; release the bill to pay it"
+                .into(),
+        ));
+    }
+    if cx.preview {
+        return Ok(json!({ "payment": row, "changed": false }));
+    }
+    let c = store::get_connection(&mut cx.tx, row.connection_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("payment {} has no connection", row.id))?;
+    let observed = bank::mercury(cx, &c)?
+        .status(
+            &c.account_id,
+            row.transaction_id.as_deref(),
+            row.request_id.as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            let (BankError::Unauthorized(m) | BankError::Refused(m) | BankError::Unclear(m)) = e;
+            CommandError::Conflict(format!(
+                "the bank didn't answer the lookup, so nothing changed; the bank token may not be allowed to read this payment ({})",
+                payvy_pay::redact_numbers(&m)
+            ))
+        })?;
+    if observed.status.did_not_pay() {
+        return Err(CommandError::Conflict(format!(
+            "the bank still reports this payment as {}; nothing changed",
+            observed.status.as_str()
+        )));
+    }
+    // One live payment per bill. A second one the bank also reports as
+    // going or gone is for a person to sort out in the bank.
+    let others = store::bill_payments(&mut cx.tx, bill.id).await?;
+    if let Some(live) = others.iter().find(|p| p.id != row.id && is_live(&p.status)) {
+        return Err(CommandError::Conflict(format!(
+            "the bank reports this payment as {}, and another payment for this bill ({}) is {}: the bill may have been paid twice; check both in the bank. Nothing changed",
+            observed.status.as_str(),
+            live.id,
+            live.status
+        )));
+    }
+    let before = row.status.clone();
+    let updated = apply(cx, row, &bill, Ok(observed)).await?;
+    Ok(json!({ "payment": updated, "changed": updated.status != before, "was": before }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct List {
     #[serde(default)]
     open: bool,

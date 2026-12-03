@@ -1055,6 +1055,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Pay,
         input_schema: r#"{"type":"object","required":["payment_id"],"properties":{"payment_id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "payment.recheck",
+        summary: "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["payment_id"],"properties":{"payment_id":{"type":"string","format":"uuid"}}}"#,
+    },
     // ── Cards on file ───────────────────────────────────────────────────────
     CommandSpec {
         name: "bank.cards",

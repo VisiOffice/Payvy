@@ -84,6 +84,8 @@ interface Detail {
     amount_cents: number;
     created_at: string;
     external_ref?: string | null;
+    request_id?: string | null;
+    transaction_id?: string | null;
   }[];
   outside_payment?: {
     state: 'awaiting_confirmation' | 'awaiting_release' | 'paid' | 'live_payment_conflict' | 'ambiguous';
@@ -227,6 +229,16 @@ export function BillPage() {
           ? `Revision accepted: ${b.vendor_name} ${b.invoice_number} now carries the latest amount`
           : `Revision rejected: ${b.vendor_name} ${b.invoice_number} keeps its amount`,
       });
+      load();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    }
+  }
+
+  async function recheckPayment(paymentId: string) {
+    try {
+      const r = await run<{ payment: { status: string } }>('payment.recheck', { payment_id: paymentId });
+      toast({ body: `The bank reports this payment as ${r.result.payment.status.replaceAll('_', ' ')}` });
       load();
     } catch (e) {
       toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
@@ -511,6 +523,11 @@ export function BillPage() {
                         <Badge label={pm.status.replaceAll('_', ' ')} />
                       </VStack>
                     </HStack>
+                    {['failed', 'cancelled', 'rejected'].includes(pm.status) && (pm.request_id || pm.transaction_id) && (
+                      <Allowed command="payment.recheck">
+                        <Button label="Check again with the bank" variant="ghost" size="sm" clickAction={() => recheckPayment(pm.id)} />
+                      </Allowed>
+                    )}
                   </Card>
                 ))}
               </VStack>

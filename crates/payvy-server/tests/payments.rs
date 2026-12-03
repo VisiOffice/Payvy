@@ -1941,3 +1941,165 @@ async fn self_hosted_has_no_plans() {
     assert_eq!(fake.posts().len(), 1);
     db.drop().await;
 }
+
+async fn recheck(
+    db: &TestDb,
+    who: &payvy_server::Actor,
+    payment: &str,
+) -> Result<Value, CommandError> {
+    commit(
+        &db.state,
+        who,
+        "payment.recheck",
+        json!({ "payment_id": payment }),
+    )
+    .await
+}
+
+/// A payment recorded as failed is never looked at again by the checker; a
+/// person asks the bank, and only the bank's answer corrects the record.
+#[tokio::test]
+async fn a_person_rechecks_a_failed_payment_and_the_banks_answer_corrects_it() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "direct").await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    let out = release(&db, &b).await;
+    let payment = out["payments"][0]["id"].as_str().unwrap().to_owned();
+    let robert = person("robert");
+
+    // A live payment isn't rechecked.
+    let err = recheck(&db, &robert, &payment).await.unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
+
+    fake.set_transaction("txn-1", "failed");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "failed");
+    assert_eq!(status(&db.state, &robert, &b).await, "awaiting_release");
+    // Final for the checker.
+    fake.set_transaction("txn-1", "sent");
+    assert_eq!(check(&db).await, 0);
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "failed");
+
+    // Agents can't; the bank agreeing changes nothing.
+    let err = recheck(&db, &agent("claude-ap"), &payment)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::Forbidden(_)), "{err:?}");
+    fake.set_transaction("txn-1", "failed");
+    let err = recheck(&db, &robert, &payment).await.unwrap_err();
+    assert!(format!("{err:?}").contains("still reports"), "{err:?}");
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "failed");
+
+    fake.set_transaction("txn-1", "sent");
+    let r = recheck(&db, &robert, &payment).await.unwrap();
+    assert_eq!(r["result"]["payment"]["status"], "sent");
+    assert_eq!(r["result"]["was"], "failed");
+    let got = get_bill(&db, &b).await;
+    assert_eq!(got["bill"]["state"], "paid");
+    assert_eq!(got["bill"]["paid_reference"], "txn-1");
+    assert_eq!(got["payments"].as_array().unwrap().len(), 1);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_recheck_that_cant_read_the_bank_changes_nothing_and_a_live_answer_blocks_a_second_release()
+ {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "request").await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    let out = release(&db, &b).await;
+    let payment = out["payments"][0]["id"].as_str().unwrap().to_owned();
+    let robert = person("robert");
+
+    fake.0.lock().unwrap().requests.get_mut("req-1").unwrap()["status"] = json!("rejected");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "rejected");
+
+    // The token can't read the request: nothing changes, and the reason says so.
+    fake.0.lock().unwrap().request_lookup_failure = Some(403);
+    let err = recheck(&db, &robert, &payment).await.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("didn't answer the lookup"),
+        "{err:?}"
+    );
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "rejected");
+    fake.0.lock().unwrap().request_lookup_failure = None;
+
+    // The bank now has it approved and on its way: live again, so the bill
+    // can't be paid a second time.
+    let txn = fake.approve("req-1");
+    let r = recheck(&db, &robert, &payment).await.unwrap();
+    assert_eq!(r["result"]["payment"]["status"], "pending");
+    let posts = fake.posts().len();
+    let err = confirm(&db.state, &robert, "bill.release", json!({ "bill_id": b }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
+    assert_eq!(fake.posts().len(), posts);
+
+    fake.set_transaction(&txn, "sent");
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_recheck_leaves_a_bill_already_marked_paid_and_refuses_what_the_bank_never_made() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "direct").await;
+    let v = king_vendor(&db).await;
+    let robert = person("robert");
+
+    // Refused at submission: the bank has nothing to look up.
+    let never = bill(&db, &v).await;
+    fake.fail_next(400, "duplicate payment within 24 hours", false);
+    let out = release(&db, &never).await;
+    let err = recheck(&db, &robert, out["payments"][0]["id"].as_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("never created"), "{err:?}");
+
+    // Recorded as failed, then a person marked the bill paid another way.
+    let b = common::bill(&db.state, &agent("claude-ap"), &v, "189728", 51_000).await;
+    let out = release(&db, &b).await;
+    let payment = out["payments"][0]["id"].as_str().unwrap().to_owned();
+    let txn = out["payments"][0]["transaction_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.set_transaction(&txn, "failed");
+    assert_eq!(check(&db).await, 1);
+    confirm(
+        &db.state,
+        &robert,
+        "bill.release",
+        json!({ "bill_id": b, "pay_elsewhere": true }),
+    )
+    .await
+    .unwrap();
+    confirm(
+        &db.state,
+        &robert,
+        "bill.mark_paid",
+        json!({ "bill_id": b, "paid_on": "2027-01-20", "method": "check" }),
+    )
+    .await
+    .unwrap();
+
+    fake.set_transaction(&txn, "sent");
+    let r = recheck(&db, &robert, &payment).await.unwrap();
+    assert_eq!(r["result"]["payment"]["status"], "sent");
+    let got = get_bill(&db, &b).await;
+    assert_eq!(got["bill"]["state"], "paid");
+    assert_eq!(got["bill"]["paid_method"], "check");
+    let paid_events = got["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "bill.paid")
+        .count();
+    assert_eq!(paid_events, 1);
+    db.drop().await;
+}
