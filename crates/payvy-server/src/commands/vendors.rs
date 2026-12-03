@@ -42,6 +42,22 @@ pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Payments {
+    vendor_id: Uuid,
+    limit: Option<i64>,
+}
+
+/// Everything recorded as paid to a vendor, however it was paid.
+pub async fn payments(cx: &mut Cx<'_>, input: Payments) -> Result<Value, CommandError> {
+    let v = store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let limit = input.limit.unwrap_or(200).clamp(1, 500);
+    Ok(json!({ "payments": store::vendor_payments(&mut cx.tx, v.id, limit).await? }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Get {
     vendor_id: Uuid,
 }

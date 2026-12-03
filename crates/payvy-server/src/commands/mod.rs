@@ -334,6 +334,7 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "vendor.remove_account" => vendors::remove_account(cx, parse(input)?).await,
         "vendor.list" => vendors::list(cx).await,
         "vendor.get" => vendors::get(cx, parse(input)?).await,
+        "vendor.payments" => vendors::payments(cx, parse(input)?).await,
         "vendor.add_account" => vendors::add_account(cx, parse(input)?).await,
         "vendor.invite_payee" => payee_invites::invite(cx, parse(input)?).await,
         "vendor.refresh_payee_invite" => payee_invites::refresh(cx, parse(input)?).await,

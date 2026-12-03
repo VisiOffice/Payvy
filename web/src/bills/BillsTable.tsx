@@ -28,6 +28,7 @@ export interface Listed {
     vendor_id: string;
     vendor_name: string;
     invoice_number: string;
+    invoice_date?: string;
     due_date: string | null;
     amount_cents: number;
     state: string;

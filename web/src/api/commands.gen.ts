@@ -250,6 +250,11 @@ export interface VendorGetInput {
   vendor_id: string;
 }
 
+export interface VendorPaymentsInput {
+  vendor_id: string;
+  limit?: number;
+}
+
 export interface VendorAddAccountInput {
   vendor_id: string;
   account_number: string;
@@ -1705,6 +1710,7 @@ export interface CommandInputs {
   "vendor.update": VendorUpdateInput;
   "vendor.list": VendorListInput;
   "vendor.get": VendorGetInput;
+  "vendor.payments": VendorPaymentsInput;
   "vendor.add_account": VendorAddAccountInput;
   "vendor.remove_account": VendorRemoveAccountInput;
   "vendor.invite_payee": VendorInvitePayeeInput;
@@ -1870,6 +1876,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email or payment terms. Send null to clear email or terms; leave a field out to keep it. Only a person can change name or email, since they decide which invoices match the vendor and where payment-detail invitations go." },
   "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person." },
   "vendor.get": { tier: "read", personOnly: false, summary: "A vendor with its account numbers, the workflow its bills follow and any open workflow proposals." },
+  "vendor.payments": { tier: "read", personOnly: false, summary: "What has been paid to a vendor, newest first: payments sent through the bank, charges on its cards on file, and bills recorded as paid another way. Each names the bill it paid, if any." },
   "vendor.add_account": { tier: "routine", personOnly: false, summary: "Record an account number this vendor uses for you, optionally tied to a location (a job site, a store). Invoices quoting it are matched to this vendor and location." },
   "vendor.remove_account": { tier: "routine", personOnly: false, summary: "Remove an account number from a vendor, e.g. one recorded by mistake. Invoices quoting it no longer match this vendor by it." },
   "vendor.invite_payee": { tier: "confirmed", personOnly: true, summary: "Ask Mercury to email this vendor an invitation to supply payment details. Only a person may send it. Preview sends nothing. Completion proposes a payee; a person must still accept it. Uncertain delivery is never automatically retried." },
