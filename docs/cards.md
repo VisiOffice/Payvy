@@ -30,9 +30,36 @@ card charge with the card's id ([cards](https://docs.mercury.com/reference/listc
 
 Payvy keeps Mercury's card id and the last four digits, never a card number;
 Mercury's API doesn't return one. A card is on file with one vendor at a
-time, and a vendor has one card: a card shared by several vendors can't say
-which vendor a charge paid. A card linked under a bank connection that has
-since been replaced doesn't count.
+time: a card shared by several vendors can't say which vendor a charge paid.
+A card linked under a bank connection that has since been replaced doesn't
+count.
+
+## Several cards, scoped to purchase orders
+
+A vendor may have several cards on file. Each is either the vendor's
+**general** card (at most one) or **scoped to purchase orders** (`po_ids` on
+`vendor.link_card`, changed later with `vendor.card_set_pos`): a card for one
+job site or contract, tied to its own PO. At most one active card is scoped
+to a purchase order, and a scoped card's POs must be the vendor's own.
+Suspended and closed POs keep their link. Unlinking a card, or changing its
+POs, is refused while an open bill that resolves to it is released and not
+yet paid.
+
+Which card a bill belongs to (`payvy_domain::cards::resolve`), in order: the
+one card scoped to the POs the bill is allocated to; more than one such card
+is **ambiguous** and no card applies — a person's release is refused naming
+the cards and POs, and at an automatic pay step the bill waits for a person
+(`awaiting_release` with that reason) rather than paying by transfer. With no
+scoped card in play, the general card applies; with neither, the vendor
+behaves as if it had no card and pays its payee (or is paid elsewhere).
+
+Pairing runs **per card**: a charge's candidate bills are the open bills that
+resolve to that charge's card, and the plain rule (same amount to the cent,
+the date window, exactly one fit on both sides) is unchanged within that
+set. So two $750 bills on two POs with two $750 charges on their own cards
+pair plainly, each with its own. A person matching by hand (`card.match_charge`)
+may still cross cards; the event records that it did. Changing a bill's PO
+allocations re-resolves its card; nothing else follows from that in itself.
 
 ## What changes for the vendor's bills
 

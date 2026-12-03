@@ -311,6 +311,10 @@ pub struct Facts<'a> {
     /// concern) this bill. Even an automatic pay step then waits for a person
     /// with this reason, so the payment worker never picks it up.
     pub declared_paid_outside: Option<String>,
+    /// The bill's POs carry different cards on file, so no card can be
+    /// chosen for it. Even an automatic pay step then waits for a
+    /// person with this reason; it is never paid by transfer either.
+    pub card_conflict: Option<String>,
     /// The most an automatic pay step may pay without a person. A bill over
     /// it waits for a release, whatever its workflow says.
     pub auto_pay_limit: AutoPayLimit,
@@ -611,6 +615,12 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 reason: facts.declared_paid_outside.clone(),
                             }
                         }
+                        Release::Auto if facts.card_conflict.is_some() => {
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: facts.card_conflict.clone(),
+                            }
+                        }
                         Release::Auto if !facts.auto_pay_limit.allows(facts.amount_cents) => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
@@ -672,6 +682,7 @@ mod tests {
             release_by_person: false,
             payable_by_override: false,
             declared_paid_outside: None,
+            card_conflict: None,
             auto_pay_limit: AutoPayLimit::effective(None, None),
             now: t(now),
         }

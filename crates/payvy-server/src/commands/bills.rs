@@ -41,6 +41,7 @@ async fn evaluate_with_outside(
     // A bill payable only by override waits for a person even at an
     // automatic pay step, so it is never ready_to_pay.
     let payable_by_override = super::purchase_orders::payable_by_override(cx, bill).await?;
+    let card_conflict = super::cards::card_conflict(cx, bill).await?;
     Ok(workflow::evaluate(
         workflow,
         &Facts {
@@ -52,6 +53,7 @@ async fn evaluate_with_outside(
             release_by_person: bill.release_by_person,
             payable_by_override,
             declared_paid_outside,
+            card_conflict,
             auto_pay_limit,
             now: cx.now,
         },
@@ -232,9 +234,14 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     let outside_payment =
         super::purchase_orders::bill_outside_payment_view_from(&outside_state, &payments);
     let card_charge = store::cards::charge_for_bill(&mut cx.tx, bill.id).await?;
-    let card_on_file = super::cards::on_file(cx, bill.vendor_id)
-        .await?
-        .map(|k| super::cards::shown(&k));
+    let card_on_file = match super::cards::resolve_bill(cx, &bill).await? {
+        super::cards::Resolved::One(k) => {
+            json!({ "card": super::cards::shown(&k), "ambiguous_cards": [] })
+        }
+        super::cards::Resolved::Ambiguous(cs) => json!({ "card": null,
+            "ambiguous_cards": cs.iter().map(super::cards::shown).collect::<Vec<_>>() }),
+        super::cards::Resolved::None => json!({ "card": null, "ambiguous_cards": [] }),
+    };
     let arrivals = store::bill_arrivals::list_arrivals(&mut cx.tx, bill.id).await?;
     let pending_revision = arrivals
         .iter()
@@ -1149,7 +1156,21 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     // as it did before Rho existed. A vendor with a card on file charges it
     // itself: the release sends nothing, and the charge marks the bill paid.
     let connection = store::live_paying_connection(&mut cx.tx).await?;
-    let card = super::cards::on_file(cx, bill.vendor_id).await?;
+    let card = match super::cards::resolve_bill(cx, &bill).await? {
+        super::cards::Resolved::One(k) => Some(k),
+        super::cards::Resolved::Ambiguous(_) if input.pay_elsewhere => None,
+        super::cards::Resolved::Ambiguous(_) => {
+            let why = super::cards::card_conflict(cx, &bill)
+                .await?
+                .unwrap_or_else(|| {
+                    "several cards are scoped to this bill's purchase orders".into()
+                });
+            return Err(CommandError::Conflict(format!(
+                "{why}; release it with pay_elsewhere: true to pay it another way, or scope the cards or change the bill's allocation so one card applies; nothing was sent"
+            )));
+        }
+        super::cards::Resolved::None => None,
+    };
     let (outside_decl, outside_warning) = match super::purchase_orders::bill_outside_payment(
         cx, &bill,
     )
@@ -1449,7 +1470,7 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     }
     // A vendor with a card on file charges it itself: the pay step clears
     // the bill for that charge and sends nothing.
-    if let Some(card) = super::cards::on_file(cx, bill.vendor_id).await? {
+    if let super::cards::Resolved::One(card) = super::cards::resolve_bill(cx, &bill).await? {
         payments::within_auto_pay_limit(cx, &bill).await?;
         ensure_no_pending_revision(cx, &bill).await?;
         super::purchase_orders::ensure_payable(cx, &bill).await?;

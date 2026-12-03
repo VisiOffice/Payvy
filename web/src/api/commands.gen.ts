@@ -1126,6 +1126,18 @@ export interface BankConnectInput {
    * The account to pay from (Mercury) or display (Rho), if there is more than one
    */
   account_id?: string;
+  /**
+   * Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token
+   */
+  replace?: boolean;
+}
+
+export interface BankReplaceTokenInput {
+  token: string;
+  /**
+   * Also change how payments are sent; omit to keep the current way
+   */
+  mode?: "request" | "direct";
 }
 
 export interface BankGetInput {}
@@ -1185,11 +1197,24 @@ export interface VendorLinkCardInput {
    */
   charges_from?: string;
   reason?: string;
+  /**
+   * Purchase orders of this vendor this card is scoped to; omit for the general card
+   */
+  po_ids?: string[];
 }
 
 export interface VendorUnlinkCardInput {
   vendor_id: string;
   reason: string;
+  /**
+   * Which card, when the vendor has several; not needed when it has exactly one
+   */
+  vendor_card_id?: string;
+}
+
+export interface VendorCardSetPosInput {
+  vendor_card_id: string;
+  po_ids: string[];
 }
 
 export interface CardSyncInput {}
@@ -1773,6 +1798,7 @@ export interface CommandInputs {
   "bank.maintain": BankMaintainInput;
   "bank.renew": BankRenewInput;
   "bank.connect": BankConnectInput;
+  "bank.replace_token": BankReplaceTokenInput;
   "bank.get": BankGetInput;
   "bank.disconnect": BankDisconnectInput;
   "bank.accounts": BankAccountsInput;
@@ -1783,6 +1809,7 @@ export interface CommandInputs {
   "bank.cards": BankCardsInput;
   "vendor.link_card": VendorLinkCardInput;
   "vendor.unlink_card": VendorUnlinkCardInput;
+  "vendor.card_set_pos": VendorCardSetPosInput;
   "card.sync": CardSyncInput;
   "card.charges": CardChargesInput;
   "card.match_charge": CardMatchChargeInput;
@@ -1936,6 +1963,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.maintain": { tier: "routine", personOnly: false, summary: "Check or renew an existing Ramp grant when due. The background worker uses this command. It cannot authorize or activate connections, accept payees or send payments. Failures persist a bounded retry schedule or require reconnection. Preview sends nothing." },
   "bank.renew": { tier: "routine", personOnly: true, summary: "Check a live Ramp connection and renew access when needed. A person can resume checks paused after repeated temporary failures, once cooldown permits. Rejected grants require reconnecting. Preview sends nothing." },
   "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank with an API token from its dashboard. Mercury pays bills: mode request (default) waits in Mercury for a Mercury admin (Custom token: read accounts, transactions and recipients, plus RequestSendMoney); mode direct sends at once (Read and Write token, server IP allowlisted). Rho is always read-only (no mode to choose): it never pays and never replaces the paying bank; create its token in Rho Settings > API > Access Tokens with accounts:read and transactions:read. Payvy keeps tokens encrypted and never holds money or account numbers." },
+  "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token with a new one, on the same connection: accepted payees and cards on file keep applying, and the webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
   "bank.get": { tier: "read", personOnly: false, summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
   "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank (the paying one by default, or provider rho for the read-only one). No new payments are sent through a disconnected paying bank; ones already sent are still tracked." },
   "bank.accounts": { tier: "read", personOnly: false, summary: "Accounts at the read-only Rho connection, with balances in cents. Empty object input; refuses when no Rho connection is live." },
@@ -1944,8 +1972,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "payment.list": { tier: "read", personOnly: false, summary: "Payments sent through the bank, newest first, or only those still waiting on the bank." },
   "payment.refresh": { tier: "routine", personOnly: false, summary: "Ask the bank where a payment stands now and record it: sent marks the bill paid; failed, cancelled or rejected sends the bill back for release; returned reopens a paid bill. Payvy does this on its own every minute or two." },
   "bank.cards": { tier: "read", personOnly: false, summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards." },
-  "vendor.link_card": { tier: "routine", personOnly: true, summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). From then on releasing its bills sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. Replaces the vendor's previous card. One card per vendor." },
+  "vendor.link_card": { tier: "routine", personOnly: true, summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time." },
   "vendor.unlink_card": { tier: "routine", personOnly: true, summary: "Stop treating a card as this vendor's card on file. Charges already seen stay; releasing its bills pays its payee again, if it has one." },
+  "vendor.card_set_pos": { tier: "routine", personOnly: true, summary: "Change which purchase orders a card on file is scoped to. An empty list makes it the vendor's general card (refused when another general card is active); a non-empty list scopes it to those of the vendor's purchase orders (one active card per purchase order). Refused while an open bill that resolves to this card is released and unpaid." },
   "card.sync": { tier: "routine", personOnly: false, summary: "Read the charges on every card on file from the bank, record them, pair each with a bill when exactly one open bill of that vendor has the same amount near the charge date, and mark cleared bills paid. Payvy does this on its own every few minutes." },
   "card.charges": { tier: "read", personOnly: false, summary: "Charges seen on cards on file, newest first, with the bill each pays. open: only those a person still has to look at (paying no bill, or paying one charged before it was released)." },
   "card.match_charge": { tier: "routine", personOnly: true, summary: "Say which bill a card charge paid, when Payvy couldn't tell (two bills for the same amount, say). Same vendor and exact amount. The bill is marked paid once it is released and the charge has posted." },

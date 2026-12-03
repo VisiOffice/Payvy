@@ -10,6 +10,7 @@ import { DateInput } from '@astryxdesign/core/DateInput';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
+import { MultiSelector } from '@astryxdesign/core/MultiSelector';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -26,9 +27,13 @@ export interface CardOnFile {
   nickname: string | null;
   kind: string;
   charges_from: string;
+  general: boolean;
   linked_by: string;
   linked_at: string;
+  pos: { po_id: string; po_number: string; service_address: string | null }[];
 }
+
+interface VendorPo { id: string; po_number: string; service_address: string | null; status: string }
 
 export interface CardCharge {
   id: string;
@@ -63,23 +68,29 @@ const label = (c: { last_four: string; nickname: string | null; kind: string }) 
 export function VendorCardOnFile({
   vendorId,
   vendorName,
-  card,
+  cardsOnFile,
   charges,
   bills,
   onChanged,
 }: {
   vendorId: string;
   vendorName: string;
-  card: CardOnFile | null;
+  cardsOnFile: CardOnFile[];
   charges: CardCharge[];
   bills: Listed[] | null;
   onChanged: () => Promise<void>;
 }) {
+  const [scope, setScope] = useState<'general' | 'pos'>('general');
+  const [linkPos, setLinkPos] = useState<string[]>([]);
+  const [vendorPos, setVendorPos] = useState<VendorPo[] | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editGeneral, setEditGeneral] = useState(true);
+  const [editPos, setEditPos] = useState<string[]>([]);
   const [choosing, setChoosing] = useState(false);
   const [cards, setCards] = useState<BankCard[] | null>(null);
   const [chosen, setChosen] = useState<string | undefined>();
   const [from, setFrom] = useState<string>('');
-  const [removing, setRemoving] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -99,7 +110,17 @@ export function VendorCardOnFile({
     }
   }
 
+  async function loadPos() {
+    try {
+      const r = await run<{ purchase_orders: VendorPo[] }>('po.list', { vendor_id: vendorId });
+      setVendorPos(r.result.purchase_orders);
+    } catch (e) { setError(message(e)); }
+  }
+
   async function openChooser() {
+    void loadPos();
+    setScope('general');
+    setLinkPos([]);
     setChoosing(true);
     setChosen(undefined);
     setError(null);
@@ -112,42 +133,73 @@ export function VendorCardOnFile({
   }
 
   const usable = (cards ?? []).filter(
-    (c) => ['active', 'frozen'].includes(c.status) && (!c.on_file_with || c.on_file_with.vendor_id === vendorId) && c.id !== card?.id,
+    (c) => ['active', 'frozen'].includes(c.status) && !c.on_file_with,
   );
 
   return (
     <VStack gap={3}>
-      {card ? (
-        <MetadataList>
-          <MetadataListItem label="Card">{label(card)}</MetadataListItem>
-          <MetadataListItem label="Charges matched from">{date(card.charges_from)}</MetadataListItem>
-          <MetadataListItem label="Linked by">
-            {card.linked_by} on {date(card.linked_at)}
-          </MetadataListItem>
-        </MetadataList>
-      ) : (
+      {cardsOnFile.length === 0 ? (
         <Text type="supporting">
           None. If {vendorName} keeps one of your cards and charges it, link that card: releasing its bills then sends no
           payment, and Payvy marks a bill paid when a charge plainly pays it.
         </Text>
-      )}
-      {card && (
-        <Text type="supporting">
-          Releasing a bill sends no payment: {vendorName} charges the card, and Payvy marks the bill paid when the charge
-          posts.
-        </Text>
+      ) : (
+        <VStack gap={3}>
+          {cardsOnFile.map((k) => (
+            <VStack key={k.id} gap={1}>
+              <MetadataList>
+                <MetadataListItem label="Card">{label(k)}</MetadataListItem>
+                <MetadataListItem label="For">
+                  {k.general
+                    ? 'Any bill (the general card)'
+                    : k.pos.map((po) => po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number).join(', ') || 'No purchase orders yet'}
+                </MetadataListItem>
+                <MetadataListItem label="Linked by">
+                  {k.linked_by} on {date(k.linked_at)}
+                </MetadataListItem>
+              </MetadataList>
+              <HStack gap={2} wrap="wrap">
+                <Allowed command="vendor.card_set_pos">
+                  <Button label="Change scope…" variant="ghost" size="sm" isDisabled={busy}
+                    onClick={() => { void loadPos(); setEditing(k.id); setEditGeneral(k.general); setEditPos(k.pos.map((po) => po.po_id)); }} />
+                </Allowed>
+                <Allowed command="vendor.unlink_card">
+                  <Button label="Remove card" aria-label={`Remove card ${label(k)}`} variant="ghost" size="sm" isDisabled={busy}
+                    onClick={() => { setRemoving(k.id); setReason(''); }} />
+                </Allowed>
+              </HStack>
+              {editing === k.id && (
+                <VStack gap={2}>
+                  <Selector label="This card is for" value={editGeneral ? 'general' : 'pos'}
+                    onChange={(v) => setEditGeneral(v === 'general')}
+                    options={[{ value: 'general', label: 'Any bill (the general card)' }, { value: 'pos', label: 'Specific purchase orders' }]} />
+                  {!editGeneral && (
+                    <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={editPos} onChange={setEditPos}
+                      options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
+                  )}
+                  <HStack gap={2}>
+                    <Button label="Save scope" isDisabled={busy || (!editGeneral && editPos.length === 0)}
+                      clickAction={async () => {
+                        if (await act(() => run('vendor.card_set_pos', { vendor_card_id: k.id, po_ids: editGeneral ? [] as string[] : editPos as [string, ...string[]] }))) setEditing(null);
+                      }} />
+                    <Button label="Cancel" variant="ghost" onClick={() => setEditing(null)} />
+                  </HStack>
+                </VStack>
+              )}
+            </VStack>
+          ))}
+          <Text type="supporting">
+            Releasing a bill on a card sends no payment: {vendorName} charges it, and Payvy marks the bill paid when the
+            charge posts.
+          </Text>
+        </VStack>
       )}
 
       {!choosing && !removing && (
         <HStack gap={2} wrap="wrap">
           <Allowed command="vendor.link_card">
-            <Button label={card ? 'Change card…' : 'Link a card…'} variant="secondary" size="sm" isDisabled={busy} onClick={openChooser} />
+            <Button label="Link a card…" variant="secondary" size="sm" isDisabled={busy} onClick={openChooser} />
           </Allowed>
-          {card && (
-            <Allowed command="vendor.unlink_card">
-              <Button label="Remove card" variant="ghost" size="sm" isDisabled={busy} onClick={() => { setRemoving(true); setReason(''); }} />
-            </Allowed>
-          )}
         </HStack>
       )}
 
@@ -165,6 +217,16 @@ export function VendorCardOnFile({
               options={usable.map((c) => ({ value: c.id, label: `${label(c)}${c.status === 'frozen' ? ' · frozen' : ''}` }))}
             />
           )}
+          <Selector
+            label="This card is for"
+            value={scope}
+            onChange={(v) => setScope(v as 'general' | 'pos')}
+            options={[{ value: 'general', label: 'Any bill (the general card)' }, { value: 'pos', label: 'Specific purchase orders' }]}
+          />
+          {scope === 'pos' && (
+            <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={linkPos} onChange={setLinkPos}
+              options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
+          )}
           <DateInput
             label="Match charges from"
             format="date"
@@ -175,10 +237,14 @@ export function VendorCardOnFile({
           <HStack gap={2}>
             <Button
               label="Link card"
-              isDisabled={busy || !chosen}
+              isDisabled={busy || !chosen || (scope === 'pos' && linkPos.length === 0)}
               clickAction={async () => {
                 const ok = await act(() =>
-                  run('vendor.link_card', { vendor_id: vendorId, card_id: chosen!, ...(from ? { charges_from: from } : {}) }),
+                  run('vendor.link_card', {
+                    vendor_id: vendorId, card_id: chosen!,
+                    ...(from ? { charges_from: from } : {}),
+                    ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
+                  }),
                 );
                 if (ok) setChoosing(false);
               }}
@@ -188,7 +254,7 @@ export function VendorCardOnFile({
         </VStack>
       )}
 
-      {removing && card && (
+      {removing && (
         <VStack gap={2}>
           <TextInput label="Why remove it" value={reason} onChange={setReason} placeholder="e.g. they now take ACH" isDisabled={busy} />
           <HStack gap={2}>
@@ -197,11 +263,11 @@ export function VendorCardOnFile({
               variant="destructive"
               isDisabled={busy || !reason.trim()}
               clickAction={async () => {
-                const ok = await act(() => run('vendor.unlink_card', { vendor_id: vendorId, reason: reason.trim() }));
-                if (ok) setRemoving(false);
+                const ok = await act(() => run('vendor.unlink_card', { vendor_id: vendorId, vendor_card_id: removing, reason: reason.trim() }));
+                if (ok) setRemoving(null);
               }}
             />
-            <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setRemoving(false)} />
+            <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setRemoving(null)} />
           </HStack>
         </VStack>
       )}

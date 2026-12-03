@@ -81,6 +81,7 @@ type State =
       outsideWarning: OutsideWarning | null;
     }
   | { kind: 'needs_payee'; message: string }
+  | { kind: 'card_conflict'; message: string }
   | { kind: 'ramp_setup' }
   | { kind: 'no_payments' }
   | { kind: 'error'; message: string };
@@ -129,6 +130,8 @@ export function ReleaseDialog({
           setState({ kind: 'no_payments' });
         } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('Ramp payments are not enabled')) {
           setState({ kind: 'ramp_setup' });
+        } else if (e instanceof ApiError && e.code === 'conflict' && message.includes("scoped to this bill's purchase orders")) {
+          setState({ kind: 'card_conflict', message });
         } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('payee')) {
           setState({ kind: 'needs_payee', message });
         } else {
@@ -183,6 +186,19 @@ export function ReleaseDialog({
             {state.kind === 'needs_payee' && (
               <Link href={`/vendors/${bill.vendor_id}?tab=payment`}>Add bank details for {bill.vendor_name}</Link>
             )}
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="ghost" onClick={onClose} />
+              <Button label="Pay it another way" onClick={() => setPayElsewhere(true)} />
+            </HStack>
+          </VStack>
+        )}
+        {state.kind === 'card_conflict' && (
+          <VStack gap={3}>
+            <Banner
+              status="warning"
+              title="Two cards could pay this bill"
+              description={`${state.message} You can release this bill to pay another way, then mark it paid.`}
+            />
             <HStack gap={2} hAlign="end">
               <Button label="Cancel" variant="ghost" onClick={onClose} />
               <Button label="Pay it another way" onClick={() => setPayElsewhere(true)} />

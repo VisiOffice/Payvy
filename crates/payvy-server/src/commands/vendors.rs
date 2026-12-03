@@ -66,6 +66,10 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         })
         .collect();
     let card = super::cards::on_file(cx, v.id).await?;
+    let mut cards_list = Vec::new();
+    for k in store::cards::active_vendor_cards(&mut cx.tx, v.id).await? {
+        cards_list.push(super::cards::described_card(cx, &k).await?);
+    }
     let card_charges: Vec<Value> = store::cards::list_charges(&mut cx.tx, Some(v.id), false, 20)
         .await?
         .into_iter()
@@ -81,7 +85,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
     Ok(
         json!({ "vendor": v, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
-               "card": card.as_ref().map(super::cards::shown), "card_charges": card_charges, "field_examples": field_examples }),
+               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges, "field_examples": field_examples }),
     )
 }
 

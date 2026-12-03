@@ -35,7 +35,13 @@ and Airwallex fit the same shape (`payvy-pay`).
    | Create recipients | `POST /recipients` | Optional: `vendor.create_recipient` (needs an allowlist) |
    | Invite recipients | `POST /recipients/invites` | Optional: `vendor.invite_payee` (needs an allowlist) |
 
-   Mercury can't change a Custom token's scopes after it's made: make a new token. It also lowers
+   Mercury can't change a Custom token's scopes after it's made: make a new token — and swap it in
+   with `bank.replace_token` (Settings → Bank → Replace token…), which reseals the new token on the
+   same connection, so accepted payees and cards on file keep applying. The new token must reach the
+   same account the connection pays from; for a different account, `bank.connect` is the way, and
+   connecting again for the same account is refused towards `bank.replace_token` unless
+   `replace: true` says a clean start is really wanted (the preview counts the payees and cards
+   that would stop applying). It also lowers
    a token's permissions to what it has used in the last 45 days and deletes one unused for 45 days.
 
    For direct mode, set `PAYVY_OUTBOUND_IP` to the public address this server calls Mercury from

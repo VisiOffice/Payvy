@@ -21,6 +21,8 @@ pub struct VendorCard {
     pub nickname: Option<String>,
     pub kind: String,
     pub charges_from: NaiveDate,
+    /// The vendor's general card, as opposed to one scoped to POs.
+    pub general: bool,
     pub status: String,
     pub reason: Option<String>,
     pub linked_by: String,
@@ -31,7 +33,7 @@ pub struct VendorCard {
 
 macro_rules! card_cols {
     () => {
-        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, status, reason, linked_by, linked_at, removed_by, removed_at"
+        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, status, reason, linked_by, linked_at, removed_by, removed_at"
     };
 }
 
@@ -45,6 +47,7 @@ fn card(r: &PgRow) -> VendorCard {
         nickname: r.get("nickname"),
         kind: r.get("kind"),
         charges_from: r.get("charges_from"),
+        general: r.get("general"),
         status: r.get("status"),
         reason: r.get("reason"),
         linked_by: r.get("linked_by"),
@@ -62,6 +65,7 @@ pub struct NewVendorCard<'a> {
     pub nickname: Option<&'a str>,
     pub kind: &'a str,
     pub charges_from: NaiveDate,
+    pub general: bool,
     pub reason: Option<&'a str>,
     pub linked_by: &'a str,
     pub linked_at: DateTime<Utc>,
@@ -74,8 +78,8 @@ pub async fn insert_vendor_card(
 ) -> anyhow::Result<VendorCard> {
     let row = sqlx::query(concat!(
         "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, nickname,
-                                   kind, charges_from, status, reason, linked_by, linked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11, $12) RETURNING ",
+                                   kind, charges_from, general, status, reason, linked_by, linked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12) RETURNING ",
         card_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -90,6 +94,7 @@ pub async fn insert_vendor_card(
     .bind(new.reason)
     .bind(new.linked_by)
     .bind(new.linked_at)
+    .bind(new.general)
     .fetch_one(&mut **tx)
     .await?;
     Ok(card(&row))
@@ -107,6 +112,126 @@ pub async fn active_vendor_card(
         " FROM vendor_cards WHERE vendor_id = $1 AND status = 'active'"
     ))
     .bind(vendor_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(card))
+}
+
+/// Every active card on file with this vendor, oldest first.
+pub async fn active_vendor_cards(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Vec<VendorCard>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        card_cols!(),
+        " FROM vendor_cards WHERE vendor_id = $1 AND status = 'active' ORDER BY linked_at, id"
+    ))
+    .bind(vendor_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(card).collect())
+}
+
+/// The vendor's active general card, if any.
+pub async fn general_vendor_card(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+) -> anyhow::Result<Option<VendorCard>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        card_cols!(),
+        " FROM vendor_cards WHERE vendor_id = $1 AND status = 'active' AND general"
+    ))
+    .bind(vendor_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(card))
+}
+
+/// One active card by its id.
+pub async fn vendor_card(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<VendorCard>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        card_cols!(),
+        " FROM vendor_cards WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(card))
+}
+
+/// The purchase orders a card is scoped to.
+pub async fn card_po_ids(tx: &mut Tx, card_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT po_id FROM vendor_card_pos WHERE vendor_card_id = $1 ORDER BY po_id",
+    )
+    .bind(card_id)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// (po_id, po_number, service_address) a card is scoped to, for showing.
+pub async fn card_pos(
+    tx: &mut Tx,
+    card_id: Uuid,
+) -> anyhow::Result<Vec<(Uuid, String, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT l.po_id, p.po_number, p.service_address FROM vendor_card_pos l
+         JOIN purchase_orders p ON p.id = l.po_id WHERE l.vendor_card_id = $1 ORDER BY p.po_number",
+    )
+    .bind(card_id)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// Replace a card's PO scope (also flips its general flag off).
+pub async fn set_card_pos(
+    tx: &mut Tx,
+    org: Uuid,
+    card_id: Uuid,
+    po_ids: &[Uuid],
+) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vendor_card_pos WHERE vendor_card_id = $1")
+        .bind(card_id)
+        .execute(&mut **tx)
+        .await?;
+    for po_id in po_ids {
+        sqlx::query(
+            "INSERT INTO vendor_card_pos (org_id, vendor_card_id, po_id) VALUES ($1, $2, $3)",
+        )
+        .bind(org)
+        .bind(card_id)
+        .bind(po_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query("UPDATE vendor_cards SET general = false WHERE id = $1")
+        .bind(card_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_card_general(tx: &mut Tx, card_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vendor_card_pos WHERE vendor_card_id = $1")
+        .bind(card_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE vendor_cards SET general = true WHERE id = $1")
+        .bind(card_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// The active card scoped to this PO, if any.
+pub async fn card_for_po(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Option<VendorCard>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        card_cols!(),
+        " FROM vendor_cards k JOIN vendor_card_pos l ON l.vendor_card_id = k.id
+         WHERE l.po_id = $1 AND k.status = 'active'"
+    ))
+    .bind(po_id)
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.as_ref().map(card))
@@ -149,6 +274,10 @@ pub async fn remove_vendor_card(
     by: &str,
     at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vendor_card_pos WHERE vendor_card_id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(
         "UPDATE vendor_cards SET status = 'removed', removed_by = $2, removed_at = $3 WHERE id = $1",
     )

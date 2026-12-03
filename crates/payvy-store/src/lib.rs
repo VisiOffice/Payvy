@@ -2171,6 +2171,42 @@ fn connection(r: &PgRow) -> BankConnection {
     }
 }
 
+/// Reseal a connection's token in place (same row, same account), and
+/// change how payments are sent when a new mode came with it. Payees
+/// and cards on file key off this row, so they keep applying.
+pub async fn update_connection_token(
+    tx: &mut Tx,
+    id: Uuid,
+    token_sealed: &[u8],
+    mode: &str,
+) -> anyhow::Result<Option<BankConnection>> {
+    sqlx::query("UPDATE bank_connections SET token_sealed = $2, mode = $3 WHERE id = $1")
+        .bind(id)
+        .bind(token_sealed)
+        .bind(mode)
+        .execute(&mut **tx)
+        .await?;
+    get_connection(tx, id).await
+}
+
+/// (accepted payees, active cards) that stop applying if this
+/// connection is retired and replaced by a new row.
+pub async fn connection_dependents(tx: &mut Tx, connection_id: Uuid) -> anyhow::Result<(i64, i64)> {
+    let payees: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM vendor_payees WHERE connection_id = $1 AND status = 'active'",
+    )
+    .bind(connection_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let cards: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM vendor_cards WHERE connection_id = $1 AND status = 'active'",
+    )
+    .bind(connection_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((payees, cards))
+}
+
 pub async fn set_connection_webhook(
     tx: &mut Tx,
     id: Uuid,

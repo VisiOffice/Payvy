@@ -102,13 +102,14 @@ interface Row {
   why?: CantSend;
 }
 
-type CantSend = 'no_plan' | 'no_payee' | 'ramp';
+type CantSend = 'no_plan' | 'no_payee' | 'ramp' | 'cards';
 
 /** Why the bank payment was refused, when paying another way gets past it. */
 function cantSend(e: unknown): CantSend | undefined {
   if (planRefusedPayments(e)) return 'no_plan';
   if (!(e instanceof ApiError) || e.code !== 'conflict') return undefined;
   if (e.message.includes('Ramp payments are not enabled')) return 'ramp';
+  if (e.message.includes("scoped to this bill's purchase orders")) return 'cards';
   if (e.message.includes('payee')) return 'no_payee';
   return undefined;
 }
@@ -117,6 +118,7 @@ const CANT_SEND: Record<CantSend, string> = {
   no_plan: 'Not on your plan',
   no_payee: 'No bank details for this vendor',
   ramp: "Ramp payments aren't set up",
+  cards: 'Two cards could pay this bill',
 };
 
 function RowLine({ row, detail }: { row: Row; detail: string }) {
@@ -198,6 +200,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const reasons = new Set(cant.map((r) => r.why));
   const noPayee = new Map(cant.filter((r) => r.why === 'no_payee').map((r) => [r.listed.bill.vendor_id, r.listed.bill.vendor_name]));
   const cantTitle = reasons.size > 1 ? "Payvy can't send some of these payments"
+    : reasons.has('cards') ? 'Two cards could pay some of these bills'
     : reasons.has('no_plan') ? NO_PAYMENTS_TITLE
     : reasons.has('ramp') ? "Ramp payments aren't set up"
     : noPayee.size === 1 ? `No bank details in Payvy for ${[...noPayee.values()][0]}`

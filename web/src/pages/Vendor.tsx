@@ -45,6 +45,7 @@ interface VendorDetail {
   auto_pay_limit: Parameters<typeof VendorAutoPayLimit>[0]['limit'];
   payee_invites: PayeeInvite[];
   card: CardOnFile | null;
+  cards: CardOnFile[];
   card_charges: CardCharge[];
   field_examples?: FieldExample[];
   payees: {
@@ -325,7 +326,7 @@ export function VendorPage() {
                   <VendorCardOnFile
                     vendorId={vendor.id}
                     vendorName={vendor.name}
-                    card={detail.card}
+                    cardsOnFile={detail.cards ?? []}
                     charges={detail.card_charges}
                     bills={bills}
                     onChanged={async () => {

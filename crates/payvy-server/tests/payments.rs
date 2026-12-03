@@ -399,7 +399,7 @@ async fn connect(db: &TestDb, mode: &str) {
         &db.state,
         &person("robert"),
         "bank.connect",
-        json!({ "provider": "mercury", "token": TOKEN, "mode": mode, "account_id": CHECKING }),
+        json!({ "provider": "mercury", "token": TOKEN, "mode": mode, "account_id": CHECKING, "replace": true }),
     )
     .await
     .unwrap();

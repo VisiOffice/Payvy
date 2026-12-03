@@ -156,6 +156,11 @@ pub struct Connect {
     environment: Option<String>,
     mode: Option<String>,
     account_id: Option<String>,
+    /// Really retire the live connection and start clean, when it is
+    /// the same account bank.replace_token would keep. Without it,
+    /// connecting again for the same account is refused.
+    #[serde(default)]
+    replace: bool,
 }
 
 /// Rho is read-only: it validates with accounts:read, never retires the
@@ -306,9 +311,28 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
             )));
         }
     };
+    let previous = store::live_paying_connection(&mut cx.tx).await?;
+    let same_account = previous.as_ref().is_some_and(|prev| {
+        prev.provider == "mercury"
+            && prev.environment == environment
+            && prev.account_id == account.id
+    });
+    if same_account && !input.replace {
+        return Err(CommandError::Conflict(format!(
+            "{} is already connected. To swap its token for a new one without detaching its payees and cards, use bank.replace_token; pass replace: true only to retire this connection and start clean",
+            account.name
+        )));
+    }
+    let detaches = match &previous {
+        Some(prev) => {
+            let (payees, cards) = store::connection_dependents(&mut cx.tx, prev.id).await?;
+            Some(json!({ "accepted_payees": payees, "cards_on_file": cards,
+                         "note": "retiring this connection stops those payees and cards applying; bank.replace_token keeps them" }))
+        }
+        None => None,
+    };
     let id = Uuid::new_v4();
     let sealed = bank.sealer.seal(cx.org, &sealed_as(id), token)?;
-    let previous = store::live_paying_connection(&mut cx.tx).await?;
     let replaced = store::retire_paying_connection(&mut cx.tx, cx.now, &cx.actor.name).await?;
     if let Some(old) = &previous {
         remove_webhook(cx, old).await;
@@ -350,7 +374,111 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
             "Mercury sends payments as soon as a person releases them in Payvy. The token must allow this server's IP address."
         }
     };
-    Ok(json!({ "connection": c, "how_payments_work": how, "payment_updates": updates }))
+    let mut out = json!({ "connection": c, "how_payments_work": how, "payment_updates": updates });
+    if let Some(d) = detaches {
+        out["detaches"] = d;
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceToken {
+    token: String,
+    /// Change how payments are sent (request/direct) with the token.
+    mode: Option<String>,
+}
+
+/// Swap the live paying connection's Mercury token for a new one, on
+/// the same connection row, so accepted payees and cards on file keep
+/// applying. The new token must reach the same account; the webhook is
+/// re-registered as on connect, and never fails the command. The token
+/// itself never reaches a result, event, error or log.
+pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value, CommandError> {
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    let bank = cx.bank()?;
+    let current = store::live_paying_connection(&mut cx.tx)
+        .await?
+        .ok_or_else(|| {
+            CommandError::Conflict(
+                "no paying bank is connected; connect one with bank.connect".into(),
+            )
+        })?;
+    if current.provider != "mercury" {
+        return Err(CommandError::Invalid(
+            "only a Mercury token can be replaced this way; reconnect this bank with bank.connect"
+                .into(),
+        ));
+    }
+    let token = input.token.trim();
+    if token.is_empty() {
+        return Err(CommandError::Invalid("token can't be empty".into()));
+    }
+    let mode = match input.mode.as_deref() {
+        None => Mode::parse(&current.mode)
+            .ok_or_else(|| CommandError::Invalid("mode is request or direct".into()))?,
+        Some(m) => Mode::parse(m)
+            .ok_or_else(|| CommandError::Invalid("mode is request or direct".into()))?,
+    };
+    let base = match current.environment.as_str() {
+        "production" => &bank.mercury_production,
+        "sandbox" => &bank.mercury_sandbox,
+        _ => {
+            return Err(CommandError::Invalid(
+                "environment is production or sandbox".into(),
+            ));
+        }
+    };
+    let client = Mercury::new(base, token)?;
+    let accounts = client.accounts().await.map_err(|e| match e {
+        BankError::Unauthorized(m) | BankError::Refused(m) => {
+            CommandError::Invalid(format!("Mercury refused this token: {m}. Payvy first reads the accounts, so the token needs read access to accounts (and transactions and recipients); for approval in Mercury, a Custom token with those plus RequestSendMoney. Mercury can't add scopes to a Custom token later: make a new one"))
+        }
+        e => e.into(),
+    })?;
+    if !accounts
+        .iter()
+        .any(|a| a.status == "active" && a.id == current.account_id)
+    {
+        return Err(CommandError::Conflict(format!(
+            "the new token doesn't reach {} ({}), the account this connection pays from; use bank.connect for a different account",
+            current.account_name, current.account_id
+        )));
+    }
+    if cx.preview {
+        return Ok(json!({ "connection": current, "would_replace_token": true,
+            "account_name": current.account_name, "mode": mode.as_str(),
+            "note": "preview: the token was read against Mercury and nothing was changed" }));
+    }
+    // Delete the old webhook with the NEW token: the usual reason to
+    // replace a token is that the old one is revoked or lacks a
+    // permission, so deleting with it would fail quietly and leave a
+    // stale webhook posting with a secret that is about to be
+    // overwritten. Fall back to the old token only if that fails;
+    // never fail the command.
+    if let Some(id) = &current.webhook_id
+        && client.delete_webhook(id).await.is_err()
+    {
+        remove_webhook(cx, &current).await;
+    }
+    let sealed = bank.sealer.seal(cx.org, &sealed_as(current.id), token)?;
+    let updated = store::update_connection_token(&mut cx.tx, current.id, &sealed, mode.as_str())
+        .await?
+        .ok_or(CommandError::NotFound("bank connection"))?;
+    cx.emit(
+        "bank.token_replaced",
+        updated.id,
+        json!({ "connection_id": updated.id, "account_name": updated.account_name,
+                "replaced_by": cx.actor.name, "at": cx.now,
+                "mode_from": current.mode, "mode_to": updated.mode }),
+    )
+    .await?;
+    let updates = register_webhook(cx, &updated, &client).await;
+    let updated = store::get_connection(&mut cx.tx, updated.id)
+        .await?
+        .unwrap_or(updated);
+    Ok(json!({ "connection": updated, "payment_updates": updates,
+        "note": "payees and cards on file keep applying: they belong to this connection" }))
 }
 
 fn capability(c: &BankConnection) -> &'static str {
