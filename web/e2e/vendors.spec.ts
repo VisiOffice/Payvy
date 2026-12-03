@@ -65,12 +65,17 @@ test("a vendor's page lists its bills and payments together, narrowed by kind an
   await bill({ vendor_id: id, invoice_number: 'VBP-OPEN', invoice_date: '2026-11-10', amount_cents: 12_500 });
   const paid = await bill({ vendor_id: id, invoice_number: 'VBP-PAID', invoice_date: '2026-11-01', amount_cents: 40_000 });
   const headers = { 'x-payvy-client': 'web' };
-  const input = { bill_id: paid, paid_on: '2026-11-15', method: 'check' };
-  const preview = await page.request.post('/api/commands/bill.mark_paid', { headers, data: { mode: 'preview', input } });
-  expect(preview.ok(), await preview.text()).toBeTruthy();
-  const token = ((await preview.json()) as { confirm_token: string }).confirm_token;
-  const done = await page.request.post('/api/commands/bill.mark_paid', { headers, data: { mode: 'commit', input, confirm_token: token } });
-  expect(done.ok(), await done.text()).toBeTruthy();
+  // Released to pay another way, then recorded as paid by check.
+  for (const [command, input] of [
+    ['bill.release', { bill_id: paid, pay_elsewhere: true }],
+    ['bill.mark_paid', { bill_id: paid, paid_on: '2026-11-15', method: 'check' }],
+  ] as const) {
+    const preview = await page.request.post(`/api/commands/${command}`, { headers, data: { mode: 'preview', input } });
+    expect(preview.ok(), await preview.text()).toBeTruthy();
+    const token = ((await preview.json()) as { confirm_token: string }).confirm_token;
+    const done = await page.request.post(`/api/commands/${command}`, { headers, data: { mode: 'commit', input, confirm_token: token } });
+    expect(done.ok(), await done.text()).toBeTruthy();
+  }
 
   await page.goto(`/vendors/${id}`);
   await expect(page.getByRole('heading', { name: 'Bills and payments' })).toBeVisible();

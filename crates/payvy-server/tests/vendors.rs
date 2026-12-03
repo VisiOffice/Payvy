@@ -175,6 +175,14 @@ async fn a_vendors_payments_list_what_was_paid_and_how() {
     common::confirm(
         s,
         &robert,
+        "bill.release",
+        json!({"bill_id": paid, "pay_elsewhere": true}),
+    )
+    .await
+    .unwrap();
+    common::confirm(
+        s,
+        &robert,
         "bill.mark_paid",
         json!({"bill_id": paid, "paid_on": "2027-01-20", "method": "check"}),
     )
