@@ -384,6 +384,7 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "bank.accounts" => bank::accounts(cx, parse(input)?).await,
         "bank.transactions" => bank::transactions(cx, parse(input)?).await,
         "payment.refresh" => payments::refresh(cx, parse(input)?).await,
+        "payment.recheck" => payments::recheck(cx, parse(input)?).await,
         "payment.list" => payments::list(cx, parse(input)?).await,
         "bank.cards" => cards::list_cards(cx, parse(input)?).await,
         "vendor.link_card" => cards::link(cx, parse(input)?).await,

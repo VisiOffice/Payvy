@@ -182,6 +182,14 @@ the same check on demand; `payment.list` shows them):
 | Failed, cancelled, rejected | `failed` / `cancelled` / `rejected` | back to waiting for release, with the reason |
 | ACH returned (watched for 14 days after sending) | `returned` | reopened, waiting for release |
 
+A payment recorded as failed, cancelled or rejected is final for the checker: Payvy does not ask
+about it again. If that record is wrong (the bank changed its answer, or an earlier lookup was
+refused), a person runs `payment.recheck { "payment_id": "…" }`, also on the bill's Activity tab
+as "Check again with the bank". It asks the bank once. Sent marks the payment sent and an open
+bill paid; still in progress makes the payment live again, so the bill can't be released a second
+time; the same answer, a refused lookup, a payment the bank never created, or another live
+payment for the bill changes nothing and says why. Agents can't run it.
+
 ### Updates as they happen
 
 With `PAYVY_WEBHOOK_URL` set (where Mercury can reach this server, e.g.

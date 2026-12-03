@@ -1001,6 +1001,14 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"payment_id\"],\"properties\":{\"payment_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "payment.recheck",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"properties\":{}}",
       "name": "bank.cards",
       "permission": "read",
