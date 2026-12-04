@@ -298,7 +298,7 @@ async fn a_site_reference_explains_a_failed_match_even_with_an_unrecognized_bill
         &db,
         "bill.create",
         json!({"vendor_id":v,"invoice_number":"R-1",
-       "invoice_date":"2027-01-02","amount_cents":9700,"po_number":"WH-85902",
+       "invoice_date":"2027-01-02","amount_cents":19700,"po_number":"WH-85902",
        "service_address":"75 Walnut Road"}),
     )
     .await["bill"]["id"]
@@ -375,4 +375,172 @@ async fn creating_a_site_takes_in_the_purchase_orders_already_at_its_address() {
     assert_eq!(site_of(&ids[1]).await, site);
     assert_eq!(site_of(&ids[2]).await, Value::Null);
     assert_eq!(site_of(&held).await, Value::Null);
+}
+
+async fn addressed_bill(db: &TestDb, v: &str, invoice: &str, address: &str) -> Value {
+    call(
+        db,
+        "bill.create",
+        json!({"vendor_id":v,"invoice_number":invoice,"invoice_date":"2027-01-15",
+        "amount_cents":10000,"service_address":address,"po_number":"LOC-19"}),
+    )
+    .await["bill"]["id"]
+        .clone()
+}
+
+async fn offer(db: &TestDb, bill: &Value) -> Option<Value> {
+    call(db, "bill.get", json!({"bill_id":bill})).await["purchase_orders"]
+        .get("site_offer")
+        .cloned()
+}
+
+#[tokio::test]
+async fn invoice_offer_uses_payable_cents_and_only_grounded_location_references() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let v = vendor(&db.state, &person("admin"), "Service company").await;
+    for (number, reference, expected) in [
+        ("a", None, None),
+        ("b", Some("YARD-7"), Some("YARD-7")),
+        ("c", Some("ABSENT"), None),
+    ] {
+        let b = addressed_bill(&db, &v, number, "71 Walnut Road").await;
+        common::reading::attach_reading(&db,b.as_str().unwrap(),
+            json!({"invoice_number":number,"total_cents":10000,"vendor_reference":reference,"po_number":"LOC-19"}),
+            json!([{"page":1,"method":"pdf_text","text":"Unit YARD-7. Purchase order LOC-19"}])).await;
+        commit(
+            &db.state,
+            &person("reviewer"),
+            "bill.dispute",
+            json!({"bill_id":b,"disputed_cents":2000,"reason":"Incorrect fee"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            offer(&db, &b).await,
+            Some(
+                json!({"service_address":"71 Walnut Road","vendor_reference":expected,"expected_cents":8000})
+            )
+        );
+    }
+    let b = addressed_bill(&db, &v, "d", "Warehouse").await;
+    assert!(offer(&db, &b).await.is_none());
+    for (number, closed) in [("e", "paid"), ("f", "void")] {
+        let b = addressed_bill(&db, &v, number, "12 Lake Avenue").await;
+        assert!(offer(&db, &b).await.is_some());
+        if closed == "paid" {
+            confirm(
+                &db.state,
+                &person("admin"),
+                "bill.release",
+                json!({"bill_id":b}),
+            )
+            .await
+            .unwrap();
+            confirm(
+                &db.state,
+                &person("admin"),
+                "bill.mark_paid",
+                json!({"bill_id":b,"paid_on":"2027-01-17","method":"check"}),
+            )
+            .await
+            .unwrap();
+        } else {
+            confirm(
+                &db.state,
+                &person("admin"),
+                "bill.void",
+                json!({"bill_id":b,"reason":"Duplicate"}),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(offer(&db, &b).await.is_none());
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn creating_from_an_invoice_records_its_source_and_uses_normal_matching() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    call(
+        &db,
+        "person.add",
+        json!({"name":"Manager","actor":"manager","email":"manager@example.com","roles":["admin"]}),
+    )
+    .await;
+    let v = vendor(&db.state, &person("admin"), "Invoice services").await;
+    let other = vendor(&db.state, &person("admin"), "Other services").await;
+    let po=call(&db,"po.create",json!({"vendor_id":v,"po_number":"P1","owner":"manager","authorized_cents":50000,"service_address":"12 Main Street"})).await;
+    call(&db, "po.activate", json!({"po_id":po["id"]})).await;
+    let b = addressed_bill(&db, &v, "G1", "12 Main St.").await;
+    common::reading::attach_reading(
+        &db,
+        b.as_str().unwrap(),
+        json!({"invoice_number":"G1","total_cents":10000,"vendor_reference":"LOC-19"}),
+        json!([{"page":1,"method":"pdf_text","text":"Location LOC-19"}]),
+    )
+    .await;
+    let prefill = offer(&db, &b).await.unwrap();
+    let input = json!({"vendor_id":v,"source_bill_id":b,"name":"Main shop","service_address":prefill["service_address"],"vendor_reference":prefill["vendor_reference"]});
+    let mut wrong = input.clone();
+    wrong["vendor_id"] = json!(other);
+    assert!(matches!(
+        commit(&db.state, &agent("setup"), "site.create", wrong).await,
+        Err(payvy_server::commands::CommandError::Invalid(_))
+    ));
+    let outsider = payvy_server::Actor::administrator(db.add_org().await, "admin");
+    let foreign = vendor(&db.state, &outsider, "Foreign vendor").await;
+    let mut wrong = input.clone();
+    wrong["vendor_id"] = json!(foreign);
+    assert!(matches!(
+        commit(&db.state, &outsider, "site.create", wrong).await,
+        Err(payvy_server::commands::CommandError::NotFound("bill"))
+    ));
+    let receipt = commit(&db.state, &agent("setup"), "site.create", input)
+        .await
+        .unwrap();
+    let site = &receipt["result"]["site"]["id"];
+    assert_eq!(receipt["result"]["joined_po_count"], 1);
+    assert_eq!(receipt["result"]["matched"][0]["bill_id"], b);
+    let mut tx = db
+        .state
+        .store
+        .begin(payvy_store::DEFAULT_ORG)
+        .await
+        .unwrap();
+    let history = payvy_store::list_events(
+        &mut tx,
+        Some(serde_json::from_value(site.clone()).unwrap()),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .find(|e| e.kind == "site.created")
+            .unwrap()
+            .payload["source_bill_id"],
+        b
+    );
+    tx.commit().await.unwrap();
+    assert!(offer(&db, &b).await.is_none());
+    let with_site = addressed_bill(&db, &v, "G2", "25 Other Street").await;
+    let read = call(&db, "bill.get", json!({"bill_id":with_site})).await;
+    assert_eq!(&read["purchase_orders"]["site"]["id"], site);
+    assert!(read["purchase_orders"].get("site_offer").is_none());
+    let unmatched = call(
+        &db,
+        "bill.create",
+        json!({"vendor_id":v,"invoice_number":"G3","invoice_date":"2027-01-15",
+       "amount_cents":10000,"service_address":"12 Main Street","po_number":"DIFFERENT"}),
+    )
+    .await;
+    assert!(offer(&db, &unmatched["bill"]["id"]).await.is_none());
+    db.drop().await;
 }

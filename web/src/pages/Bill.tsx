@@ -1,3 +1,4 @@
+import { InvoiceSiteAction, type SiteOffer } from '../sites/SiteEditor';
 import type { ReviewPayload } from '../documents/LineReview';
 import { toSystemClipboard } from '../documents/clickToCopy';
 import { BillActivity, type BillEvent } from '../bills/BillActivity';
@@ -123,6 +124,7 @@ interface Detail extends ReleaseContext {
     declarations?: { id: string; amount_cents: number; method: string; paid_on: string; declared_by: string }[];
   } | null;
   purchase_orders: {
+    site_offer?: SiteOffer;
     site?: { id: string; name: string; vendor_id: string } | null;
     /** Purchase orders are on for the company; off hides this section. */
     enabled: boolean;
@@ -308,6 +310,8 @@ export function BillPage() {
   const badge = billStatus(status, detail);
   const po = detail.purchase_orders;
   const poOn = po.enabled;
+  const siteAction = po.site_offer && can('site.create') &&
+    <InvoiceSiteAction key={b.id} billId={b.id} vendorId={b.vendor_id} offer={po.site_offer} refresh={load} />;
   const openSuggestion = Boolean(po.suggestion && po.suggestion.po_id);
   const hasUnpermittedException = po.exceptions.some((e) => !e.overridden);
   const poNeedsPerson =
@@ -457,6 +461,7 @@ export function BillPage() {
       {tab === 'details' && (
         <div role="tabpanel" id="bill-details">
           <VStack gap={5}>
+            {!poOn && siteAction}
             <MetadataList>
               <MetadataListItem label="Invoice date">{date(b.invoice_date)}</MetadataListItem>
               <MetadataListItem label="Due">
@@ -573,16 +578,19 @@ export function BillPage() {
 
       {tab === 'purchase-orders' && poOn && (
         <div role="tabpanel" id="bill-purchase-orders">
-          <PoPanel
-            billId={b.id}
-            po={po}
-            copiedText={copiedText}
-            onClearCopied={() => setCopiedText(null)}
-            onRegisterCopyTarget={(fn) => {
-              onCopyRef.current = fn;
-            }}
-            onChange={load}
-          />
+          <VStack gap={3}>
+            {siteAction}
+            <PoPanel
+              billId={b.id}
+              po={po}
+              copiedText={copiedText}
+              onClearCopied={() => setCopiedText(null)}
+              onRegisterCopyTarget={(fn) => {
+                onCopyRef.current = fn;
+              }}
+              onChange={load}
+            />
+          </VStack>
         </div>
       )}
 

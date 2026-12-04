@@ -89,8 +89,9 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     let previous = std::mem::replace(&mut cx.tx, next);
     previous.commit().await.map_err(anyhow::Error::from)?;
     let mut source_pages = Vec::new();
+    let mut vendor_reference_page = None;
     let actor_kind = cx.actor.kind;
-    let read = async {
+    let read: Result<_, String> = async {
         let bytes = storage
             .get(&doc.storage_key)
             .await
@@ -180,7 +181,18 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
             }
         }
 
-        attempt.result.map_err(|e| e.to_string())
+        let out = attempt.result.map_err(|e| e.to_string())?;
+        // The regular reader does not collect line evidence. If it identified a
+        // location number, keep just its corroborating page for the site offer.
+        if !v2
+            && let Some(quote) = out.read.vendor_reference.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            vendor_reference_page = crate::source_text::read(&bytes, kind, &selected_pages)
+                .await
+                .into_iter()
+                .find(|p| evidence::quote_located(quote, Some(p.page), std::slice::from_ref(p)));
+        }
+        Ok(out)
     }
     .await;
 
@@ -205,6 +217,9 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
         "schema_hash":hex::encode(Sha256::digest(serde_json::to_vec(&if v2 {rules::schema_v2()}else{rules::schema()}).unwrap())),
         "source_sha256":doc.sha256,"selected_pages":selected_pages,"arrangement_version":arrangement_version,
         "started_at":started_at,"completed_at":(cx.clock)(),"duration_ms":timer.elapsed().as_millis(),"stale":stale});
+    if let Some(page) = vendor_reference_page {
+        analysis["vendor_reference_page"] = json!(page);
+    }
     let mut found = Vec::new();
     struct RuleContext {
         read: rules::Read,

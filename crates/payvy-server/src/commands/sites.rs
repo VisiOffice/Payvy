@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
+    source_bill_id: Option<Uuid>,
     vendor_id: Uuid,
     name: String,
     service_address: String,
@@ -72,6 +73,7 @@ async fn write(
     site: &Site,
     event: &str,
     reason: Option<String>,
+    source_bill_id: Option<Uuid>,
 ) -> Result<Value, CommandError> {
     if site.expectation.as_ref().is_some_and(|e| !e.valid()) {
         return Err(CommandError::Invalid(
@@ -89,12 +91,11 @@ async fn write(
             CommandError::Internal(e.into())
         }
     })?;
-    cx.emit(
-        event,
-        site.id,
-        json!({"vendor_id":site.vendor_id,"site":site,"reason":reason}),
-    )
-    .await?;
+    let mut payload = json!({"vendor_id":site.vendor_id,"site":site,"reason":reason});
+    if let Some(id) = source_bill_id {
+        payload["source_bill_id"] = json!(id);
+    }
+    cx.emit(event, site.id, payload).await?;
     Ok(json!({"site":site}))
 }
 async fn segments(
@@ -135,6 +136,16 @@ pub async fn create(cx: &mut Cx<'_>, i: Create) -> Result<Value, CommandError> {
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
     requests::visible_vendor(cx, i.vendor_id).await?;
+    if let Some(id) = i.source_bill_id {
+        let bill = store::get_bill_read(&mut cx.tx, id)
+            .await?
+            .ok_or(CommandError::NotFound("bill"))?;
+        if bill.vendor_id != i.vendor_id {
+            return Err(CommandError::Invalid(
+                "the source bill must belong to the site’s vendor".into(),
+            ));
+        }
+    }
     let address = required(i.service_address, "service_address")?;
     let reference = text(i.vendor_reference);
     let mut site = Site {
@@ -157,14 +168,20 @@ pub async fn create(cx: &mut Cx<'_>, i: Create) -> Result<Value, CommandError> {
     if let Some(ids) = i.ledger_segment_ids {
         segments(cx, &mut site, ids).await?;
     }
-    let out = write(cx, &site, "site.created", None).await?;
+    let mut out = write(cx, &site, "site.created", None, i.source_bill_id).await?;
+    let mut joined = 0;
     // The vendor's purchase orders already at this address join the site,
     // by the same plain rule a new purchase order would.
     for po in store::purchase_orders::list_pos(&mut cx.tx, Some(site.vendor_id)).await? {
-        if po.site_id.is_none() && !po.site_assigned_manually {
-            attach(cx, &po, None).await?;
+        if po.site_id.is_none()
+            && !po.site_assigned_manually
+            && attach(cx, &po, None).await? == Some(site.id)
+        {
+            joined += 1;
         }
     }
+    out["joined_po_count"] = json!(joined);
+    out["matched"] = json!(purchase_orders::auto_match_vendor(cx, site.vendor_id).await?);
     Ok(out)
 }
 pub async fn update(cx: &mut Cx<'_>, i: Edit) -> Result<Value, CommandError> {
@@ -187,7 +204,14 @@ pub async fn update(cx: &mut Cx<'_>, i: Edit) -> Result<Value, CommandError> {
     if json!(s) == old {
         return Err(CommandError::Conflict("site is unchanged".into()));
     }
-    write(cx, &s, "site.updated", None).await
+    let reference_changed = old["reference_key"] != json!(s.reference_key);
+    let mut out = write(cx, &s, "site.updated", None, None).await?;
+    if reference_changed {
+        // The reference is a matching identifier: bills waiting on it get
+        // another try, by the same plain rule.
+        out["matched"] = json!(purchase_orders::auto_match_vendor(cx, s.vendor_id).await?);
+    }
+    Ok(out)
 }
 pub async fn retirement(
     cx: &mut Cx<'_>,
@@ -214,6 +238,7 @@ pub async fn retirement(
             "site.reactivated"
         },
         Some(reason),
+        None,
     )
     .await
 }
@@ -283,9 +308,9 @@ pub async fn attach(
     cx: &mut Cx<'_>,
     po: &store::purchase_orders::PurchaseOrder,
     explicit: Option<Uuid>,
-) -> Result<(), CommandError> {
+) -> Result<Option<Uuid>, CommandError> {
     if explicit.is_none() && po.site_assigned_manually {
-        return Ok(());
+        return Ok(po.site_id);
     }
     let id = if let Some(id) = explicit {
         let s = load(cx, id).await?;
@@ -312,7 +337,7 @@ pub async fn attach(
             // person (`po.set_site`) instead of failing the sender's call.
             Err(CommandError::Conflict(_)) if explicit.is_none() => {
                 sites::set_po(&mut cx.tx, po.id, po.site_id, po.site_assigned_manually).await?;
-                return Ok(());
+                return Ok(po.site_id);
             }
             Err(e) => return Err(e),
         }
@@ -324,7 +349,7 @@ pub async fn attach(
             cx.emit_as("workflow", "po.site_set", po.id, event).await?;
         }
     }
-    Ok(())
+    Ok(id)
 }
 pub async fn set_po(cx: &mut Cx<'_>, i: SetPo) -> Result<Value, CommandError> {
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
@@ -645,4 +670,43 @@ pub async fn waiting(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
         }
     }
     Ok(notices)
+}
+
+/// A person's hand match names the vendor's own reference for a site that
+/// has none yet. Refused when another live site of the vendor already uses
+/// it: a reference on two sites would match nothing.
+pub async fn learn_reference(
+    cx: &mut Cx<'_>,
+    site_id: Uuid,
+    reference: &str,
+    bill_id: Uuid,
+) -> Result<(), CommandError> {
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let mut site = sites::get(&mut cx.tx, site_id)
+        .await?
+        .ok_or(CommandError::NotFound("site"))?;
+    let key = reference_key(reference);
+    if let Some(other) = sites::list(&mut cx.tx, site.vendor_id)
+        .await?
+        .into_iter()
+        .find(|s| {
+            s.id != site.id && s.retired_at.is_none() && s.reference_key.as_deref() == Some(&key)
+        })
+    {
+        return Err(CommandError::Conflict(format!(
+            "{} already uses the reference {reference:?}",
+            other.name
+        )));
+    }
+    site.vendor_reference = Some(reference.to_owned());
+    site.reference_key = Some(key);
+    write(
+        cx,
+        &site,
+        "site.updated",
+        Some(format!("learned from bill {bill_id}")),
+        None,
+    )
+    .await?;
+    Ok(())
 }

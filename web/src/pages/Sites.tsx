@@ -1,31 +1,23 @@
-import { useCallback, useEffect, useState, type ComponentProps } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'react-router';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
-import { DateInput } from '@astryxdesign/core/DateInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
-import { MultiSelector } from '@astryxdesign/core/MultiSelector';
-import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
+import { SiteEditor, type Expectation, type Segment } from '../sites/SiteEditor';
 import { findings, type SitePeriod } from '../sites/period';
 import { Page } from '../Page';
 import { run } from '../api/client';
-import { date, cents, dollars, money } from '../money';
+import { date, money } from '../money';
 import { Allowed, useCan } from '../permissions';
 import { billStatus } from '../status';
 
-interface Expectation {
-  cadence: 'monthly' | 'every_days';
-  every_days?: number;
-  expected_cents: number;
-  anchor_date: string;
-}
 interface Entry {
   po_id: string;
   po_number: string;
@@ -54,7 +46,7 @@ interface Site {
   periods?: SitePeriod[];
   entries?: Entry[];
 }
-type Segment = { value: string; label: string };
+
 function expectation(e: Expectation) {
   return `${money(e.expected_cents)} ${e.cadence === 'monthly' ? 'monthly' : `every ${e.every_days} days`}`;
 }
@@ -170,118 +162,6 @@ export function VendorSites({ vendorId }: { vendorId: string }) {
         </Dialog>
       )}
     </VStack>
-  );
-}
-
-function SiteEditor({
-  vendorId,
-  site,
-  segments,
-  close,
-  saved,
-}: {
-  vendorId: string;
-  site: Site | null;
-  segments: Segment[];
-  close: () => void;
-  saved: () => Promise<void>;
-}) {
-  const [name, setName] = useState(site?.name ?? '');
-  const [address, setAddress] = useState(site?.service_address ?? '');
-  const [reference, setReference] = useState(site?.vendor_reference ?? '');
-  const [cadence, setCadence] = useState<Expectation['cadence'] | 'none'>(
-    site?.expectation?.cadence ?? 'none',
-  );
-  const [amount, setAmount] = useState(site?.expectation ? dollars(site.expectation.expected_cents) : '');
-  const [anchor, setAnchor] = useState(site?.expectation?.anchor_date ?? '');
-  const [days, setDays] = useState(String(site?.expectation?.every_days ?? 28));
-  const [ids, setIds] = useState<string[]>(site?.ledger_segment_ids ?? []);
-  const [error, setError] = useState('');
-  const expected = cents(amount);
-  const valid =
-    name.trim() &&
-    address.trim() &&
-    (cadence === 'none' ||
-      (expected !== null &&
-        anchor &&
-        (cadence === 'monthly' ||
-          (Number.isInteger(Number(days)) && Number(days) >= 1 && Number(days) <= 366))));
-  async function save() {
-    const fields = {
-      name,
-      vendor_reference: reference.trim() || null,
-      expectation:
-        cadence === 'none'
-          ? null
-          : {
-              cadence,
-              expected_cents: expected!,
-              anchor_date: anchor,
-              ...(cadence === 'every_days' ? { every_days: Number(days) } : {}),
-            },
-      ...(ids.join() !== (site?.ledger_segment_ids ?? []).join() ? { ledger_segment_ids: ids } : {}),
-    };
-    try {
-      if (site) await run('site.update', { site_id: site.id, ...fields });
-      else await run('site.create', { vendor_id: vendorId, service_address: address, ...fields });
-      await saved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }
-  return (
-    <Dialog isOpen purpose="form" width={500} onOpenChange={(open) => !open && close()}>
-      <DialogHeader title={site ? 'Edit site' : 'New site'} onOpenChange={(open) => !open && close()} />
-      <VStack gap={3} padding={3}>
-        <TextInput label="Site name" value={name} onChange={setName} isRequired />
-        <TextInput
-          label="Service address"
-          value={address}
-          onChange={setAddress}
-          isReadOnly={!!site}
-          isRequired
-        />
-        <TextInput label="Vendor reference" value={reference} onChange={setReference} />
-        <Selector
-          label="Expected invoice"
-          value={cadence}
-          onChange={(v) => setCadence(v as typeof cadence)}
-          options={[
-            { value: 'none', label: 'No expectation' },
-            { value: 'monthly', label: 'Monthly' },
-            { value: 'every_days', label: 'Every set number of days' },
-          ]}
-        />
-        {cadence !== 'none' && (
-          <>
-            <TextInput label="Expected amount" value={amount} onChange={setAmount} />
-            <DateInput
-              label="First period starts"
-              format="date"
-              value={(anchor || undefined) as ComponentProps<typeof DateInput>['value']}
-              onChange={(v) => setAnchor(v ?? '')}
-              isRequired
-            />
-            {cadence === 'every_days' && (
-              <TextInput label="Days per period" value={days} onChange={setDays} />
-            )}
-          </>
-        )}
-        {segments.length > 0 && (
-          <MultiSelector label="Ledger segments" value={ids} onChange={setIds} options={segments} />
-        )}
-        {error && <Banner status="error" title={error} />}
-        <HStack gap={2} hAlign="end">
-          <Button label="Cancel" variant="ghost" onClick={close} />
-          <Button
-            label={site ? 'Save changes' : 'Create site'}
-            variant="primary"
-            isDisabled={!valid}
-            clickAction={save}
-          />
-        </HStack>
-      </VStack>
-    </Dialog>
   );
 }
 

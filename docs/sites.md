@@ -10,6 +10,12 @@ People and agents with Prepare permission can use `site.create`, `site.update`, 
 
 A bill belongs to a site only when every live allocation points to a PO of that same site. The bill page links there. Site information adds context to the PO diagnosis. Matching still requires the invoice itself to identify a qualifying PO under its pinned matching policy.
 
+## From an invoice
+
+On an open bill, choose **Create site from this invoice** under Purchase orders (under Details if purchase orders are off). The same action appears when reviewing a filed invoice. It is offered when the service address has a usable street key, the vendor has no live site at that address, and none of the bill’s live allocations names a site.
+
+The form starts with the service address and payable amount. A reading’s explicitly identified location reference is offered only when its value is found in the stored invoice text. Enter a site name and choose a cadence if you want an expectation. Saving uses `site.create` and records its optional `source_bill_id` in the creation event. The result reports how many POs joined this site and which waiting bills matched.
+
 ## Expected invoices
 
 Supply an expectation at creation or update. Send `expectation: null` to clear it.
@@ -36,3 +42,21 @@ Findings appear on the site and in Waiting on you. The bill’s PO panel shows i
 A person with Pay permission can link a card directly to sites using `vendor.link_card` with `site_ids`, or change an existing card through `vendor.card_set_sites`. Each live site has at most one scoped card. New periods inherit that scope when their POs are attached. The resolver checks PO scopes, the bill’s site scope, then a general vendor card. A bill split across sites never picks a site card. If the sites have competing cards and no PO-specific card wins, release waits for a person. The vendor charges a resolved card. Payvy sends no bank transfer.
 
 Site coding defaults use the connected ledger’s segment identifiers. Pick one active, posting segment per type. Line-specific coding has priority, then site defaults, then the ledger’s ordinary defaults. Posting validates the current ledger catalog. VisiBooks currently accepts one segment per bill line and refuses a posting that would lose a second dimension.
+
+## The vendor's own reference
+
+A vendor often prints its own number for a location (an account, unit or container number) that the
+purchase orders never carried, because it is only known once the first invoice arrives. The site
+keeps it as `vendor_reference`.
+
+- Automatic matching compares an invoice's printed reference with a PO's number, the PO's vendor
+  reference and **its site's vendor reference**, by the same exact key (letters and digits only,
+  whole value). Nothing else about the rule changes: the period rule, full cover and no tie-break
+  still apply, and an address never matches through a site.
+- A reference that two live sites of a vendor share names neither.
+- A person teaches it from an invoice: when matching a bill by hand (`po.match_apply` evidence or
+  `po.match_tag`), a quote tagged as the vendor reference that is found in the invoice text is saved
+  on the PO's site when the site has none. A quote not found in the text is refused; a site that
+  already has a different reference is changed only with `site.update`. Agents cannot do this.
+- When a site gains or changes its reference (learned or `site.update`), the vendor's open,
+  unmatched bills are tried again and recorded as agent `workflow`.

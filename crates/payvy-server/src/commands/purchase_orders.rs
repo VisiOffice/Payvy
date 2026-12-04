@@ -2397,6 +2397,54 @@ pub async fn ensure_payable(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<(), C
     Ok(())
 }
 
+/// A reference can seed a new site only when this bill's own reading names it
+/// and the printed value is grounded in the document by the same rule as a hand tag.
+async fn invoice_site_offer(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+    payable: Cents,
+) -> Result<Option<Value>, CommandError> {
+    use payvy_domain::{
+        invoice_evidence::{SourcePage, quote_located},
+        purchase_orders::street_key,
+    };
+    let Some((address, key)) = bill
+        .service_address
+        .as_deref()
+        .and_then(|a| street_key(a).map(|key| (a, key)))
+    else {
+        return Ok(None);
+    };
+    if store::sites::live_address_exists(&mut cx.tx, bill.vendor_id, &key).await? {
+        return Ok(None);
+    }
+    let reference = super::extract::bill_reading(cx, bill)
+        .await?
+        .and_then(|(_, reading)| {
+            let value = reading
+                .draft
+                .as_ref()
+                .and_then(|d| d["vendor_reference"].as_str())
+                .or_else(|| {
+                    reading
+                        .answer
+                        .as_ref()
+                        .and_then(|a| a["vendor_reference"].as_str())
+                })?
+                .trim();
+            let analysis = reading.analysis?;
+            let pages: Vec<SourcePage> = if let Some(page) = analysis.get("vendor_reference_page") {
+                vec![serde_json::from_value(page.clone()).ok()?]
+            } else {
+                serde_json::from_value(analysis.get("source_pages")?.clone()).ok()?
+            };
+            quote_located(value, None, &pages).then(|| value.to_owned())
+        });
+    Ok(Some(
+        json!({"service_address":address,"vendor_reference":reference,"expected_cents":payable}),
+    ))
+}
+
 /// What bill.get shows beside the invoice, and what the web app renders.
 pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, CommandError> {
     let on = enabled(cx).await?;
@@ -2464,6 +2512,13 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     // flag_only policies show beside the bill without blocking it.
     let (policies, policy_version) = policies_for_bill(cx, bill).await?;
     let mut notices = Vec::new();
+    let payable = super::bills::payable(cx, bill).await?.1;
+    let offer =
+        if bill.state == payvy_domain::bills::State::Open && site_ids.iter().all(Option::is_none) {
+            invoice_site_offer(cx, bill, payable).await?
+        } else {
+            None
+        };
     let site_id = payvy_domain::sites::bill_site(site_ids);
     let site = match site_id {
         Some(id) => store::sites::get(&mut cx.tx, id)
@@ -2545,12 +2600,12 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     } else {
         None
     };
-    Ok(json!({
+    let mut view = json!({
         "enabled": on,
         "can_override": can_override,
         "overridden_by": holding.as_ref().map(|o| o.created_by.clone()),
         "covered_cents": covered,
-        "uncovered_cents": super::bills::payable(cx, bill).await?.1 - covered,
+        "uncovered_cents": payable - covered,
         "allocations": rows,
         "site":site,"diagnosis": diagnosis,
         "suggestion": open_suggestion,
@@ -2570,7 +2625,11 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
                     "paid_outside": policies.paid_outside.as_str(),
                     "matching": policies.matching.as_str(),
                     "version": policy_version },
-    }))
+    });
+    if let Some(offer) = offer {
+        view["site_offer"] = offer;
+    }
+    Ok(view)
 }
 
 #[derive(Deserialize)]
@@ -2875,12 +2934,17 @@ async fn place_bill(
         let a = po_store::amounts(&mut cx.tx, po).await?;
         unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
     }
+    let site_refs = site_references(cx, bill.vendor_id).await?;
     let candidates: Vec<_> = locked
         .iter()
         .zip(&unbilled)
         .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
             po_number: &po.po_number,
             vendor_reference: po.vendor_reference.as_deref(),
+            site_reference: po
+                .site_id
+                .and_then(|id| site_refs.get(&id))
+                .map(String::as_str),
             service_address: po.service_address.as_deref(),
             unbilled_cents: left,
             in_period: !payvy_domain::purchase_orders::outside_period(
@@ -2945,6 +3009,31 @@ async fn place_bill(
 /// The caller holds a PO already, so nothing here waits on a lock: a bill
 /// or PO another write holds is skipped and placed by a person, or at the
 /// next PO change.
+/// Each live site's vendor reference, for the exact comparison in
+/// `auto_match`. A retired site's reference names nothing, and neither does
+/// one that two live sites share.
+async fn site_references(
+    cx: &mut Cx<'_>,
+    vendor: Uuid,
+) -> Result<std::collections::HashMap<Uuid, String>, CommandError> {
+    let live: Vec<_> = store::sites::list(&mut cx.tx, vendor)
+        .await?
+        .into_iter()
+        .filter(|s| s.retired_at.is_none() && s.reference_key.is_some())
+        .collect();
+    // A reference on two sites names neither.
+    Ok(live
+        .iter()
+        .filter(|s| {
+            live.iter()
+                .filter(|o| o.reference_key == s.reference_key)
+                .count()
+                == 1
+        })
+        .filter_map(|s| s.vendor_reference.clone().map(|r| (s.id, r)))
+        .collect())
+}
+
 pub async fn auto_match_vendor(
     cx: &mut Cx<'_>,
     vendor_id: Uuid,
@@ -4892,12 +4981,17 @@ async fn diagnose_bill(
         let a = po_store::amounts(&mut cx.tx, po).await?;
         unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
     }
+    let site_refs = site_references(cx, bill.vendor_id).await?;
     let candidates: Vec<_> = active
         .iter()
         .zip(&unbilled)
         .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
             po_number: &po.po_number,
             vendor_reference: po.vendor_reference.as_deref(),
+            site_reference: po
+                .site_id
+                .and_then(|id| site_refs.get(&id))
+                .map(String::as_str),
             service_address: po.service_address.as_deref(),
             unbilled_cents: left,
             in_period: !payvy_domain::purchase_orders::outside_period(
@@ -5015,6 +5109,7 @@ async fn save_evidence_tags(
     let mut seen = std::collections::HashSet::new();
     let mut fill_po: Option<String> = None;
     let mut fill_addr: Option<String> = None;
+    let mut learned_site = false;
 
     for item in evidence {
         let field = item.field.as_str();
@@ -5051,16 +5146,65 @@ async fn save_evidence_tags(
                             .as_deref()
                             == Some(key.as_str())
                 });
-                match found {
+                // The PO's site keeps the vendor's own reference for the
+                // location. A quote equal to it is that identifier; when the
+                // site has none yet, a person's grounded "vendor reference"
+                // quote teaches it.
+                let mut via_site = None;
+                let mut site_notes = Vec::new();
+                if found.is_none() {
+                    for po in allocated_pos {
+                        let Some(site_id) = po.site_id else { continue };
+                        let Some(site) = store::sites::get(&mut cx.tx, site_id).await? else {
+                            continue;
+                        };
+                        if site.retired_at.is_some() {
+                            continue;
+                        }
+                        match &site.reference_key {
+                            Some(k) if *k == key => {
+                                via_site = Some(po);
+                                break;
+                            }
+                            Some(_) => site_notes.push(format!(
+                                "site {} has reference {}; change it with site.update if that is wrong",
+                                site.name,
+                                site.vendor_reference.as_deref().unwrap_or_default()
+                            )),
+                            None if field == "vendor_reference" => {
+                                if !payvy_domain::invoice_evidence::quote_located(
+                                    &quote,
+                                    item.page,
+                                    &source_pages,
+                                ) {
+                                    return Err(CommandError::Invalid(format!(
+                                        "quote {quote:?} was not found in the invoice text, so it cannot become {}'s reference",
+                                        site.name
+                                    )));
+                                }
+                                super::sites::learn_reference(cx, site.id, &quote, bill.id).await?;
+                                learned_site = true;
+                                via_site = Some(po);
+                                break;
+                            }
+                            None => site_notes.push(format!(
+                                "site {} has no reference yet; tag this as the vendor's own reference to save it there",
+                                site.name
+                            )),
+                        }
+                    }
+                }
+                match found.or(via_site) {
                     Some(po) => (po, key),
                     None => {
-                        let available: Vec<String> = allocated_pos
+                        let mut available: Vec<String> = allocated_pos
                             .iter()
                             .map(|po| match &po.vendor_reference {
                                 Some(vr) => format!("{} (vendor ref {})", po.po_number, vr),
                                 None => po.po_number.clone(),
                             })
                             .collect();
+                        available.extend(site_notes);
                         return Err(CommandError::Invalid(format!(
                             "quote {quote:?} does not match the allocated PO's number or vendor reference (allocated PO has: {})",
                             available.join(", ")
@@ -5193,6 +5337,11 @@ async fn save_evidence_tags(
             }),
         )
         .await?;
+    }
+    if learned_site {
+        // The site's new reference is an identifier now: the vendor's other
+        // waiting bills get another try, by the same plain rule.
+        Box::pin(auto_match_vendor(cx, bill.vendor_id)).await?;
     }
     Ok(saved)
 }
@@ -5750,12 +5899,17 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         let a = po_store::amounts(&mut cx.tx, po).await?;
         unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
     }
+    let site_refs = site_references(cx, bill.vendor_id).await?;
     let candidates: Vec<_> = locked
         .iter()
         .zip(&unbilled)
         .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
             po_number: &po.po_number,
             vendor_reference: po.vendor_reference.as_deref(),
+            site_reference: po
+                .site_id
+                .and_then(|id| site_refs.get(&id))
+                .map(String::as_str),
             service_address: po.service_address.as_deref(),
             unbilled_cents: left,
             in_period: !payvy_domain::purchase_orders::outside_period(
