@@ -75,7 +75,22 @@ impl Store {
 
     /// A transaction scoped to one organization by row-level security.
     pub async fn begin(&self, org_id: Uuid) -> anyhow::Result<Tx> {
-        let mut tx = self.pool.begin().await?;
+        Self::scope(self.pool.begin().await?, org_id).await
+    }
+
+    /// Keep an entire list response (totals, workflow facts and rows) on one
+    /// snapshot, including the role check that authorizes it.
+    pub async fn begin_list(&self, org_id: Uuid) -> anyhow::Result<Tx> {
+        Self::scope(
+            self.pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .await?,
+            org_id,
+        )
+        .await
+    }
+
+    async fn scope(mut tx: Tx, org_id: Uuid) -> anyhow::Result<Tx> {
         sqlx::query("SELECT set_config('payvy.org_id', $1, true)")
             .bind(org_id.to_string())
             .execute(&mut *tx)
@@ -982,6 +997,8 @@ pub async fn bill_id_by_external_ref(
         .await?;
     Ok(row.map(|r| r.get("id")))
 }
+
+pub mod bill_list;
 
 pub async fn list_bills(
     tx: &mut Tx,

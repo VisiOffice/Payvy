@@ -612,3 +612,19 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-po-qty-table tr:first-child td { border-top: 0; }
 .payvy-po-qty-table .payvy-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .payvy-po-qty-sub { display: block; font-size: 11px; color: var(--color-text-secondary); margin-top: 2px; }
+
+/* Bill list controls stay visible while a wide table scrolls within its own frame. */
+.payvy-bill-tabs { min-width: 0; max-width: 100%; overflow-x: auto; }
+.payvy-bill-count { color: var(--color-text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.payvy-bill-toolbar, .payvy-bill-filter-buttons, .payvy-bill-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.payvy-bill-toolbar > :first-child { flex: 1 1 220px; min-width: 0; max-width: 430px; margin-right: auto; }
+.payvy-bill-filter-mobile { display: none; }
+.payvy-bill-results { min-width: 0; display: grid; gap: 12px; }
+.payvy-bill-results > button { justify-self: center; }
+.payvy-bill-filter-form { display: grid; gap: 12px; padding: 12px; width: min(300px, 80vw); max-height: 70dvh; overflow: auto; }
+.payvy-bill-vendors { display: grid; gap: 6px; max-height: 200px; overflow-y: auto; }
+@media (max-width: 640px) {
+  .payvy-bill-filter-buttons { display: none; }
+  .payvy-bill-filter-mobile { display: block; }
+  .payvy-bill-toolbar > :first-child { flex-basis: 100%; max-width: none; }
+}

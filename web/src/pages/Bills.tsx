@@ -1,76 +1,245 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Page } from '../Page';
 import { run } from '../api/client';
-import { BillsTable, statusOf, type Listed } from '../bills/BillsTable';
+import { BillsTable, type Listed } from '../bills/BillsTable';
 import { BulkBar } from '../bills/BulkActions';
+import { WaitingBills } from '../bills/WaitingBills';
+import { FilterChips, ListFilters, type Vendor } from '../bills/ListFilters';
+import { readView, sorts, tabs, type TabId, type Update } from '../bills/view';
+import { money } from '../money';
+
+interface Total {
+  count: number;
+  total_cents: number;
+}
+interface Result {
+  bills: Listed[];
+  tabs: Record<TabId, Total>;
+  total: Total;
+  next_cursor: string | null;
+  truncated: boolean;
+}
+
+function Search({
+  value,
+  update,
+  onPending,
+}: {
+  value: string;
+  update: Update;
+  onPending: (pending: boolean) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const updateView = useRef(update);
+  useLayoutEffect(() => {
+    updateView.current = update;
+  }, [update]);
+  useLayoutEffect(() => {
+    setDraft(value);
+    onPending(false);
+    return () => clearTimeout(timer.current);
+  }, [value, onPending]);
+  return (
+    <TextInput
+      label="Search bills"
+      isLabelHidden
+      type="search"
+      placeholder="Search vendor or invoice…"
+      value={draft}
+      onChange={(text) => {
+        clearTimeout(timer.current);
+        setDraft(text);
+        onPending(text.trim() !== value);
+        timer.current = setTimeout(() => {
+          if (text.trim() !== value) updateView.current({ q: text.trim() || null });
+        }, 250);
+      }}
+      width="100%"
+    />
+  );
+}
+
+function AllBills() {
+  const [params, setParams] = useSearchParams();
+  const view = useMemo(() => readView(params), [params]);
+  const update = useCallback<Update>(
+    (changes) => {
+      const next = new URLSearchParams(params);
+      for (const [key, value] of Object.entries(changes)) {
+        next.delete(key);
+        for (const v of Array.isArray(value) ? value : value ? [value] : []) next.append(key, v);
+      }
+      if (next.toString() !== params.toString()) setParams(next);
+    },
+    [params, setParams],
+  );
+  const [typing, setTyping] = useState(false);
+  const [loaded, setData] = useState<(Result & { view: typeof view }) | null>(null);
+  const data = loaded?.view === view ? loaded : null;
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState(new Set<string>());
+  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [vendorError, setVendorError] = useState('');
+  const generation = useRef(0);
+  const loading = useRef(false);
+  useEffect(() => {
+    let live = true;
+    run<{ vendors: Vendor[] }>('vendor.list', {})
+      .then((r) => {
+        if (live) setVendors(r.result.vendors);
+      })
+      .catch((e) => {
+        if (live) setVendorError(e.message);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const load = useCallback(
+    (cursor?: string) => {
+      if (cursor && loading.current) return;
+      const id = ++generation.current;
+      loading.current = true;
+      setBusy(true);
+      setError('');
+      if (!cursor) {
+        setSelected(new Set());
+        setData(null);
+      }
+      run<Result>('bill.list', { ...view.input, cursor })
+        .then(({ result }) => {
+          if (generation.current !== id) return;
+          setData((prev) => ({
+            ...result, view,
+            bills: cursor && prev?.view === view ? [...prev.bills, ...result.bills] : result.bills,
+          }));
+        })
+        .catch((e) => {
+          if (generation.current === id) setError(e.message);
+        })
+        .finally(() => {
+          if (generation.current === id) {
+            loading.current = false;
+            setBusy(false);
+          }
+        });
+    },
+    [view],
+  );
+  useEffect(() => {
+    load();
+    return () => {
+      generation.current++;
+    };
+  }, [load]);
+  const sortChoices = Object.entries(sorts).filter(
+    ([k]) => !['released_desc', 'paid_desc'].includes(k) || k === view.tab.sort || k === view.sort,
+  );
+  const changeTab = (id: string) =>
+    update({
+      tab: id === 'open' ? null : id,
+      sort: null,
+      status: null,
+      ...(view.dateField === 'paid' && id !== 'all' && id !== 'paid' && { date: null, from: null, to: null }),
+    });
+  return (
+    <Page
+      wide
+      title="All bills"
+      eyebrow="Accounts payable"
+      actions={<Button label="Add invoices" href="/inbox" variant="primary" size="sm" />}
+    >
+      <div className="payvy-bill-tabs">
+        <TabList value={view.tab.id} onChange={changeTab} hasDivider role="tablist">
+          {tabs.map((t) => (
+            <Tab
+              key={t.id}
+              value={t.id}
+              panelId="bill-results"
+              label={t.label}
+              endContent={
+                <span className="payvy-bill-count">{data?.tabs[t.id].count.toLocaleString() ?? '…'}</span>
+              }
+            />
+          ))}
+        </TabList>
+      </div>
+      <div className="payvy-bill-toolbar">
+        <Search value={view.q ?? ''} update={update} onPending={setTyping} />
+        <ListFilters view={view} vendors={vendors} error={vendorError} update={update} />
+        <Selector
+          label="Sort bills"
+          isLabelHidden
+          value={view.sort}
+          onChange={(sort) => update({ sort: sort === view.tab.sort ? null : sort })}
+          options={sortChoices.map(([value, label]) => ({ value, label }))}
+          width={165}
+        />
+      </div>
+      <FilterChips view={view} vendors={vendors} update={update} />
+      <section
+        id="bill-results"
+        role="tabpanel"
+        aria-label={view.tab.label}
+        className="payvy-bill-results"
+        aria-busy={busy || typing}
+      >
+        {error && <Banner status="error" title="Couldn't load bills" description={error} />}
+        {(typing || (!data && busy)) && <Spinner label="Loading bills" />}
+        {!typing && data && (
+          <>
+            <div className="payvy-list-caption">
+              {data.total.count.toLocaleString()} {data.total.count === 1 ? 'bill' : 'bills'} ·{' '}
+              {money(data.total.total_cents)}
+            </div>
+            {data.truncated && (
+              <p>
+                Workflow statuses cover the newest 5,000 matching open bills. Narrow the filters to see the
+                rest.
+              </p>
+            )}
+            {data.bills.length === 0 ? (
+              <EmptyState title="No matching bills" description="Try another tab or change the filters." />
+            ) : (
+              <>
+                <BulkBar
+                  bills={data.bills.filter((r) => selected.has(r.bill.id))}
+                  onClear={() => setSelected(new Set())}
+                  onDone={() => load()}
+                />
+                <BillsTable
+                  bills={data.bills}
+                  paidDate={view.tab.id === 'paid'}
+                  selectedIds={selected}
+                  onSelectedIdsChange={setSelected}
+                />
+                {data.next_cursor && (
+                  <Button
+                    label={busy ? 'Loading…' : 'Load more'}
+                    variant="secondary"
+                    isDisabled={busy}
+                    onClick={() => load(data.next_cursor!)}
+                  />
+                )}
+              </>
+            )}
+          </>
+        )}
+      </section>
+    </Page>
+  );
+}
 
 export function Bills({ mine = false }: { mine?: boolean }) {
-  const [rows, setRows] = useState<Listed[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
-  const [status, setStatus] = useState('all');
-  const [sort, setSort] = useState('newest');
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-
-  // Only the latest request may fill the list: a slow answer for one view
-  // must not land after the person has moved to the other.
-  const request = useRef(0);
-  const load = useCallback(() => {
-    const id = ++request.current;
-    setRows(null); setError(null);
-    run<{ bills: Listed[] }>('bill.list', mine ? { mine: true } : { limit: 200 })
-      .then(r => { if (request.current === id) setRows(r.result.bills); })
-      .catch(e => { if (request.current === id) setError(e.message); });
-  }, [mine]);
-  useEffect(() => { load(); }, [load]);
-
-  const selected = useMemo(() => (rows ?? []).filter(r => selectedIds.has(r.bill.id)), [rows, selectedIds]);
-
-  const filtered = useMemo(() => {
-    const needle = search.trim().toLocaleLowerCase();
-    const list = (rows ?? []).filter(row => {
-      const s = statusOf(row);
-      const matches = status === 'all' || (status === 'open' ? !['paid', 'rejected', 'void'].includes(s) : s === status);
-      return matches && `${row.bill.vendor_name} ${row.bill.invoice_number}`.toLocaleLowerCase().includes(needle);
-    });
-    if (sort === 'amount') list.sort((a, b) => b.bill.amount_cents - a.bill.amount_cents);
-    if (sort === 'due') list.sort((a, b) => (a.bill.due_date ?? '9999').localeCompare(b.bill.due_date ?? '9999'));
-    return list;
-  }, [rows, search, status, sort]);
-
-  return <Page wide title={mine ? 'Waiting on you' : 'All bills'} eyebrow="Accounts payable"
-    description="Every invoice, from arrival to payment."
-    actions={<Button label="Add invoices" href="/inbox" variant="primary" size="sm" />}>
-    <div className="payvy-toolbar">
-      <TextInput label="Search bills" isLabelHidden type="search" placeholder="Search vendor or invoice…" value={search} onChange={setSearch} width="100%" />
-      <Selector label="Bill status" isLabelHidden value={status} onChange={setStatus} width={190} options={[
-        { value: 'all', label: 'All statuses' }, { value: 'open', label: 'Open bills' },
-        { value: 'awaiting_approval', label: 'Needs approval' }, { value: 'awaiting_release', label: 'Ready to pay' },
-        { value: 'held', label: 'On hold' }, { value: 'paid', label: 'Paid' },
-      ]} />
-      <Selector label="Sort bills" isLabelHidden value={sort} onChange={setSort} width={180} options={[
-        { value: 'newest', label: 'Newest first' }, { value: 'due', label: 'Due date' }, { value: 'amount', label: 'Largest amount' },
-      ]} />
-    </div>
-    {error && <Banner status="error" title="Couldn't load bills" description={error} />}
-    {!rows && !error && <Spinner label="Loading bills" />}
-    {rows && <>
-      <div className="payvy-list-caption"><span>{filtered.length} {filtered.length === 1 ? 'bill' : 'bills'}{search || status !== 'all' ? ` of ${rows.length}` : ''}</span>
-        {rows.length === 200 && <span>Most recent 200 bills. Search and filters apply to these bills.</span>}</div>
-      {!rows.length ? <EmptyState title="No bills yet" description="Add an invoice to get started. Bills also arrive by email." />
-        : !filtered.length ? <EmptyState title="No matching bills" description="Try another vendor, invoice number, or status." />
-        : <>
-            {!mine && <BulkBar bills={selected} onClear={() => setSelectedIds(new Set())}
-              onDone={() => { setSelectedIds(new Set()); load(); }} />}
-            <BillsTable bills={filtered} selectedIds={mine ? undefined : selectedIds}
-              onSelectedIdsChange={mine ? undefined : setSelectedIds} />
-          </>}
-    </>}
-  </Page>;
+  return mine ? <WaitingBills /> : <AllBills />;
 }

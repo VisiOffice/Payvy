@@ -174,7 +174,11 @@ pub async fn run(
         return Err(CommandError::PersonOnly(spec.name));
     }
     let preview = matches!(mode, Mode::Preview);
-    let mut tx = state.store.begin(actor.org_id).await?;
+    let mut tx = if name == "bill.list" {
+        state.store.begin_list(actor.org_id).await?
+    } else {
+        state.store.begin(actor.org_id).await?
+    };
     if matches!(name, "person.add" | "person.remove" | "person.set_roles") {
         store::lock_roles(&mut tx, actor.org_id).await?;
     }

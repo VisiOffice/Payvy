@@ -79,7 +79,7 @@ test('Ramp OAuth stages funding selection, confirms replacement, and maps a spec
   await release.getByRole('button', { name: 'Pay it another way' }).click();
   await expect(release.getByText(/Payvy won't send this payment/)).toBeVisible();
   await release.getByRole('button', { name: 'Release', exact: true }).click();
-  await expect(page.getByText('Released', { exact: true })).toBeVisible();
+  await expect(page.getByText('To be marked paid', { exact: true })).toBeVisible();
   const mapping = await agent<{ connection_id: string; destinations: { recipient_id: string; instrument_id: string; fingerprint: string }[] }>('bank.recipients', { recipient_id: '00000000-0000-4000-8000-000000000001' });
   await agent('vendor.propose_payee', { vendor_id: vendorId, connection_id: mapping.connection_id, recipient_id: mapping.destinations[0]!.recipient_id,
     method: 'ach', instrument_id: mapping.destinations[0]!.instrument_id, instrument_fingerprint: mapping.destinations[0]!.fingerprint });

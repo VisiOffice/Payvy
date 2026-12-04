@@ -79,7 +79,7 @@ test('customer funding on a PO gates a bill until a person records it', async ({
   await expect(page.getByText('Funded', { exact: true }).first()).toBeVisible();
   await page.getByRole('button', { name: 'Pay…' }).click();
   await page.getByRole('dialog').getByRole('button', { name: /^Release/ }).click();
-  await expect(page.getByText('Released', { exact: true })).toBeVisible();
+  await expect(page.getByText('To be marked paid', { exact: true })).toBeVisible();
 
   // Reset for the withdrawal half: a second bill, funded, then withdrawn
   // before release brings the banner back.

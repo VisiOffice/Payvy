@@ -103,3 +103,11 @@ disputed and payable amounts; lists show a Disputed badge and the amount
 that will be paid. `vendor.get` reports open dispute count and total,
 and the vendor page lists each open dispute with a link to its bill.
 `bill.disputes` lists disputes across bills.
+
+On All bills, the tab caption sums the payable amounts of every matching
+bill. Search, vendor, date and amount filters also apply to each tab's
+count. The same view is available through `bill.list`. Set `counts: true`
+for tab totals, and pass `next_cursor` back as `cursor` with the same
+filters and sort to continue. Workflow-status counts evaluate up to 5,000
+matching open bills. A response with `truncated: true` still gives exact
+state totals for Open, Paid and All.

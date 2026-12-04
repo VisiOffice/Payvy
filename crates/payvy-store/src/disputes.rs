@@ -140,30 +140,22 @@ pub async fn counting_disputed_cents(tx: &mut Tx, bill_id: Uuid) -> anyhow::Resu
     .await?)
 }
 
-/// (disputed cents, payable cents) for many bills at once.
-pub async fn disputed_for_bills(
-    tx: &mut Tx,
-    bill_ids: &[Uuid],
-    amounts: &[(Uuid, i64)],
-) -> anyhow::Result<std::collections::HashMap<Uuid, (i64, i64)>> {
-    let rows = sqlx::query(
-        "SELECT bill_id, COALESCE(sum(disputed_cents),0)::bigint AS disputed FROM bill_disputes \
-         WHERE bill_id = ANY($1) AND (status='open' OR outcome IN ('written_off','credited') OR remainder_bill_id IS NOT NULL) GROUP BY bill_id",
-    )
-    .bind(bill_ids)
-    .fetch_all(&mut **tx)
-    .await?;
-    let by_bill: std::collections::HashMap<Uuid, i64> = rows
+// Only disputed bills need a special amount. Pass those sparse adjustments
+// into SQL so paging, sort and aggregates all consume the domain calculation.
+pub async fn disputed_payables(tx: &mut Tx) -> anyhow::Result<(Vec<Uuid>, Vec<i64>)> {
+    let rows = sqlx::query("SELECT b.id,b.amount_cents,sum(d.disputed_cents)::bigint AS disputed
+        FROM bill_disputes d JOIN bills b ON b.id=d.bill_id
+        WHERE d.status='open' OR d.outcome IN ('written_off','credited') OR d.remainder_bill_id IS NOT NULL
+        GROUP BY b.id").fetch_all(&mut **tx).await?;
+    Ok(rows
         .iter()
-        .map(|r| (r.get("bill_id"), r.get("disputed")))
-        .collect();
-    Ok(amounts
-        .iter()
-        .map(|(id, amount)| {
-            let disputed = by_bill.get(id).copied().unwrap_or(0);
-            (*id, (disputed, amount - disputed))
+        .map(|r| {
+            (
+                r.get::<Uuid, _>("id"),
+                payvy_domain::bills::payable_cents(r.get("amount_cents"), r.get("disputed")),
+            )
         })
-        .collect())
+        .unzip())
 }
 
 pub async fn close_dispute(

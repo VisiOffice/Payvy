@@ -21,7 +21,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { preview as previewCommand, run } from '../api/client';
 import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
-import { billStatus, eventLabel } from '../status';
+import { type ReleaseContext, billStatus, eventLabel } from '../status';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
@@ -65,7 +65,7 @@ interface PoSuggestion {
   model: string | null;
 }
 
-interface Detail {
+interface Detail extends ReleaseContext {
   invoice_review_pages_changed: boolean;
   invoice_review?: { id:string; version:number; document_id:string; created_by:string; summary_reason:string | null; payload:ReviewPayload } | null;
   bill: BillT & { created_by: string; created_at: string };
@@ -289,7 +289,7 @@ export function BillPage() {
   }
 
   const isOpen = !['paid', 'released', 'rejected', 'void'].includes(status);
-  const badge = billStatus(status);
+  const badge = billStatus(status, detail);
   const po = detail.purchase_orders;
   const poOn = po.enabled;
   const openSuggestion = Boolean(po.suggestion && po.suggestion.po_id);
