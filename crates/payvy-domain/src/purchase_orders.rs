@@ -1105,6 +1105,42 @@ pub fn check_located_hints(
     }
 }
 
+// ── Customer funding ────────────────────────────────────────────────────────
+//
+// Funding is recorded on a purchase order by the system that sent it (or
+// a person): the customer has paid, in full or in part, for what the PO
+// covers. Amounts are the customer's and are never compared with PO or
+// bill amounts.
+
+/// What one recorded funding row says, for the derived rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FundingEntry {
+    /// The customer has paid in full for what this PO covers.
+    pub full: bool,
+    /// The row was withdrawn (a refund or a returned payment).
+    pub withdrawn: bool,
+}
+
+/// A PO is funded when at least one live (not withdrawn) row says the
+/// customer paid in full.
+pub fn po_funded(entries: &[FundingEntry]) -> bool {
+    entries.iter().any(|e| e.full && !e.withdrawn)
+}
+
+/// Whether a PO counts as part funded for display: a live partial row
+/// and no live full row.
+pub fn po_part_funded(entries: &[FundingEntry]) -> bool {
+    !po_funded(entries) && entries.iter().any(|e| !e.withdrawn)
+}
+
+/// A bill is customer funded when it carries the `customer_funded`
+/// signal, or it has at least one live allocation and every PO it is
+/// allocated on is funded. An unmatched bill is not funded by the
+/// second route.
+pub fn bill_funded(has_signal: bool, allocated_po_funded: &[bool]) -> bool {
+    has_signal || (!allocated_po_funded.is_empty() && allocated_po_funded.iter().all(|f| *f))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,6 +1159,30 @@ mod tests {
             period_start: None,
             period_end: None,
         }
+    }
+
+    #[test]
+    fn funding_rules() {
+        let entry = |full: bool, withdrawn: bool| FundingEntry { full, withdrawn };
+        // A PO: no rows, partial only, full, full then withdrawn, two rows.
+        assert!(!po_funded(&[]));
+        assert!(!po_funded(&[entry(false, false)]));
+        assert!(po_part_funded(&[entry(false, false)]));
+        assert!(po_funded(&[entry(true, false)]));
+        assert!(!po_funded(&[entry(true, true)]));
+        assert!(!po_part_funded(&[entry(true, true)]));
+        assert!(po_funded(&[entry(false, false), entry(true, false)]));
+        assert!(po_funded(&[entry(true, true), entry(true, false)]));
+        assert!(!po_funded(&[entry(false, true), entry(true, true)]));
+
+        // A bill: no allocation, one PO, two POs (one unfunded), signal.
+        assert!(!bill_funded(false, &[]));
+        assert!(bill_funded(false, &[true]));
+        assert!(!bill_funded(false, &[false]));
+        assert!(!bill_funded(false, &[true, false]));
+        assert!(bill_funded(false, &[true, true]));
+        assert!(bill_funded(true, &[]));
+        assert!(bill_funded(true, &[false]));
     }
 
     #[test]

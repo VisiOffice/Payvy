@@ -206,6 +206,30 @@ export function Inbox() {
         </VStack>
       )}
 
+      {data && (view === 'all' || view === 'changes') && (data.funding_withdrawn?.length ?? 0) > 0 && (
+        <VStack gap={3}>
+          <Heading level={2}>Customer funding withdrawn</Heading>
+          {data.funding_withdrawn!.map((n) => (
+            <Card key={n.bill_id}>
+              <VStack gap={2}>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Text weight="semibold">{n.vendor_name} {n.invoice_number}</Text>
+                  <Badge label="Released, not paid" variant="warning" />
+                </HStack>
+                <Text type="supporting">
+                  Customer funding was withdrawn after this bill was released
+                  {n.unfunded_pos.length > 0 ? ` (PO ${n.unfunded_pos.map((x) => x.po_number).join(', PO ')} is not funded)` : ''}
+                  {n.reason ? `: ${n.reason}` : ''}. Nothing is reversed; no action is needed.
+                </Text>
+                <HStack gap={2} hAlign="end">
+                  <Button label="Open bill" variant="ghost" href={`/bills/${n.bill_id}`} />
+                </HStack>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
+
       {data && (view === 'all' || view === 'changes') && ((data.requests?.length ?? 0) + (data.requests_sent_back?.length ?? 0)) > 0 && (
         <VStack gap={3}>
           <Heading level={2}>Requests</Heading>
@@ -508,6 +532,7 @@ function changes(d: InboxData) {
     d.payee_changes.filter((c) => c.proposal.can_accept !== false).length +
     d.workflow_proposals.length +
     (d.request_workflow_proposals?.length ?? 0) +
+    (d.funding_withdrawn?.length ?? 0) +
     (d.requests?.length ?? 0) +
     (d.requests_sent_back?.length ?? 0)
   );

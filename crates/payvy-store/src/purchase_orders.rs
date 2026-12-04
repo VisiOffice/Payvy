@@ -1532,6 +1532,214 @@ pub async fn outside_payments_for_po(
     Ok(rows.iter().map(outside_payment).collect())
 }
 
+// ── Customer funding on a PO ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FundingRow {
+    pub id: Uuid,
+    pub po_id: Uuid,
+    pub event_key: String,
+    pub status: String,
+    pub received_cents: Cents,
+    pub due_cents: Option<Cents>,
+    pub funded_on: NaiveDate,
+    pub method: Option<String>,
+    pub reference: Option<String>,
+    pub note: Option<String>,
+    pub recorded_by: String,
+    pub recorded_at: DateTime<Utc>,
+    /// When an update last took this row from full to partial.
+    pub downgraded_at: Option<DateTime<Utc>>,
+    pub withdrawn_by: Option<String>,
+    pub withdrawn_at: Option<DateTime<Utc>>,
+    pub withdrawn_reason: Option<String>,
+}
+
+macro_rules! funding_cols {
+    () => {
+        "id, po_id, event_key, status, received_cents, due_cents, funded_on, method, reference, \
+         note, recorded_by, recorded_at, downgraded_at, withdrawn_by, withdrawn_at, withdrawn_reason"
+    };
+}
+
+fn funding_row(r: &PgRow) -> FundingRow {
+    FundingRow {
+        id: r.get("id"),
+        po_id: r.get("po_id"),
+        event_key: r.get("event_key"),
+        status: r.get("status"),
+        received_cents: r.get("received_cents"),
+        due_cents: r.get("due_cents"),
+        funded_on: r.get("funded_on"),
+        method: r.get("method"),
+        reference: r.get("reference"),
+        note: r.get("note"),
+        recorded_by: r.get("recorded_by"),
+        recorded_at: r.get("recorded_at"),
+        downgraded_at: r.get("downgraded_at"),
+        withdrawn_by: r.get("withdrawn_by"),
+        withdrawn_at: r.get("withdrawn_at"),
+        withdrawn_reason: r.get("withdrawn_reason"),
+    }
+}
+
+pub struct NewFunding<'a> {
+    pub po_id: Uuid,
+    pub event_key: &'a str,
+    pub status: &'a str,
+    pub received_cents: Cents,
+    pub due_cents: Option<Cents>,
+    pub funded_on: NaiveDate,
+    pub method: Option<&'a str>,
+    pub reference: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub recorded_by: &'a str,
+    pub recorded_at: DateTime<Utc>,
+}
+
+pub async fn funding_for_po(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Vec<FundingRow>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        funding_cols!(),
+        " FROM po_funding WHERE po_id = $1 ORDER BY recorded_at, id"
+    ))
+    .bind(po_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(funding_row).collect())
+}
+
+pub async fn funding_for_pos(tx: &mut Tx, po_ids: &[Uuid]) -> anyhow::Result<Vec<FundingRow>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        funding_cols!(),
+        " FROM po_funding WHERE po_id = ANY($1) ORDER BY recorded_at, id"
+    ))
+    .bind(po_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(funding_row).collect())
+}
+
+pub async fn funding_by_key(
+    tx: &mut Tx,
+    po_id: Uuid,
+    event_key: &str,
+    lock: bool,
+) -> anyhow::Result<Option<FundingRow>> {
+    let row = if lock {
+        sqlx::query(concat!(
+            "SELECT ",
+            funding_cols!(),
+            " FROM po_funding WHERE po_id = $1 AND event_key = $2 FOR UPDATE"
+        ))
+        .bind(po_id)
+        .bind(event_key)
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        sqlx::query(concat!(
+            "SELECT ",
+            funding_cols!(),
+            " FROM po_funding WHERE po_id = $1 AND event_key = $2"
+        ))
+        .bind(po_id)
+        .bind(event_key)
+        .fetch_optional(&mut **tx)
+        .await?
+    };
+    Ok(row.as_ref().map(funding_row))
+}
+
+pub async fn insert_funding(
+    tx: &mut Tx,
+    org: Uuid,
+    n: &NewFunding<'_>,
+) -> anyhow::Result<FundingRow> {
+    let row = sqlx::query(concat!(
+        "INSERT INTO po_funding (id, org_id, po_id, event_key, status, received_cents, due_cents, \
+         funded_on, method, reference, note, recorded_by, recorded_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ",
+        funding_cols!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .bind(n.po_id)
+    .bind(n.event_key)
+    .bind(n.status)
+    .bind(n.received_cents)
+    .bind(n.due_cents)
+    .bind(n.funded_on)
+    .bind(n.method)
+    .bind(n.reference)
+    .bind(n.note)
+    .bind(n.recorded_by)
+    .bind(n.recorded_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(funding_row(&row))
+}
+
+/// `downgraded_at` is set when this update takes the row from full to
+/// partial; otherwise the stored value stands.
+pub async fn update_funding(
+    tx: &mut Tx,
+    id: Uuid,
+    n: &NewFunding<'_>,
+    downgraded_at: Option<DateTime<Utc>>,
+) -> anyhow::Result<FundingRow> {
+    let row = sqlx::query(concat!(
+        "UPDATE po_funding SET status = $2, received_cents = $3, due_cents = $4, funded_on = $5, \
+         method = $6, reference = $7, note = $8, \
+         downgraded_at = COALESCE($9, downgraded_at) WHERE id = $1 RETURNING ",
+        funding_cols!()
+    ))
+    .bind(id)
+    .bind(n.status)
+    .bind(n.received_cents)
+    .bind(n.due_cents)
+    .bind(n.funded_on)
+    .bind(n.method)
+    .bind(n.reference)
+    .bind(n.note)
+    .bind(downgraded_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(funding_row(&row))
+}
+
+pub async fn withdraw_funding(
+    tx: &mut Tx,
+    id: Uuid,
+    by: &str,
+    at: DateTime<Utc>,
+    reason: &str,
+) -> anyhow::Result<FundingRow> {
+    let row = sqlx::query(concat!(
+        "UPDATE po_funding SET withdrawn_by = $2, withdrawn_at = $3, withdrawn_reason = $4 \
+         WHERE id = $1 RETURNING ",
+        funding_cols!()
+    ))
+    .bind(id)
+    .bind(by)
+    .bind(at)
+    .bind(reason)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(funding_row(&row))
+}
+
+/// Bills with a live (not released) allocation on this PO.
+pub async fn bills_allocated_to_po(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    let ids = sqlx::query_scalar(
+        "SELECT DISTINCT bill_id FROM po_allocations WHERE po_id = $1 AND state <> 'released' ORDER BY bill_id",
+    )
+    .bind(po_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(ids)
+}
+
 pub async fn live_outside_payments_for_po(
     tx: &mut Tx,
     po_id: Uuid,

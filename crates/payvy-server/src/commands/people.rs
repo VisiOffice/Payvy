@@ -239,6 +239,9 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 declared_paid_outside: None,
                 card_conflict: None,
                 disputed: None,
+                customer_funded: super::purchase_orders::bill_customer_funded(cx, bill.id)
+                    .await?
+                    .mark,
                 auto_pay_limit: limits.for_vendor(bill.vendor_id),
                 now: cx.now,
             },

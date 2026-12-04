@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::{CommandError, Cx, documents, extract, payments, text};
 
 /// The workflow a bill follows: the version it arrived under.
-async fn workflow_of(cx: &mut Cx<'_>, bill: &Bill) -> Result<Workflow, CommandError> {
+pub(crate) async fn workflow_of(cx: &mut Cx<'_>, bill: &Bill) -> Result<Workflow, CommandError> {
     Ok(match bill.workflow_id {
         Some(id) => store::workflows_by_id(&mut cx.tx, &[id])
             .await?
@@ -43,6 +43,8 @@ async fn evaluate_with_outside(
     let payable_by_override = super::purchase_orders::payable_by_override(cx, bill).await?;
     let card_conflict = super::cards::card_conflict(cx, bill).await?;
     let disputed = dispute_reason(cx, bill).await?;
+    let funded = super::purchase_orders::bill_customer_funded(cx, bill.id).await?;
+    let customer_funded = funded.mark.clone();
     Ok(workflow::evaluate(
         workflow,
         &Facts {
@@ -56,6 +58,7 @@ async fn evaluate_with_outside(
             declared_paid_outside,
             card_conflict,
             disputed,
+            customer_funded,
             auto_pay_limit,
             now: cx.now,
         },

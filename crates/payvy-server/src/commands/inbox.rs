@@ -21,6 +21,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         return Ok(json!({
             "bills": [], "payee_changes": [], "workflow_proposals": [],
             "request_workflow_proposals": [],
+            "funding_withdrawn": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
         }));
@@ -119,14 +120,40 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
     }
 
+    // Funding withdrawn after release: a notice with no action, for
+    // people who can release, on bills released and not yet paid.
+    let mut funding_withdrawn = Vec::new();
+    if cx.can("bill.release") {
+        for bill in store::released_unpaid_bills(&mut cx.tx).await? {
+            if let Some(funding) =
+                super::purchase_orders::funding_withdrawn_notice(cx, &bill).await?
+            {
+                let vendor_name = name_of(&mut cx.tx, bill.vendor_id).await?;
+                funding_withdrawn.push(json!({
+                    "bill_id": bill.id, "vendor_id": bill.vendor_id,
+                    "vendor_name": vendor_name,
+                    "invoice_number": bill.invoice_number,
+                    "amount_cents": bill.amount_cents,
+                    "released_at": bill.released_at,
+                    "reason": funding.withdrawal_reason,
+                    "unfunded_pos": funding.po_funded.iter()
+                        .filter(|(_, _, f)| !f)
+                        .map(|(id, n, _)| json!({ "po_id": id, "po_number": n }))
+                        .collect::<Vec<_>>(),
+                }));
+            }
+        }
+    }
+
     Ok(json!({
         "bills": bills,
         "payee_changes": payees,
         "workflow_proposals": workflows,
         "request_workflow_proposals": request_workflow_proposals,
+        "funding_withdrawn": funding_withdrawn,
         "requests": requests,
         "requests_sent_back": requests_sent_back,
         "count": yours + actionable_payees + workflows.len()
-            + request_workflow_proposals.len() + request_count,
+            + request_workflow_proposals.len() + funding_withdrawn.len() + request_count,
     }))
 }
