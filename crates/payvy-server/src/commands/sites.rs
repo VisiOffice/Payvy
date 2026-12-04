@@ -218,6 +218,27 @@ pub async fn retirement(
     .await
 }
 
+/// A site made by mistake goes away only while nothing uses it. One with
+/// purchase orders or a card has history and is retired instead.
+pub async fn delete(cx: &mut Cx<'_>, i: Id) -> Result<Value, CommandError> {
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let s = load(cx, i.site_id).await?;
+    if !sites::unused(&mut cx.tx, s.id).await? {
+        return Err(CommandError::Conflict(format!(
+            "{} has purchase orders or a card; retire it instead",
+            s.name
+        )));
+    }
+    sites::delete(&mut cx.tx, s.id).await?;
+    cx.emit(
+        "site.deleted",
+        s.id,
+        json!({"vendor_id":s.vendor_id,"site":s}),
+    )
+    .await?;
+    Ok(json!({"deleted":true,"site_id":s.id,"vendor_id":s.vendor_id}))
+}
+
 /// A present address always decides, even if it has no usable key.
 pub fn plain_site<'a>(
     sites: &'a [Site],
@@ -436,6 +457,7 @@ async fn view(
             .collect::<Vec<_>>()
     );
     v["card_last_four"] = json!(settings.last_four);
+    v["deletable"] = json!(sites::unused(&mut cx.tx, s.id).await?);
     if detail {
         v["periods"] = json!(periods);
         let mut entries = Vec::new();

@@ -36,3 +36,9 @@ Findings appear on the site and in Waiting on you. The bill’s PO panel shows i
 A person with Pay permission can link a card directly to sites using `vendor.link_card` with `site_ids`, or change an existing card through `vendor.card_set_sites`. Each live site has at most one scoped card. New periods inherit that scope when their POs are attached. The resolver checks PO scopes, the bill’s site scope, then a general vendor card. A bill split across sites never picks a site card. If the sites have competing cards and no PO-specific card wins, release waits for a person. The vendor charges a resolved card. Payvy sends no bank transfer.
 
 Site coding defaults use the connected ledger’s segment identifiers. Pick one active, posting segment per type. Line-specific coding has priority, then site defaults, then the ledger’s ordinary defaults. Posting validates the current ledger catalog. VisiBooks currently accepts one segment per bill line and refuses a posting that would lose a second dimension.
+
+## Deleting a site
+
+`site.delete` removes a site made by mistake, and only while nothing uses it: no purchase order is
+attached to it and no card is scoped to it. The deletion is recorded as `site.deleted` with the
+site's details. Once a site has a purchase order or a card it has history, and is retired instead.

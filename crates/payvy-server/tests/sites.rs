@@ -376,3 +376,67 @@ async fn creating_a_site_takes_in_the_purchase_orders_already_at_its_address() {
     assert_eq!(site_of(&ids[2]).await, Value::Null);
     assert_eq!(site_of(&held).await, Value::Null);
 }
+
+/// A site made on the wrong vendor can be deleted while nothing uses it;
+/// one with a purchase order keeps its history and is only retired.
+#[tokio::test]
+async fn an_unused_site_can_be_deleted_and_a_used_one_cannot() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    let v = vendor(&db.state, &person("admin"), "Wrong vendor").await;
+    let mistake = call(
+        &db,
+        "site.create",
+        json!({"vendor_id":v,"name":"Mistake","service_address":"444 North Canon Drive"}),
+    )
+    .await["site"]["id"]
+        .clone();
+    let listed = call(&db, "site.list", json!({"vendor_id":v})).await;
+    assert_eq!(listed["sites"][0]["deletable"], true);
+    // Retired or live makes no difference: unused is what counts.
+    call(
+        &db,
+        "site.retire",
+        json!({"site_id":mistake,"reason":"wrong vendor"}),
+    )
+    .await;
+    call(&db, "site.delete", json!({"site_id":mistake})).await;
+    assert_eq!(
+        call(&db, "site.list", json!({"vendor_id":v})).await["sites"],
+        json!([])
+    );
+    // The address is free again.
+    let used = call(
+        &db,
+        "site.create",
+        json!({"vendor_id":v,"name":"Yard","service_address":"444 North Canon Drive"}),
+    )
+    .await["site"]["id"]
+        .clone();
+    call(
+        &db,
+        "po.create",
+        json!({"vendor_id":v,"po_number":"P1","service_address":"444 N Canon Dr"}),
+    )
+    .await;
+    assert_eq!(
+        call(&db, "site.list", json!({"vendor_id":v})).await["sites"][0]["deletable"],
+        false
+    );
+    let refused = commit(
+        &db.state,
+        &person("admin"),
+        "site.delete",
+        json!({"site_id":used}),
+    )
+    .await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("retire it instead")
+    );
+    db.drop().await;
+}

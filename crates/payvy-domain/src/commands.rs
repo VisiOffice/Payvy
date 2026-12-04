@@ -1257,6 +1257,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["site_id","reason"],"properties":{"site_id":{"type":"string","format":"uuid"},"reason":{"type":"string"}}}"#,
     },
     CommandSpec {
+        name: "site.delete",
+        summary: "Delete a site made by mistake. Only a site nothing uses can be deleted: once a purchase order is attached to it or a card is scoped to it, retire it instead so its history stays.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["site_id"],"properties":{"site_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
         name: "site.reactivate",
         summary: "Reactivate a retired site with a reason.",
         tier: RiskTier::Routine,

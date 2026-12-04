@@ -11,6 +11,7 @@ import { Link } from '@astryxdesign/core/Link';
 import { MultiSelector } from '@astryxdesign/core/MultiSelector';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { findings, type SitePeriod } from '../sites/period';
@@ -49,6 +50,7 @@ interface Site {
   retired_at: string | null;
   retirement_reason?: string | null;
   card_last_four?: string | null;
+  deletable?: boolean;
   next_period_start?: string | null;
   findings: SitePeriod[];
   periods?: SitePeriod[];
@@ -64,6 +66,7 @@ export function VendorSites({ vendorId }: { vendorId: string }) {
   const [error, setError] = useState('');
   const [edit, setEdit] = useState<Site | 'new' | null>(null);
   const [retire, setRetire] = useState<Site | null>(null);
+  const [remove, setRemove] = useState<Site | null>(null);
   const [reason, setReason] = useState('');
   const [actionError, setActionError] = useState('');
   const load = useCallback(async () => {
@@ -125,6 +128,17 @@ export function VendorSites({ vendorId }: { vendorId: string }) {
                   setActionError('');
                 }}
               />
+              {s.deletable && (
+                <Button
+                  label="Delete"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setRemove(s);
+                    setActionError('');
+                  }}
+                />
+              )}
             </HStack>
           </Allowed>
         </article>
@@ -140,6 +154,33 @@ export function VendorSites({ vendorId }: { vendorId: string }) {
             setEdit(null);
           }}
         />
+      )}
+      {remove && (
+        <Dialog isOpen onOpenChange={(open) => !open && setRemove(null)} purpose="form">
+          <DialogHeader title={`Delete ${remove.name}?`} />
+          <VStack gap={3} padding={3}>
+            <Text>
+              Nothing uses this site yet, so it can be deleted. A site with purchase orders or a card is retired instead.
+            </Text>
+            {actionError && <Banner status="error" title={actionError} />}
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="ghost" onClick={() => setRemove(null)} />
+              <Button
+                label="Delete site"
+                variant="destructive"
+                clickAction={async () => {
+                  try {
+                    await run('site.delete', { site_id: remove.id });
+                    await load();
+                    setRemove(null);
+                  } catch (e) {
+                    setActionError((e as Error).message);
+                  }
+                }}
+              />
+            </HStack>
+          </VStack>
+        </Dialog>
       )}
       {retire && (
         <Dialog isOpen onOpenChange={(open) => !open && setRetire(null)} purpose="form">

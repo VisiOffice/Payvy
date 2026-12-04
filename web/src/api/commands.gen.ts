@@ -1621,6 +1621,10 @@ export interface SiteRetireInput {
   reason: string;
 }
 
+export interface SiteDeleteInput {
+  site_id: string;
+}
+
 export interface SiteReactivateInput {
   site_id: string;
   reason: string;
@@ -3125,6 +3129,7 @@ export interface CommandInputs {
   "site.create": SiteCreateInput;
   "site.update": SiteUpdateInput;
   "site.retire": SiteRetireInput;
+  "site.delete": SiteDeleteInput;
   "site.reactivate": SiteReactivateInput;
   "site.list": SiteListInput;
   "site.get": SiteGetInput;
@@ -3363,6 +3368,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "site.create": { tier: "routine", personOnly: false, summary: "Record a recurring service site for a vendor." },
   "site.update": { tier: "routine", personOnly: false, summary: "Edit the name, reference, expected invoices or coding defaults of a site." },
   "site.retire": { tier: "routine", personOnly: false, summary: "Retire a site with a reason and preserve its history." },
+  "site.delete": { tier: "routine", personOnly: false, summary: "Delete a site made by mistake. Only a site nothing uses can be deleted: once a purchase order is attached to it or a card is scoped to it, retire it instead so its history stays." },
   "site.reactivate": { tier: "routine", personOnly: false, summary: "Reactivate a retired site with a reason." },
   "site.list": { tier: "read", personOnly: false, summary: "List sites of a visible vendor with recurring invoice findings." },
   "site.get": { tier: "read", personOnly: false, summary: "Read the periods, purchase orders and invoices for a visible site." },
