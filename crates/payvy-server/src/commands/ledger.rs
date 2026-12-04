@@ -67,15 +67,25 @@ async fn post_bill_at(
     // The service period the bill covers, from the first allocated PO
     // that names one.
     let mut service_period = None;
-    for a in payvy_store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await? {
-        if let Some(po) = payvy_store::purchase_orders::get_po(&mut cx.tx, a.po_id).await?
-            && let (Some(start), Some(end)) = (po.period_start, po.period_end)
-        {
-            service_period = Some((start, end));
-            break;
+    let mut site_ids = Vec::new();
+    for a in store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await? {
+        let po = store::purchase_orders::get_po(&mut cx.tx, a.po_id).await?;
+        site_ids.push(po.as_ref().and_then(|p| p.site_id));
+        if service_period.is_none() {
+            service_period = po.and_then(|p| p.period_start.zip(p.period_end));
         }
     }
+    let site = payvy_domain::sites::bill_site(site_ids);
+    let site_segment_ids = match site {
+        Some(id) => store::sites::get(&mut cx.tx, id)
+            .await?
+            .filter(|s| s.ledger_connection_id == Some(connection.id))
+            .map(|s| s.ledger_segment_ids)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let draft = payvy_ledger::BillDraft {
+        site_segment_ids,
         bill_id: bill.id,
         service_period,
         post_date,

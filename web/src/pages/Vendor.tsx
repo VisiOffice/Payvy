@@ -46,7 +46,8 @@ import {
   type ProjectedCustomField,
 } from '../customFields/CustomFields';
 
-type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
+import { VendorSites } from './Sites';
+type VendorTab = 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
@@ -145,7 +146,7 @@ function CompanyVendorPage() {
 
   const rawTab = params.get('tab');
   const tab: VendorTab =
-    rawTab === 'payment'
+    rawTab === 'sites' ? 'sites' : rawTab === 'payment'
       ? 'payment'
       : rawTab === 'purchase-orders' && poEnabled
         ? 'purchase-orders'
@@ -239,6 +240,7 @@ function CompanyVendorPage() {
           endContent={paymentAttention > 0 ? <Badge label={String(paymentAttention)} variant="warning" /> : undefined}
         />
         {poEnabled && <Tab value="purchase-orders" label="Purchase orders" panelId="vendor-purchase-orders" />}
+        <Tab value="sites" label="Sites" panelId="vendor-sites" />
         <Tab value="rules" label="Rules" panelId="vendor-rules" />
         <Tab
           value="workflow"
@@ -441,6 +443,7 @@ function CompanyVendorPage() {
         </div>
       )}
 
+      {tab === 'sites' && <div role="tabpanel" id="vendor-sites"><VendorSites key={vendor.id} vendorId={vendor.id} /></div>}
       {tab === 'rules' && (
         <div role="tabpanel" id="vendor-rules">
           <VendorRules
@@ -571,6 +574,7 @@ function OwnedVendorPage() {
             canEdit={false}
           />
         </div>
+        <VendorSites key={v.id} vendorId={v.id} />
         <VendorPaperwork documents={detail.documents} requests={detail.requests} />
       </VStack>
     </Page>

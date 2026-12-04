@@ -190,6 +190,10 @@ pub async fn set_card_pos(
     card_id: Uuid,
     po_ids: &[Uuid],
 ) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vendor_card_sites WHERE vendor_card_id=$1")
+        .bind(card_id)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("DELETE FROM vendor_card_pos WHERE vendor_card_id = $1")
         .bind(card_id)
         .execute(&mut **tx)
@@ -212,6 +216,10 @@ pub async fn set_card_pos(
 }
 
 pub async fn set_card_general(tx: &mut Tx, card_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vendor_card_sites WHERE vendor_card_id=$1")
+        .bind(card_id)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("DELETE FROM vendor_card_pos WHERE vendor_card_id = $1")
         .bind(card_id)
         .execute(&mut **tx)
@@ -274,6 +282,10 @@ pub async fn remove_vendor_card(
     by: &str,
     at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vendor_card_sites WHERE vendor_card_id=$1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("DELETE FROM vendor_card_pos WHERE vendor_card_id = $1")
         .bind(id)
         .execute(&mut **tx)
@@ -604,4 +616,16 @@ pub async fn live_cards_for_vendors(
         AND connection_id IN (SELECT id FROM bank_connections WHERE retired_at IS NULL AND mode <> 'read_only') ORDER BY linked_at,id"))
         .bind(vendors).fetch_all(&mut **tx).await?;
     Ok(rows.iter().map(card).collect())
+}
+
+pub async fn set_card_sites(
+    tx: &mut Tx,
+    org: Uuid,
+    id: Uuid,
+    sites: &[Uuid],
+) -> anyhow::Result<()> {
+    set_card_pos(tx, org, id, &[]).await?;
+    sqlx::query("INSERT INTO vendor_card_sites(org_id,vendor_card_id,site_id) SELECT $1,$2,s FROM unnest($3::uuid[]) s")
+        .bind(org).bind(id).bind(sites).execute(&mut **tx).await?;
+    Ok(())
 }

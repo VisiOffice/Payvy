@@ -118,3 +118,7 @@ so running it again changes nothing.
 - Mercury webhooks nudging `card.sync` (today it polls).
 
 A charge pairs on the payable amount: a charge for the full invoiced amount on a disputed bill is not paired automatically and waits for a person. See `docs/disputes.md`.
+
+## Recurring sites
+
+A card can also be scoped to a vendor’s service sites with `vendor.card_set_sites` or `site_ids` on `vendor.link_card`. PO-specific cards have first priority. A single derived bill site supplies its site-scoped card next, followed by the general card. This carries the same card across new period POs at the site. Charge pairing still runs per resolved card. [Recurring sites](sites.md)

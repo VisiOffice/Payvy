@@ -60,6 +60,7 @@ interface VendorPolicy {
   vendor_id: string;
   version: number;
   over_period: 'flag_only' | 'require_full_cover';
+  site_expectation: 'flag_only' | 'enforce';
   quantity_matching: 'flag_only' | 'enforce';
   paid_outside: 'person_confirms' | 'accept_from_source';
   matching: 'plain' | 'suggest' | 'auto';
@@ -259,6 +260,12 @@ export function VendorPoSettings({
                 description="Off: an invoice dated outside its PO's service period is flagged beside the bill and never blocks payment. On: it doesn't count as covered, so the bill can't be paid until a person permits it."
               />
               <Switch
+                label="Hold extra site invoices and unexpected amounts"
+                value={policy.site_expectation === 'enforce'}
+                isDisabled={busy || !canPolicy}
+                changeAction={(v: boolean) => void savePolicy({ site_expectation: v ? 'enforce' : 'flag_only' })}
+              />
+              <Switch
                 label="Over-billed quantities and rates block payment"
                 value={policy.quantity_matching === 'enforce'}
                 isDisabled={busy || !canPolicy}
@@ -365,7 +372,7 @@ export function VendorPoSettings({
     </section>
   );
 
-  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'quantity_matching' | 'paid_outside' | 'matching' | 'period_rule'>>) {
+  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'site_expectation' | 'quantity_matching' | 'paid_outside' | 'matching' | 'period_rule'>>) {
     setBusy(true);
     try {
       const r = await run<VendorPolicy>('po.policy_set', { vendor_id: vendorId, ...patch });

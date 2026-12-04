@@ -265,6 +265,7 @@ impl Ledger for VisiBooks {
                 let segments: Vec<_> = [&line.department_id, &line.class_id, &line.location_id]
                     .into_iter()
                     .flatten()
+                    .chain(line.segment_ids.iter())
                     .collect();
                 if segments.len() > 1 {
                     return Err(missing(
@@ -601,6 +602,7 @@ mod tests {
             memo: "Rental".into(),
             currency: "USD".into(),
             lines: vec![BillLineBody {
+                segment_ids: vec![],
                 account_id: "500".into(),
                 amount: "330.01".into(),
                 memo: "Container".into(),

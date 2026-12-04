@@ -664,3 +664,14 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-release-total { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .payvy-release-total strong { font-size: 14px; font-weight: 600; }
 .payvy-release-total b { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.payvy-site-card, .payvy-site-period { background: var(--color-background-card); border: 1px solid var(--color-border); border-radius: 8px; padding: 14px 16px; }
+.payvy-site-card { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; gap: 12px; align-items: start; overflow-wrap: anywhere; }
+.payvy-site-card p, .payvy-site-period p, .payvy-site-period small { margin: 4px 0; font-size: 13px; color: var(--color-text-secondary); }
+.payvy-site-period header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.payvy-site-scroll { overflow-x: auto; max-width: 100%; }
+.payvy-site-scroll table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+.payvy-site-scroll th, .payvy-site-scroll td { text-align: start; padding: 8px 6px; border-top: 1px solid var(--color-border); }
+.payvy-site-scroll tr > :last-child { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.payvy-site-scroll small { display: block; }
+@media(max-width:600px) { .payvy-site-card { grid-template-columns: minmax(0,1fr); } }

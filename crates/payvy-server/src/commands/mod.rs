@@ -18,6 +18,7 @@ mod inbox;
 mod invoice_reviews;
 mod ledger;
 mod reading;
+mod sites;
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
 pub(crate) use ledger::{JobOutcome, execute_job};
@@ -483,6 +484,15 @@ where
         "po.configure" => Box::pin(purchase_orders::configure(cx, parse(input)?)),
         "po.create" => Box::pin(purchase_orders::create(cx, parse(input)?)),
         "po.update" => Box::pin(purchase_orders::update(cx, parse(input)?)),
+        "site.create" => Box::pin(sites::create(cx, parse(input)?)),
+        "site.update" => Box::pin(sites::update(cx, parse(input)?)),
+        "site.retire" => Box::pin(sites::retirement(cx, parse(input)?, true)),
+        "site.reactivate" => Box::pin(sites::retirement(cx, parse(input)?, false)),
+        "site.list" => Box::pin(sites::list(cx, parse(input)?)),
+        "site.get" => Box::pin(sites::get(cx, parse(input)?)),
+        "site.suggest" => Box::pin(sites::suggest(cx, parse(input)?)),
+        "po.set_site" => Box::pin(sites::set_po(cx, parse(input)?)),
+        "vendor.card_set_sites" => Box::pin(cards::set_sites(cx, parse(input)?)),
         "po.set_custom" => Box::pin(purchase_orders::set_custom(cx, parse(input)?)),
         "po.release_hold" => Box::pin(purchase_orders::release_hold(cx, parse(input)?)),
         "po.activate" => Box::pin(purchase_orders::activate(cx, parse(input)?)),

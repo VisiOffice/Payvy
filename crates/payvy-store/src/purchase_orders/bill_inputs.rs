@@ -22,6 +22,9 @@ pub struct BillInputs {
     pub declarations: HashMap<Uuid, Vec<OutsidePayment>>,
     pub peers: HashMap<Uuid, Vec<PoOpenBill>>,
     pub cards: HashMap<Uuid, Vec<cards::VendorCard>>,
+    pub sites: HashMap<Uuid, crate::sites::Site>,
+    pub site_rows: HashMap<Uuid, Vec<crate::sites::PeriodRow>>,
+    pub card_sites: HashMap<Uuid, Vec<Uuid>>,
     pub card_pos: HashMap<Uuid, Vec<Uuid>>,
     pub disputed: HashMap<Uuid, CountingDispute>,
     pub overrides: HashMap<Uuid, Vec<Override>>,
@@ -120,6 +123,21 @@ impl BillInputs {
         {
             out.policies.insert(r.get("id"), policy_version(&r));
         }
+        if out
+            .policies
+            .values()
+            .any(|p| p.site_expectation == "enforce")
+        {
+            let ids: Vec<_> = out.pos.values().filter_map(|p| p.site_id).collect();
+            if !ids.is_empty() {
+                for s in crate::sites::by_ids(tx, &ids).await? {
+                    out.sites.insert(s.id, s);
+                }
+                for r in crate::sites::period_rows(tx, &ids).await? {
+                    out.site_rows.entry(r.site_id).or_default().push(r);
+                }
+            }
+        }
         let declared_pos: Vec<_> = out.declarations.keys().copied().collect();
         let mut disputed_ids = ids.clone();
         let rows=sqlx::query("SELECT DISTINCT a.po_id,b.id,b.amount_cents,b.invoice_number FROM po_allocations a JOIN purchase_orders p ON p.id=a.po_id
@@ -161,6 +179,15 @@ impl BillInputs {
             .bind(&card_ids).fetch_all(&mut **tx).await?;
         for (card, po) in links {
             out.card_pos.entry(card).or_default().push(po);
+        }
+        for (card, site) in sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT vendor_card_id,site_id FROM vendor_card_sites WHERE vendor_card_id=ANY($1)",
+        )
+        .bind(&card_ids)
+        .fetch_all(&mut **tx)
+        .await?
+        {
+            out.card_sites.entry(card).or_default().push(site);
         }
         if out.enabled {
             for r in sqlx::query(
