@@ -15,7 +15,8 @@ async function personCommand<T = unknown>(page: Page, command: string, input: ob
   return body.result;
 }
 
-test('unmatched bill shows why, person matches and tags address by clicking text, vendor lists example', async ({ page }) => {
+test('unmatched bill shows why, person matches and tags address by clicking text, vendor lists example', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const before = await agent<{ enabled: boolean }>('po.settings', {});
   if (!before.enabled) {
     await personCommand(page, 'po.configure', { enabled: true });
@@ -69,6 +70,8 @@ test('unmatched bill shows why, person matches and tags address by clicking text
     const addrRun = page.locator('.payvy-viewer-canvas .payvy-copy-run[data-run="120 Main Street"]');
     await expect(addrRun).toBeVisible();
     await addrRun.click();
+    // The copy also reaches the system clipboard, for pasting outside the app.
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('120 Main Street');
     await expect(addrInput).toHaveValue('120 Main Street');
 
     // A value that isn't on the purchase order doesn't stop the one that is:
