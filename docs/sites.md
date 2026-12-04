@@ -60,3 +60,9 @@ keeps it as `vendor_reference`.
   already has a different reference is changed only with `site.update`. Agents cannot do this.
 - When a site gains or changes its reference (learned or `site.update`), the vendor's open,
   unmatched bills are tried again and recorded as agent `workflow`.
+
+## Deleting a site
+
+`site.delete` removes a site made by mistake, and only while nothing uses it: no purchase order is
+attached to it and no card is scoped to it. The deletion is recorded as `site.deleted` with the
+site's details. Once a site has a purchase order or a card it has history, and is retired instead.

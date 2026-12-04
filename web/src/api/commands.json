@@ -1201,6 +1201,14 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"site_id\"],\"properties\":{\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "site.delete",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Delete a site made by mistake. Only a site nothing uses can be deleted: once a purchase order is attached to it or a card is scoped to it, retire it instead so its history stays.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"site_id\",\"reason\"],\"properties\":{\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
       "name": "site.reactivate",
       "permission": "prepare",

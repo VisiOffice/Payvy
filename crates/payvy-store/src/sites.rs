@@ -152,3 +152,23 @@ pub async fn card_scope(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<(Uuid, St
     Ok(sqlx::query_as("SELECT s.id,s.name FROM vendor_card_sites l JOIN sites s ON s.id=l.site_id WHERE l.vendor_card_id=$1 ORDER BY s.name,s.id")
         .bind(card).fetch_all(&mut **tx).await?)
 }
+
+/// A site nothing points at: no purchase order is attached to it and no card
+/// is scoped to it. Only such a site can be deleted.
+pub async fn unused(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM purchase_orders WHERE site_id=$1)
+            AND NOT EXISTS (SELECT 1 FROM vendor_card_sites WHERE site_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+pub async fn delete(tx: &mut Tx, id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM sites WHERE id=$1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
