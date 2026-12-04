@@ -3283,8 +3283,26 @@ fn amount_change(
 async fn apply_existing(
     cx: &mut Cx<'_>,
     po: po_store::PurchaseOrder,
-    prepared: &PreparedUpsert,
+    mut prepared: PreparedUpsert,
 ) -> Result<Value, CommandError> {
+    // The sender owns the keys it sends. A defined custom field it doesn't
+    // send keeps the value already on the PO, so a resend never erases what
+    // a person filled in.
+    if let (Some(stored), Some(sent)) = (po.metadata.as_object(), prepared.metadata.as_object_mut())
+    {
+        let defs = super::custom_fields::load_defs(cx).await?;
+        for (key, value) in stored {
+            if !sent.contains_key(key)
+                && defs.iter().any(|d| {
+                    d.key == *key
+                        && d.applies(payvy_domain::custom_fields::EntityKind::PurchaseOrder)
+                })
+            {
+                sent.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let prepared = &prepared;
     if po.status == "closed" || po.status == "canceled" {
         return Err(CommandError::Conflict(format!(
             "po_closed: PO {} is {}",
@@ -3388,7 +3406,7 @@ async fn upsert_po(cx: &mut Cx<'_>, input: Upsert) -> Result<Value, CommandError
     if let Some(po) =
         po_store::lock_po_by_external(&mut cx.tx, &prepared.source, &prepared.external_id).await?
     {
-        return apply_existing(cx, po, &prepared).await;
+        return apply_existing(cx, po, prepared).await;
     }
     ensure_can_create(cx, &prepared.source, prepared.vendor_id, true).await?;
     let inserted = po_store::insert_feed_po(
@@ -3419,7 +3437,7 @@ async fn upsert_po(cx: &mut Cx<'_>, input: Upsert) -> Result<Value, CommandError
         let po = po_store::lock_po_by_external(&mut cx.tx, &prepared.source, &prepared.external_id)
             .await?
             .ok_or(CommandError::NotFound("purchase order"))?;
-        return apply_existing(cx, po, &prepared).await;
+        return apply_existing(cx, po, prepared).await;
     };
     cx.emit(
         "po.created",

@@ -831,6 +831,44 @@ async fn po_sender_metadata_wrong_type_kept_and_promote_key_works() {
     assert_eq!(after_promote["result"]["custom"]["dispatch_code"], "DSP-77");
     assert_eq!(after_promote["result"]["other_metadata"], json!({}));
 
+    // A person fills in a field the sender never sends. The sender's next
+    // change replaces its own keys and leaves the person's value alone.
+    commit(
+        &db.state,
+        &admin,
+        "custom_field.define",
+        json!({ "key": "job", "label": "Job", "applies_to": ["purchase_order"], "kind": "text" }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &admin,
+        "po.update",
+        json!({ "po_id": po_id, "custom": { "job": "J-12" } }),
+    )
+    .await
+    .unwrap();
+    let resent = commit(
+        &db.state,
+        &sender,
+        "po.upsert",
+        json!({
+            "vendor_id": vendor_id,
+            "po_number": "PO-SEND-1",
+            "external_source": "quarry",
+            "external_id": "ext-1",
+            "authorized_cents": 20000,
+            "metadata": { "target_date": "2027-03-01", "dispatch_code": "DSP-78" },
+            "lines": [{ "description": "Gravel", "amount_cents": 20000 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resent["result"]["custom"]["job"], "J-12");
+    assert_eq!(resent["result"]["custom"]["dispatch_code"], "DSP-78");
+    assert_eq!(resent["result"]["custom"]["target_date"], "2027-03-01");
+
     db.drop().await;
 }
 
