@@ -1383,11 +1383,12 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
         .map(|a| a.amount_cents)
         .sum();
     let total: Cents = by_po.values().sum();
-    if existing + total > bill.amount_cents {
+    let (_, payable_cents) = super::bills::payable(cx, &bill).await?;
+    if existing + total > payable_cents {
         return Err(CommandError::Conflict(format!(
-            "allocations total {} over the bill amount {}",
+            "allocations total {} over what this bill will pay ({})",
             existing + total,
-            bill.amount_cents
+            payable_cents
         )));
     }
     // Validate everything before reserving anything.
@@ -1592,6 +1593,8 @@ pub async fn bill_exceptions(
     let settings = po_store::vendor_settings(&mut cx.tx, bill.vendor_id).await?;
     let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
     let covered: Cents = allocs.iter().map(|a| a.amount_cents).sum();
+    // Cover is judged against what the bill will pay, not the invoice.
+    let (_, payable_cents) = super::bills::payable(cx, bill).await?;
     // A suspended or ineligible PO is the first exception, but never the
     // only one: permitting it must not skip the coverage, funding and
     // quantity gates below (an override for one kind never clears another).
@@ -1656,12 +1659,12 @@ pub async fn bill_exceptions(
     if settings.require_po && covered == 0 {
         out.push(Exception {
             kind: "no_po",
-            excess_cents: bill.amount_cents,
+            excess_cents: payable_cents,
             scope: String::new(),
             detail: "this vendor's bills require a PO and none is allocated".into(),
         });
     }
-    if settings.require_po && covered > 0 && covered < bill.amount_cents {
+    if settings.require_po && covered > 0 && covered < payable_cents {
         // over_available when no active PO of this vendor has room for the
         // rest either; uncovered when room exists and it just isn't used.
         let mut others_available: Cents = 0;
@@ -1670,24 +1673,21 @@ pub async fn bill_exceptions(
                 others_available += po_store::amounts(&mut cx.tx, &po).await?.available_cents();
             }
         }
-        let kind = payvy_domain::purchase_orders::shortfall_kind(
-            covered,
-            bill.amount_cents,
-            others_available,
-        );
+        let kind =
+            payvy_domain::purchase_orders::shortfall_kind(covered, payable_cents, others_available);
         out.push(Exception {
             kind,
-            excess_cents: bill.amount_cents - covered,
+            excess_cents: payable_cents - covered,
             scope: String::new(),
             detail: if kind == "over_available" {
                 format!(
                     "{} of this bill is not covered by a PO, and no PO has room for the rest",
-                    bill.amount_cents - covered
+                    payable_cents - covered
                 )
             } else {
                 format!(
                     "{} of this bill is not covered by a PO",
-                    bill.amount_cents - covered
+                    payable_cents - covered
                 )
             },
         });
@@ -1992,7 +1992,7 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         "can_override": can_override,
         "overridden_by": holding.as_ref().map(|o| o.created_by.clone()),
         "covered_cents": covered,
-        "uncovered_cents": bill.amount_cents - covered,
+        "uncovered_cents": super::bills::payable(cx, bill).await?.1 - covered,
         "allocations": rows,
         "diagnosis": diagnosis,
         "suggestion": open_suggestion,
@@ -2073,6 +2073,154 @@ pub async fn override_exception(cx: &mut Cx<'_>, input: OverrideIn) -> Result<Va
     )
     .await?;
     bill_po_view(cx, &bill).await
+}
+
+/// Resize a bill's live allocations to a new total (a dispute opening
+/// or withdrawing changes what the bill pays). Shrinking releases from
+/// the newest allocation, splitting one when only part must go.
+/// Growing adds to the bill's one PO when it has room; across several
+/// POs, or without room, it refuses and says to match by hand.
+pub(super) async fn resize_allocations(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+    target: payvy_domain::Cents,
+    reason: &str,
+) -> Result<(), CommandError> {
+    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let current: payvy_domain::Cents = allocs.iter().map(|a| a.amount_cents).sum();
+    if current == target {
+        return Ok(());
+    }
+    if current > target {
+        let mut excess = current - target;
+        for a in allocs.iter().rev() {
+            if excess == 0 {
+                break;
+            }
+            if a.amount_cents <= excess {
+                po_store::set_allocation_state(
+                    &mut cx.tx,
+                    a.id,
+                    "released",
+                    &cx.actor.name,
+                    Some(reason),
+                    cx.now,
+                )
+                .await?;
+                cx.emit(
+                    "po.allocation_released",
+                    a.po_id,
+                    json!({
+                        "allocation_id": a.id, "bill_id": bill.id,
+                        "amount_cents": a.amount_cents, "reason": reason,
+                    }),
+                )
+                .await?;
+                excess -= a.amount_cents;
+            } else {
+                // Split: release this row, reserve what remains of it.
+                po_store::set_allocation_state(
+                    &mut cx.tx,
+                    a.id,
+                    "released",
+                    &cx.actor.name,
+                    Some(reason),
+                    cx.now,
+                )
+                .await?;
+                po_store::insert_allocation(
+                    &mut cx.tx,
+                    cx.org,
+                    a.po_id,
+                    a.revision_id,
+                    Some(bill.id),
+                    a.amount_cents - excess,
+                    "reserved",
+                    &a.kind,
+                    &cx.actor.name,
+                    None,
+                    None,
+                    None,
+                    cx.now,
+                )
+                .await?;
+                cx.emit(
+                    "po.allocation_resized",
+                    a.po_id,
+                    json!({
+                        "allocation_id": a.id, "bill_id": bill.id,
+                        "from_cents": a.amount_cents, "to_cents": a.amount_cents - excess,
+                        "reason": reason,
+                    }),
+                )
+                .await?;
+                excess = 0;
+            }
+        }
+        return Ok(());
+    }
+    // Growing.
+    let need = target - current;
+    if allocs.is_empty() {
+        return Ok(());
+    }
+    let mut pos: Vec<Uuid> = Vec::new();
+    for a in &allocs {
+        if !pos.contains(&a.po_id) {
+            pos.push(a.po_id);
+        }
+    }
+    if pos.len() > 1 {
+        return Err(CommandError::Conflict(
+            "this bill is allocated across several purchase orders; resize them by hand with po.match_apply"
+                .into(),
+        ));
+    }
+    let po = must_po(cx, pos[0]).await?;
+    // A suspended or closed PO takes no new allocation, here either.
+    if po.status != "active" {
+        return Err(CommandError::Conflict(format!(
+            "PO {} is {}; it can't take the {} increase, so match the bill by hand",
+            po.po_number,
+            po.status,
+            payvy_domain::workflow::dollars(need)
+        )));
+    }
+    let amounts = po_store::amounts(&mut cx.tx, &po).await?;
+    if amounts.available_cents() < need {
+        return Err(CommandError::Conflict(format!(
+            "PO {} has only {} unbilled; it can't take the {} increase, so resize the allocation by hand",
+            po.po_number,
+            payvy_domain::workflow::dollars(amounts.available_cents()),
+            payvy_domain::workflow::dollars(need)
+        )));
+    }
+    let first = &allocs[0];
+    po_store::insert_allocation(
+        &mut cx.tx,
+        cx.org,
+        po.id,
+        first.revision_id,
+        Some(bill.id),
+        need,
+        "reserved",
+        &first.kind,
+        &cx.actor.name,
+        None,
+        None,
+        None,
+        cx.now,
+    )
+    .await?;
+    cx.emit(
+        "po.allocation_resized",
+        po.id,
+        json!({
+            "bill_id": bill.id, "from_cents": current, "to_cents": target, "reason": reason,
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Release a bill's allocations when it is rejected or voided. Runs whether
@@ -2184,8 +2332,9 @@ async fn place_bill(
         })
         .collect();
     let (bill_policies, _) = policies_for_bill(cx, &bill).await?;
+    let (_, cover_cents) = super::bills::payable(cx, &bill).await?;
     let Some((i, rule)) = payvy_domain::purchase_orders::auto_match(
-        bill.amount_cents,
+        cover_cents,
         bill.po_reference.as_deref(),
         bill.service_address.as_deref(),
         bill.invoice_date,
@@ -2205,7 +2354,7 @@ async fn place_bill(
         po.id,
         rev.id,
         Some(bill.id),
-        bill.amount_cents,
+        cover_cents,
         "reserved",
         "match",
         AUTO_MATCHER,
@@ -2220,13 +2369,13 @@ async fn place_bill(
         AUTO_MATCHER,
         "po.match_applied",
         po.id,
-        json!({ "bill_id": bill.id, "allocation_id": id, "amount_cents": bill.amount_cents,
+        json!({ "bill_id": bill.id, "allocation_id": id, "amount_cents": cover_cents,
                 "automatic": true, "rule": rule.as_str(), "triggered_by": triggered_by }),
     )
     .await?;
     Ok(Some(json!({
         "po_id": po.id, "po_number": po.po_number, "allocation_id": id,
-        "amount_cents": bill.amount_cents, "rule": rule.as_str(),
+        "amount_cents": cover_cents, "rule": rule.as_str(),
     })))
 }
 
@@ -3416,13 +3565,14 @@ async fn settle_po_declarations(
             invoice_number: d.invoice_number.clone(),
         })
         .collect();
-    let domain_bills: Vec<payvy_domain::purchase_orders::PoBillCandidate> = bills
-        .iter()
-        .map(|b| payvy_domain::purchase_orders::PoBillCandidate {
-            amount_cents: b.amount_cents,
+    let mut domain_bills = Vec::with_capacity(bills.len());
+    for b in &bills {
+        let disputed = store::counting_disputed_cents(&mut cx.tx, b.bill_id).await?;
+        domain_bills.push(payvy_domain::purchase_orders::PoBillCandidate {
+            amount_cents: payvy_domain::bills::payable_cents(b.amount_cents, disputed),
             invoice_number: b.invoice_number.clone(),
-        })
-        .collect();
+        });
+    }
     let pairs = payvy_domain::purchase_orders::plain_outside_matches(&domain_decls, &domain_bills);
     let mut settled = 0;
     for (di, bi) in pairs {
@@ -3498,13 +3648,14 @@ pub(super) async fn bill_outside_payment(
                 invoice_number: d.invoice_number.clone(),
             })
             .collect();
-        let domain_bills: Vec<payvy_domain::purchase_orders::PoBillCandidate> = open_bills
-            .iter()
-            .map(|b| payvy_domain::purchase_orders::PoBillCandidate {
-                amount_cents: b.amount_cents,
+        let mut domain_bills = Vec::with_capacity(open_bills.len());
+        for b in &open_bills {
+            let disputed = store::counting_disputed_cents(&mut cx.tx, b.bill_id).await?;
+            domain_bills.push(payvy_domain::purchase_orders::PoBillCandidate {
+                amount_cents: payvy_domain::bills::payable_cents(b.amount_cents, disputed),
                 invoice_number: b.invoice_number.clone(),
-            })
-            .collect();
+            });
+        }
         let pairs =
             payvy_domain::purchase_orders::plain_outside_matches(&domain_decls, &domain_bills);
         if let Some((di, _)) = pairs
@@ -3878,9 +4029,10 @@ async fn diagnose_bill(
         })
         .collect();
     let (bill_policies, _) = policies_for_bill(cx, bill).await?;
+    let (_, cover_cents) = super::bills::payable(cx, bill).await?;
     Ok(payvy_domain::purchase_orders::diagnose_auto_match(
         true,
-        bill.amount_cents,
+        cover_cents,
         bill.po_reference.as_deref(),
         bill.service_address.as_deref(),
         bill.invoice_date,
@@ -4711,8 +4863,9 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         })
         .collect();
 
+    let (_, cover_cents) = super::bills::payable(cx, &bill).await?;
     let checked = payvy_domain::purchase_orders::check_located_hints(
-        bill.amount_cents,
+        cover_cents,
         bill.po_reference.as_deref(),
         bill.service_address.as_deref(),
         bill.invoice_date,

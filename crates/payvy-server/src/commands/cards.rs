@@ -721,6 +721,16 @@ async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Command
                 .filter(|(_, (bill_id, _, _))| resolves.get(bill_id) == Some(&Some(card_id)))
                 .map(|(bi, _)| bi)
                 .collect();
+            let mut open_bills = Vec::with_capacity(bis.len());
+            for &bi in &bis {
+                // A charge pairs on what the bill will pay, not the
+                // invoiced amount.
+                let disputed = store::counting_disputed_cents(&mut cx.tx, open[bi].0).await?;
+                open_bills.push(OpenBill {
+                    amount_cents: payvy_domain::bills::payable_cents(open[bi].1, disputed),
+                    invoice_date: open[bi].2,
+                });
+            }
             let sub = plain_matches(
                 &cis.iter()
                     .map(|&ci| OpenCharge {
@@ -728,12 +738,7 @@ async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Command
                         charged_on: charges[ci].charged_at.date_naive(),
                     })
                     .collect::<Vec<_>>(),
-                &bis.iter()
-                    .map(|&bi| OpenBill {
-                        amount_cents: open[bi].1,
-                        invoice_date: open[bi].2,
-                    })
-                    .collect::<Vec<_>>(),
+                &open_bills,
             );
             for (sci, sbi) in sub {
                 pairs.push((cis[sci], bis[sbi]));

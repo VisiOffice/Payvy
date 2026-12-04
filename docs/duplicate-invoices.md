@@ -74,3 +74,5 @@ recorded as `duplicate_allowed` on its `bill.created` event.
 
 Matching, allocations and the payment gate always see one bill with one
 current amount; the stack is an inbox/bill behaviour, not a matching rule.
+
+With a dispute open on the bill, a copy at exactly the payable amount is the corrected invoice: accepting the revision closes the dispute as `corrected`. See `docs/disputes.md`.

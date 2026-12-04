@@ -150,3 +150,5 @@ open bills (no newest-N cutoff), handles time-based workflow transitions, and
 sends at most 50 notices per company per pass with five concurrent provider calls.
 A large backlog or a slow sender can take multiple passes. Deploy the backend and
 migration before the frontend, verify the sender, then enable notices per company.
+
+When a bill was paid with a dispute open, the remittance adds the invoiced amount, the amount paid, the amount withheld and the dispute reason. See `docs/disputes.md`.

@@ -116,3 +116,5 @@ so running it again changes nothing.
   confirmed, person-only command still to build.
 - Cards at Ramp, Brex or Rho.
 - Mercury webhooks nudging `card.sync` (today it polls).
+
+A charge pairs on the payable amount: a charge for the full invoiced amount on a disputed bill is not paired automatically and waits for a person. See `docs/disputes.md`.

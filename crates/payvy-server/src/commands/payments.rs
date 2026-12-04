@@ -28,12 +28,16 @@ pub(super) fn is_open(status: &str) -> bool {
     matches!(status, "submitting" | "awaiting_bank_approval" | "pending")
 }
 
-/// What a release will send, shown in its preview.
-pub(super) fn plan(bill: &Bill, c: &store::BankConnection, p: &Payee) -> Value {
+/// The plan for what will actually be sent: the payable amount.
+pub(super) fn plan_for(
+    c: &store::BankConnection,
+    p: &Payee,
+    payable_cents: payvy_domain::Cents,
+) -> Value {
     json!({
         "bank": c.provider, "from_account": c.account_name, "mode": c.mode,
         "to": p.recipient_name, "destination": p.destination, "method": p.method,
-        "amount_cents": bill.amount_cents,
+        "amount_cents": payable_cents,
         "then": if c.mode == "request" {
             "waits in Mercury until a Mercury admin approves it"
         } else {
@@ -60,7 +64,8 @@ pub(super) async fn within_auto_pay_limit(
     let (company, vendor) =
         store::auto_pay_limits_for_payment(&mut cx.tx, cx.org, bill.vendor_id).await?;
     let limit = AutoPayLimit::effective(company, vendor);
-    if !limit.allows(bill.amount_cents) {
+    let (_, payable) = super::bills::payable(cx, bill).await?;
+    if !limit.allows(payable) {
         return Err(CommandError::Conflict(format!(
             "{}: a person releases this bill; it isn't paid automatically",
             limit.reason()
@@ -84,8 +89,19 @@ pub(super) async fn submit(
     // The last word before the bank is asked: an automatic payment never
     // goes over the limit in force at this moment.
     if authority == Authority::Workflow {
+        // A disputed bill is released by a person, never automatically:
+        // second check here, under submit's own locks, whatever the
+        // evaluated status said a moment ago.
+        if super::bills::dispute_reason(cx, bill).await?.is_some() {
+            return Err(CommandError::Conflict(
+                "part of this bill is disputed: a person releases it; it isn't paid automatically"
+                    .into(),
+            ));
+        }
         within_auto_pay_limit(cx, bill).await?;
     }
+    // What is sent is the payable amount, re-read here.
+    let (_, payable_cents) = super::bills::payable(cx, bill).await?;
     // Check under the advisory lock that no live outside-payment declaration
     // concerns this bill, so a concurrent po.declare_paid cannot race past.
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
@@ -113,7 +129,7 @@ pub(super) async fn submit(
             bill_id: bill.id,
             connection_id: c.id,
             payee_id: payee.id,
-            amount_cents: bill.amount_cents,
+            amount_cents: payable_cents,
             method: &payee.method,
             idempotency_key: &key,
             created_at: cx.now,
@@ -295,10 +311,14 @@ async fn apply(
                 updated.transaction_id.as_deref(),
             )
             .await?;
+            // What the bank sent, from the payment itself.
             cx.emit(
                 "bill.paid",
                 bill.id,
-                json!({ "bill_id": bill.id, "amount_cents": bill.amount_cents, "paid_on": paid_on,
+                json!({ "bill_id": bill.id, "amount_cents": updated.amount_cents,
+                        "invoiced_cents": bill.amount_cents,
+                        "disputed_cents": bill.amount_cents - updated.amount_cents,
+                        "paid_on": paid_on,
                         "method": updated.method, "reference": updated.transaction_id,
                         "payment_id": row.id, "via": "bank" }),
             )

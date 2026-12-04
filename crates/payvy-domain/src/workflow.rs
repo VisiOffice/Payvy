@@ -315,6 +315,10 @@ pub struct Facts<'a> {
     /// chosen for it. Even an automatic pay step then waits for a
     /// person with this reason; it is never paid by transfer either.
     pub card_conflict: Option<String>,
+    /// Part of this bill is disputed (open, or closed as written off or
+    /// credited): it never pays automatically, whatever the pay step
+    /// says. The reason names the dispute.
+    pub disputed: Option<String>,
     /// The most an automatic pay step may pay without a person. A bill over
     /// it waits for a release, whatever its workflow says.
     pub auto_pay_limit: AutoPayLimit,
@@ -621,6 +625,12 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 reason: facts.card_conflict.clone(),
                             }
                         }
+                        Release::Auto if facts.disputed.is_some() => {
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: facts.disputed.clone(),
+                            }
+                        }
                         Release::Auto if !facts.auto_pay_limit.allows(facts.amount_cents) => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
@@ -683,6 +693,7 @@ mod tests {
             payable_by_override: false,
             declared_paid_outside: None,
             card_conflict: None,
+            disputed: None,
             auto_pay_limit: AutoPayLimit::effective(None, None),
             now: t(now),
         }

@@ -31,6 +31,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   lines) or rejects it. `Sent N×`/`Revised` show on the bill, in lists and in Waiting
   on you. `allow_duplicate` remains the recorded override for a separate bill. See
   `docs/duplicate-invoices.md`.
+- **A disputed bill pays the payable amount, derived, never stored** (`bill_disputes`,
+  `bill.dispute`/`bill.dispute_close`, person-only Approve). The bill keeps the invoiced
+  amount; `payable_cents` (one pure function, one server helper) is what transfers, limits,
+  PO cover, declarations and card charges use. A disputed bill never auto-pays, and whoever
+  opened the dispute doesn't release it. See `docs/disputes.md`.
 - **Where a bill stands is derived, never stored.** `workflow::evaluate` over approvals, signals
   and the release gives the status every time. Commands check the evaluated status before acting.
   Don't add a `status` column to shortcut this.
