@@ -87,8 +87,8 @@ export function RequestForm(p: FormProps) {
               <TextInput label="Phone" isOptional value={p.core.phone ?? ''} onChange={v => p.onCore({ phone: v })} width={220} />
               <TextInput label="Website" isOptional value={p.core.website ?? ''} onChange={v => p.onCore({ website: v })} width={280} />
             </HStack>
-            <HStack gap={3} wrap="wrap">
-              <TextInput label="Your account number with them" isOptional value={p.core.account_number ?? ''}
+            <HStack gap={3} wrap="wrap" vAlign="start">
+              <TextInput label="Account number" isOptional value={p.core.account_number ?? ''}
                 description="The customer number on their invoices — not a bank account."
                 onChange={v => p.onCore({ account_number: v })} width={280} />
               <NumberInput label="Payment terms (days)" isOptional value={p.core.terms_days ?? null} min={0} max={365}
