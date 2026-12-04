@@ -24,6 +24,8 @@ const CARD: &str = "card-localbin";
 struct Bank0 {
     transactions: Vec<Value>,
     refuse_cards: bool,
+    issued: Vec<Value>,
+    lose_issue_response: bool,
     /// The query strings `/transactions` was called with.
     asked: Vec<String>,
 }
@@ -73,16 +75,66 @@ async fn cards(State(f): State<Fake>, h: HeaderMap) -> Reply {
             ),
         );
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "cards": [
+    let mut result = json!({ "cards": [
             { "id": CARD, "lastFour": "4242", "nickname": "Local Bin", "nameOnCard": "Robert",
               "kind": "credit", "status": "active", "type": "virtual" },
             { "id": "card-other", "lastFour": "1111", "nickname": "Fuel", "kind": "debit",
               "status": "active", "type": "physical" },
             { "id": "card-dead", "lastFour": "9999", "kind": "debit", "status": "cancelled", "type": "virtual" }
-        ], "page": {} })),
-    )
+        ], "page": {} });
+    result["cards"]
+        .as_array_mut()
+        .unwrap()
+        .extend(f.0.lock().unwrap().issued.clone());
+    (StatusCode::OK, Json(result))
+}
+
+const HOLDER: &str = "00000000-0000-4000-8000-000000000042";
+const CREDIT: &str = "00000000-0000-4000-8000-000000000007";
+
+async fn users() -> Json<Value> {
+    Json(json!({"users":[{"userId":HOLDER,"firstName":"Test","lastName":"Holder"}],"page":{}}))
+}
+
+async fn issue_card(State(f): State<Fake>, h: HeaderMap, Json(mut input): Json<Value>) -> Reply {
+    assert!(authed(&h));
+    assert_eq!(
+        input["spendLimit"],
+        json!({"amountCents":0,"interval":"daily"})
+    );
+    let mut bank = f.0.lock().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    for (key, value) in [
+        ("id", json!(id)),
+        ("lastFour", json!("8402")),
+        ("status", json!("active")),
+        ("accountId", json!(CREDIT)),
+        ("spendLimitType", json!("cardLimit")),
+        ("isAgentCard", json!(false)),
+        ("isSingleUse", json!(false)),
+    ] {
+        input[key] = value;
+    }
+    bank.issued.push(input.clone());
+    if bank.lose_issue_response {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"message":"secret provider content"})),
+        );
+    }
+    (StatusCode::OK, Json(input))
+}
+async fn issued_card(
+    State(f): State<Fake>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Reply {
+    f.0.lock()
+        .unwrap()
+        .issued
+        .iter()
+        .find(|card| card["id"] == id)
+        .map(|card| (StatusCode::OK, Json(card.clone())))
+        .unwrap_or((StatusCode::NOT_FOUND, Json(json!({}))))
 }
 
 async fn transactions(State(f): State<Fake>, RawQuery(q): RawQuery) -> Reply {
@@ -111,7 +163,9 @@ async fn db() -> Option<(TestDb, Fake)> {
     let fake = Fake::default();
     let app = axum::Router::new()
         .route("/accounts", get(accounts))
-        .route("/cards", get(cards))
+        .route("/cards", get(cards).post(issue_card))
+        .route("/cards/{id}", get(issued_card))
+        .route("/users", get(users))
         .route("/transactions", get(transactions))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -530,5 +584,94 @@ async fn an_automatic_pay_step_clears_the_bill_for_the_charge_and_sends_nothing(
 
     // Charges from before the card counts aren't asked for.
     assert!(fake.0.lock().unwrap().asked[0].contains("start=2027-01-01"));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn issue_checkpoint_recovery_and_existing_card_default() {
+    let Some((db, bank)) = db().await else { return };
+    let admin = person("robert");
+    let vendor_id = local_bin(&db).await;
+    let old = link(&db, &vendor_id).await;
+    assert_eq!(old["card"]["funding"], "open");
+    let site = commit(
+        &db.state,
+        &admin,
+        "site.create",
+        json!({"vendor_id":vendor_id,"name":"South","service_address":"42 Hillside Rd"}),
+    )
+    .await
+    .unwrap()["result"]["site"]["id"]
+        .clone();
+    let input = json!({"vendor_id":vendor_id,"kind":"credit","user_id":HOLDER,"site_ids":[site]});
+    assert!(matches!(
+        commit(
+            &db.state,
+            &agent("workflow"),
+            "vendor.issue_card",
+            input.clone()
+        )
+        .await,
+        Err(CommandError::PersonOnly(_))
+    ));
+    let preview = payvy_server::commands::run(
+        &db.state,
+        &admin,
+        "vendor.issue_card",
+        input.clone(),
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["result"]["limit_cents"], 0);
+    assert!(bank.0.lock().unwrap().issued.is_empty());
+    assert_eq!(preview["events"], json!([]));
+    bank.0.lock().unwrap().lose_issue_response = true;
+    let result = confirm(&db.state, &admin, "vendor.issue_card", input.clone())
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["state"], "unknown");
+    assert!(!result.to_string().contains("secret provider content"));
+    assert!(
+        confirm(&db.state, &admin, "vendor.issue_card", input)
+            .await
+            .is_err()
+    );
+    let picked = bank.0.lock().unwrap().issued[0]["id"].clone();
+    let attempt = result["result"]["attempt_id"].clone();
+    let recover = json!({"vendor_id":vendor_id,"card_id":picked,"issue_attempt_id":attempt});
+    let recovered = commit(&db.state, &admin, "vendor.link_card", recover.clone())
+        .await
+        .unwrap();
+    assert_eq!(recovered["result"]["card"]["funding"], "per_bill");
+    assert!(
+        commit(&db.state, &admin, "vendor.link_card", recover)
+            .await
+            .is_err()
+    );
+    assert_eq!(bank.0.lock().unwrap().issued.len(), 1);
+    let other_org = db.add_org().await;
+    let mut tx = db.state.store.begin(other_org).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM card_issue_attempts")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        0
+    );
+    tx.rollback().await.unwrap();
+    bank.0.lock().unwrap().lose_issue_response = false;
+    let another = vendor(&db.state, &admin, "Other supplier").await;
+    let success = confirm(
+        &db.state,
+        &admin,
+        "vendor.issue_card",
+        json!({"vendor_id":another,"user_id":HOLDER,"kind":"credit"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(success["result"]["state"], "applied");
+    assert_eq!(success["result"]["card"]["last_four"], "8402");
+    assert_eq!(bank.0.lock().unwrap().issued.len(), 2);
     db.drop().await;
 }

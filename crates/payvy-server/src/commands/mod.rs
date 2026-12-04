@@ -438,6 +438,7 @@ where
         "payment.list" => Box::pin(payments::list(cx, parse(input)?)),
         "bank.card_holders" => Box::pin(cards::card_holders(cx, parse(input)?)),
         "bank.cards" => Box::pin(cards::list_cards(cx, parse(input)?)),
+        "vendor.issue_card" => Box::pin(cards::funded::issue(cx, parse(input)?)),
         "vendor.link_card" => Box::pin(cards::link(cx, parse(input)?)),
         "vendor.unlink_card" => Box::pin(cards::unlink(cx, parse(input)?)),
         "vendor.card_set_pos" => Box::pin(cards::set_pos(cx, parse(input)?)),

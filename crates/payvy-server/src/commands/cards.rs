@@ -7,6 +7,8 @@
 //! person's say-so. Everything else waits for a person. Payvy keeps the
 //! bank's card id and the last four, never a card number. See docs/cards.md.
 
+pub(super) mod funded;
+
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -57,7 +59,7 @@ async fn fetch_cards(cx: &Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, Comma
 /// What a vendor's card looks like to people and in events.
 pub(super) fn shown(k: &VendorCard) -> Value {
     json!({ "id": k.id, "last_four": k.last_four, "nickname": k.nickname, "kind": k.kind,
-            "charges_from": k.charges_from, "general": k.general,
+            "charges_from": k.charges_from, "general": k.general, "funding": k.funding,
             "linked_by": k.linked_by, "linked_at": k.linked_at })
 }
 
@@ -226,10 +228,22 @@ pub(super) fn plan(k: &VendorCard, vendor: &str) -> Value {
 #[serde(deny_unknown_fields, default)]
 pub struct ListCards {}
 
-pub async fn card_holders(cx: &mut Cx<'_>, _input: ListCards) -> Result<Value, CommandError> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Holders {
+    #[serde(default)]
+    include_accounts: bool,
+}
+
+pub async fn card_holders(cx: &mut Cx<'_>, input: Holders) -> Result<Value, CommandError> {
     let c = mercury_connection(cx).await?;
-    let holders = bank::mercury(cx, &c)?.list_card_holders().await?;
-    Ok(json!({ "holders": holders }))
+    let client = bank::mercury(cx, &c)?;
+    let holders = client.list_card_holders().await?;
+    let mut out = json!({ "holders": holders });
+    if input.include_accounts {
+        out["checking_accounts"] = json!(client.card_checking_accounts().await?);
+    }
+    Ok(out)
 }
 
 /// The company's cards at the connected bank, and which vendor each is on
@@ -292,6 +306,7 @@ pub(super) fn described(c: cards::CardCharge) -> Value {
 pub struct Link {
     vendor_id: Uuid,
     card_id: String,
+    issue_attempt_id: Option<Uuid>,
     charges_from: Option<NaiveDate>,
     reason: Option<String>,
     /// Purchase orders this card is scoped to. Without them the card is
@@ -333,6 +348,32 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         .into_iter()
         .find(|k| k.id == input.card_id)
         .ok_or(CommandError::NotFound("card at the connected bank"))?;
+    if let Some(id) = input.issue_attempt_id {
+        if input.charges_from.is_some() || input.po_ids.is_some() || input.site_ids.is_some() {
+            return Err(CommandError::Invalid(
+                "Recover the card using its original scope.".into(),
+            ));
+        }
+        return funded::recover(cx, id, &vendor, &c, card.id.as_str()).await;
+    }
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    if let Some((id, _)) = cards::pending_issue(&mut cx.tx, vendor.id, c.id).await? {
+        return Err(CommandError::Conflict(format!(
+            "Card issuance is uncertain. Select the issued card in Mercury and recover it with issue_attempt_id {id}."
+        )));
+    }
+    link_known(cx, input, &vendor, &c, &card, "open").await
+}
+
+async fn link_known(
+    cx: &mut Cx<'_>,
+    input: Link,
+    vendor: &store::Vendor,
+    c: &BankConnection,
+    card: &Card,
+    funding: &str,
+) -> Result<Value, CommandError> {
     if !matches!(card.status.as_str(), "active" | "frozen") {
         return Err(CommandError::Conflict(format!(
             "card ••{} is {}; a vendor can't charge it",
@@ -378,14 +419,14 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         ));
     }
     validate_sites(cx, vendor.id, None, &site_ids).await?;
-    let released = if site_ids.is_empty() {
+    let released = if site_ids.is_empty() && funding != "per_bill" {
         None
     } else {
         Some(released_routes(cx, vendor.id).await?)
     };
     let scoped = !po_ids.is_empty() || !site_ids.is_empty();
     if scoped {
-        for po in scoped_pos(cx, &vendor, &po_ids).await? {
+        for po in scoped_pos(cx, vendor, &po_ids).await? {
             if let Some(holder) = cards::card_for_po(&mut cx.tx, po.id).await? {
                 return Err(CommandError::Conflict(format!(
                     "purchase order {} already has card ••{} on file; a purchase order has one card",
@@ -450,6 +491,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             kind: &card.kind,
             charges_from,
             general: !scoped,
+            funding,
             reason: reason.as_deref(),
             linked_by: &cx.actor.name,
             linked_at: cx.now,

@@ -1153,7 +1153,7 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"include_accounts\":{\"type\":\"boolean\",\"description\":\"Include active checking accounts for a virtual debit card\"}}}",
       "name": "bank.card_holders",
       "permission": "pay",
       "person_only": false,
@@ -1169,7 +1169,15 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"card_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"card_id\":{\"type\":\"string\",\"description\":\"The card's id at the bank, from bank.cards\"},\"charges_from\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Match charges from this day on; default 30 days ago\"},\"reason\":{\"type\":\"string\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Purchase orders of this vendor this card is scoped to; omit for the general card\"},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\",\"user_id\",\"kind\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"user_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"kind\":{\"enum\":[\"debit\",\"credit\"]},\"account_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "name": "vendor.issue_card",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"card_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"card_id\":{\"type\":\"string\",\"description\":\"The card's id at the bank, from bank.cards\"},\"issue_attempt_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"Recover an uncertain issuance using the selected card and the original scope\"},\"charges_from\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Match charges from this day on; default 30 days ago\"},\"reason\":{\"type\":\"string\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Purchase orders of this vendor this card is scoped to; omit for the general card\"},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
       "name": "vendor.link_card",
       "permission": "pay",
       "person_only": true,

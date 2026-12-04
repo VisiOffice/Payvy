@@ -36,6 +36,7 @@ async fn create(State(cards): State<Cards>, Json(input): Json<Value>) -> Json<Va
     let mut card = input;
     let mut cards = cards.lock().unwrap();
     card["id"] = json!(cards.len().to_string());
+    card["accountId"] = json!(ACCOUNT);
     card["status"] = json!("active");
     card["lastFour"] = json!("1234");
     card["isAgentCard"] = json!(false);

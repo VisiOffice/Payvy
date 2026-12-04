@@ -233,6 +233,15 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     });
     let field_examples =
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
+    let pending_card_issue = if cx.can("vendor.link_card")
+        && let Some(c) = store::live_paying_connection(&mut cx.tx).await?
+    {
+        store::cards::pending_issue(&mut cx.tx, v.id, c.id)
+            .await?
+            .map(|(id, _)| id)
+    } else {
+        None
+    };
     let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
     let mut vendor_json = json!(v);
     super::custom_fields::attach_read_fields(
@@ -243,7 +252,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         false,
     );
     let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
-               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges,
+               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "card_charges": card_charges,
                "open_disputes": open_disputes, "field_examples": field_examples, "page_rules": page_rules,
                "documents": extras["documents"], "requests": extras["requests"], "scope": "company" });
     super::custom_fields::attach_read_fields(

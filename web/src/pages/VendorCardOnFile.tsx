@@ -19,6 +19,7 @@ import { run } from '../api/client';
 import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
+import { IssueCard } from '../cards/IssueCard';
 import { Allowed } from '../permissions';
 
 type CardScope = 'general' | 'pos' | 'sites';
@@ -35,6 +36,7 @@ export interface CardOnFile {
   kind: string;
   charges_from: string;
   general: boolean;
+  funding?: string;
   linked_by: string;
   linked_at: string;
   site_ids?: string[];
@@ -78,6 +80,7 @@ export function VendorCardOnFile({
   vendorId,
   vendorName,
   cardsOnFile,
+  pendingIssue,
   charges,
   bills,
   onChanged,
@@ -85,6 +88,7 @@ export function VendorCardOnFile({
   vendorId: string;
   vendorName: string;
   cardsOnFile: CardOnFile[];
+  pendingIssue?: string | null;
   charges: CardCharge[];
   bills: Listed[] | null;
   onChanged: () => Promise<void>;
@@ -167,6 +171,7 @@ export function VendorCardOnFile({
             <VStack key={k.id} gap={1}>
               <MetadataList>
                 <MetadataListItem label="Card">{label(k)}</MetadataListItem>
+                <MetadataListItem label="Funding">{k.funding === 'per_bill' ? 'Funded by bill' : 'Managed at the bank'}</MetadataListItem>
                 <MetadataListItem label="For">
                   {k.general
                     ? 'Any bill (the general card)'
@@ -224,10 +229,16 @@ export function VendorCardOnFile({
         </VStack>
       )}
 
+      {pendingIssue && <Banner status="warning" title="Check the card in Mercury"
+        description="Mercury did not confirm whether it created the card. Select the issued card to recover its original scope." />}
       {!choosing && !removing && (
         <HStack gap={2} wrap="wrap">
+          <Allowed command="vendor.issue_card">
+            {!pendingIssue && <IssueCard vendorId={vendorId} sites={siteOptions} loadScopes={loadScopes} refresh={onChanged}
+              pos={(vendorPos ?? []).map(po => ({value:po.id,label:po.po_number}))} />}
+          </Allowed>
           <Allowed command="vendor.link_card">
-            <Button label="Link a card…" variant="secondary" size="sm" isDisabled={busy} onClick={openChooser} />
+            <Button label={pendingIssue ? "Recover issued card…" : "Link a card…"} variant="secondary" size="sm" isDisabled={busy} onClick={openChooser} />
           </Allowed>
         </HStack>
       )}
@@ -246,6 +257,7 @@ export function VendorCardOnFile({
               options={usable.map((c) => ({ value: c.id, label: `${label(c)}${c.status === 'frozen' ? ' · frozen' : ''}` }))}
             />
           )}
+          {!pendingIssue && <>
           <Selector
             label="This card is for"
             value={scope}
@@ -264,15 +276,16 @@ export function VendorCardOnFile({
             onChange={(v) => setFrom(v ?? '')}
           />
           <Text type="supporting">Leave empty to start 30 days back. Earlier charges are left alone.</Text>
+          </>}
           <HStack gap={2}>
             <Button
-              label="Link card"
+              label={pendingIssue ? "Recover card" : "Link card"}
               isDisabled={busy || !chosen || (scope === 'sites' && !linkSites.length) || (scope === 'pos' && linkPos.length === 0)}
               clickAction={async () => {
                 await act(() =>
                   run('vendor.link_card', {
                     vendor_id: vendorId, card_id: chosen!,
-                    ...(from ? { charges_from: from } : {}),
+                    ...(pendingIssue ? {issue_attempt_id:pendingIssue} : from ? { charges_from: from } : {}),
                     ...(scope === 'sites' ? { site_ids: linkSites } : {}),
                     ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
                   }), () => setChoosing(false),

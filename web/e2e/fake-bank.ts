@@ -147,6 +147,9 @@ export function startFakeBank(port: number): Promise<http.Server> {
       return send(res, 401, { title: 'Unauthorized', detail: 'token is not valid', errors: [{ message: 'token is not valid' }] });
     }
 
+    if (path === '/mercury/accounts' && new URL(req.url ?? '/', 'http://bank').searchParams.has('limit')) {
+      return send(res, 200, { accounts: [{ id: '00000000-0000-4000-8000-000000000008', name: 'Test Checking', kind: 'checking', status: 'active' }], page: {} });
+    }
     if (path === '/mercury/accounts') {
       const accounts =
         req.headers.authorization === `Bearer ${TWO_ACCOUNT_TOKEN}` ? MERCURY_ACCOUNTS : MERCURY_ACCOUNTS.slice(0, 1);
@@ -160,7 +163,7 @@ export function startFakeBank(port: number): Promise<http.Server> {
         return send(res, 400, {});
       }
       const id = randomUUID();
-      const card = { ...input, id, lastFour: '8402', status: 'active', isAgentCard: false,
+      const card = { ...input, id, accountId: input.accountId ?? '00000000-0000-4000-8000-000000000007', lastFour: '8402', status: 'active', isAgentCard: false,
         isSingleUse: false, spendLimitType: 'cardLimit' };
       cards.set(id, card);
       return send(res, 200, card);

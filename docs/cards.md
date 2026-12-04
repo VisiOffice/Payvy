@@ -111,9 +111,6 @@ so running it again changes nothing.
 
 ## Not yet
 
-- Issuing a new card from Payvy (a vendor-locked card, or one per purchase
-  order capped at its amount). Mercury's API can create cards; that is a
-  confirmed, person-only command still to build.
 - Cards at Ramp, Brex or Rho.
 - Mercury webhooks nudging `card.sync` (today it polls).
 
@@ -124,6 +121,10 @@ A charge pairs on the payable amount: a charge for the full invoiced amount on a
 A card can also be scoped to a vendor’s service sites with `vendor.card_set_sites` or `site_ids` on `vendor.link_card`. PO-specific cards have first priority. A single derived bill site supplies its site-scoped card next, followed by the general card. This carries the same card across new period POs at the site. Charge pairing still runs per resolved card. [Recurring sites](sites.md)
 
 ## Mercury controls for funded cards
+
+On the vendor’s Payment tab, choose **Issue a virtual card**, select the Mercury cardholder and account, then choose a site, purchase orders, or the vendor’s general scope. Review the nickname, scope and zero daily limit before confirming. Give the vendor its card details from Mercury. Existing linked cards keep their bank-managed limit.
+
+Issuance uses `vendor.issue_card`, a person-only confirmed command. Payvy commits the attempt and consumes the confirmation before asking Mercury to issue the card. If the answer is uncertain, the vendor page offers **Recover issued card**. Pick the card after checking it at Mercury. Recovery uses the original vendor and scope, checks the cardholder and account, and records the link without repeating the issuance request.
 
 Mercury exposes absolute spending limits on virtual debit and credit cards. A debit card needs a checking account. A credit card can use the organization’s default credit account. The account must already have a cardholder. Payvy’s `bank.card_holders` command returns their Mercury user IDs and names. [Card creation](https://docs.mercury.com/reference/createcard) · [Mercury users](https://docs.mercury.com/reference/getusers)
 

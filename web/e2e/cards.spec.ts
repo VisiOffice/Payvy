@@ -69,3 +69,39 @@ test('a person links the card a vendor keeps, then matches and dismisses its cha
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' });
   }
 });
+
+test('a person issues a zero-limit virtual card for one site', async ({ page }, info) => {
+  const vendorId = await vendor('Harbor Maintenance');
+  const site = await agent<{ site: { id: string } }>('site.create', { vendor_id: vendorId, name: 'North depot', service_address: '18 Harbor Way' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  try {
+    await page.goto(`/vendors/${vendorId}?tab=payment`);
+    await page.getByRole('button', { name: 'Issue a virtual card' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('combobox', { name: 'Cardholder' }).click();
+    await page.getByRole('option', { name: 'Test Cardholder' }).click();
+    await dialog.getByRole('combobox', { name: 'Use this card for' }).click();
+    await page.getByRole('option', { name: 'Specific sites' }).click();
+    await dialog.getByRole('combobox', { name: 'Sites', exact: true }).click();
+    await page.getByRole('option', { name: 'North depot' }).click();
+    await page.keyboard.press('Escape');
+    await dialog.getByRole('button', { name: 'Review card' }).click();
+    await expect(dialog.getByText('$0.00 daily')).toBeVisible();
+    for (const [width, scheme] of [[1280,'light'],[390,'dark']] as const) {
+      await page.setViewportSize({width,height:840});
+      await page.emulateMedia({colorScheme:scheme});
+      await page.screenshot({path:info.outputPath(`issue-funded-card-${scheme}.png`),animations:'disabled'});
+    }
+    await dialog.getByRole('button', { name: 'Confirm and issue card' }).click();
+    await expect(page.getByText('Funded by bill', { exact: true })).toBeVisible();
+    const { cards } = await agent<{ cards: { id: string; last_four: string; on_file_with?: { vendor_id: string } }[] }>('bank.cards', {});
+    const issued = cards.find(c => c.on_file_with?.vendor_id === vendorId)!;
+    expect(issued.last_four).toBe('8402');
+    const response = await fetch(`${state().mercuryUrl}/test/charge`, {method:'POST',body:JSON.stringify({id:'declined-before-release',cardId:issued.id,amount:-0.01})});
+    expect(response.status).toBe(422);
+    const vendorRecord = await agent<{cards: {site_ids: string[]}[]}>('vendor.get',{vendor_id:vendorId});
+    expect(vendorRecord.cards[0]?.site_ids).toEqual([site.site.id]);
+  } finally {
+    await personCommand(page, 'bank.disconnect', {provider:'mercury'});
+  }
+});

@@ -36,9 +36,22 @@ pub struct CardHolder {
     pub last_name: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CheckingAccount {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(skip_serializing)]
+    kind: String,
+    #[serde(skip_serializing)]
+    status: String,
+}
+
 #[derive(Debug)]
 pub struct ControlledCard {
     pub card: Card,
+    pub holder: Uuid,
+    pub account_id: Uuid,
+    pub kind: CardKind,
     pub limit: SpendLimit,
 }
 
@@ -63,7 +76,17 @@ impl ControlledCard {
         if limit.amount_cents < 0 {
             return Err(unclear());
         }
-        Ok(Self { card, limit })
+        let holder = serde_json::from_value(body["userId"].clone()).map_err(|_| unclear())?;
+        let account_id =
+            serde_json::from_value(body["accountId"].clone()).map_err(|_| unclear())?;
+        let kind = serde_json::from_value(body["kind"].clone()).map_err(|_| unclear())?;
+        Ok(Self {
+            card,
+            limit,
+            holder,
+            account_id,
+            kind,
+        })
     }
 }
 
@@ -85,44 +108,55 @@ impl Mercury {
         })
     }
 
-    pub async fn list_card_holders(&self) -> Result<Vec<CardHolder>, BankError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Cursor {
-            next_page: Option<Uuid>,
-        }
-        #[derive(Deserialize)]
-        struct Page {
-            users: Vec<CardHolder>,
-            page: Cursor,
-        }
-        let mut holders = Vec::new();
-        let mut cursor = None;
+    async fn list_card_options<T: serde::de::DeserializeOwned>(
+        &self,
+        resource: &str,
+    ) -> Result<Vec<T>, BankError> {
+        let mut options = Vec::new();
+        let mut cursor: Option<Uuid> = None;
         let mut seen = std::collections::HashSet::new();
         loop {
             let mut request = self
                 .card_http
-                .get(format!("{}/users", self.base))
+                .get(format!("{}/{resource}", self.base))
                 .query(&[("limit", "1000")]);
             if let Some(after) = cursor {
                 request = request.query(&[("start_after", after)]);
             }
-            let page: Page =
-                serde_json::from_value(self.card_call(request).await?).map_err(|_| {
-                    BankError::Unclear("Mercury returned an incomplete cardholder list".into())
-                })?;
-            holders.extend(page.users);
-            cursor = page.page.next_page;
+            let mut body = self.card_call(request).await?;
+            let incomplete =
+                || BankError::Unclear("Mercury returned an incomplete options list".into());
+            let page = body
+                .get("page")
+                .and_then(Value::as_object)
+                .ok_or_else(incomplete)?;
+            cursor = page
+                .get("nextPage")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|_| incomplete())?;
+            let items: Vec<T> =
+                serde_json::from_value(body[resource].take()).map_err(|_| incomplete())?;
+            options.extend(items);
             match cursor {
-                None => return Ok(holders),
+                None => return Ok(options),
                 Some(next) if seen.insert(next) => (),
-                _ => {
-                    return Err(BankError::Unclear(
-                        "Mercury repeated a cardholder page".into(),
-                    ));
-                }
+                _ => return Err(BankError::Unclear("Mercury repeated a page".into())),
             }
         }
+    }
+
+    pub async fn list_card_holders(&self) -> Result<Vec<CardHolder>, BankError> {
+        self.list_card_options("users").await
+    }
+
+    pub async fn card_checking_accounts(&self) -> Result<Vec<CheckingAccount>, BankError> {
+        let accounts: Vec<CheckingAccount> = self.list_card_options("accounts").await?;
+        Ok(accounts
+            .into_iter()
+            .filter(|a| a.status == "active" && a.kind == "checking")
+            .collect())
     }
 
     /// Non-idempotent. The caller checkpoints its issue attempt before this POST.

@@ -23,6 +23,7 @@ pub struct VendorCard {
     pub charges_from: NaiveDate,
     /// The vendor's general card, as opposed to one scoped to POs.
     pub general: bool,
+    pub funding: String,
     pub status: String,
     pub reason: Option<String>,
     pub linked_by: String,
@@ -33,7 +34,7 @@ pub struct VendorCard {
 
 macro_rules! card_cols {
     () => {
-        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, status, reason, linked_by, linked_at, removed_by, removed_at"
+        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, funding, status, reason, linked_by, linked_at, removed_by, removed_at"
     };
 }
 
@@ -48,6 +49,7 @@ fn card(r: &PgRow) -> VendorCard {
         kind: r.get("kind"),
         charges_from: r.get("charges_from"),
         general: r.get("general"),
+        funding: r.get("funding"),
         status: r.get("status"),
         reason: r.get("reason"),
         linked_by: r.get("linked_by"),
@@ -66,6 +68,7 @@ pub struct NewVendorCard<'a> {
     pub kind: &'a str,
     pub charges_from: NaiveDate,
     pub general: bool,
+    pub funding: &'a str,
     pub reason: Option<&'a str>,
     pub linked_by: &'a str,
     pub linked_at: DateTime<Utc>,
@@ -78,8 +81,8 @@ pub async fn insert_vendor_card(
 ) -> anyhow::Result<VendorCard> {
     let row = sqlx::query(concat!(
         "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, nickname,
-                                   kind, charges_from, general, status, reason, linked_by, linked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12) RETURNING ",
+                                   kind, charges_from, general, status, reason, linked_by, linked_at, funding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12, $14) RETURNING ",
         card_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -95,6 +98,7 @@ pub async fn insert_vendor_card(
     .bind(new.linked_by)
     .bind(new.linked_at)
     .bind(new.general)
+    .bind(new.funding)
     .fetch_one(&mut **tx)
     .await?;
     Ok(card(&row))
@@ -627,5 +631,61 @@ pub async fn set_card_sites(
     set_card_pos(tx, org, id, &[]).await?;
     sqlx::query("INSERT INTO vendor_card_sites(org_id,vendor_card_id,site_id) SELECT $1,$2,s FROM unnest($3::uuid[]) s")
         .bind(org).bind(id).bind(sites).execute(&mut **tx).await?;
+    Ok(())
+}
+
+pub async fn pending_issue(
+    tx: &mut Tx,
+    vendor: Uuid,
+    connection: Uuid,
+) -> anyhow::Result<Option<(Uuid, serde_json::Value)>> {
+    Ok(sqlx::query_as("SELECT id,requested_scope FROM card_issue_attempts WHERE vendor_id=$1 AND connection_id=$2 AND state='unknown'").bind(vendor).bind(connection).fetch_optional(&mut **tx).await?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_issue(
+    tx: &mut Tx,
+    org: Uuid,
+    id: Uuid,
+    vendor: Uuid,
+    connection: Uuid,
+    scope: &serde_json::Value,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO card_issue_attempts (id,org_id,vendor_id,connection_id,requested_scope,state,created_by,created_at) VALUES ($1,$2,$3,$4,$5,'unknown',$6,$7)")
+        .bind(id).bind(org).bind(vendor).bind(connection).bind(scope).bind(actor).bind(now).execute(&mut **tx).await?;
+    Ok(())
+}
+
+pub async fn finish_issue(tx: &mut Tx, id: Uuid, card: Option<Uuid>) -> anyhow::Result<()> {
+    let result = sqlx::query(
+        "UPDATE card_issue_attempts SET state=$2,vendor_card_id=$3 WHERE id=$1 AND state='unknown'",
+    )
+    .bind(id)
+    .bind(if card.is_some() { "applied" } else { "failed" })
+    .bind(card)
+    .execute(&mut **tx)
+    .await?;
+    anyhow::ensure!(
+        result.rows_affected() == 1,
+        "card issue is no longer pending"
+    );
+    Ok(())
+}
+
+pub async fn start_link_preview(tx: &mut Tx) -> anyhow::Result<()> {
+    sqlx::query("SAVEPOINT proposed_card")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+pub async fn rollback_link_preview(tx: &mut Tx) -> anyhow::Result<()> {
+    sqlx::query("ROLLBACK TO SAVEPOINT proposed_card")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT proposed_card")
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }

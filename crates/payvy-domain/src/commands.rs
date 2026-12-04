@@ -1214,7 +1214,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","properties":{}}"#,
+        input_schema: r#"{"type":"object","properties":{"include_accounts":{"type":"boolean","description":"Include active checking accounts for a virtual debit card"}}}"#,
     },
     CommandSpec {
         name: "bank.cards",
@@ -1225,12 +1225,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","properties":{}}"#,
     },
     CommandSpec {
+        name: "vendor.issue_card",
+        summary: "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_id","user_id","kind"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"user_id":{"type":"string","format":"uuid"},"kind":{"enum":["debit","credit"]},"account_id":{"type":"string","format":"uuid"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
         name: "vendor.link_card",
         summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"issue_attempt_id":{"type":"string","format":"uuid","description":"Recover an uncertain issuance using the selected card and the original scope"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
     },
     CommandSpec {
         name: "vendor.unlink_card",
