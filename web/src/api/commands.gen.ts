@@ -867,6 +867,16 @@ export interface PoCreateInput {
   }[];
 }
 
+export interface PoSetCustomInput {
+  po_id: string;
+  /**
+   * Custom field updates keyed by field key (send null to clear)
+   */
+  custom: {
+    [k: string]: unknown | undefined;
+  };
+}
+
 export interface PoUpdateInput {
   po_id: string;
   owner?: string | null;
@@ -2967,6 +2977,7 @@ export interface CommandInputs {
   "po.settings": PoSettingsInput;
   "po.configure": PoConfigureInput;
   "po.create": PoCreateInput;
+  "po.set_custom": PoSetCustomInput;
   "po.update": PoUpdateInput;
   "po.release_hold": PoReleaseHoldInput;
   "po.activate": PoActivateInput;
@@ -3195,6 +3206,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.settings": { tier: "read", personOnly: false, summary: "Whether purchase orders are on for this company. Off (the default) refuses every po.* write and never blocks a payment; reads still work." },
   "po.configure": { tier: "routine", personOnly: true, summary: "Turn purchase orders on or off for the company (person only). When on, each vendor's settings decide whether its bills require a PO, applying at once to bills in flight. Turning them off lifts the payment gate; allocations stay on record." },
   "po.create": { tier: "routine", personOnly: false, summary: "Create a draft purchase order for a vendor. Nothing matches against it until a person activates it with po.activate. Once a source has a standing authorization, only that key can create a purchase order under it." },
+  "po.set_custom": { tier: "routine", personOnly: false, summary: "Set company-defined custom field values on a purchase order: an Admin, or an agent. Send null for a key to clear it; leave a key out to keep its stored value. Changes nothing else on the PO and places no hold on it. Emits po.custom_changed with old and new values." },
   "po.update": { tier: "routine", personOnly: true, summary: "Change a purchase order (person only). Editing a draft sets it up; editing an active PO creates a new revision and never releases existing allocations. Vendor, number and currency cannot change. A later sync cannot change a PO a person has edited until po.release_hold." },
   "po.release_hold": { tier: "routine", personOnly: true, summary: "Clear the hold a person's edit placed on a purchase order (person only), so a later sync can change it. A PO that is not on hold is unchanged. The sync does not clear the hold, and an unchanged body stays unchanged." },
   "po.activate": { tier: "routine", personOnly: true, summary: "Activate a draft purchase order (person only). Requires an owner and an authorized amount. Imported POs arrive as drafts and are activated this way; an import never activates." },

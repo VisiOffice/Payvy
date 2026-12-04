@@ -553,6 +553,14 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"po_id\",\"custom\"],\"properties\":{\"po_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"custom\":{\"type\":\"object\",\"additionalProperties\":true,\"description\":\"Custom field updates keyed by field key (send null to clear)\"}}}",
+      "name": "po.set_custom",
+      "permission": "admin",
+      "person_only": false,
+      "summary": "Set company-defined custom field values on a purchase order: an Admin, or an agent. Send null for a key to clear it; leave a key out to keep its stored value. Changes nothing else on the PO and places no hold on it. Emits po.custom_changed with old and new values.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"po_id\"],\"properties\":{\"po_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"owner\":{\"type\":[\"string\",\"null\"]},\"authorized_cents\":{\"type\":\"integer\",\"minimum\":1},\"reason\":{\"type\":\"string\"},\"service_address\":{\"type\":[\"string\",\"null\"]},\"period_start\":{\"type\":[\"string\",\"null\"],\"format\":\"date\"},\"period_end\":{\"type\":[\"string\",\"null\"],\"format\":\"date\"},\"custom\":{\"type\":\"object\",\"additionalProperties\":true,\"description\":\"Company-defined custom field updates (send null for a key to clear it)\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":true,\"description\":\"Alias for custom on manual po.update\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"quantity\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"account\":{\"type\":\"string\"}}}}}}",
       "name": "po.update",
       "permission": "admin",

@@ -61,7 +61,9 @@ definition time (`key`, `label`, `choice` options) and write time (`text` and
   definitions that apply to vendors; company-wide roles see all definitions).
 - Setting values:
   - `bill.create`, `bill.update`
-  - `po.create`, `po.update` (plus `po.upsert` for external PO senders)
+  - `po.create`, `po.update`, and `po.set_custom` (values only: an Admin or an agent;
+    places no hold on the PO), plus `po.upsert` for external PO senders. A sender's resend
+    replaces the keys it sends and keeps a defined field it does not send.
   - `vendor.create`, `vendor.update`
 - Agents with prepare scope may set values on bills, POs, and vendors; only a
   person with the Admin role defines or edits definitions.

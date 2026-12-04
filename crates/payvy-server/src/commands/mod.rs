@@ -483,6 +483,7 @@ where
         "po.configure" => Box::pin(purchase_orders::configure(cx, parse(input)?)),
         "po.create" => Box::pin(purchase_orders::create(cx, parse(input)?)),
         "po.update" => Box::pin(purchase_orders::update(cx, parse(input)?)),
+        "po.set_custom" => Box::pin(purchase_orders::set_custom(cx, parse(input)?)),
         "po.release_hold" => Box::pin(purchase_orders::release_hold(cx, parse(input)?)),
         "po.activate" => Box::pin(purchase_orders::activate(cx, parse(input)?)),
         "po.close" => Box::pin(purchase_orders::close(cx, parse(input)?, "closed")),

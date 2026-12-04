@@ -841,10 +841,11 @@ async fn po_sender_metadata_wrong_type_kept_and_promote_key_works() {
     )
     .await
     .unwrap();
+    // An agent sets it (people need Admin; `po.update` stays person-only).
     commit(
         &db.state,
-        &admin,
-        "po.update",
+        &agent("helper"),
+        "po.set_custom",
         json!({ "po_id": po_id, "custom": { "job": "J-12" } }),
     )
     .await

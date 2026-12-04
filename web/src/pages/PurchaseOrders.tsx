@@ -363,7 +363,7 @@ function PurchaseOrderList() {
             defs={customDefs}
             canEdit={can('po.update') && selected.status !== 'closed' && selected.status !== 'canceled'}
             onSave={async (custom) => {
-              const r = await run<PurchaseOrder>('po.update', { po_id: selected.id, custom });
+              const r = await run<PurchaseOrder>('po.set_custom', { po_id: selected.id, custom });
               setSelected(r.result);
               toast({ body: 'Details saved' });
               load();

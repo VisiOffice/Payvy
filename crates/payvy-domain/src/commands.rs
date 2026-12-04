@@ -602,6 +602,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["vendor_id","po_number"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"po_number":{"type":"string"},"owner":{"type":"string"},"authorized_cents":{"type":"integer","minimum":1},"service_address":{"type":"string"},"period_start":{"type":"string","format":"date"},"period_end":{"type":"string","format":"date"},"external_source":{"type":"string"},"external_id":{"type":"string"},"custom":{"type":"object","additionalProperties":true,"description":"Company-defined custom field values keyed by field key"},"metadata":{"type":"object","additionalProperties":true,"description":"Alias for custom on manual po.create"},"lines":{"type":"array","items":{"type":"object","required":["description","amount_cents"],"properties":{"description":{"type":"string"},"quantity":{"type":"number"},"unit":{"type":"string"},"unit_price_cents":{"type":"integer"},"amount_cents":{"type":"integer","minimum":1},"account":{"type":"string"}}}}}}"#,
     },
     CommandSpec {
+        name: "po.set_custom",
+        summary: "Set company-defined custom field values on a purchase order: an Admin, or an agent. Send null for a key to clear it; leave a key out to keep its stored value. Changes nothing else on the PO and places no hold on it. Emits po.custom_changed with old and new values.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["po_id","custom"],"properties":{"po_id":{"type":"string","format":"uuid"},"custom":{"type":"object","additionalProperties":true,"description":"Custom field updates keyed by field key (send null to clear)"}}}"#,
+    },
+    CommandSpec {
         name: "po.update",
         summary: "Change a purchase order (person only). Editing a draft sets it up; editing an active PO creates a new revision and never releases existing allocations. Vendor, number and currency cannot change. A later sync cannot change a PO a person has edited until po.release_hold.",
         tier: RiskTier::Routine,

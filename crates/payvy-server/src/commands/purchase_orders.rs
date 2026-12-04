@@ -469,6 +469,46 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetCustom {
+    po_id: Uuid,
+    custom: Value,
+}
+
+/// Custom field values only, for an Admin or an agent. Unlike `po.update`
+/// it changes nothing the sender sends, so it places no hold on the PO.
+pub async fn set_custom(cx: &mut Cx<'_>, input: SetCustom) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let po = must_po(cx, input.po_id).await?;
+    if po.status == "closed" || po.status == "canceled" {
+        return Err(CommandError::Conflict(format!(
+            "PO {} is {}; it cannot change",
+            po.po_number, po.status
+        )));
+    }
+    let defs = super::custom_fields::load_defs(cx).await?;
+    let outcome = super::custom_fields::validate_write(
+        cx,
+        &defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        &po.metadata,
+        Some(&input.custom),
+    )?;
+    if !outcome.changed {
+        return Err(CommandError::Conflict("no custom fields changed".into()));
+    }
+    store::custom_fields::set_po_metadata(&mut cx.tx, po.id, &outcome.merged, cx.now).await?;
+    cx.emit(
+        "po.custom_changed",
+        po.id,
+        json!({ "po_id": po.id, "from": outcome.before, "to": outcome.after }),
+    )
+    .await?;
+    let fresh = must_po(cx, po.id).await?;
+    view(cx, &fresh).await
+}
+
 /// Lift the hold a person's edit placed on a PO. An unchanged sync does not do this.
 pub async fn release_hold(cx: &mut Cx<'_>, input: PoId) -> Result<Value, CommandError> {
     ensure_enabled(cx).await?;
