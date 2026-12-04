@@ -31,6 +31,16 @@ pub struct CommandSpec {
     pub input_schema: &'static str,
 }
 
+impl CommandSpec {
+    pub fn tier_for(&self, input: &serde_json::Value) -> RiskTier {
+        if self.name == "vendor.card_set_funding" && input["funding"] == "per_bill" {
+            RiskTier::Routine
+        } else {
+            self.tier
+        }
+    }
+}
+
 /// One workflow step, as JSON Schema. Kept in step with `workflow::StepKind`
 /// by a test.
 macro_rules! step_schema {
@@ -449,7 +459,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "bill.dispute",
-        summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment.",
+        summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Approve,
@@ -1223,6 +1233,38 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: false,
         permission: Permission::Read,
         input_schema: r#"{"type":"object","properties":{}}"#,
+    },
+    CommandSpec {
+        name: "vendor.card_set_funding",
+        summary: "Set this Mercury card to per-bill funding, applying its daily limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["vendor_card_id","funding"],"properties":{"vendor_card_id":{"type":"string","format":"uuid"},"funding":{"enum":["open","per_bill"]}}}"#,
+    },
+    CommandSpec {
+        name: "card.wait_settings",
+        summary: "Read the company waiting period for funded bills without a card charge.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","properties":{}}"#,
+    },
+    CommandSpec {
+        name: "card.set_wait_days",
+        summary: "Set the number of days before an uncharged funded bill appears in Waiting on you.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["days"],"properties":{"days":{"type":"integer","minimum":1,"maximum":2147483647}}}"#,
+    },
+    CommandSpec {
+        name: "card.reconcile",
+        summary: "Refresh Mercury charges and reconcile the daily spending limit of a per-bill card against outstanding releases and unresolved charges.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["vendor_card_id"],"properties":{"vendor_card_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
         name: "vendor.issue_card",

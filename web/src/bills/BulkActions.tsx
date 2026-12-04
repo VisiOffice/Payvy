@@ -349,8 +349,10 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
       if (row.phase !== 'ready' || !row.token) continue;
       setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'committing' } : r));
       try {
-        await run('bill.release', { bill_id: row.listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance }, row.token);
-        setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'done', message: 'Released' } : r));
+        const res = await run<{card_plan?:CardPlan}>('bill.release', { bill_id: row.listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance }, row.token);
+        const state = res.result.card_plan?.state;
+        const message = state === 'unknown' ? 'Waiting for Mercury to confirm the limit' : state === 'failed' ? 'Card funding failed. A person must release the bill again.' : 'Released';
+        setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: state === 'failed' ? 'failed' : 'done', message } : r));
       } catch (e) {
         // Never retry a failed commit automatically: a release can send money.
         setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id

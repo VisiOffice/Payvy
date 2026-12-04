@@ -15,7 +15,7 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { run } from '../api/client';
+import { preview, run } from '../api/client';
 import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
@@ -37,6 +37,11 @@ export interface CardOnFile {
   charges_from: string;
   general: boolean;
   funding?: string;
+  last_limit_cents?: number | null;
+  limit_pending?: boolean;
+  limit_state?: string;
+  target?: {waiting_cents:number; paired_window_cents:number; aged_unresolved_cents:number; limit_cents:number};
+  last_drift?: {at:string; payload:{observed:{amountCents:number}; previous_target_cents:number}};
   linked_by: string;
   linked_at: string;
   site_ids?: string[];
@@ -93,6 +98,17 @@ export function VendorCardOnFile({
   bills: Listed[] | null;
   onChanged: () => Promise<void>;
 }) {
+  const [fundingReview, setFundingReview] = useState<{card:string; mode:'open'|'per_bill'; token?: string; before:string; after:string} | null>(null);
+  async function reviewFunding(card:CardOnFile) {
+    const mode = card.funding === 'per_bill' ? 'open' : 'per_bill';
+    setError(null);
+    try {
+      type Limit = {amountCents:number;interval:string};
+      const p = await preview<{before:Limit;after:Limit}>('vendor.card_set_funding', {vendor_card_id:card.id,funding:mode});
+      const labelLimit = (limit:Limit) => `${money(limit.amountCents)} ${limit.interval}`;
+      setFundingReview({card:card.id,mode,token:p.confirm_token,before:labelLimit(p.result.before),after:labelLimit(p.result.after)});
+    } catch(e) { setError(message(e)); }
+  }
   const [scope, setScope] = useState<CardScope>('general');
   const [linkPos, setLinkPos] = useState<string[]>([]);
   const [vendorPos, setVendorPos] = useState<VendorPo[] | null>(null);
@@ -172,6 +188,14 @@ export function VendorCardOnFile({
               <MetadataList>
                 <MetadataListItem label="Card">{label(k)}</MetadataListItem>
                 <MetadataListItem label="Funding">{k.funding === 'per_bill' ? 'Funded by bill' : 'Managed at the bank'}</MetadataListItem>
+                {k.target && <>
+                  <MetadataListItem label="Last confirmed limit">{k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}{k.limit_pending && ' · update pending'}{k.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
+                  <MetadataListItem label="Target daily limit">{money(k.target.limit_cents)}</MetadataListItem>
+                  <MetadataListItem label="Waiting bills">{money(k.target.waiting_cents)}</MetadataListItem>
+                  {!!k.target.paired_window_cents && <MetadataListItem label="Paired charges in the last 24 hours">{money(k.target.paired_window_cents)}</MetadataListItem>}
+                  {!!k.target.aged_unresolved_cents && <MetadataListItem label="Unresolved charges older than 24 hours">−{money(k.target.aged_unresolved_cents)}</MetadataListItem>}
+                  {k.last_drift && <MetadataListItem label="Bank limit differed">{money(k.last_drift.payload.observed.amountCents)} on {date(k.last_drift.at)}</MetadataListItem>}
+                </>}
                 <MetadataListItem label="For">
                   {k.general
                     ? 'Any bill (the general card)'
@@ -183,6 +207,7 @@ export function VendorCardOnFile({
                 </MetadataListItem>
               </MetadataList>
               <HStack gap={2} wrap="wrap">
+                <Allowed command="vendor.card_set_funding"><Button label="Change funding…" variant="ghost" size="sm" isDisabled={busy} onClick={() => void reviewFunding(k)} /></Allowed>
                 <Allowed command="vendor.card_set_pos">
                   <Button label="Change scope…" variant="ghost" size="sm" isDisabled={busy}
                     onClick={() => {
@@ -193,6 +218,12 @@ export function VendorCardOnFile({
                       setEditPos(k.pos.map(po => po.po_id));
                     }} />
                 </Allowed>
+                {fundingReview?.card === k.id && <VStack gap={2}>
+                  <Text>{fundingReview.mode === 'open' ? 'Return control of this limit to the bank' : 'Fund this card only for released bills'}</Text>
+                  <Text type="supporting">{fundingReview.before} → {fundingReview.after}</Text>
+                  <HStack gap={2}><Button label="Cancel" variant="ghost" onClick={() => setFundingReview(null)} />
+                    <Button label="Confirm funding change" isDisabled={busy} onClick={() => void act(() => run('vendor.card_set_funding', {vendor_card_id:k.id,funding:fundingReview.mode},fundingReview.token), () => setFundingReview(null))} /></HStack>
+                </VStack>}
                 <Allowed command="vendor.unlink_card">
                   <Button label="Remove card" aria-label={`Remove card ${label(k)}`} variant="ghost" size="sm" isDisabled={busy}
                     onClick={() => { setRemoving(k.id); setReason(''); }} />
@@ -348,7 +379,7 @@ function Charge({
   const [sendRemittance, setSendRemittance] = useState(true);
   const [bill, setBill] = useState<string | undefined>();
   const [reason, setReason] = useState('');
-  const candidates = (bills ?? []).filter((b) => b.bill.state === 'open' && b.bill.amount_cents === c.amount_cents);
+  const candidates = (bills ?? []).filter((b) => b.bill.state === 'open' && b.payable_cents === c.amount_cents);
   const open = !c.bill_id && !c.dismissed_reason && c.status === 'posted';
 
   return (

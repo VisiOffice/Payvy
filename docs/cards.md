@@ -131,3 +131,27 @@ Mercury exposes absolute spending limits on virtual debit and credit cards. A de
 Only reusable virtual cards with `spendLimitType: cardLimit` qualify. Mercury can return a spending limit on a budget-governed debit card even though that limit does not govern purchases. Payvy checks the control type and the returned limit when reading an update. [Card update](https://docs.mercury.com/reference/updatecard)
 
 **Bank verification is pending.** The public API accepts a zero-cent limit and describes the interval as rolling. The local test bank models zero as declining purchases and a day as the preceding 24 hours. Before relying on those assumptions, verify a declined authorization at zero, the instant spend leaves the daily window, and the first authorization after a limit update on a dedicated Mercury test card. Record the times, limits and outcomes here.
+
+### Funding and releasing a bill
+
+On the vendor’s Payment tab, **Change funding** previews the existing limit and interval alongside the proposed ones. Per-bill funding sets a daily limit immediately, including on a card previously limited yearly. Returning the card to bank management requires a person’s confirmation. Mercury keeps its last limit until someone changes it there.
+
+Releasing a bill authorizes its payable amount on the resolved card. The release preview shows the card, the bill amount and the resulting daily limit. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization. Voiding, rejecting, disputing or receiving a revised invoice recalls the affected release. A person can release a disputed bill for its payable amount after the usual checks.
+
+### How much the vendor can spend
+
+When a card has waiting releases, Payvy sets its bank limit to **waiting payable amounts + paired charges inside the last 24 hours − unresolved unmatched charges that have aged out**, with a floor of zero. With no waiting releases the target is zero. The bank already deducts recent authorizations from the limit. Only charges paired to released bills receive an offset. A reversal removes the purchase from the calculation. A person can resolve a stray purchase by pairing it or dismissing it as a separate expense. A dismissed recent purchase still uses the bank’s rolling window until it expires.
+
+| One $100 release | Daily limit | Available at the fake bank |
+| --- | ---: | ---: |
+| Before any charge | $100 | $100 |
+| An unmatched $30 charge lands | $100 | $70 |
+| The $30 charge reaches 24 hours, still unresolved | $70 | $70 |
+| A person dismisses the aged charge | $100 | $100 |
+| The $100 invoice charge posts and pairs | $0 | $0 |
+
+A correct charge can decline while an earlier stray charge uses part of the release. The bill continues to show when it was funded. After 14 days it appears in **Waiting on you**. An admin can change the number of days in **Settings → Auto-pay limit**.
+
+Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 24-hour boundaries. It also repairs a bank limit that someone changed and records the observed and expected amounts in a drift event. Bank-side authorization uses the limit Mercury has received. A worker outage, a delayed transaction feed or a delayed limit update can leave the previous limit active across a window boundary. A rolling daily limit alone cannot guarantee a lifetime spending ceiling while Payvy is offline.
+
+The verification above used the local fake bank. The three Mercury authorization checks remain pending for the card owner to document before relying on this control.

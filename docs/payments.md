@@ -485,3 +485,7 @@ a bill paid when one plainly pays it. See [cards.md](cards.md).
   Rho transaction sync for reconciliation matching.
 
 A disputed bill pays its payable amount (the invoiced amount less what a dispute withholds), never the invoiced amount. See `docs/disputes.md`.
+
+## Automatic funding of a card on file
+
+When a bill resolves to a Mercury card with per-bill funding, an automatic pay step can authorize the vendor’s card charge. The workflow must put the bill at `ready_to_pay`. The same auto-pay limit, outside-payment, customer-funding and dispute checks apply under the payment lock. A bill payable by override, a revised bill or an ambiguous card waits for a person. A refused automatic instruction sends the bill back for a person to release. A lost response is checked against the bank before another decision. Hosted companies need the payments entitlement to fund a bill. Lowering the limit after an invoice charge or cancellation continues after a lapse. [Card limits and reconciliation](cards.md)

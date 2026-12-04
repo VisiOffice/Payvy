@@ -285,6 +285,7 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
     }
     let id = Uuid::new_v4();
     let sealed = credentials.seal(cx, &bank_purpose(id))?;
+    super::bank::ensure_card_limits_can_disconnect(cx).await?;
     store::retire_paying_connection(&mut cx.tx, cx.now, &cx.actor.name).await?;
     let account_name = format!(
         "{} · {} {}",

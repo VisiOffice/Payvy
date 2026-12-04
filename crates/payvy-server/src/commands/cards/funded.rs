@@ -36,7 +36,7 @@ impl Issue {
     }
 }
 
-async fn lock(cx: &mut Cx<'_>) -> Result<(), CommandError> {
+pub(super) async fn lock(cx: &mut Cx<'_>) -> Result<(), CommandError> {
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
     Ok(())
@@ -233,21 +233,20 @@ async fn finish(
     .await?;
     let card_id =
         serde_json::from_value(linked["card"]["id"].clone()).map_err(anyhow::Error::from)?;
+    let initial = store::cards::funding::Attempt {
+        id: Uuid::new_v4(),
+        vendor_card_id: card_id,
+        bill_id: None,
+        purpose: "issue".into(),
+        old_target: 0,
+        new_target: 0,
+        state: "applied".into(),
+        created_at: cx.now,
+    };
+    store::cards::funding::record(&mut cx.tx, cx.org, &initial, "daily", &cx.actor.name).await?;
     store::cards::finish_issue(&mut cx.tx, id, Some(card_id)).await?;
     cx.emit("card.issued",vendor.id,json!({"attempt_id":id,"vendor_card_id":card_id,"last_four":controlled.card.last_four,"limit_cents":0,"interval":"daily"})).await?;
     Ok(
         json!({"attempt_id":id,"state":"applied","card":linked["card"],"next":"Give the vendor the card details from the Mercury app."}),
     )
-}
-
-/// A managed card must never fall through to the ordinary card-on-file release
-/// while its limit has not been funded.
-pub(crate) fn require_open_card(card: &store::cards::VendorCard) -> Result<(), CommandError> {
-    if card.funding == "per_bill" {
-        return Err(CommandError::Conflict(format!(
-            "Card ••{} requires per-bill funding. Its limit has not been raised for this bill.",
-            card.last_four
-        )));
-    }
-    Ok(())
 }

@@ -30,6 +30,8 @@ CREATE TABLE card_fundings (
     org_id uuid NOT NULL REFERENCES organizations(id),
     vendor_card_id uuid NOT NULL,
     bill_id uuid,
+    seq bigint GENERATED ALWAYS AS IDENTITY,
+    purpose text NOT NULL CHECK(purpose IN ('release','auto_release','mode_change','reconcile','issue')),
     old_target bigint NOT NULL CHECK (old_target >= 0),
     new_target bigint NOT NULL CHECK (new_target >= 0),
     old_interval text NOT NULL CHECK (old_interval IN ('daily','weekly','monthly','yearly')),
@@ -46,3 +48,14 @@ ALTER TABLE card_fundings FORCE ROW LEVEL SECURITY;
 CREATE POLICY org_isolation ON card_fundings
     USING (org_id = NULLIF(current_setting('payvy.org_id', true), '')::uuid)
     WITH CHECK (org_id = NULLIF(current_setting('payvy.org_id', true), '')::uuid);
+
+-- The card a particular release authorized, including releases on bank-managed cards.
+ALTER TABLE bills NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE vendor_cards NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE bills ADD COLUMN released_vendor_card_id uuid,
+    ADD FOREIGN KEY (org_id,released_vendor_card_id) REFERENCES vendor_cards(org_id,id);
+ALTER TABLE bills FORCE ROW LEVEL SECURITY;
+ALTER TABLE vendor_cards FORCE ROW LEVEL SECURITY;
+CREATE INDEX bills_released_card ON bills(org_id,released_vendor_card_id)
+    WHERE state = 'open' AND released_vendor_card_id IS NOT NULL;
+ALTER TABLE organizations ADD COLUMN card_wait_days integer NOT NULL DEFAULT 14 CHECK(card_wait_days > 0);

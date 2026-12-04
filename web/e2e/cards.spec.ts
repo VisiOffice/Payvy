@@ -3,6 +3,8 @@
 // decides the charges Payvy can't pair with a bill on its own.
 import { expect, test, type Page } from '@playwright/test';
 import { agent, bill, state, vendor } from './api';
+import fs from 'node:fs';
+import { TEST_CLOCK } from './env';
 
 async function personCommand(page: Page, command: string, input: object) {
   const res = await page.request.post(`/api/commands/${command}`, {
@@ -70,7 +72,10 @@ test('a person links the card a vendor keeps, then matches and dismisses its cha
   }
 });
 
-test('a person issues a zero-limit virtual card for one site', async ({ page }, info) => {
+test('a site card funds its released bill and rests at zero after the vendor charges it', async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const settings = await agent<{enabled:boolean}>('po.settings', {});
+  if (!settings.enabled) await personCommand(page, 'po.configure', {enabled:true});
   const vendorId = await vendor('Harbor Maintenance');
   const site = await agent<{ site: { id: string } }>('site.create', { vendor_id: vendorId, name: 'North depot', service_address: '18 Harbor Way' });
   await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
@@ -101,7 +106,46 @@ test('a person issues a zero-limit virtual card for one site', async ({ page }, 
     expect(response.status).toBe(422);
     const vendorRecord = await agent<{cards: {site_ids: string[]}[]}>('vendor.get',{vendor_id:vendorId});
     expect(vendorRecord.cards[0]?.site_ids).toEqual([site.site.id]);
+
+    const proposal = await agent<{proposal_id:string}>('workflow.propose', {vendor_id:vendorId, workflow:{steps:[{id:'pay',type:'pay',release:'manual'}]}});
+    await personCommand(page, 'workflow.accept', {proposal_id:proposal.proposal_id});
+    const today = new Date().toISOString().slice(0,10);
+    const po = await agent<{id:string;site_id:string}>('po.create', {vendor_id:vendorId,po_number:'NORTH-FUNDED',owner:'robert',authorized_cents:10000,service_address:'18 Harbor Way'});
+    expect(po.site_id).toBe(site.site.id);
+    await personCommand(page, 'po.activate', {po_id:po.id});
+    const invoice = await agent<{bill:{id:string}}>('bill.create', {vendor_id:vendorId,invoice_number:'NORTH-100',invoice_date:today,amount_cents:10000,po_number:'NORTH-FUNDED'});
+    await page.goto(`/bills/${invoice.bill.id}`);
+    await page.getByRole('button', {name:'Pay…',exact:true}).click();
+    await expect(page.getByText('Funds card ••8402 with $100.00 · daily limit $100.00')).toBeVisible();
+    await page.screenshot({path:info.outputPath('funded-release.png'),animations:'disabled'});
+    await page.getByRole('button',{name:'Release', exact:true}).click();
+    await expect(page.getByText(/Funded · waiting for the charge since/)).toBeVisible();
+    const authorizedAt = new Date();
+    let now = authorizedAt.toISOString();
+    const purchase = async (id:string, amount:number) => fetch(`${state().mercuryUrl}/test/charge`, {method:'POST',body:JSON.stringify({id,cardId:issued.id,amount:-amount,at:now})});
+    expect((await purchase('over-release',100.01)).status).toBe(422);
+    expect((await purchase('unmatched',30)).status).toBe(200);
+    await agent('card.sync', {});
+    expect((await purchase('too-much-inside',100)).status).toBe(422);
+    now = new Date(authorizedAt.getTime() + 24*60*60*1000).toISOString();
+    fs.writeFileSync(TEST_CLOCK, now);
+    await agent('card.sync', {});
+    await page.goto(`/vendors/${vendorId}?tab=payment`);
+    await expect(page.getByText('$70.00 daily', {exact:true})).toBeVisible();
+    expect((await purchase('too-much-after-expiry',100)).status).toBe(422);
+    await page.getByRole('button', {name:'Dismiss…'}).click();
+    await page.getByLabel('Why it pays no bill').fill('Settled separately by accounting');
+    await page.getByRole('button', {name:'Dismiss',exact:true}).click();
+    await expect(page.getByText('$100.00 daily', {exact:true})).toBeVisible();
+    expect((await purchase('vendor-charge',100)).status).toBe(200);
+    await agent('card.sync', {});
+    expect((await agent<{bill:{state:string}}>('bill.get',{bill_id:invoice.bill.id})).bill.state).toBe('paid');
+    await page.goto(`/vendors/${vendorId}?tab=payment`);
+    await expect(page.getByText('$0.00 daily', {exact:true})).toBeVisible();
+    expect((await purchase('after-pairing',0.01)).status).toBe(422);
   } finally {
+    fs.rmSync(TEST_CLOCK, {force:true});
     await personCommand(page, 'bank.disconnect', {provider:'mercury'});
+    if (!settings.enabled) await personCommand(page, 'po.configure', {enabled:false});
   }
 });

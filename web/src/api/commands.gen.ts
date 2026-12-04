@@ -1569,6 +1569,21 @@ export interface BankCardHoldersInput {
 
 export interface BankCardsInput {}
 
+export interface VendorCardSetFundingInput {
+  vendor_card_id: string;
+  funding: "open" | "per_bill";
+}
+
+export interface CardWaitSettingsInput {}
+
+export interface CardSetWaitDaysInput {
+  days: number;
+}
+
+export interface CardReconcileInput {
+  vendor_card_id: string;
+}
+
 export interface VendorIssueCardInput {
   vendor_id: string;
   user_id: string;
@@ -3149,6 +3164,10 @@ export interface CommandInputs {
   "payment.recheck": PaymentRecheckInput;
   "bank.card_holders": BankCardHoldersInput;
   "bank.cards": BankCardsInput;
+  "vendor.card_set_funding": VendorCardSetFundingInput;
+  "card.wait_settings": CardWaitSettingsInput;
+  "card.set_wait_days": CardSetWaitDaysInput;
+  "card.reconcile": CardReconcileInput;
   "vendor.issue_card": VendorIssueCardInput;
   "vendor.link_card": VendorLinkCardInput;
   "vendor.unlink_card": VendorUnlinkCardInput;
@@ -3293,7 +3312,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
   "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
-  "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment." },
+  "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
   "bill.disputes": { tier: "read", personOnly: false, summary: "Disputes across bills, newest first: who opened each, why, and how it closed. Filter by vendor and open/closed status." },
   "bill.revision_accept": { tier: "routine", personOnly: true, summary: "Accept a revised invoice stacked on this bill (person only): the latest copy's amount and lines become the payable ones, and the bill can be paid again. The prior version stays in the bill's stack, not payable. This prepares the bill; it is not approval." },
@@ -3389,6 +3408,10 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "payment.recheck": { tier: "routine", personOnly: true, summary: "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it." },
   "bank.card_holders": { tier: "read", personOnly: false, summary: "List the people on the connected Mercury account who can be chosen when issuing a virtual card." },
   "bank.cards": { tier: "read", personOnly: false, summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards." },
+  "vendor.card_set_funding": { tier: "confirmed", personOnly: true, summary: "Set this Mercury card to per-bill funding, applying its daily limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine." },
+  "card.wait_settings": { tier: "read", personOnly: false, summary: "Read the company waiting period for funded bills without a card charge." },
+  "card.set_wait_days": { tier: "routine", personOnly: true, summary: "Set the number of days before an uncharged funded bill appears in Waiting on you." },
+  "card.reconcile": { tier: "routine", personOnly: false, summary: "Refresh Mercury charges and reconcile the daily spending limit of a per-bill card against outstanding releases and unresolved charges." },
   "vendor.issue_card": { tier: "confirmed", personOnly: true, summary: "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury." },
   "vendor.link_card": { tier: "routine", personOnly: true, summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time." },
   "vendor.unlink_card": { tier: "routine", personOnly: true, summary: "Stop treating a card as this vendor's card on file. Charges already seen stay; releasing its bills pays its payee again, if it has one." },

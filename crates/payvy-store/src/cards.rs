@@ -689,3 +689,5 @@ pub async fn rollback_link_preview(tx: &mut Tx) -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+pub mod funding;

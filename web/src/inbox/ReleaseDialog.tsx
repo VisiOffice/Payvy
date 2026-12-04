@@ -28,6 +28,10 @@ export interface Plan {
 }
 
 export interface CardPlan {
+  funding?: 'per_bill';
+  amount_cents?: number;
+  target?: { limit_cents: number };
+  state?: 'unknown' | 'applied' | 'failed';
   card: string;
   nickname: string | null;
   then: string;
@@ -37,6 +41,8 @@ export interface CardPlan {
 export function describeRelease(plan: Plan | null, outsidePlan: OutsidePlan | null, cardPlan: CardPlan | null): string {
   if (plan) return `To ${plan.to} · ${METHOD[plan.method] ?? plan.method} · ${plan.destination}`;
   if (outsidePlan) return `Paid outside Payvy per declaration on ${outsidePlan.po_number}; releasing sends no payment and marks it paid`;
+  if (cardPlan?.funding === 'per_bill' && cardPlan.amount_cents != null && cardPlan.target)
+    return `Funds card ${cardPlan.card} with ${money(cardPlan.amount_cents)} · daily limit ${money(cardPlan.target.limit_cents)}`;
   if (cardPlan) return `${cardPlan.card} charges the card on file`;
   return "Payvy won't send this payment. Pay it however you normally do, then mark it paid.";
 }
@@ -78,6 +84,7 @@ type State =
       kind: 'ready';
       token: string;
       plan: Plan | null;
+      cardPlan: CardPlan | null;
       outsidePlan: OutsidePlan | null;
       outsideWarning: OutsideWarning | null;
     }
@@ -111,6 +118,7 @@ export function ReleaseDialog({
     setState({ kind: 'loading' });
     preview<{
       payment_plan?: Plan;
+      card_plan?: CardPlan;
       outside_declaration_plan?: OutsidePlan;
       outside_declaration_warning?: OutsideWarning;
     }>('bill.release', {
@@ -123,6 +131,7 @@ export function ReleaseDialog({
           kind: 'ready',
           token: p.confirm_token!,
           plan: p.result.payment_plan ?? null,
+          cardPlan: p.result.card_plan ?? null,
           outsidePlan: p.result.outside_declaration_plan ?? null,
           outsideWarning: p.result.outside_declaration_warning ?? null,
         }),
@@ -149,14 +158,17 @@ export function ReleaseDialog({
     if (state.kind !== 'ready') return;
     setError(null);
     try {
-      const r = await run<{ payments?: { status: string }[] }>(
+      const r = await run<{ payments?: { status: string }[]; card_plan?: CardPlan }>(
         'bill.release',
         { bill_id: bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance },
         state.token,
       );
       const status = r.result.payments?.[0]?.status;
       onReleased(
-        status === 'awaiting_bank_approval'
+        r.result.card_plan?.state === 'unknown' ? 'Waiting for Mercury to confirm the card limit'
+        : r.result.card_plan?.state === 'failed' ? 'Mercury did not fund the card. The bill is back for release.'
+        : r.result.card_plan ? 'Released. Waiting for the vendor’s card charge.'
+        : status === 'awaiting_bank_approval'
           ? `Sent to Mercury for approval: ${money(bill.amount_cents)} to ${bill.vendor_name}`
           : status === 'failed'
             ? `The bank refused the payment to ${bill.vendor_name}; it's back in your inbox`
@@ -277,6 +289,8 @@ export function ReleaseDialog({
                 <MetadataListItem label="From">{state.plan.from_account}</MetadataListItem>
                 <MetadataListItem label="Then">{state.plan.then}</MetadataListItem>
               </MetadataList>
+            ) : state.cardPlan ? (
+              <Text>{describeRelease(null, null, state.cardPlan)}</Text>
             ) : state.outsidePlan ? (
               <Text>
                 Paid outside Payvy per declaration on {state.outsidePlan.po_number}. Releasing sends no payment and marks this bill paid immediately.

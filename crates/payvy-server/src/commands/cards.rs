@@ -8,6 +8,7 @@
 //! bank's card id and the last four, never a card number. See docs/cards.md.
 
 pub(super) mod funded;
+pub(super) mod limits;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -67,6 +68,17 @@ pub(super) fn shown(k: &VendorCard) -> Value {
 pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Value, CommandError> {
     let pos = cards::card_pos(&mut cx.tx, k.id).await?;
     let mut v = shown(k);
+    if k.funding == "per_bill" {
+        v["target"] = json!(limits::target(cx, k.id).await?);
+        v["last_limit_cents"] = json!(cards::funding::latest_applied(&mut cx.tx, k.id).await?);
+        v["limit_state"] = json!(cards::funding::latest_state(&mut cx.tx, k.id).await?);
+        v["limit_pending"] = json!(!cards::funding::pending(&mut cx.tx, k.id).await?.is_empty());
+        v["last_drift"] = json!(
+            store::list_events_filtered(&mut cx.tx, Some(k.id), &["card.limit_drift".into()], 1)
+                .await?
+                .first()
+        );
+    }
     let sites = store::sites::card_scope(&mut cx.tx, k.id).await?;
     v["site_ids"] = json!(sites.iter().map(|(id, _)| id).collect::<Vec<_>>());
     v["sites"] = json!(
@@ -124,6 +136,12 @@ pub(super) async fn resolve_bill(
     let live = live_cards(cx, bill.vendor_id).await?;
     if live.is_empty() {
         return Ok(Resolved::None);
+    }
+    if bill.released_at.is_some()
+        && let Some(id) = bill.released_vendor_card_id
+        && let Some(card) = live.iter().find(|k| k.id == id && k.funding == "per_bill")
+    {
+        return Ok(Resolved::One(Box::new(card.clone())));
     }
     let allocs = super::purchase_orders::bill_allocations(cx, bill.id).await?;
     let bill_pos: Vec<Uuid> = {
@@ -476,6 +494,11 @@ async fn link_known(
         ));
     }
     if let Some(p) = &previous {
+        if p.funding == "per_bill" {
+            return Err(CommandError::Conflict(
+                "Confirm a return to bank-managed funding before replacing this card".into(),
+            ));
+        }
         cards::remove_vendor_card(&mut cx.tx, p.id, &cx.actor.name, cx.now).await?;
     }
     let reason = text(input.reason);
@@ -607,6 +630,11 @@ pub async fn unlink(cx: &mut Cx<'_>, input: Unlink) -> Result<Value, CommandErro
     }
     .clone();
     ensure_no_released_unpaid(cx, &k).await?;
+    if k.funding == "per_bill" {
+        return Err(CommandError::Conflict(
+            "Confirm a return to bank-managed funding before unlinking this card".into(),
+        ));
+    }
     let old_sites = store::sites::card_sites(&mut cx.tx, k.id).await?;
     let old_pos = cards::card_po_ids(&mut cx.tx, k.id).await?;
     cards::remove_vendor_card(&mut cx.tx, k.id, &cx.actor.name, cx.now).await?;
@@ -767,13 +795,22 @@ pub struct Sync {}
 /// payment worker runs it every few minutes as the agent `bank`; anyone
 /// may run it to check now.
 pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> {
+    refresh(cx, None).await
+}
+
+pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandError> {
+    funded::lock(cx).await?;
     let Some(c) = store::live_paying_connection(&mut cx.tx)
         .await?
         .filter(|c| c.provider == "mercury")
     else {
         return Ok(json!({ "cards": 0, "note": "no Mercury connection" }));
     };
-    let links = cards::vendor_cards_at(&mut cx.tx, c.id).await?;
+    let links: Vec<_> = cards::vendor_cards_at(&mut cx.tx, c.id)
+        .await?
+        .into_iter()
+        .filter(|k| only.is_none_or(|id| k.id == id))
+        .collect();
     let Some(since) = links.iter().map(|k| k.charges_from).min() else {
         return Ok(json!({ "cards": 0 }));
     };
@@ -782,13 +819,11 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
         .card_transactions(&ids, &since.to_string())
         .await?;
 
-    // The bank has answered; from here on, one sync at a time per company.
-    store::lock_bank(&mut cx.tx, cx.org).await?;
-    let links: HashMap<String, VendorCard> = cards::vendor_cards_at(&mut cx.tx, c.id)
-        .await?
-        .into_iter()
-        .map(|k| (k.card_id.clone(), k))
-        .collect();
+    let links: HashMap<String, VendorCard> =
+        links.into_iter().map(|k| (k.card_id.clone(), k)).collect();
+    for k in links.values().filter(|k| k.funding == "per_bill") {
+        cx.card_updates.entry(k.id).or_default();
+    }
     let mut recorded = 0;
     let mut vendors = BTreeSet::new();
     for t in &seen {
@@ -866,7 +901,13 @@ async fn reversed(cx: &mut Cx<'_>, charge: &cards::CardCharge) -> Result<(), Com
     if bill.state == payvy_domain::bills::State::Paid
         && bill.paid_reference.as_deref() == Some(charge.transaction_id.as_str())
     {
-        store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+        if cards::funding::card_for_release(&mut cx.tx, bill.id).await?
+            == Some(charge.vendor_card_id)
+        {
+            cards::funding::reopen_funded(&mut cx.tx, bill.id).await?;
+        } else {
+            store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+        }
         cx.emit(
             "bill.payment_returned",
             bill.id,
@@ -999,7 +1040,7 @@ pub struct MatchCharge {
 }
 
 pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, CommandError> {
-    store::lock_bank(&mut cx.tx, cx.org).await?;
+    funded::lock(cx).await?;
     let charge = cards::get_charge(&mut cx.tx, input.charge_id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
@@ -1031,12 +1072,13 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
             bill.state.as_str()
         )));
     }
-    if bill.amount_cents != charge.amount_cents {
+    let payable = super::bills::payable(cx, &bill).await?.1;
+    if payable != charge.amount_cents {
         return Err(CommandError::Invalid(format!(
             "the charge is {} and the bill is {}: one charge pays one whole bill. If the vendor charged \
              a different amount, correct the bill first",
             payvy_domain::workflow::dollars(charge.amount_cents),
-            payvy_domain::workflow::dollars(bill.amount_cents)
+            payvy_domain::workflow::dollars(payable)
         )));
     }
     if let Some(other) = cards::charge_for_bill(&mut cx.tx, bill.id).await? {
@@ -1073,6 +1115,12 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
     )
     .await?;
     let paid = settle_bill(cx, bill.id).await?;
+    if let Some(k) = cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
+        && k.funding == "per_bill"
+        && k.status == "active"
+    {
+        cx.card_updates.entry(k.id).or_default();
+    }
     let now = cards::get_charge(&mut cx.tx, charge.id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
@@ -1090,7 +1138,7 @@ pub struct Dismiss {
 pub async fn dismiss(cx: &mut Cx<'_>, input: Dismiss) -> Result<Value, CommandError> {
     let reason = text(Some(input.reason))
         .ok_or_else(|| CommandError::Invalid("reason can't be empty".into()))?;
-    store::lock_bank(&mut cx.tx, cx.org).await?;
+    funded::lock(cx).await?;
     let charge = cards::get_charge(&mut cx.tx, input.charge_id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
@@ -1112,6 +1160,12 @@ pub async fn dismiss(cx: &mut Cx<'_>, input: Dismiss) -> Result<Value, CommandEr
                 "amount_cents": charge.amount_cents, "transaction_id": charge.transaction_id }),
     )
     .await?;
+    if let Some(k) = cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
+        && k.funding == "per_bill"
+        && k.status == "active"
+    {
+        cx.card_updates.entry(k.id).or_default();
+    }
     let now = cards::get_charge(&mut cx.tx, charge.id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;

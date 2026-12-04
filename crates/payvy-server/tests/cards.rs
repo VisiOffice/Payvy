@@ -26,6 +26,9 @@ struct Bank0 {
     refuse_cards: bool,
     issued: Vec<Value>,
     lose_issue_response: bool,
+    lose_update_response: bool,
+    refuse_update: bool,
+    limit_writes: usize,
     /// The query strings `/transactions` was called with.
     asked: Vec<String>,
 }
@@ -60,9 +63,9 @@ async fn accounts(h: HeaderMap) -> Reply {
     (
         StatusCode::OK,
         Json(json!({ "accounts": [
-            { "id": "acc-checking", "name": "Checking ••2393", "status": "active", "kind": "checking",
+            { "id": CREDIT, "name": "Checking ••2393", "status": "active", "kind": "checking",
               "availableBalance": 1000.0, "canSendRealTimePayments": false }
-        ] })),
+        ], "page": {} })),
     )
 }
 
@@ -137,6 +140,29 @@ async fn issued_card(
         .unwrap_or((StatusCode::NOT_FOUND, Json(json!({}))))
 }
 
+async fn set_limit(
+    State(f): State<Fake>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    h: HeaderMap,
+    Json(input): Json<Value>,
+) -> Reply {
+    assert!(authed(&h));
+    let mut state = f.0.lock().unwrap();
+    state.limit_writes += 1;
+    if state.refuse_update {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({})));
+    }
+    let lose = state.lose_update_response;
+    let card = state.issued.iter_mut().find(|c| c["id"] == id).unwrap();
+    assert_ne!(input["spendLimit"], card["spendLimit"]);
+    card["spendLimit"] = input["spendLimit"].clone();
+    if lose {
+        (StatusCode::BAD_GATEWAY, Json(json!({})))
+    } else {
+        (StatusCode::OK, Json(card.clone()))
+    }
+}
+
 async fn transactions(State(f): State<Fake>, RawQuery(q): RawQuery) -> Reply {
     let q = q.unwrap_or_default();
     let mut b = f.0.lock().unwrap();
@@ -164,7 +190,7 @@ async fn db() -> Option<(TestDb, Fake)> {
     let app = axum::Router::new()
         .route("/accounts", get(accounts))
         .route("/cards", get(cards).post(issue_card))
-        .route("/cards/{id}", get(issued_card))
+        .route("/cards/{id}", get(issued_card).post(set_limit))
         .route("/users", get(users))
         .route("/transactions", get(transactions))
         .with_state(fake.clone());
@@ -673,7 +699,7 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
         &db.state,
         &admin,
         "vendor.issue_card",
-        json!({"vendor_id":another,"user_id":HOLDER,"kind":"credit"}),
+        json!({"vendor_id":another,"user_id":HOLDER,"kind":"debit","account_id":CREDIT}),
     )
     .await
     .unwrap();
@@ -681,15 +707,344 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     assert_eq!(success["result"]["card"]["last_four"], "8402");
     assert_eq!(bank.0.lock().unwrap().issued.len(), 2);
     let waiting = bill(&db, &another, "AWAIT-FUNDING", 10000, "2027-01-18").await;
-    let refused = confirm(
+    let card = bank.0.lock().unwrap().issued[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let limit = || {
+        bank.0.lock().unwrap().issued[1]["spendLimit"]["amountCents"]
+            .as_i64()
+            .unwrap()
+    };
+    let funded = release(&db, &waiting).await;
+    assert_eq!(funded["card_plan"]["state"], "applied");
+    assert_eq!(limit(), 10000);
+    bank.charge("stray", &card, -30.0, "sent", "2027-01-19");
+    sync(&db).await;
+    assert_eq!(limit() - 3000, 7000);
+    db.advance(1);
+    sync(&db).await;
+    assert_eq!(limit(), 7000);
+    let charge = commit(
         &db.state,
         &admin,
-        "bill.release",
-        json!({"bill_id":waiting}),
+        "card.charges",
+        json!({"vendor_id":another}),
     )
     .await
-    .unwrap_err();
-    assert!(refused.to_string().contains("requires per-bill funding"));
-    assert!(get_bill(&db, &waiting).await["bill"]["released_at"].is_null());
+    .unwrap()["result"]["charges"][0]["id"]
+        .clone();
+    commit(
+        &db.state,
+        &admin,
+        "card.dismiss_charge",
+        json!({"charge_id":charge,"reason":"Travel expense outside this invoice"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(limit(), 10000);
+    let more = bill(&db, &another, "SECOND", 2500, "2027-01-20").await;
+    bank.0.lock().unwrap().lose_update_response = true;
+    assert_eq!(release(&db, &more).await["card_plan"]["state"], "unknown");
+    assert_eq!(limit(), 12500);
+    bank.0.lock().unwrap().lose_update_response = false;
+    let before = bank.0.lock().unwrap().limit_writes;
+    sync(&db).await;
+    assert_eq!(
+        get_bill(&db, &more).await["card_funding"]["state"],
+        "applied"
+    );
+    assert_eq!(bank.0.lock().unwrap().limit_writes, before);
+    bank.charge("right", &card, -100.0, "sent", "2027-01-20");
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &waiting).await["bill"]["state"], "paid");
+    assert_eq!(limit(), 12500);
+    bank.0.lock().unwrap().issued[1]["spendLimit"]["amountCents"] = json!(50000);
+    let drift = commit(
+        &db.state,
+        &admin,
+        "card.reconcile",
+        json!({"vendor_card_id":success["result"]["card"]["id"]}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        drift["events"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("card.limit_drift"))
+    );
+    assert_eq!(limit(), 12500);
+    confirm(
+        &db.state,
+        &admin,
+        "bill.void",
+        json!({"bill_id":more,"reason":"duplicate"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(limit(), 0);
+    db.drop().await;
+}
+
+async fn managed_vendor(db: &TestDb, mode: &str) -> (String, Value) {
+    let admin = person("robert");
+    let vendor = vendor(&db.state, &admin, "Recurring services").await;
+    set_workflow(
+        &db.state,
+        &admin,
+        Some(&vendor),
+        json!([{"id":"pay","type":"pay","release":mode}]),
+    )
+    .await;
+    let card = confirm(
+        &db.state,
+        &admin,
+        "vendor.issue_card",
+        json!({"vendor_id":vendor,"user_id":HOLDER,"kind":"credit"}),
+    )
+    .await
+    .unwrap()["result"]["card"]
+        .clone();
+    (vendor, card)
+}
+
+#[tokio::test]
+async fn automatic_funding_obeys_the_limit_and_a_refused_instruction_requires_a_person() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, _) = managed_vendor(&db, "auto").await;
+    let admin = person("robert");
+    commit(
+        &db.state,
+        &admin,
+        "auto_pay.lower_limit",
+        json!({"vendor_id":vendor,"limit_cents":10000}),
+    )
+    .await
+    .unwrap();
+    let allowed = bill(&db, &vendor, "AUTHORIZED", 10000, "2027-01-20").await;
+    let above = bill(&db, &vendor, "OVER", 10001, "2027-01-20").await;
+    payment_worker::auto_pay(&db.state).await.unwrap();
+    assert_eq!(
+        get_bill(&db, &allowed).await["card_funding"]["state"],
+        "applied"
+    );
+    assert_eq!(
+        get_bill(&db, &above).await["progress"]["status"],
+        "awaiting_release"
+    );
+    let refused = bill(&db, &vendor, "REFUSED", 8000, "2027-01-20").await;
+    bank.0.lock().unwrap().refuse_update = true;
+    payment_worker::auto_pay(&db.state).await.unwrap();
+    assert_eq!(
+        get_bill(&db, &refused).await["bill"]["release_by_person"],
+        true
+    );
+    bank.0.lock().unwrap().refuse_update = false;
+    let writes = bank.0.lock().unwrap().limit_writes;
+    payment_worker::auto_pay(&db.state).await.unwrap();
+    assert_eq!(bank.0.lock().unwrap().limit_writes, writes);
+    let disputed = bill(&db, &vendor, "REVIEW", 7000, "2027-01-20").await;
+    commit(
+        &db.state,
+        &admin,
+        "bill.dispute",
+        json!({"bill_id":disputed,"disputed_cents":1000,"reason":"Wrong period"}),
+    )
+    .await
+    .unwrap();
+    payment_worker::auto_pay(&db.state).await.unwrap();
+    assert!(get_bill(&db, &disputed).await["bill"]["released_at"].is_null());
+    commit(&db.state, &admin, "po.configure", json!({"enabled":true}))
+        .await
+        .unwrap();
+    commit(
+        &db.state,
+        &admin,
+        "po.set_vendor_settings",
+        json!({"vendor_id":vendor,"require_po":true}),
+    )
+    .await
+    .unwrap();
+    let overridden = bill(&db, &vendor, "OVERRIDDEN", 2200, "2027-01-20").await;
+    confirm(
+        &db.state,
+        &admin,
+        "po.override",
+        json!({"bill_id":overridden,"authorized_excess_cents":2200,"reason":"Verbal order"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        get_bill(&db, &overridden).await["progress"]["status"],
+        "awaiting_release"
+    );
+    assert!(
+        commit(
+            &db.state,
+            &agent("workflow"),
+            "bill.auto_pay",
+            json!({"bill_id":overridden})
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(bank.0.lock().unwrap().limit_writes, writes);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn disputes_revisions_reversals_and_aging_follow_the_current_release() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, _) = managed_vendor(&db, "manual").await;
+    let admin = person("robert");
+    let id = bill(&db, &vendor, "CITY", 12000, "2027-01-20").await;
+    release(&db, &id).await;
+    commit(
+        &db.state,
+        &person("reviewer"),
+        "bill.dispute",
+        json!({"bill_id":id,"disputed_cents":2000,"reason":"Rate correction"}),
+    )
+    .await
+    .unwrap();
+    let limit = || {
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(limit(), 0);
+    assert_eq!(release(&db, &id).await["card_plan"]["amount_cents"], 10000);
+    assert_eq!(limit(), 10000);
+    let card = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bank.charge("CITY-TXN", &card, -100.0, "sent", "2027-01-19");
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &id).await["bill"]["state"], "paid");
+    assert_eq!(limit(), 0);
+    bank.charge("CITY-TXN", &card, -100.0, "reversed", "2027-01-19");
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &id).await["progress"]["status"], "released");
+    assert_eq!(limit(), 10000);
+    db.advance(13);
+    let inbox = || commit(&db.state, &admin, "inbox.get", json!({}));
+    assert_eq!(
+        inbox().await.unwrap()["result"]["uncharged_bills"],
+        json!([])
+    );
+    db.advance(1);
+    assert_eq!(
+        inbox().await.unwrap()["result"]["uncharged_bills"][0]["bill_id"],
+        id
+    );
+    commit(&db.state, &admin, "card.set_wait_days", json!({"days":20}))
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox().await.unwrap()["result"]["uncharged_bills"],
+        json!([])
+    );
+    bill(&db, &vendor, "CITY", 11000, "2027-01-20").await;
+    assert_eq!(limit(), 0);
+    assert!(get_bill(&db, &id).await["bill"]["released_at"].is_null());
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn changing_funding_mode_confirms_removing_controls_and_lapse_allows_lowering() {
+    use common::{entitle, hosted};
+    let Some((mut db, bank)) = db().await else {
+        return;
+    };
+    let (vendor, card) = managed_vendor(&db, "manual").await;
+    let admin = person("robert");
+    let set = |mode| json!({"vendor_card_id":card["id"],"funding":mode});
+    assert!(matches!(
+        commit(
+            &db.state,
+            &agent("workflow"),
+            "vendor.card_set_funding",
+            set("open")
+        )
+        .await,
+        Err(CommandError::PersonOnly(_))
+    ));
+    assert!(matches!(
+        commit(&db.state, &admin, "vendor.card_set_funding", set("open")).await,
+        Err(CommandError::NeedsConfirmation(_))
+    ));
+    confirm(&db.state, &admin, "vendor.card_set_funding", set("open"))
+        .await
+        .unwrap();
+    bank.0.lock().unwrap().issued[0]["spendLimit"] =
+        json!({"amountCents":200000,"interval":"yearly"});
+    let id = bill(&db, &vendor, "OPEN-CARD", 10000, "2027-01-20").await;
+    assert!(release(&db, &id).await["card_plan"]["funding"].is_null());
+    let plan = payvy_server::commands::run(
+        &db.state,
+        &admin,
+        "vendor.card_set_funding",
+        set("per_bill"),
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        plan["result"]["before"],
+        json!({"amountCents":200000,"interval":"yearly"})
+    );
+    assert_eq!(
+        plan["result"]["after"],
+        json!({"amountCents":10000,"interval":"daily"})
+    );
+    assert_eq!(bank.0.lock().unwrap().limit_writes, 0);
+    commit(
+        &db.state,
+        &admin,
+        "vendor.card_set_funding",
+        set("per_bill"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_bill(&db, &id).await["card_funding"]["state"], "applied");
+    db.state = hosted(&db.state);
+    entitle(&db.state, payvy_store::DEFAULT_ORG, false, false, 1)
+        .await
+        .unwrap();
+    let another = bill(&db, &vendor, "LAPSE", 9000, "2027-01-20").await;
+    assert!(matches!(
+        confirm(
+            &db.state,
+            &admin,
+            "bill.release",
+            json!({"bill_id":another})
+        )
+        .await,
+        Err(CommandError::NotEntitled(_))
+    ));
+    confirm(
+        &db.state,
+        &admin,
+        "bill.void",
+        json!({"bill_id":id,"reason":"Cancelled"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        0
+    );
+    let org = db.add_org().await;
+    let mut tx = db.state.store.begin(org).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM card_fundings")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        0
+    );
+    tx.rollback().await.unwrap();
     db.drop().await;
 }

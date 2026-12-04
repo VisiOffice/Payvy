@@ -201,7 +201,8 @@ pub async fn run(
             spec.permission.label()
         )));
     }
-    match (spec.tier, &mode) {
+    let tier = spec.tier_for(&input);
+    match (tier, &mode) {
         (
             RiskTier::Confirmed,
             Mode::Commit {
@@ -227,7 +228,7 @@ pub async fn run(
     if let Mode::Commit {
         confirm_token: Some(t),
     } = &mode
-        && spec.tier == RiskTier::Confirmed
+        && tier == RiskTier::Confirmed
         && !store::consume_confirm_token(&mut tx, actor.org_id, t, spec.name).await?
     {
         return Err(CommandError::BadToken(
@@ -243,6 +244,7 @@ pub async fn run(
         now: (state.clock)(),
         clock: &state.clock,
         events: Vec::new(),
+        card_updates: Default::default(),
         extraction_claim: None,
         bill_inputs: None,
         preview,
@@ -258,9 +260,26 @@ pub async fn run(
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
     };
+    if matches!(
+        name,
+        "bill.create"
+            | "bill.dispute"
+            | "bill.reject"
+            | "bill.void"
+            | "bill.mark_paid"
+            | "document.create_bills"
+    ) {
+        store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    }
     let result = match execute(&mut cx, spec.name, &input) {
         Ok(fut) => fut.await,
         Err(err) => Err(err),
+    };
+    let result = match result {
+        Ok(mut value) => cards::limits::flush(&mut cx, &mut value)
+            .await
+            .map(|()| value),
+        Err(e) => Err(e),
     };
     let Cx {
         tx,
@@ -301,13 +320,26 @@ pub async fn run(
         state.bill_batches.notify_one();
     }
 
+    if !preview
+        && events.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                "card.charge_posted"
+                    | "card.charge_pending"
+                    | "card.funding_changed"
+                    | "card.charge_reversed"
+            )
+        })
+    {
+        state.card_window_changed.notify_one();
+    }
     let mut out = json!({
         "command": spec.name,
         "mode": if preview { "preview" } else { "commit" },
         "result": result,
         "events": events,
     });
-    if preview && spec.tier == RiskTier::Confirmed {
+    if preview && tier == RiskTier::Confirmed {
         out["confirm_token"] = json!(state.confirm.issue(actor.org_id, spec.name, &input));
     }
     Ok(out)
@@ -438,6 +470,10 @@ where
         "payment.list" => Box::pin(payments::list(cx, parse(input)?)),
         "bank.card_holders" => Box::pin(cards::card_holders(cx, parse(input)?)),
         "bank.cards" => Box::pin(cards::list_cards(cx, parse(input)?)),
+        "vendor.card_set_funding" => Box::pin(cards::limits::set_funding(cx, parse(input)?)),
+        "card.wait_settings" => Box::pin(cards::limits::wait_settings(cx)),
+        "card.set_wait_days" => Box::pin(cards::limits::set_wait_days(cx, parse(input)?)),
+        "card.reconcile" => Box::pin(cards::limits::reconcile(cx, parse(input)?)),
         "vendor.issue_card" => Box::pin(cards::funded::issue(cx, parse(input)?)),
         "vendor.link_card" => Box::pin(cards::link(cx, parse(input)?)),
         "vendor.unlink_card" => Box::pin(cards::unlink(cx, parse(input)?)),
@@ -613,6 +649,7 @@ pub(crate) struct Cx<'a> {
     /// Long provider calls can re-read the injected clock before scheduling retries.
     pub clock: &'a crate::Clock,
     pub events: Vec<String>,
+    card_updates: std::collections::BTreeMap<Uuid, cards::limits::Change>,
     /// Rolled back at the end. Commands with effects outside the database
     /// (writing to storage) skip them in preview.
     pub preview: bool,
@@ -739,6 +776,12 @@ impl<'a> Cx<'a> {
             self.now,
         )
         .await?;
+        if kind == "bill.paid"
+            && let Some(card) =
+                store::cards::funding::card_for_release(&mut self.tx, entity).await?
+        {
+            self.card_updates.entry(card).or_default();
+        }
         self.events.push(kind.to_owned());
         Ok(())
     }

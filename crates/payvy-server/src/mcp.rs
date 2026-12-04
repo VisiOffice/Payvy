@@ -39,7 +39,11 @@ fn tool(spec: &CommandSpec) -> Value {
             "type": "string",
             "description": "Omit to preview. Pass the token from the preview to commit."
         });
-        description.push_str(" Without confirm_token this only previews.");
+        if spec.name == "vendor.card_set_funding" {
+            description.push_str(" With funding open, omit confirm_token to preview and supply it to commit. With funding per_bill, the call applies the setting immediately.");
+        } else {
+            description.push_str(" Without confirm_token this only previews.");
+        }
     }
     json!({
         "name": tool_name(spec),
@@ -104,11 +108,12 @@ async fn call(state: &AppState, actor: &Actor, params: &Value) -> Value {
     let token = input
         .remove("confirm_token")
         .and_then(|t| t.as_str().map(str::to_owned));
-    let mode = match (spec.tier, token) {
+    let input = Value::Object(input);
+    let mode = match (spec.tier_for(&input), token) {
         (RiskTier::Confirmed, None) => Mode::Preview,
         (_, confirm_token) => Mode::Commit { confirm_token },
     };
-    match commands::run(state, actor, spec.name, Value::Object(input), mode).await {
+    match commands::run(state, actor, spec.name, input, mode).await {
         Ok(out) => {
             json!({ "content": [{ "type": "text", "text": out.to_string() }], "structuredContent": out })
         }

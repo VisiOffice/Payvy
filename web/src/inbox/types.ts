@@ -69,6 +69,7 @@ export interface Inbox {
   payee_changes: PayeeChange[];
   workflow_proposals: WorkflowProposal[];
   request_workflow_proposals: import('../requests/ProposalSummary').RequestProposalItem[];
+  uncharged_bills?: {bill_id:string; vendor_name:string; invoice_number:string; last_four:string; funded_at:string}[];
   site_notices?: {site_id:string;vendor_id:string;name:string;period:import('../sites/period').SitePeriod}[];
   funding_withdrawn?: { bill_id: string; vendor_id: string; vendor_name: string; invoice_number: string; amount_cents: number; released_at: string | null; reason: string | null; unfunded_pos: { po_id: string; po_number: string }[] }[];
   /** Exported NACHA batches still unsettled more than 5 days past their effective date. */
