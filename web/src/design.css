@@ -585,3 +585,30 @@ body { -webkit-font-smoothing: antialiased; }
 @media (max-width: 640px) { .payvy-builder-pair { grid-template-columns: 1fr; } }
 .payvy-builder-step-num { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--color-border-emphasized); color: var(--color-text-secondary); font-size: 11px; font-weight: 600; }
 .payvy-builder-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 4px; }
+
+/* Bill page: Purchase orders tab (pages/Bill.tsx, ~400px split column first) */
+.payvy-po-status { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-card); }
+.payvy-po-status-main { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.payvy-po-status-figures { font-size: 12px; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.payvy-po-section { display: grid; gap: 8px; }
+.payvy-po-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.payvy-po-section-head h3 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--color-text-secondary); text-transform: uppercase; }
+.payvy-po-shared-addr { font-size: 12px; color: var(--color-text-secondary); padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.payvy-po-list { border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-card); overflow: hidden; }
+.payvy-po-row { display: grid; gap: 6px; padding: 11px 12px; }
+.payvy-po-row + .payvy-po-row { border-top: 1px solid var(--color-border); }
+.payvy-po-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.payvy-po-row-primary { font-size: 13px; font-weight: 600; color: var(--color-text-primary); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.payvy-po-row-amount { flex: none; font-size: 13px; font-weight: 600; color: var(--color-text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.payvy-po-row-amount span { font-size: 11px; font-weight: 400; color: var(--color-text-secondary); margin-left: 4px; }
+.payvy-po-row-sub { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; min-width: 0; font-size: 12px; color: var(--color-text-secondary); }
+.payvy-po-number { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.payvy-po-row-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+.payvy-po-amount-edit { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.payvy-po-amount-edit > :first-child { flex: 0 1 7.5rem; min-width: 5.5rem; }
+.payvy-po-qty-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.payvy-po-qty-table th { text-align: left; font-size: 11px; font-weight: 500; color: var(--color-text-secondary); background: var(--color-background-muted); padding: 7px 10px; border-bottom: 1px solid var(--color-border); white-space: nowrap; }
+.payvy-po-qty-table td { padding: 8px 10px; border-top: 1px solid var(--color-border); vertical-align: top; }
+.payvy-po-qty-table tr:first-child td { border-top: 0; }
+.payvy-po-qty-table .payvy-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.payvy-po-qty-sub { display: block; font-size: 11px; color: var(--color-text-secondary); margin-top: 2px; }

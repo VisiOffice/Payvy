@@ -81,7 +81,8 @@ test('suggestion card accepts a verified suggestion and lets a person choose ano
     await expect(card1).toContainText("Suggested: PO PO-4471, because the invoice prints '120 Main St'");
     await card1.getByRole('button', { name: 'Accept', exact: true }).click();
     await expect(card1).toBeHidden();
-    await expect(page.getByRole('main')).toContainText('Covered $500.00 · Uncovered $0.00');
+    await expect(page.getByRole('main')).toContainText('Covered in full');
+    await expect(page.getByRole('main')).toContainText('$500.00');
 
     // 2. Reject and choose another PO.
     const bill2 = await uploadAndCreateUnmatchedBill(v, 'CC-2002', [
@@ -99,7 +100,8 @@ test('suggestion card accepts a verified suggestion and lets a person choose ano
     await card2.getByRole('button', { name: 'Choose another…', exact: true }).click();
     await card2.getByRole('button', { name: 'Choose PO-4472', exact: true }).click();
     await expect(card2).toBeHidden();
-    await expect(page.getByRole('main')).toContainText('Covered $500.00 · Uncovered $0.00');
+    await expect(page.getByRole('main')).toContainText('Covered in full');
+    await expect(page.getByRole('main')).toContainText('$500.00');
     await expect(page.getByRole('main')).toContainText('PO-4472');
   } finally {
     if (!before.enabled) {
