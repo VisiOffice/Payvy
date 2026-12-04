@@ -219,8 +219,17 @@ test('server views keep their counts, filters and selection across pages', async
       }),
     );
     await page.goto('/bills');
-    const tab = (label: string) => page.getByRole('tab', { name: new RegExp('^' + label + '(?:\\s|$)') });
-    await expect(tab('Open')).toHaveAttribute('aria-selected', 'true');
+    const tab = (label: string) => page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: label });
+    await expect(tab('Open')).toHaveAttribute('aria-checked', 'true');
+    // A key picks a list, and not while typing in a field.
+    await page.keyboard.press('p');
+    await expect(tab('Paid')).toHaveAttribute('aria-checked', 'true');
+    await page.getByPlaceholder('Search vendor or invoice…').fill('o');
+    await expect(tab('Paid')).toHaveAttribute('aria-checked', 'true');
+    await page.getByPlaceholder('Search vendor or invoice…').fill('');
+    await page.getByPlaceholder('Search vendor or invoice…').blur();
+    await page.keyboard.press('o');
+    await expect(tab('Open')).toHaveAttribute('aria-checked', 'true');
     await page.getByRole('button', { name: 'Vendor', exact: true }).click();
     await page.getByLabel('Find vendor').fill(name);
     await page.getByRole('checkbox', { name, exact: true }).check();
@@ -286,9 +295,9 @@ test('server views keep their counts, filters and selection across pages', async
       await page.emulateMedia({ colorScheme: theme });
       for (const label of ['Open', 'Needs approval', 'Ready to pay', 'In payment', 'Paid', 'All']) {
         await tab(label).click();
-        await expect(tab(label)).toHaveAttribute('aria-selected', 'true');
+        await expect(tab(label)).toHaveAttribute('aria-checked', 'true');
         await expect(
-          page.getByRole('tabpanel', { name: label, exact: true }).locator('.payvy-list-caption'),
+          page.getByRole('region', { name: label, exact: true }).locator('.payvy-list-caption'),
         ).toBeVisible();
         await page.screenshot({
           path: info.outputPath(`bills-${label.replaceAll(' ', '-').toLowerCase()}-${theme}.png`),

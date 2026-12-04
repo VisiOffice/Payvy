@@ -32,6 +32,7 @@ export const SETTINGS: { title: string; items: { href: string; label: string; co
       { href: '/settings/agents', label: 'Agents', command: 'agent_key.create' },
       { href: '/settings/billing', label: 'Billing', command: 'billing.checkout', hostedOnly: true },
       { href: '/settings/notifications', label: 'Notifications', command: 'notification.configure' },
+      { href: '/settings/webhooks', label: 'Webhooks', command: 'webhook.list' },
     ],
   },
   { title: 'Bills in', items: [{ href: '/settings/email', label: 'Email-in address', command: 'email.new_address' }] },

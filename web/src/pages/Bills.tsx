@@ -3,15 +3,17 @@ import { useSearchParams } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Kbd } from '@astryxdesign/core/Kbd';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
-import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Page } from '../Page';
 import { run } from '../api/client';
 import { BillsTable, type Listed } from '../bills/BillsTable';
 import { BulkBar } from '../bills/BulkActions';
 import { WaitingBills } from '../bills/WaitingBills';
+import { typing as typingIn } from '../documents/InboxViews';
 import { FilterChips, ListFilters, type Vendor } from '../bills/ListFilters';
 import { readView, sorts, tabs, type TabId, type Update } from '../bills/view';
 import { money } from '../money';
@@ -154,6 +156,18 @@ function AllBills() {
       status: null,
       ...(view.dateField === 'paid' && id !== 'all' && id !== 'paid' && { date: null, from: null, to: null }),
     });
+  // O, N, R, I, P and A pick a list, as R, F and N do in the inbox.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (typingIn(e) || e.shiftKey) return;
+      const t = tabs.find((x) => x.key === e.key.toLowerCase());
+      if (!t) return;
+      e.preventDefault();
+      if (t.id !== view.tab.id) changeTab(t.id);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
   return (
     <Page
       wide
@@ -161,20 +175,24 @@ function AllBills() {
       eyebrow="Accounts payable"
       actions={<Button label="Add invoices" href="/inbox" variant="primary" size="sm" />}
     >
+      {/* The same switch the inbox uses for its lists, with each list's count after its name. */}
       <div className="payvy-bill-tabs">
-        <TabList value={view.tab.id} onChange={changeTab} hasDivider role="tablist">
+        <SegmentedControl label="Which bills" value={view.tab.id} onChange={changeTab}>
           {tabs.map((t) => (
-            <Tab
+            <SegmentedControlItem
               key={t.id}
               value={t.id}
-              panelId="bill-results"
               label={t.label}
-              endContent={
-                <span className="payvy-bill-count">{data?.tabs?.[t.id].count.toLocaleString() ?? '…'}</span>
+              aria-keyshortcuts={t.key.toUpperCase()}
+              icon={
+                <span className="payvy-bill-tab-end">
+                  <span className="payvy-bill-count">{data?.tabs?.[t.id].count.toLocaleString() ?? '…'}</span>
+                  <Kbd keys={t.key} aria-hidden />
+                </span>
               }
             />
           ))}
-        </TabList>
+        </SegmentedControl>
       </div>
       <div className="payvy-bill-toolbar">
         <Search value={view.q ?? ''} update={update} onPending={setTyping} />
@@ -191,7 +209,7 @@ function AllBills() {
       <FilterChips view={view} vendors={vendors} update={update} />
       <section
         id="bill-results"
-        role="tabpanel"
+        role="region"
         aria-label={view.tab.label}
         className="payvy-bill-results"
         aria-busy={busy || typing}

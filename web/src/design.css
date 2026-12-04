@@ -615,6 +615,10 @@ body { -webkit-font-smoothing: antialiased; }
 
 /* Bill list controls stay visible while a wide table scrolls within its own frame. */
 .payvy-bill-tabs { min-width: 0; max-width: 100%; overflow-x: auto; }
+/* The count sits after the name. The icon slot draws it first. */
+.payvy-bill-tabs [role="radio"] > span:has(> .payvy-bill-tab-end) { width: auto; height: auto; order: 1; }
+.payvy-bill-tab-end { display: inline-flex; align-items: center; gap: 6px; }
+@media (max-width: 640px) { .payvy-bill-tab-end .astryx-kbd { display: none; } }
 .payvy-bill-count { color: var(--color-text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
 .payvy-bill-toolbar, .payvy-bill-filter-buttons, .payvy-bill-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .payvy-bill-toolbar > :first-child { flex: 1 1 220px; min-width: 0; max-width: 430px; margin-right: auto; }

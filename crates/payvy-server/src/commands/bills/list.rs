@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use store::bill_list::{self as query, Entry, Filter, Position, Sort};
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
     tab: Option<ListTab>,
@@ -31,7 +31,7 @@ pub struct List {
     /// With mine: also bills waiting on you that the approval rules keep
     /// you from approving (the inbox shows them as waiting on others).
     #[serde(skip)]
-    pub(in crate::commands) include_blocked: bool,
+    include_blocked: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -130,7 +130,7 @@ async fn matching_open(
         .await?,
     );
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
-    let duties = if input.mine {
+    let duties = if input.mine && !input.include_blocked {
         Some(duties(cx, &ids).await?)
     } else {
         None
@@ -168,16 +168,17 @@ async fn matching_open(
         if index >= workflow_window || !permitted_status(input, status) {
             continue;
         }
-        if let Some(d) = &duties {
+        if input.mine {
             if !waits_on(&p.status, &cx.actor.name) {
                 continue;
             }
             match p.status {
                 Status::AwaitingApproval { .. }
                     if !cx.can("bill.approve")
-                        || (!input.include_blocked
-                            && turn(cx, d, b, wf, p, approvals)
-                                .is_some_and(|t| !t.can_approve)) =>
+                        || duties
+                            .as_ref()
+                            .and_then(|d| turn(cx, d, b, wf, p, approvals))
+                            .is_some_and(|t| !t.can_approve) =>
                 {
                     continue;
                 }
@@ -201,31 +202,11 @@ async fn matching_open(
     Ok(result)
 }
 
-pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
-    let result = list_inner(cx, input).await;
-    cx.bill_inputs = None;
-    result
-}
-
-async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
-    let sort = input.sort.unwrap_or_default();
-    let after = input
-        .cursor
-        .as_ref()
-        .map(|s| {
-            URL_SAFE_NO_PAD
-                .decode(s)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Position>(&bytes).ok())
-                .filter(|p| p.sort == sort && p.valid())
-                .ok_or_else(|| CommandError::Invalid("invalid cursor for this sort".into()))
-        })
-        .transpose()?;
-    if (input.mine || input.status.is_some()) && input.state.is_some_and(|s| s != State::Open) {
-        return Err(CommandError::Invalid(
-            "status and mine only apply to open bills".into(),
-        ));
-    }
+async fn sql_filter(
+    cx: &mut Cx<'_>,
+    input: &List,
+    after: Option<&Position>,
+) -> Result<Filter, CommandError> {
     let date_field = input.date_field.clone().unwrap_or_else(|| "invoice".into());
     if !matches!(date_field.as_str(), "invoice" | "paid" | "due" | "received")
         || input
@@ -255,7 +236,7 @@ async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError>
         ),
         None => input.vendor_ids.clone(),
     };
-    let mut f = Filter {
+    Ok(Filter {
         recorded: None,
         still_open: Vec::new(),
         vendors,
@@ -271,12 +252,94 @@ async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError>
         to: input.date_to,
         min: input.min_cents,
         max: input.max_cents,
-        through: match &after {
+        through: match after {
             Some(p) => p.through,
             None => query::list_time(&mut cx.tx).await?,
         },
         adjustments: store::disputed_payables(&mut cx.tx).await?,
+    })
+}
+
+/// The inbox has no Load more control. Scan all open bills in received order,
+/// evaluating and hydrating one page at a time in the same database snapshot.
+pub(in crate::commands) async fn inbox_rows(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
+    let result = inbox_rows_inner(cx).await;
+    cx.bill_inputs = None;
+    result
+}
+
+async fn inbox_rows_inner(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
+    const PAGE: i64 = 500;
+    if !cx.can("bill.approve") && !cx.can("bill.release") {
+        return Ok(Vec::new());
+    }
+    let input = List {
+        mine: true,
+        include_blocked: true,
+        ..List::default()
     };
+    let filter = sql_filter(cx, &input, None).await?;
+    let open = [String::from("open")];
+    let mut after = None;
+    let mut rows = Vec::new();
+    loop {
+        let candidates = query::page(
+            &mut cx.tx,
+            &filter,
+            Some(&open),
+            None,
+            Sort::ReceivedDesc,
+            after.as_ref(),
+            PAGE,
+        )
+        .await?;
+        if candidates.is_empty() {
+            return Ok(rows);
+        }
+        let more = candidates.len() == PAGE as usize;
+        after = candidates.last().map(|entry| entry.position.clone());
+        let window = candidates.len();
+        let mut evaluated =
+            matching_open(cx, &input, &candidates, window, &mut HashMap::new()).await?;
+        let mine: Vec<_> = candidates
+            .into_iter()
+            .filter(|entry| evaluated.matches.contains(&entry.bill.id))
+            .collect();
+        if !mine.is_empty() {
+            rows.extend(list_rows(cx, &mine, &mut evaluated.progress).await?);
+        }
+        if !more {
+            return Ok(rows);
+        }
+    }
+}
+
+pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let result = list_inner(cx, input).await;
+    cx.bill_inputs = None;
+    result
+}
+
+async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let sort = input.sort.unwrap_or_default();
+    let after = input
+        .cursor
+        .as_ref()
+        .map(|s| {
+            URL_SAFE_NO_PAD
+                .decode(s)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Position>(&bytes).ok())
+                .filter(|p| p.sort == sort && p.valid())
+                .ok_or_else(|| CommandError::Invalid("invalid cursor for this sort".into()))
+        })
+        .transpose()?;
+    if (input.mine || input.status.is_some()) && input.state.is_some_and(|s| s != State::Open) {
+        return Err(CommandError::Invalid(
+            "status and mine only apply to open bills".into(),
+        ));
+    }
+    let mut f = sql_filter(cx, &input, after.as_ref()).await?;
     let derived = input.mine
         || input.status.is_some()
         || input

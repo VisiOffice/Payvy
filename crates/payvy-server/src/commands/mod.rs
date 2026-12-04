@@ -11,7 +11,7 @@ mod bills;
 mod cards;
 mod documents;
 mod email;
-mod events;
+pub(crate) mod events;
 mod extract;
 mod inbox;
 mod invoice_reviews;
@@ -39,6 +39,7 @@ mod remittances;
 mod requests;
 mod usage;
 mod vendors;
+mod webhooks;
 mod workflows;
 
 use axum::http::StatusCode;
@@ -175,7 +176,7 @@ pub async fn run(
         return Err(CommandError::PersonOnly(spec.name));
     }
     let preview = matches!(mode, Mode::Preview);
-    let mut tx = if name == "bill.list" {
+    let mut tx = if matches!(name, "bill.list" | "inbox.get") {
         state.store.begin_list(actor.org_id).await?
     } else {
         state.store.begin(actor.org_id).await?
@@ -508,6 +509,15 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "ledger.vendor_matches" => ledger::vendor_matches(cx, parse(input)?).await,
         "ledger.link_vendor" => ledger::link_vendor(cx, parse(input)?).await,
         "usage.summary" => usage::summary(cx, parse(input)?).await,
+        "webhook.create" => webhooks::create(cx, parse(input)?).await,
+        "webhook.list" => webhooks::list(cx).await,
+        "webhook.update" => webhooks::update(cx, parse(input)?).await,
+        "webhook.pause" => webhooks::pause(cx, parse(input)?).await,
+        "webhook.resume" => webhooks::resume(cx, parse(input)?).await,
+        "webhook.rotate_secret" => webhooks::rotate_secret(cx, parse(input)?).await,
+        "webhook.delete" => webhooks::delete(cx, parse(input)?).await,
+        "webhook.test" => webhooks::test(cx, parse(input)?).await,
+        "webhook.deliveries" => webhooks::deliveries(cx, parse(input)?).await,
         "request_workflow.list" => requests::list_workflows(cx, parse(input)?).await,
         "request_workflow.get" => requests::get_workflow(cx, parse(input)?).await,
         "request_workflow.save" => requests::save_workflow(cx, parse(input)?).await,

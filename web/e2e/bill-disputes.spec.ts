@@ -1,7 +1,9 @@
 // Disputing part of a bill: the payment preview drops, the dispute
 // shows on the bill, and closing it offers the four outcomes.
 import { expect, test, type Page } from '@playwright/test';
-import { agent, bill, vendor } from './api';
+import { agent, bill, signedOut, state, vendor } from './api';
+import { BASE_URL } from './env';
+import { linkAfter, logMark } from './mail';
 
 async function personCommand<T = unknown>(page: Page, command: string, input: object, confirmTier = false): Promise<T> {
   const headers = { 'x-payvy-client': 'web' };
@@ -62,4 +64,49 @@ test('a person disputes part of a bill and sees it everywhere it matters', async
   } finally {
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
   }
+});
+
+test('bulk Mark paid shows the payable amount through confirmation', async ({ page, browser }) => {
+  const company = 'Bulk Dispute Supply';
+  const v = await vendor(company);
+  const disputed = await bill({ vendor_id: v, invoice_number: 'BD-1', invoice_date: '2026-11-01', amount_cents: 45_500 });
+  const plain = await bill({ vendor_id: v, invoice_number: 'BD-2', invoice_date: '2026-11-01', amount_cents: 6_500 });
+  await personCommand(page, 'person.add', {
+    email: 'bulk-reviewer@example.com', actor: 'bulk-reviewer', name: 'Bulk Reviewer', roles: ['approver'],
+  });
+  const context = await browser.newContext({ baseURL: BASE_URL, storageState: signedOut() });
+  try {
+    const reviewer = await context.newPage();
+    const mark = logMark(state().serverLog);
+    await reviewer.goto('/sign-in');
+    await reviewer.getByLabel('Work email').fill('bulk-reviewer@example.com');
+    await reviewer.getByRole('button', { name: 'Email me a link' }).click();
+    await reviewer.goto(await linkAfter(state().serverLog, mark));
+    await expect(reviewer.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
+    await personCommand(reviewer, 'bill.dispute', { bill_id: disputed, disputed_cents: 2_000, reason: 'Delivery fee' });
+  } finally {
+    await context.close();
+    await personCommand(page, 'person.remove', { actor: 'bulk-reviewer' });
+  }
+
+  for (const id of [disputed, plain]) {
+    await personCommand(page, 'bill.release', { bill_id: id, pay_elsewhere: true }, true);
+  }
+  await page.goto('/bills');
+  await page.getByLabel('Search bills').fill(company);
+  for (const invoice of ['BD-1', 'BD-2']) {
+    await page.getByRole('checkbox', { name: new RegExp('invoice ' + invoice + '$') }).check();
+  }
+  await expect(page.getByText('2 selected · $500.00')).toBeVisible();
+  await page.getByRole('button', { name: 'Mark paid…' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('row').filter({ hasText: 'BD-1' })).toContainText('$435.00');
+  await expect(dialog.getByRole('row').filter({ hasText: 'BD-2' })).toContainText('$65.00');
+  await expect(dialog.getByRole('row').filter({ hasText: 'Total' })).toContainText('$500.00');
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  await expect(dialog.getByText(company + ' · BD-1 · $435.00')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Mark 2 paid · $500.00' }).click();
+  await expect(dialog.getByText(/Marked paid/)).toHaveCount(2);
+  const detail = await agent<{ payable_cents: number; bill: { state: string } }>('bill.get', { bill_id: disputed });
+  expect(detail).toMatchObject({ payable_cents: 43_500, bill: { state: 'paid' } });
 });

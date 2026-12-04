@@ -524,3 +524,54 @@ async fn measured_volume() {
         db.drop().await;
     }
 }
+
+#[tokio::test]
+async fn inbox_includes_older_approvals_beyond_both_list_limits() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.state;
+    let admin = person("robert");
+    commit(s, &admin, "person.add", json!({"name":"Reviewer","actor":"reviewer","email":"reviewer@example.com","roles":["approver"]})).await.unwrap();
+    let v = vendor(s, &admin, "Approval volume").await;
+    set_workflow(
+        s,
+        &admin,
+        Some(&v),
+        json!([
+            {"id":"approve","type":"approve","approvers":["reviewer"]},
+            {"id":"pay","type":"pay","release":"manual"}
+        ]),
+    )
+    .await;
+    let first = bill(s, &admin, &v, "OLD-APPROVAL", 2000).await;
+    // Five hundred more approvals, all older than 5,000 open bills
+    // waiting for a releaser. The Approver role cannot release them.
+    seed(&db, &v, 5500).await;
+    let mut tx = s.store.begin(DEFAULT_ORG).await.unwrap();
+    sqlx::query("UPDATE bills SET received_at='2026-10-01', workflow_id=(SELECT workflow_id FROM bills WHERE id=$1)
+                 WHERE id=$1 OR invoice_number IN (SELECT 'List '||i FROM generate_series(1,500) i)")
+        .bind(Uuid::parse_str(&first).unwrap()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let result = commit(
+        s,
+        &Actor::person(DEFAULT_ORG, "reviewer"),
+        "inbox.get",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let rows = result["result"]["bills"].as_array().unwrap();
+    assert_eq!(rows.len(), 501, "all actionable approvals must be visible");
+    assert_eq!(result["result"]["count"], 501);
+    assert!(rows.iter().any(|r| r["bill"]["id"] == first));
+    assert!(rows.iter().all(|r| r["action"] == "approve"));
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["bill"]["id"].as_str().unwrap())
+            .collect::<HashSet<_>>()
+            .len(),
+        501
+    );
+    db.drop().await;
+}

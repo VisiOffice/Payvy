@@ -1959,6 +1959,316 @@ export interface EventListInput {
   limit?: number;
 }
 
+export interface WebhookCreateInput {
+  url: string;
+  /**
+   * Event kinds or prefixes ending in .*; empty means every kind
+   *
+   * @maxItems 20
+   */
+  kinds?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+}
+
+export interface WebhookListInput {}
+
+export interface WebhookUpdateInput {
+  endpoint_id: string;
+  /**
+   * @maxItems 20
+   */
+  kinds?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  url?: string;
+}
+
+export interface WebhookPauseInput {
+  endpoint_id: string;
+}
+
+export interface WebhookResumeInput {
+  endpoint_id: string;
+}
+
+export interface WebhookRotateSecretInput {
+  endpoint_id: string;
+}
+
+export interface WebhookDeleteInput {
+  endpoint_id: string;
+}
+
+export interface WebhookTestInput {
+  endpoint_id: string;
+}
+
+export interface WebhookDeliveriesInput {
+  endpoint_id: string;
+  limit?: number;
+}
+
 export interface UsageSummaryInput {
   /**
    * UTC month as YYYY-MM; defaults to the current UTC month
@@ -2547,6 +2857,15 @@ export interface CommandInputs {
   "ledger.post_payment": LedgerPostPaymentInput;
   "ledger.void": LedgerVoidInput;
   "event.list": EventListInput;
+  "webhook.create": WebhookCreateInput;
+  "webhook.list": WebhookListInput;
+  "webhook.update": WebhookUpdateInput;
+  "webhook.pause": WebhookPauseInput;
+  "webhook.resume": WebhookResumeInput;
+  "webhook.rotate_secret": WebhookRotateSecretInput;
+  "webhook.delete": WebhookDeleteInput;
+  "webhook.test": WebhookTestInput;
+  "webhook.deliveries": WebhookDeliveriesInput;
   "usage.summary": UsageSummaryInput;
   "request_workflow.list": RequestWorkflowListInput;
   "request_workflow.get": RequestWorkflowGetInput;
@@ -2749,6 +3068,15 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "ledger.post_payment": { tier: "routine", personOnly: false, summary: "Record one sent payment in the ledger, applied to its posted bill and drawn on the mapped ledger bank account. Payvy has already paid through the customer's bank. Preview sends nothing." },
   "ledger.void": { tier: "confirmed", personOnly: true, summary: "Void the ledger's copy of a bill. Every posted payment is voided first, oldest first, including one the bank later returned. If a payment void is refused the bill stays posted. This cannot be undone, so it asks for confirmation. Only a person with admin may do this. Preview sends nothing." },
   "event.list": { tier: "read", personOnly: false, summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. The margin does not cover a transaction that stays open longer than the margin: it can still be passed over, so do not rely on the feed alone; also re-read (po.get) the POs you still hold as unpaid, on a schedule. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment." },
+  "webhook.create": { tier: "confirmed", personOnly: true, summary: "Register an address to be nudged when events happen (Admin, person only). The delivery lists event ids and kinds only, signed the way Mercury signs to Payvy; the secret is shown once in this result and sealed at rest. A new endpoint starts from the newest event, not the beginning of time. https only; private, loopback or link-local addresses are refused." },
+  "webhook.list": { tier: "read", personOnly: true, summary: "Webhook endpoints with health and cursor (Admin, person only). Never a secret." },
+  "webhook.update": { tier: "confirmed", personOnly: true, summary: "Change a webhook's kinds or address (Admin, person only). A changed address is re-validated like a new one. Changing nothing is an error." },
+  "webhook.pause": { tier: "routine", personOnly: true, summary: "Pause a webhook's deliveries (Admin, person only)." },
+  "webhook.resume": { tier: "routine", personOnly: true, summary: "Resume a paused or failing webhook (Admin, person only). It continues from the event it had acknowledged: nothing was lost." },
+  "webhook.rotate_secret": { tier: "confirmed", personOnly: true, summary: "Rotate a webhook's signing secret (Admin, person only). The new secret is shown once; the previous one keeps signing alongside it for 24 hours." },
+  "webhook.delete": { tier: "confirmed", personOnly: true, summary: "Delete a webhook endpoint (Admin, person only). Deliveries stop; the row and its history stay." },
+  "webhook.test": { tier: "routine", personOnly: true, summary: "Send one test delivery to a webhook now and report its outcome (Admin, person only). Preview sends nothing." },
+  "webhook.deliveries": { tier: "read", personOnly: true, summary: "Recent delivery attempts for a webhook (Admin, person only): times, event ranges, results. Never a response body." },
   "usage.summary": { tier: "read", personOnly: false, summary: "Monthly AI extraction usage and estimated cost for this organization in UTC." },
   "request_workflow.list": { tier: "read", personOnly: false, summary: "List request workflows (intake forms with approval steps): active ones, and for an Admin archived ones too. Open proposals are included for Admin people and company-wide agents, never for VendorOwner-only callers." },
   "request_workflow.get": { tier: "read", personOnly: false, summary: "Read a request workflow's current definition; an Admin also gets its version history. Optionally the starter New Vendor template." },

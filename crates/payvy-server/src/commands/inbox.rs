@@ -10,7 +10,7 @@ use payvy_store as store;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{CommandError, Cx, bills, parse};
+use super::{CommandError, Cx, bills};
 
 pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let (requests, requests_sent_back) = super::requests::waiting_on_me(cx).await?;
@@ -27,13 +27,8 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "count": request_count,
         }));
     }
-    let mut mine: bills::List = parse(&json!({ "mine": true, "limit": 500 }))?;
-    mine.include_blocked = true;
-    let listed = bills::list(cx, mine).await?;
-    let bills: Vec<Value> = listed["bills"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let bills: Vec<Value> = bills::inbox_rows(cx)
+        .await?
         .into_iter()
         .map(|mut b| {
             // A bill the approval rules keep you from approving waits on

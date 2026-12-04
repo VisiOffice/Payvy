@@ -73,6 +73,9 @@ tools. An Admin manages agent keys (`agent_key.create`, `agent_key.revoke`) and 
 (`connection.approve`, `connection.list`, `connection.revoke`) in Settings → Agents; secrets are
 stored only as hashes. Anything that moves money previews first and commits with a single-use token
 tied to exactly what was previewed.
+Other systems can be told when something happens: an Admin registers an outgoing webhook and
+Payvy sends a signed nudge listing event ids and kinds; the receiver reads the events themselves
+from the event feed ([docs/webhooks.md](docs/webhooks.md)).
 
 **Documents on your storage.** Original invoices go to any S3-compatible store: Cloudflare R2,
 Backblaze B2, AWS S3, or one you run (Garage, SeaweedFS). A file's type is read from its contents,

@@ -1460,6 +1460,79 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","properties":{"entity_id":{"type":"string","format":"uuid"},"kinds":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20,"description":"Only these event kinds"},"after_id":{"type":"integer","minimum":0,"description":"Read forward: events with a higher id, oldest first"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
     },
+    // ── Outgoing webhooks ───────────────────────────────────────────────────
+    CommandSpec {
+        name: "webhook.create",
+        summary: "Register an address to be nudged when events happen (Admin, person only). The delivery lists event ids and kinds only, signed the way Mercury signs to Payvy; the secret is shown once in this result and sealed at rest. A new endpoint starts from the newest event, not the beginning of time. https only; private, loopback or link-local addresses are refused.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["url"],"properties":{"url":{"type":"string","maxLength":2000},"kinds":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Event kinds or prefixes ending in .*; empty means every kind"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.list",
+        summary: "Webhook endpoints with health and cursor (Admin, person only). Never a secret.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","properties":{}}"#,
+    },
+    CommandSpec {
+        name: "webhook.update",
+        summary: "Change a webhook's kinds or address (Admin, person only). A changed address is re-validated like a new one. Changing nothing is an error.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"},"kinds":{"type":"array","items":{"type":"string"},"maxItems":20},"url":{"type":"string","maxLength":2000}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.pause",
+        summary: "Pause a webhook's deliveries (Admin, person only).",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.resume",
+        summary: "Resume a paused or failing webhook (Admin, person only). It continues from the event it had acknowledged: nothing was lost.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.rotate_secret",
+        summary: "Rotate a webhook's signing secret (Admin, person only). The new secret is shown once; the previous one keeps signing alongside it for 24 hours.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.delete",
+        summary: "Delete a webhook endpoint (Admin, person only). Deliveries stop; the row and its history stay.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.test",
+        summary: "Send one test delivery to a webhook now and report its outcome (Admin, person only). Preview sends nothing.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.deliveries",
+        summary: "Recent delivery attempts for a webhook (Admin, person only): times, event ranges, results. Never a response body.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":200}}}"#,
+    },
     // ── Usage ───────────────────────────────────────────────────────────────
     CommandSpec {
         name: "usage.summary",
@@ -1733,7 +1806,18 @@ mod tests {
         for c in COMMANDS.iter().filter(|c| c.tier == RiskTier::Read) {
             // A pending OAuth grant belongs to the initiating person, not an
             // organization-wide connection. Its setup discovery is private.
-            assert_eq!(c.person_only, c.name == "bank.authorization", "{}", c.name);
+            // Webhook endpoints are the same kind of exception: where a
+            // company's activity is sent is an Admin's decision, so even
+            // reading them is a person's.
+            assert_eq!(
+                c.person_only,
+                matches!(
+                    c.name,
+                    "bank.authorization" | "webhook.list" | "webhook.deliveries"
+                ),
+                "{}",
+                c.name
+            );
         }
     }
 

@@ -609,6 +609,7 @@ async fn main() -> anyhow::Result<()> {
             }
             if notifying {
                 tokio::spawn(payvy_server::notification_worker::run(state.clone()));
+                tokio::spawn(payvy_server::webhook_worker::run(state.clone()));
                 tokio::spawn(payvy_server::oauth::prune_loop(state.clone()));
             }
             if let Some(dir) = &web.web_dir {

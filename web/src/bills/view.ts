@@ -2,12 +2,12 @@ import type { BillListInput } from '../api/commands.gen';
 import { cents } from '../money';
 
 export const tabs = [
-  { id: 'open', label: 'Open', sort: 'due_asc' },
-  { id: 'awaiting_approval', label: 'Needs approval', sort: 'due_asc' },
-  { id: 'ready_to_pay', label: 'Ready to pay', sort: 'due_asc' },
-  { id: 'released', label: 'In payment', sort: 'released_desc' },
-  { id: 'paid', label: 'Paid', sort: 'paid_desc' },
-  { id: 'all', label: 'All', sort: 'received_desc' },
+  { id: 'open', label: 'Open', sort: 'due_asc', key: 'o' },
+  { id: 'awaiting_approval', label: 'Needs approval', sort: 'due_asc', key: 'n' },
+  { id: 'ready_to_pay', label: 'Ready to pay', sort: 'due_asc', key: 'r' },
+  { id: 'released', label: 'In payment', sort: 'released_desc', key: 'i' },
+  { id: 'paid', label: 'Paid', sort: 'paid_desc', key: 'p' },
+  { id: 'all', label: 'All', sort: 'received_desc', key: 'a' },
 ] as const;
 export const sorts = {
   due_asc: 'Due date',
