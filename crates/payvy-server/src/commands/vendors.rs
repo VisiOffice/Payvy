@@ -244,7 +244,7 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
     };
     if let Some(o) = &owner
         && owner != current.owner_actor
-        && !store::requests::people_names(&mut cx.tx)
+        && !store::requests::people_names(&mut cx.tx, cx.org)
             .await?
             .iter()
             .any(|(actor, _)| actor == o)

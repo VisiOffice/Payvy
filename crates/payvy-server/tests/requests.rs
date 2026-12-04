@@ -1315,3 +1315,78 @@ async fn proposals_are_not_visible_across_companies() {
     assert_eq!(list["result"]["proposals"], json!([]));
     db.drop().await;
 }
+
+/// `people` has no row-level security, so every read of it names the company.
+/// Another company's people never appear in a picker, can't be named as a
+/// vendor's owner, and aren't in the pool for a step that names nobody.
+#[tokio::test]
+async fn another_companys_people_never_appear_or_own_a_vendor() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    let other = db.add_org().await;
+    commit(
+        &db.state,
+        &Actor::administrator(other, "operator"),
+        "person.add",
+        json!({"name": "Zed Elsewhere", "actor": "zed", "email": "zed@elsewhere.example", "roles": ["admin"]}),
+    )
+    .await
+    .unwrap();
+
+    let people = run(&db, "frank", "request.people", json!({}))
+        .await
+        .unwrap();
+    let actors: Vec<&str> = people["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["actor"].as_str().unwrap())
+        .collect();
+    assert_eq!(actors, ["cora", "frank", "ivan", "olive", "otto", "pat"]);
+
+    // And the other way round: the other company sees only its own.
+    let theirs = commit(
+        &db.state,
+        &Actor::person(other, "zed"),
+        "request.people",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        theirs["result"]["people"],
+        json!([{"actor": "zed", "name": "Zed Elsewhere"}])
+    );
+
+    // A vendor can't be given an owner from another company.
+    let v = run(
+        &db,
+        "frank",
+        "vendor.create",
+        json!({"name": "Scoped Vendor"}),
+    )
+    .await
+    .unwrap();
+    let id = v["id"].clone();
+    assert!(id.is_string());
+    assert!(matches!(
+        run(
+            &db,
+            "frank",
+            "vendor.update",
+            json!({"vendor_id": id, "owner_actor": "zed"})
+        )
+        .await,
+        Err(CommandError::Invalid(_))
+    ));
+    run(
+        &db,
+        "frank",
+        "vendor.update",
+        json!({"vendor_id": id, "owner_actor": "olive"}),
+    )
+    .await
+    .unwrap();
+}

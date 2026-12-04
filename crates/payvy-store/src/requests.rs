@@ -712,11 +712,14 @@ pub async fn file_request_documents(
 
 // ── People and duplicates ───────────────────────────────────────────────────
 
-/// Signed-in people's actor and name only, for owner and person pickers.
-pub async fn people_names(tx: &mut Tx) -> anyhow::Result<Vec<(String, String)>> {
+/// This company's signed-in people, actor and name only, for owner and
+/// person pickers. `people` has no row-level security (a person is looked up
+/// before the company is known), so the company is named here.
+pub async fn people_names(tx: &mut Tx, org: Uuid) -> anyhow::Result<Vec<(String, String)>> {
     let rows = sqlx::query(
-        "SELECT actor, name FROM people WHERE removed_at IS NULL ORDER BY lower(name), actor",
+        "SELECT actor, name FROM people WHERE org_id = $1 AND removed_at IS NULL ORDER BY lower(name), actor",
     )
+    .bind(org)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
@@ -726,11 +729,16 @@ pub async fn people_names(tx: &mut Tx) -> anyhow::Result<Vec<(String, String)>> 
 }
 
 /// People holding any of `roles`, still signed in.
-pub async fn people_with_roles(tx: &mut Tx, roles: &[&str]) -> anyhow::Result<Vec<String>> {
+pub async fn people_with_roles(
+    tx: &mut Tx,
+    org: Uuid,
+    roles: &[&str],
+) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT p.actor FROM people p JOIN actor_roles r ON r.org_id = p.org_id AND r.actor = p.actor
-         WHERE p.removed_at IS NULL AND r.roles && $1::text[] ORDER BY p.actor",
+         WHERE p.org_id = $1 AND p.removed_at IS NULL AND r.roles && $2::text[] ORDER BY p.actor",
     )
+    .bind(org)
     .bind(roles)
     .fetch_all(&mut **tx)
     .await?)
