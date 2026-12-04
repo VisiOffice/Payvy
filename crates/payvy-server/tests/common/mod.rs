@@ -148,7 +148,7 @@ impl TestDb {
     }
 
     pub async fn drop(self) {
-        self.list_agrees_with_each_bill().await;
+        Box::pin(self.list_agrees_with_each_bill()).await;
         drop(self.state);
         if let Ok(mut admin) = PgConnection::connect(&self.admin_url).await {
             let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
