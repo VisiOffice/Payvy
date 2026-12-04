@@ -17,6 +17,10 @@ use crate::{AppState, webhook_delivery};
 
 const EVERY: Duration = Duration::from_secs(15);
 const PAGE: usize = 500;
+/// How soon an endpoint with nothing waiting is looked at again. Each
+/// look is one query, and this is the longest a nudge waits behind an
+/// idle check (a minute here made a delivery take over a minute).
+const IDLE_SECONDS: i64 = 15;
 
 pub async fn run(state: AppState) {
     loop {
@@ -86,7 +90,7 @@ async fn claim(state: &AppState, org: Uuid) -> anyhow::Result<Option<Prepared>> 
                 let next = if fetched.len() > PAGE {
                     now
                 } else {
-                    now + ChronoDuration::seconds(60)
+                    now + ChronoDuration::seconds(IDLE_SECONDS)
                 };
                 store::webhooks::skip_events(&mut tx, endpoint.id, last.id, next).await?;
             }
@@ -95,7 +99,7 @@ async fn claim(state: &AppState, org: Uuid) -> anyhow::Result<Option<Prepared>> 
                 store::webhooks::set_next_attempt(
                     &mut tx,
                     endpoint.id,
-                    now + ChronoDuration::seconds(60),
+                    now + ChronoDuration::seconds(IDLE_SECONDS),
                 )
                 .await?;
             }
@@ -211,7 +215,7 @@ async fn send_and_record(state: &AppState, org: Uuid, prepared: Prepared) -> any
         let next = if prepared.more {
             recorded_at
         } else {
-            recorded_at + ChronoDuration::seconds(60)
+            recorded_at + ChronoDuration::seconds(IDLE_SECONDS)
         };
         store::webhooks::record_success(
             &mut tx,
