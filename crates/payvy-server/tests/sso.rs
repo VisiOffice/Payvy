@@ -1628,6 +1628,35 @@ async fn domain_verification_uniqueness_and_non_member_redirect() {
     let redirect = r["sso_redirect"].as_str().unwrap();
     assert!(redirect.starts_with(&format!("/auth/sso/start?connection={conn_a}")));
 
+    // Asking for an emailed link is still possible for an address at that
+    // domain (it may belong to another company that has no SSO), and it
+    // answers exactly as it does for any unknown address.
+    let (st, _, body) = h
+        .http(
+            Request::post("/auth/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": "stranger-not-a-member@acme.test", "by_link": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let by_link: Value = serde_json::from_slice(&body).unwrap();
+    assert!(by_link.get("sso_redirect").is_none());
+    let (_, _, unknown) = h
+        .http(
+            Request::post("/auth/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": "nobody@elsewhere.test" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(by_link, serde_json::from_slice::<Value>(&unknown).unwrap());
+
     // Second company CANNOT verify the same domain even if it also publishes its TXT record!
     confirm(
         &h.state,

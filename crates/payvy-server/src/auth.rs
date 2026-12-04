@@ -104,6 +104,12 @@ pub fn random_token() -> anyhow::Result<String> {
 struct LinkRequest {
     email: String,
     return_to: Option<String>,
+    /// Ask for an emailed link even when the address's domain signs in
+    /// through a provider. One company's domain must not keep an address
+    /// out of another company it also belongs to; a company that requires
+    /// single sign-on still gets no link.
+    #[serde(default)]
+    by_link: bool,
 }
 
 async fn send_link(State(state): State<AppState>, Json(body): Json<LinkRequest>) -> Response {
@@ -121,7 +127,8 @@ async fn send_link(State(state): State<AppState>, Json(body): Json<LinkRequest>)
     // If the email's domain is verified for an active SSO connection, redirect
     // to that provider regardless of whether the address belongs to a person
     // (no membership oracle).
-    if let Some((_, domain)) = email.split_once('@')
+    if !body.by_link
+        && let Some((_, domain)) = email.split_once('@')
         && !domain.is_empty()
     {
         match state.store.sso_route_for_domain(domain).await {

@@ -456,8 +456,10 @@ async fn callback(
         Ok(Some(c)) if c.id == conn.id => c,
         _ => return failure_redirect("provider", secure),
     };
-    let status_ok =
-        live_conn.status == "active" || (live_conn.status == "draft" && attempt.is_test);
+    // The same statuses the first transaction accepted: a test sign-in also
+    // runs against a disabled connection, so it can be activated again.
+    let status_ok = live_conn.status == "active"
+        || ((live_conn.status == "draft" || live_conn.status == "disabled") && attempt.is_test);
     if !status_ok {
         let _ =
             db::finish_attempt(&mut tx, attempt.id, "provider_error", Some(&claims.email)).await;

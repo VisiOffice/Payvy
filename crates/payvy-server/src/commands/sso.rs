@@ -163,6 +163,15 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         _ => None,
     };
 
+    // Ask the provider before taking the lock: sign-ins wait on the same
+    // row, and must not wait on someone else's network call. A preview
+    // calls nothing.
+    if !cx.preview {
+        oidc::fetch_discovery(&issuer)
+            .await
+            .map_err(|e| CommandError::Invalid(e.to_string()))?;
+    }
+
     db::lock_sso(&mut cx.tx, cx.org).await?;
     let existing = db::get_connection_for_update(&mut cx.tx).await?;
     if existing.is_none() && new_secret.is_none() {
@@ -189,11 +198,6 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
             "redirect_uri": redirect_uri(cx),
         }));
     }
-
-    // Validate the provider via OIDC discovery before storing anything.
-    oidc::fetch_discovery(&issuer)
-        .await
-        .map_err(|e| CommandError::Invalid(e.to_string()))?;
 
     let conn = match existing {
         None => {

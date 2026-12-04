@@ -69,8 +69,8 @@ export function isSsoRedirect(r: LinkResponse): r is { sso_redirect: string } {
 }
 
 export const auth = {
-  requestLink: (email: string, return_to?: string) =>
-    request<LinkResponse>('POST', '/auth/link', { email, return_to }),
+  requestLink: (email: string, return_to?: string, by_link = false) =>
+    request<LinkResponse>('POST', '/auth/link', { email, return_to, ...(by_link && { by_link }) }),
   redeem: (token: string) => request<Me | Choice>('POST', '/auth/session', { token }),
   choose: (ticket: string, org_id: string) => request<Me>('POST', '/auth/session/choose', { ticket, org_id }),
   switchTo: (org_id: string) => request<Me>('POST', '/auth/session/switch', { org_id }),
