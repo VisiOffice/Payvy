@@ -84,7 +84,8 @@ pub enum Resolution {
 }
 
 /// Resolve a PO-specific card first, then a card for the bill's single site,
-/// then the vendor's general card. Each step requires one distinct card.
+/// then the vendor's general card. Each step requires one distinct card, and
+/// a site card on a bill that isn't wholly that site's is ambiguous.
 pub fn resolve<T: PartialEq>(
     cards: &[ScopedCard<T>],
     bill_po_ids: &[T],
@@ -117,14 +118,15 @@ pub fn resolve<T: PartialEq>(
                 .flatten()
                 .any(|id| c.site_ids.contains(id))
     });
-    // A split-site bill never selects a site card. Distinct cards on its
-    // component sites still conflict: falling through could send a transfer.
-    if matches!(by_site, Resolution::Ambiguous(_))
-        || (single.is_some() && by_site != Resolution::None)
-    {
-        return by_site;
+    match by_site {
+        Resolution::None => matching(cards, |c| c.general),
+        // A bill across several sites never selects a site card, and never
+        // falls through past one either: the vendor will charge that site's
+        // card for its part, so a general card or a transfer for the whole
+        // bill could pay that part twice. A person decides.
+        Resolution::One(i) if single.is_none() => Resolution::Ambiguous(vec![i]),
+        other => other,
     }
-    matching(cards, |c| c.general)
 }
 
 /// The charge-to-bill pairs that are plain, as (charge index, bill index).
@@ -260,11 +262,18 @@ mod resolution_tests {
             super::resolve(&cards, &ids(&["specific"]), &mixed),
             Resolution::One(3)
         );
-        assert_eq!(super::resolve(&cards[..2], &[], &mixed), Resolution::One(0));
+        // One site's card on a bill that also covers another site, or work
+        // with no site, waits for a person even when a general card exists.
+        assert_eq!(
+            super::resolve(&cards[..2], &[], &mixed),
+            Resolution::Ambiguous(vec![1])
+        );
         assert_eq!(
             super::resolve(&[north], &[], &[Some("north".to_owned()), None]),
-            Resolution::None
+            Resolution::Ambiguous(vec![0])
         );
+        // No site card in play: the general card, as before sites existed.
+        assert_eq!(super::resolve(&cards[..1], &[], &mixed), Resolution::One(0));
     }
     fn card(general: bool, pos: &[&str]) -> ScopedCard<String> {
         ScopedCard {

@@ -309,3 +309,70 @@ async fn a_site_reference_explains_a_failed_match_even_with_an_unrecognized_bill
     assert_eq!(diagnosis["diagnosis"]["site"]["pos"][0]["id"], po["id"]);
     db.drop().await;
 }
+
+/// Purchase orders usually exist before anyone creates the site: creating it
+/// takes in the vendor's unassigned POs at that address, and only those.
+#[tokio::test]
+async fn creating_a_site_takes_in_the_purchase_orders_already_at_its_address() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    let v = vendor(&db.state, &person("admin"), "Container provider").await;
+    let mut ids = Vec::new();
+    for (n, address) in [
+        ("P1", "444 N CANON DR, Beverly Hills"),
+        ("P2", "444 North Canon Drive, Beverly Hills, CA"),
+        ("P3", "11153 Washington Place"),
+    ] {
+        let po = call(
+            &db,
+            "po.create",
+            json!({"vendor_id":v,"po_number":n,"service_address":address}),
+        )
+        .await;
+        assert_eq!(po["site_id"], Value::Null);
+        ids.push(po["id"].clone());
+    }
+    // One a person deliberately left without a site stays that way.
+    let held = call(
+        &db,
+        "po.create",
+        json!({"vendor_id":v,"po_number":"P4","service_address":"444 North Canon Drive"}),
+    )
+    .await["id"]
+        .clone();
+    let elsewhere = call(
+        &db,
+        "site.create",
+        json!({"vendor_id":v,"name":"Elsewhere","service_address":"9 Other Road"}),
+    )
+    .await["site"]["id"]
+        .clone();
+    call(
+        &db,
+        "po.set_site",
+        json!({"po_id":held,"site_id":elsewhere,"reason":"test"}),
+    )
+    .await;
+    call(
+        &db,
+        "po.set_site",
+        json!({"po_id":held,"site_id":null,"reason":"keep it out"}),
+    )
+    .await;
+
+    let site = call(
+        &db,
+        "site.create",
+        json!({"vendor_id":v,"name":"Beverly Hills","service_address":"444 North Canon Drive"}),
+    )
+    .await["site"]["id"]
+        .clone();
+    let site_of =
+        async |id: &Value| call(&db, "po.get", json!({"po_id":id})).await["site_id"].clone();
+    assert_eq!(site_of(&ids[0]).await, site);
+    assert_eq!(site_of(&ids[1]).await, site);
+    assert_eq!(site_of(&ids[2]).await, Value::Null);
+    assert_eq!(site_of(&held).await, Value::Null);
+}

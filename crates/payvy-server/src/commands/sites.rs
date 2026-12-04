@@ -130,6 +130,10 @@ async fn segments(
     Ok(())
 }
 pub async fn create(cx: &mut Cx<'_>, i: Create) -> Result<Value, CommandError> {
+    // The locks `po.set_site` takes, in its order: creating a site can
+    // attach purchase orders.
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    store::lock_bank(&mut cx.tx, cx.org).await?;
     requests::visible_vendor(cx, i.vendor_id).await?;
     let address = required(i.service_address, "service_address")?;
     let reference = text(i.vendor_reference);
@@ -153,7 +157,15 @@ pub async fn create(cx: &mut Cx<'_>, i: Create) -> Result<Value, CommandError> {
     if let Some(ids) = i.ledger_segment_ids {
         segments(cx, &mut site, ids).await?;
     }
-    write(cx, &site, "site.created", None).await
+    let out = write(cx, &site, "site.created", None).await?;
+    // The vendor's purchase orders already at this address join the site,
+    // by the same plain rule a new purchase order would.
+    for po in store::purchase_orders::list_pos(&mut cx.tx, Some(site.vendor_id)).await? {
+        if po.site_id.is_none() && !po.site_assigned_manually {
+            attach(cx, &po, None).await?;
+        }
+    }
+    Ok(out)
 }
 pub async fn update(cx: &mut Cx<'_>, i: Edit) -> Result<Value, CommandError> {
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
@@ -293,7 +305,17 @@ pub async fn attach(
         .map(|s| s.id)
     };
     if id != po.site_id {
-        assign(cx, po.id, id, explicit.is_some()).await?;
+        match assign(cx, po.id, id, explicit.is_some()).await {
+            Ok(()) => {}
+            // Attaching by the plain rule is a convenience. When it would
+            // change which card pays a bill, leave the PO as it was for a
+            // person (`po.set_site`) instead of failing the sender's call.
+            Err(CommandError::Conflict(_)) if explicit.is_none() => {
+                sites::set_po(&mut cx.tx, po.id, po.site_id, po.site_assigned_manually).await?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
         let event =
             json!({"from":po.site_id,"to":id,"caller":cx.actor.name,"vendor_id":po.vendor_id});
         if explicit.is_some() {
@@ -560,8 +582,12 @@ pub async fn bill_findings(
                 grouped.entry("amount_differs").or_default().push((
                     format!("{}:{}:{}:{}", s.id, p.start, e.expected_cents, actual),
                     format!(
-                        "{} expected {} cents for {} through {}, and this bill pays {} cents",
-                        s.name, e.expected_cents, p.start, p.end, actual
+                        "{} expected {} for {} through {}, and this bill pays {}",
+                        s.name,
+                        payvy_domain::workflow::dollars(e.expected_cents),
+                        p.start,
+                        p.end,
+                        payvy_domain::workflow::dollars(actual)
                     ),
                 ));
             }

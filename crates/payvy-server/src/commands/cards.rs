@@ -188,10 +188,17 @@ pub(super) async fn card_conflict(
                 .map(|k| format!("••{}", k.last_four))
                 .collect::<Vec<_>>()
                 .join(" and ");
-            Ok(Some(format!(
-                "cards {names} are both scoped to this bill's purchase orders or their sites ({}); a person decides which card the vendor charges",
-                numbers.join(", ")
-            )))
+            Ok(Some(if cards.len() == 1 {
+                format!(
+                    "card {names} is scoped to one of this bill's sites, and the bill also covers other work ({}); a person decides how each part is paid",
+                    numbers.join(", ")
+                )
+            } else {
+                format!(
+                    "cards {names} are both scoped to this bill's purchase orders or their sites ({}); a person decides which card the vendor charges",
+                    numbers.join(", ")
+                )
+            }))
         }
         _ => Ok(None),
     }
