@@ -298,7 +298,7 @@ async fn a_site_reference_explains_a_failed_match_even_with_an_unrecognized_bill
         &db,
         "bill.create",
         json!({"vendor_id":v,"invoice_number":"R-1",
-       "invoice_date":"2027-01-02","amount_cents":9700,"po_number":"WH-85902",
+       "invoice_date":"2027-01-02","amount_cents":19700,"po_number":"WH-85902",
        "service_address":"75 Walnut Road"}),
     )
     .await["bill"]["id"]

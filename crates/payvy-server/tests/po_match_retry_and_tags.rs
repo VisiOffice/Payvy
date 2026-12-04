@@ -738,3 +738,136 @@ async fn person_tagging_validation_permissions_phase1_boundary_and_rls() {
             .is_empty()
     );
 }
+
+/// The vendor's own reference for a location is learned from an invoice, after
+/// the purchase orders were sent. A person's hand match saves it on the site;
+/// from then on it is an identifier like the PO's own, by exact key.
+#[tokio::test]
+async fn a_hand_match_teaches_the_sites_reference_and_waiting_bills_match() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    po_on(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Container hire").await;
+    let site = commit(
+        &db.state,
+        &robert,
+        "site.create",
+        json!({ "vendor_id": v, "name": "Yard", "service_address": "5 Mill Lane" }),
+    )
+    .await
+    .unwrap()["result"]["site"]["id"]
+        .clone();
+    commit(
+        &db.state,
+        &robert,
+        "po.policy_set",
+        json!({ "vendor_id": v, "period_rule": "nearest_start" }),
+    )
+    .await
+    .unwrap();
+    let january = make_po(
+        &db,
+        &v,
+        "Y-JAN",
+        10_000,
+        Some("5 Mill Lane"),
+        Some(("2027-01-01", "2027-01-31")),
+        true,
+    )
+    .await;
+    let february = make_po(
+        &db,
+        &v,
+        "Y-FEB",
+        10_000,
+        Some("5 Mill Lane"),
+        Some(("2027-02-01", "2027-02-28")),
+        true,
+    )
+    .await;
+
+    // The invoices print the vendor's container number, which no PO carries.
+    let feb_bill = make_bill(&db, &v, "A-2", 5_000, "2027-02-02", Some("CN-55"), None).await;
+    let jan_bill = make_bill(&db, &v, "A-1", 5_000, "2027-01-03", Some("CN 55"), None).await;
+    for b in [&feb_bill, &jan_bill] {
+        assert_eq!(
+            get_bill(&db, b).await["purchase_orders"]["allocations"],
+            json!([])
+        );
+    }
+    attach_reading(
+        &db,
+        &feb_bill,
+        json!({ "invoice_number": "A-2", "total_cents": 5_000 }),
+        json!([{ "page": 1, "method": "pdf_text", "text": "Container CN-55 at the yard" }]),
+    )
+    .await;
+
+    // A quote that isn't printed can't become the site's reference.
+    let ungrounded = confirm(
+        &db.state,
+        &robert,
+        "po.match_apply",
+        json!({
+            "bill_id": feb_bill,
+            "allocations": [{ "po_id": february, "amount_cents": 5_000 }],
+            "evidence": [{ "field": "vendor_reference", "quote": "ZZ-9", "page": 1 }],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        ungrounded.to_string().contains("not found in the invoice"),
+        "{ungrounded}"
+    );
+
+    confirm(
+        &db.state,
+        &robert,
+        "po.match_apply",
+        json!({
+            "bill_id": feb_bill,
+            "allocations": [{ "po_id": february, "amount_cents": 5_000 }],
+            "evidence": [{ "field": "vendor_reference", "quote": "CN-55", "page": 1 }],
+        }),
+    )
+    .await
+    .unwrap();
+    let learned = commit(&db.state, &robert, "site.get", json!({ "site_id": site }))
+        .await
+        .unwrap();
+    assert_eq!(learned["result"]["site"]["vendor_reference"], "CN-55");
+
+    // The January bill was waiting on that reference: it lands on its own
+    // period, not the nearer-numbered one.
+    let placed = get_bill(&db, &jan_bill).await;
+    assert_eq!(
+        placed["purchase_orders"]["allocations"][0]["po_id"],
+        json!(january)
+    );
+
+    // A new invoice matches with nobody touching it.
+    let next = make_bill(&db, &v, "A-3", 2_000, "2027-02-10", Some("cn55"), None).await;
+    assert_eq!(
+        get_bill(&db, &next).await["purchase_orders"]["allocations"][0]["po_id"],
+        json!(february)
+    );
+
+    // The same reference on a second site names neither.
+    commit(
+        &db.state,
+        &robert,
+        "site.create",
+        json!({ "vendor_id": v, "name": "Depot", "service_address": "9 Elm Road", "vendor_reference": "CN55" }),
+    )
+    .await
+    .unwrap();
+    let shared = make_bill(&db, &v, "A-4", 1_000, "2027-02-11", Some("CN-55"), None).await;
+    assert_eq!(
+        get_bill(&db, &shared).await["purchase_orders"]["allocations"],
+        json!([])
+    );
+    db.drop().await;
+}

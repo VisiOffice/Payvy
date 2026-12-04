@@ -165,6 +165,8 @@ pub async fn create(cx: &mut Cx<'_>, i: Create) -> Result<Value, CommandError> {
             attach(cx, &po, None).await?;
         }
     }
+    let mut out = out;
+    out["matched"] = json!(purchase_orders::auto_match_vendor(cx, site.vendor_id).await?);
     Ok(out)
 }
 pub async fn update(cx: &mut Cx<'_>, i: Edit) -> Result<Value, CommandError> {
@@ -187,7 +189,14 @@ pub async fn update(cx: &mut Cx<'_>, i: Edit) -> Result<Value, CommandError> {
     if json!(s) == old {
         return Err(CommandError::Conflict("site is unchanged".into()));
     }
-    write(cx, &s, "site.updated", None).await
+    let reference_changed = old["reference_key"] != json!(s.reference_key);
+    let mut out = write(cx, &s, "site.updated", None).await?;
+    if reference_changed {
+        // The reference is a matching identifier: bills waiting on it get
+        // another try, by the same plain rule.
+        out["matched"] = json!(purchase_orders::auto_match_vendor(cx, s.vendor_id).await?);
+    }
+    Ok(out)
 }
 pub async fn retirement(
     cx: &mut Cx<'_>,
@@ -645,4 +654,42 @@ pub async fn waiting(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
         }
     }
     Ok(notices)
+}
+
+/// A person's hand match names the vendor's own reference for a site that
+/// has none yet. Refused when another live site of the vendor already uses
+/// it: a reference on two sites would match nothing.
+pub async fn learn_reference(
+    cx: &mut Cx<'_>,
+    site_id: Uuid,
+    reference: &str,
+    bill_id: Uuid,
+) -> Result<(), CommandError> {
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let mut site = sites::get(&mut cx.tx, site_id)
+        .await?
+        .ok_or(CommandError::NotFound("site"))?;
+    let key = reference_key(reference);
+    if let Some(other) = sites::list(&mut cx.tx, site.vendor_id)
+        .await?
+        .into_iter()
+        .find(|s| {
+            s.id != site.id && s.retired_at.is_none() && s.reference_key.as_deref() == Some(&key)
+        })
+    {
+        return Err(CommandError::Conflict(format!(
+            "{} already uses the reference {reference:?}",
+            other.name
+        )));
+    }
+    site.vendor_reference = Some(reference.to_owned());
+    site.reference_key = Some(key);
+    write(
+        cx,
+        &site,
+        "site.updated",
+        Some(format!("learned from bill {bill_id}")),
+    )
+    .await?;
+    Ok(())
 }

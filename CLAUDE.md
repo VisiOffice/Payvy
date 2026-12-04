@@ -194,7 +194,10 @@ Conventions follow Visirent (`~/Code/visirent`).
   and are saved in `vendor_field_examples` (`po.example_retire` retires wrong ones). See
   `docs/purchase-orders.md`.
 - **Sites group recurring service at an address.** A bill derives its site from unanimous
-  live PO allocations. Site identity only explains PO matching. Cards resolve by PO scope,
+  live PO allocations. A site's address only explains PO matching; its vendor reference is an identifier
+  of the site's POs in `auto_match` (exact key, unless two live sites share it), learned from
+  a person's grounded hand-match quote or set with `site.update`, either of which retries the
+  vendor's waiting bills. Cards resolve by PO scope,
   then site scope, then general. Site expectations flag by default. Only a person sets card
   scopes or enforces site findings through the pinned PO policy. See `docs/sites.md`.
 - **A card on file is charged by the vendor, never paid by Payvy** (`commands/cards.rs`,
