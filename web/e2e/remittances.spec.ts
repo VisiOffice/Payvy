@@ -70,7 +70,12 @@ test('a vendor is emailed a remittance when the bank reports the payment sent', 
     await personCommand(page, 'payment.refresh', { payment_id: detail.payments[0]!.id });
     const rows = await agent<{ remittances: { id: string; status: string }[] }>('remittance.list', { bill_id: billId });
     expect(rows.remittances).toHaveLength(1);
-    await personCommand(page, 'remittance.deliver', { remittance_id: rows.remittances[0]!.id });
+    // The server's own worker may have delivered it already; then this
+    // answers "not due for delivery", which is the same outcome.
+    const deliver = await page.request.post('/api/commands/remittance.deliver', {
+      headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: { remittance_id: rows.remittances[0]!.id } },
+    });
+    if (!deliver.ok()) expect(await deliver.text()).toContain('not due for delivery');
 
     // The bill's Activity tab shows it sent, to that address.
     await page.goto(`/bills/${billId}`);
