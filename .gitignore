@@ -6,6 +6,10 @@ web/dist/
 .kamal/secrets
 web/e2e/.state/
 web/test-results/
+web/test-results-*/
+web/playwright-report-*/
+web/e2e/.state-*/
+web/e2e/.lane-*.log
 web/playwright-report/
 .wrangler/
 .dev.vars*

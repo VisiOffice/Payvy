@@ -2,7 +2,7 @@
 // store, a fake model for extraction, and the built web app. Signs one
 // person in through an emailed link. Returns the teardown.
 import { execFileSync, spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
@@ -82,6 +82,46 @@ async function waitForHealth(server: ReturnType<typeof spawn>, log: string) {
     }
     if (Date.now() > until) throw new Error(`payvy serve didn't come up:\n${fs.readFileSync(log, 'utf8')}`);
     await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+const hmac = (key: Buffer | string, data: string) => createHmac('sha256', key).update(data).digest();
+
+/** One signed S3 request, just enough to empty and drop the run's bucket. */
+async function s3(method: string, pathAndQuery: string, body = ''): Promise<{ status: number; text: string }> {
+  const url = new URL(S3.endpoint + pathAndQuery);
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const date = amzDate.slice(0, 8);
+  const payloadHash = createHash('sha256').update(body).digest('hex');
+  const headers: Record<string, string> = {
+    host: url.host,
+    'x-amz-content-sha256': payloadHash,
+    'x-amz-date': amzDate,
+  };
+  const names = Object.keys(headers).sort();
+  const canonical = names.map((n) => `${n}:${headers[n]}`).join('\n') + '\n';
+  const signed = names.join(';');
+  const scope = `${date}/us-east-1/s3/aws4_request`;
+  const toSign = ['AWS4-HMAC-SHA256', amzDate, scope,
+    createHash('sha256').update([method, url.pathname, url.search.slice(1), canonical, signed, payloadHash].join('\n')).digest('hex')].join('\n');
+  let key: Buffer | string = `AWS4${S3.secretKey}`;
+  for (const part of [date, 'us-east-1', 's3', 'aws4_request']) key = hmac(key, part);
+  headers.authorization = `AWS4-HMAC-SHA256 Credential=${S3.accessKey}/${scope}, SignedHeaders=${signed}, Signature=${hmac(key, toSign).toString('hex')}`;
+  const res = await fetch(url, { method, headers, body: body || undefined });
+  return { status: res.status, text: await res.text() };
+}
+
+/** Empty this run's bucket and delete it, so a lane leaves nothing behind. */
+async function dropBucket() {
+  if (process.env.PAYVY_E2E_BANK_ONLY === 'true') return;
+  try {
+    const listed = await s3('GET', `/${S3.bucket}?list-type=2`);
+    const keys = [...listed.text.matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => m[1]!);
+    for (const k of keys) await s3('DELETE', `/${S3.bucket}/${k}`);
+    await s3('DELETE', `/${S3.bucket}`);
+  } catch {
+    // Teardown best effort: the next run's create would fail loudly anyway.
   }
 }
 
@@ -217,5 +257,6 @@ export default async function globalSetup() {
     await admin.connect();
     await admin.query(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
     await admin.end();
+    await dropBucket();
   };
 }
