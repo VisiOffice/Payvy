@@ -14,6 +14,11 @@ import { Page } from '../Page';
 import { VendorDialog } from './VendorDialog';
 import { run } from '../api/client';
 import { money } from '../money';
+import {
+  buildCustomFilterPayload,
+  CustomFilterBar,
+  type CustomFieldDef,
+} from '../customFields/CustomFields';
 
 /** A row of vendor.list. */
 export interface VendorSummary extends Record<string, unknown> {
@@ -79,16 +84,38 @@ const columns: TableColumn<VendorSummary>[] = [
 
 export function Vendors() {
   const [vendors, setVendors] = useState<VendorSummary[] | null>(null);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
+  const [q, setQ] = useState('');
+  const [customFilters, setCustomFilters] = useState<Record<string, string[]>>({});
   const [scope, setScope] = useState<'company' | 'owned'>('company');
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const navigate = useNavigate();
 
   useEffect(() => {
-    run<{ vendors: VendorSummary[]; scope?: 'company' | 'owned' }>('vendor.list', {})
-      .then((r) => { setVendors(r.result.vendors); setScope(r.result.scope ?? 'company'); })
-      .catch((e) => setError(e.message));
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', {
+      include_retired: true,
+      applies_to: 'vendor',
+    })
+      .then((r) => setCustomDefs(r.result.custom_fields))
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const customPayload = buildCustomFilterPayload(customFilters);
+    run<{ vendors: VendorSummary[]; scope?: 'company' | 'owned' }>('vendor.list', {
+      ...(q.trim() ? { q: q.trim() } : {}),
+      ...(customPayload ? { custom: customPayload } : {}),
+    })
+      .then((r) => {
+        setVendors(r.result.vendors);
+        setScope(r.result.scope ?? 'company');
+        setError(null);
+      })
+      .catch((e) => setError(e.message));
+  }, [q, customFilters]);
+
+  const filtered = Boolean(q.trim() || Object.keys(customFilters).length > 0);
 
   return (
     <Page
@@ -100,9 +127,26 @@ export function Vendors() {
         : <Allowed command="vendor.create"><Button label="Add vendor" variant="primary" onClick={() => setAdding(true)} /></Allowed>)}
     >
       {error && <Banner status="error" title="Couldn't load vendors" description={error} />}
+      {(customDefs.length > 0 || filtered || (vendors && vendors.length > 0)) && (
+        <CustomFilterBar
+          defs={customDefs}
+          q={q}
+          onQChange={setQ}
+          searchPlaceholder="Search vendors…"
+          active={customFilters}
+          onChange={setCustomFilters}
+        />
+      )}
       {!vendors && !error && <Spinner label="Loading vendors" />}
       {vendors && vendors.length === 0 && (
-        <EmptyState title="No vendors yet" description="Vendors are added as their bills come in, or add one now to set it up ahead of time." />
+        <EmptyState
+          title={filtered ? 'No matching vendors' : 'No vendors yet'}
+          description={
+            filtered
+              ? 'Try clearing or changing the search and filters.'
+              : 'Vendors are added as their bills come in, or add one now to set it up ahead of time.'
+          }
+        />
       )}
       {vendors && vendors.length > 0 && scope === 'company' && <div className="payvy-table payvy-grid"><Table data={vendors} columns={columns} idKey="id" hasHover /></div>}
       {vendors && vendors.length > 0 && scope === 'owned' && <div className="payvy-table payvy-grid"><Table data={vendors as unknown as OwnedVendor[]} columns={ownedColumns} idKey="id" hasHover /></div>}

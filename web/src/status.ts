@@ -62,6 +62,7 @@ const EVENT: Record<string, string> = {
   'bill.payment_returned': 'Payment returned',
   'bill.voided': 'Voided',
   'bill.pages_arranged': 'Pages rearranged',
+  'bill.custom_changed': 'Details updated',
 };
 
 /** An event kind like `bill.created` as words. */

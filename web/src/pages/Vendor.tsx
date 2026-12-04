@@ -40,6 +40,11 @@ import { Builder, loadPeople } from '../workflows/Builder';
 import type { PersonOption } from '../workflows/StepEditor';
 import { DocumentLink } from '../requests/Form';
 import { LIFECYCLE, type RequestSummary, type VendorDocument } from '../requests/model';
+import {
+  CustomDetailsCard,
+  type CustomFieldDef,
+  type ProjectedCustomField,
+} from '../customFields/CustomFields';
 
 type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
@@ -56,6 +61,9 @@ interface VendorDetail {
   card_charges: CardCharge[];
   field_examples?: FieldExample[];
   page_rules?: VendorPageRule[];
+  custom?: Record<string, unknown>;
+  custom_fields?: ProjectedCustomField[];
+  missing_required_custom?: { key: string; label: string }[];
   payees: {
     id: string;
     recipient_name: string;
@@ -88,6 +96,7 @@ function CompanyVendorPage() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const [detail, setDetail] = useState<VendorDetail | null>(null);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
   const [people, setPeople] = useState<PersonOption[] | null>(null);
   const [bills, setBills] = useState<Listed[] | null>(null);
   const [poEnabled, setPoEnabled] = useState(Boolean(me.features?.purchase_orders));
@@ -113,6 +122,9 @@ function CompanyVendorPage() {
       loadVendor(),
       loadPeople().then(setPeople),
       run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 }).then((r) => setBills(r.result.bills)),
+      run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { include_retired: true, applies_to: 'vendor' })
+        .then((r) => setCustomDefs(r.result.custom_fields))
+        .catch(() => {}),
       run<{ enabled: boolean }>('po.settings', {})
         .then((r) => setPoEnabled(r.result.enabled))
         .catch(() => setPoEnabled(Boolean(me.features?.purchase_orders))),
@@ -248,6 +260,20 @@ function CompanyVendorPage() {
             </VStack>
 
             <OpenDisputes vendorId={id} bills={bills} />
+
+            <div style={{ maxWidth: 560 }}>
+              <CustomDetailsCard
+                entity="vendor"
+                fields={detail.custom_fields ?? []}
+                defs={customDefs}
+                canEdit={can('vendor.update')}
+                onSave={async (custom) => {
+                  await run('vendor.update', { vendor_id: vendor.id, custom });
+                  toast({ body: 'Details saved' });
+                  await loadVendor();
+                }}
+              />
+            </div>
 
             <VStack gap={3} maxWidth={560}>
               <Heading level={2}>Account numbers</Heading>
@@ -473,7 +499,7 @@ function CompanyVendorPage() {
 
       {editing && (
         <VendorDialog
-          vendor={vendor}
+          vendor={{ ...vendor, custom: detail.custom }}
           onClose={() => setEditing(false)}
           onSaved={async () => {
             await loadVendor();
@@ -510,6 +536,8 @@ interface OwnedDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; owner_actor: string | null; payment_setup: 'ready' | 'invite_pending' | 'not_set' };
   documents: VendorDocument[];
   requests: RequestSummary[];
+  custom?: Record<string, unknown>;
+  custom_fields?: ProjectedCustomField[];
 }
 
 /** What a Vendor owner sees of a vendor they own: who it is, whether it can
@@ -535,6 +563,14 @@ function OwnedVendorPage() {
           <MetadataListItem label="Terms">{v.terms_days == null ? '—' : `Net ${v.terms_days}`}</MetadataListItem>
           <MetadataListItem label="Payment details">{setup}</MetadataListItem>
         </MetadataList></Card>
+        <div style={{ maxWidth: 560 }}>
+          <CustomDetailsCard
+            entity="vendor"
+            fields={detail.custom_fields ?? []}
+            defs={[]}
+            canEdit={false}
+          />
+        </div>
         <VendorPaperwork documents={detail.documents} requests={detail.requests} />
       </VStack>
     </Page>

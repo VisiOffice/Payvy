@@ -34,6 +34,7 @@ export const SETTINGS: { title: string; items: { href: string; label: string; co
       { href: '/settings/notifications', label: 'Notifications', command: 'notification.configure' },
       { href: '/settings/webhooks', label: 'Webhooks', command: 'webhook.list' },
       { href: '/settings/sso', label: 'Single sign-on', command: 'sso.get' },
+      { href: '/settings/custom-fields', label: 'Custom fields', command: 'custom_field.define' },
     ],
   },
   { title: 'Bills in', items: [{ href: '/settings/email', label: 'Email-in address', command: 'email.new_address' }] },

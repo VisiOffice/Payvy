@@ -42,6 +42,11 @@ import { BatchProgress } from '../documents/BatchProgress';
 import { describePages, historyLine, PAGE_EVENTS } from '../documents/pages';
 import { useSession } from '../session';
 import { ReaderLocked, useReaderLocked } from '../documents/ReaderLocked';
+import {
+  CustomValuesEditor,
+  draftsToPayload,
+  type CustomFieldDef,
+} from '../customFields/CustomFields';
 
 interface Vendor {
   id: string;
@@ -173,6 +178,8 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
   usePageTitle(embedded ? undefined : (detail?.document.filename ?? 'Inbox'));
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [billCustomDefs, setBillCustomDefs] = useState<CustomFieldDef[]>([]);
+  const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState<Form>(EMPTY);
   const [reviewDetail, setReviewDetail] = useState<ReviewDetail | null>(null);
@@ -244,14 +251,17 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     const current = ++request.current;
     setError(null);
     try {
-      const [d, v, review] = await readWithin(Promise.all([
+      const [d, v, review, cf] = await readWithin(Promise.all([
         run<DocumentDetail>('document.get', { document_id: id }),
         run<{ vendors: Vendor[] }>('vendor.list', {}),
         run<ReviewDetail>('document.review_get', { document_id: id }),
+        run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { applies_to: 'bill' }).catch(() => ({ result: { custom_fields: [] as CustomFieldDef[] } })),
       ]));
       if (current !== request.current) return;
       setDetail(d.result);
       setVendors(v.result.vendors);
+      setBillCustomDefs(cf.result.custom_fields);
+      setCustomDrafts({});
       // A file of several invoices starts with the first one ticked.
       const groups = invoicesHere(d.result);
       const first = groups.length > 1 ? groups[0] : undefined;
@@ -373,6 +383,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   // The suggested lines only add up while the amount is the one they were read with.
   const lines: BillLine[] | undefined =
     latest?.bill_input?.lines && amountCents === latest.bill_input.amount_cents ? latest.bill_input.lines : undefined;
+  const missingCustom = billCustomDefs
+    .filter((d) => !d.retired_at && d.required?.bill && !(customDrafts[d.key] ?? '').trim())
+    .map((d) => d.label);
   const canCreate =
     can('bill.create') &&
     doc.status === 'inbox' &&
@@ -380,6 +393,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     !!form.invoice_number.trim() &&
     !!form.invoice_date &&
     !!amountCents &&
+    missingCustom.length === 0 &&
     (visible.length <= 1 || picked.length > 0) && (!activeReview || (reviewReady && !partial && groups.length <= 1));
   const createLabel = partial ? `Create bill from ${picked.length} ${picked.length === 1 ? 'page' : 'pages'}` : 'Create bill';
   const set = (patch: Partial<Form>) => setForm((f) => ({ ...f, ...patch }));
@@ -474,6 +488,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   async function create(allowDuplicate = false) {
     if (!canCreate || !amountCents) return;
     try {
+      const customPayload = draftsToPayload(billCustomDefs, customDrafts, false);
       const r = await run<{ bill: { id: string }; arrival?: { kind: string; received_count: number } }>('bill.create', {
         vendor_id: form.vendor_id,
         invoice_number: form.invoice_number.trim(),
@@ -482,6 +497,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         document_id: doc.id,
         ...(form.due_date ? { due_date: form.due_date } : {}),
         ...(form.memo.trim() ? { memo: form.memo.trim() } : {}),
+        ...(Object.keys(customPayload).length > 0 ? { custom: customPayload } : {}),
         ...(activeReview ? { review_id: reviewDetail!.review!.id } : lines ? { lines } : {}),
         ...(x?.status === 'read' ? { extraction_id: x.id } : {}),
         ...(allowDuplicate ? { allow_duplicate: true } : {}),
@@ -562,6 +578,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     !form.invoice_number.trim() && 'enter the invoice number',
     !form.invoice_date && 'enter the invoice date',
     !amountCents && 'enter the amount',
+    ...missingCustom.map((label) => `enter ${label}`),
   ].filter((m): m is string => !!m);
 
   const nameOf = (actor: string) => (actor === me.person.actor ? me.person.name : actor);
@@ -812,6 +829,15 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               <Field focusKey="po_number" onFocus={setFocus} copying={copying}>
                 <TextInput label="Memo" value={form.memo} onChange={(v) => set({ memo: v })} />
               </Field>
+              {billCustomDefs.length > 0 && (
+                <CustomValuesEditor
+                  defs={billCustomDefs}
+                  entity="bill"
+                  values={customDrafts}
+                  onChange={setCustomDrafts}
+                  disabled={!can('bill.create') || reviewBusy || reading}
+                />
+              )}
 
               {activeReview && currentReview && reviewDetail && <LineReview
                 value={currentReview} onChange={setReviewPayload} detail={reviewDetail}

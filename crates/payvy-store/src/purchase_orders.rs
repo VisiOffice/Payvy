@@ -136,10 +136,48 @@ pub async fn get_po(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PurchaseOrde
 }
 
 pub async fn list_pos(tx: &mut Tx, vendor_id: Option<Uuid>) -> anyhow::Result<Vec<PurchaseOrder>> {
+    list_pos_filtered(
+        tx,
+        vendor_id,
+        None,
+        &[],
+        &payvy_domain::custom_fields::CustomFilterSlots::default(),
+    )
+    .await
+}
+
+pub async fn list_pos_filtered(
+    tx: &mut Tx,
+    vendor_id: Option<Uuid>,
+    q: Option<&str>,
+    text_keys: &[String],
+    slots: &payvy_domain::custom_fields::CustomFilterSlots,
+) -> anyhow::Result<Vec<PurchaseOrder>> {
     let rows = sqlx::query(po_query!(
-        " WHERE ($1::uuid IS NULL OR p.vendor_id = $1) ORDER BY p.created_at"
+        " WHERE ($1::uuid IS NULL OR p.vendor_id = $1)
+            AND ($2::text IS NULL OR strpos(lower(p.po_number), lower($2)) > 0
+                 OR strpos(lower(v.name), lower($2)) > 0
+                 OR strpos(lower(coalesce(p.service_address, '')), lower($2)) > 0
+                 OR strpos(lower(coalesce(p.vendor_reference, '')), lower($2)) > 0
+                 OR EXISTS (
+                     SELECT 1 FROM unnest($3::text[]) AS tk
+                     WHERE jsonb_typeof(p.metadata->tk) = 'string'
+                       AND strpos(lower(p.metadata->>tk), lower($2)) > 0
+                 ))
+            AND ($4::text IS NULL OR (p.metadata ? $4 AND (p.metadata->>$4) = ANY($5::text[])))
+            AND ($6::text IS NULL OR (p.metadata ? $6 AND (p.metadata->>$6) = ANY($7::text[])))
+            AND ($8::text IS NULL OR (p.metadata ? $8 AND (p.metadata->>$8) = ANY($9::text[])))
+          ORDER BY p.created_at"
     ))
     .bind(vendor_id)
+    .bind(q)
+    .bind(text_keys)
+    .bind(slots.key(0))
+    .bind(slots.vals(0))
+    .bind(slots.key(1))
+    .bind(slots.vals(1))
+    .bind(slots.key(2))
+    .bind(slots.vals(2))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(po).collect())

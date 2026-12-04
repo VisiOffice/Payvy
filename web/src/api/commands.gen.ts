@@ -226,6 +226,12 @@ export interface VendorCreateInput {
    * Payment terms, e.g. 30 for net 30
    */
   terms_days?: number;
+  /**
+   * Company-defined custom field values keyed by field key
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
 }
 
 export interface VendorLinkExternalInput {
@@ -246,6 +252,12 @@ export interface VendorUpdateInput {
    * Who owns the relationship; a Vendor owner sees only vendors they own. Null clears it. Only a person can change it.
    */
   owner_actor?: string | null;
+  /**
+   * Company-defined custom field updates (send null for a key to clear it)
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
 }
 
 export interface VendorPageRuleAddInput {
@@ -257,7 +269,18 @@ export interface VendorPageRuleRetireInput {
   rule_id: string;
 }
 
-export interface VendorListInput {}
+export interface VendorListInput {
+  /**
+   * Search vendor name, email, and text custom fields
+   */
+  q?: string;
+  /**
+   * Up to 3 custom field exact-match filters: { key: value | [values] }
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
+}
 
 export interface VendorGetInput {
   vendor_id: string;
@@ -611,6 +634,22 @@ export interface BillCreateInput {
    * The document's pages.version you saw; refused if the pages changed since
    */
   expected_version?: number;
+  /**
+   * Company-defined custom field values keyed by field key
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
+}
+
+export interface BillUpdateInput {
+  bill_id: string;
+  /**
+   * Custom field updates keyed by field key (send null to clear)
+   */
+  custom: {
+    [k: string]: unknown | undefined;
+  };
 }
 
 export interface BillListInput {
@@ -652,6 +691,12 @@ export interface BillListInput {
   sort?: "received_desc" | "due_asc" | "amount_desc" | "paid_desc" | "released_desc" | "vendor_asc";
   cursor?: string;
   counts?: boolean;
+  /**
+   * Up to 3 custom field exact-match filters: { key: value | [values] }
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
 }
 
 export interface BillGetInput {
@@ -800,6 +845,18 @@ export interface PoCreateInput {
   period_end?: string;
   external_source?: string;
   external_id?: string;
+  /**
+   * Company-defined custom field values keyed by field key
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
+  /**
+   * Alias for custom on manual po.create
+   */
+  metadata?: {
+    [k: string]: unknown | undefined;
+  };
   lines?: {
     description: string;
     quantity?: number;
@@ -818,6 +875,18 @@ export interface PoUpdateInput {
   service_address?: string | null;
   period_start?: string | null;
   period_end?: string | null;
+  /**
+   * Company-defined custom field updates (send null for a key to clear it)
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
+  /**
+   * Alias for custom on manual po.update
+   */
+  metadata?: {
+    [k: string]: unknown | undefined;
+  };
   lines?: {
     description: string;
     quantity?: number;
@@ -870,6 +939,16 @@ export interface PoGetInput {
 
 export interface PoListInput {
   vendor_id?: string;
+  /**
+   * Search PO number, vendor name, address, reference, and text custom fields
+   */
+  q?: string;
+  /**
+   * Up to 3 custom field exact-match filters: { key: value | [values] }
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
 }
 
 export interface PoUpsertInput {
@@ -885,6 +964,12 @@ export interface PoUpsertInput {
   vendor_reference?: string;
   final_period?: boolean;
   metadata?: {};
+  /**
+   * Optional alias merged into metadata on the sender path (unvalidated so sender integrations never break)
+   */
+  custom?: {
+    [k: string]: unknown | undefined;
+  };
   lines: {
     description: string;
     quantity?: number;
@@ -2739,6 +2824,79 @@ export interface SsoHistoryInput {
   limit?: number;
 }
 
+export interface CustomFieldListInput {
+  /**
+   * Include retired definitions (default false)
+   */
+  include_retired?: boolean;
+  /**
+   * Optional filter to fields applying to one entity kind
+   */
+  applies_to?: "bill" | "purchase_order" | "vendor";
+}
+
+export interface CustomFieldDefineInput {
+  /**
+   * Immutable lowercase identifier (a-z0-9_, 1 to 40 chars)
+   */
+  key: string;
+  /**
+   * Display label (1 to 120 chars)
+   */
+  label: string;
+  /**
+   * @minItems 1
+   */
+  applies_to: ["bill" | "purchase_order" | "vendor", ...("bill" | "purchase_order" | "vendor")[]];
+  kind: "text" | "number" | "date" | "boolean" | "choice";
+  /**
+   * Allowed options when kind is choice (1 to 200 entries)
+   */
+  choices?: {
+    value: string;
+    retired?: boolean;
+  }[];
+  /**
+   * Per-entity required flags (enforced for person saves only; never blocks agents, senders, or imports)
+   */
+  required?: {
+    bill?: boolean;
+    purchase_order?: boolean;
+    vendor?: boolean;
+  };
+  /**
+   * Display order (defaults to the end)
+   */
+  position?: number;
+}
+
+export interface CustomFieldUpdateInput {
+  field_id: string;
+  label?: string;
+  /**
+   * @minItems 1
+   */
+  applies_to?: ["bill" | "purchase_order" | "vendor", ...("bill" | "purchase_order" | "vendor")[]];
+  choices?: {
+    value: string;
+    retired?: boolean;
+  }[];
+  required?: {
+    bill?: boolean;
+    purchase_order?: boolean;
+    vendor?: boolean;
+  };
+  position?: number;
+}
+
+export interface CustomFieldRetireInput {
+  field_id: string;
+}
+
+export interface CustomFieldReactivateInput {
+  field_id: string;
+}
+
 export interface CommandInputs {
   "invoice_review.settings": InvoiceReviewSettingsInput;
   "invoice_review.configure": InvoiceReviewConfigureInput;
@@ -2787,6 +2945,7 @@ export interface CommandInputs {
   "workflow.accept": WorkflowAcceptInput;
   "workflow.decline": WorkflowDeclineInput;
   "bill.create": BillCreateInput;
+  "bill.update": BillUpdateInput;
   "bill.list": BillListInput;
   "bill.get": BillGetInput;
   "bill.dispute": BillDisputeInput;
@@ -2955,6 +3114,11 @@ export interface CommandInputs {
   "sso.reset_person": SsoResetPersonInput;
   "sso.disable": SsoDisableInput;
   "sso.history": SsoHistoryInput;
+  "custom_field.list": CustomFieldListInput;
+  "custom_field.define": CustomFieldDefineInput;
+  "custom_field.update": CustomFieldUpdateInput;
+  "custom_field.retire": CustomFieldRetireInput;
+  "custom_field.reactivate": CustomFieldReactivateInput;
 }
 
 export type CommandName = keyof CommandInputs;
@@ -2982,10 +3146,10 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "vendor.create": { tier: "routine", personOnly: false, summary: "Create a vendor." },
   "vendor.link_external": { tier: "routine", personOnly: true, summary: "Link a vendor to its id in another system, once per source. The same link again changes nothing. A different id for this vendor, or this id already on another vendor, is refused. An admin does this once, by hand." },
-  "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email or payment terms. Send null to clear email or terms; leave a field out to keep it. Only a person can change name or email, since they decide which invoices match the vendor and where payment-detail invitations go." },
+  "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email, payment terms, owner or custom fields. Send null to clear a field; leave a field out to keep it. Only a person can change name, email or owner, since they decide which invoices match the vendor and where payment-detail invitations go." },
   "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
   "vendor.page_rule_retire": { tier: "routine", personOnly: true, summary: "Retire an active vendor page rule so future readings stop hiding that kind of page for the vendor. Person-only. Already-hidden pages on existing documents stay as they are." },
-  "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person." },
+  "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person. Supports text search (q) and up to 3 exact-match custom field filters." },
   "vendor.get": { tier: "read", personOnly: false, summary: "A vendor with its account numbers, the workflow its bills follow and any open workflow proposals." },
   "vendor.payments": { tier: "read", personOnly: false, summary: "What has been paid to a vendor, newest first: payments sent through the bank, charges on its cards on file, and bills recorded as paid another way. Each names the bill it paid, if any." },
   "vendor.add_account": { tier: "routine", personOnly: false, summary: "Record an account number this vendor uses for you, optionally tied to a location (a job site, a store). Invoices quoting it are matched to this vendor and location." },
@@ -3009,7 +3173,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "workflow.accept": { tier: "routine", personOnly: true, summary: "Accept a workflow proposal. It applies to bills received from now on." },
   "workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a workflow proposal." },
   "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
-  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount or date, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
+  "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
+  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
@@ -3038,7 +3203,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.suspend": { tier: "routine", personOnly: true, summary: "Suspend an active purchase order (person only), with a reason: allocations already made stand, new ones are refused, and its bills wait (suspended_po) until po.reactivate or a scoped po.override." },
   "po.reactivate": { tier: "routine", personOnly: true, summary: "Reactivate a suspended purchase order (person only): it takes allocations again and its bills stop waiting on the suspension." },
   "po.get": { tier: "read", personOnly: false, summary: "A purchase order, by po_id or by the source system's external_source + external_id (exactly one form): lifecycle, billing progress, authorized/reserved/consumed/available, its current lines, revisions and allocation history, plus bills: each bill standing on it with its allocated share, evaluated status and, when paid now, paid_on/method/reference/via (bank, card, declaration with declaration_id, or mark_paid); paid_cents and paid_in_full follow. po.get is the truth about payment; event.list is only the prompt to re-read it." },
-  "po.list": { tier: "read", personOnly: false, summary: "Purchase orders, optionally for one vendor, each with authorized/reserved/consumed/available (none on a closed or canceled PO) and billing progress." },
+  "po.list": { tier: "read", personOnly: false, summary: "Purchase orders, optionally filtered by vendor, search query (q), or up to 3 exact-match custom field filters, each with authorized/reserved/consumed/available (none on a closed or canceled PO) and billing progress." },
   "po.upsert": { tier: "routine", personOnly: false, summary: "Create or update a purchase order by external source/id. Only the key on the standing authorization can create a PO for that source, and only for a vendor on it. Only that key can change a draft, or revise an active or suspended PO. A revision is a decrease that still covers reserved and consumed amounts, a period or address change, or an increase within the limit. Anyone else's change is left for a person. A decrease under amounts already reserved or consumed, an increase above the limit, or any change after a person has edited the PO, is refused. Vendor, number and currency cannot change. A closed or cancelled PO is refused. The same body changes nothing, including while a person hold is set, and an omitted owner leaves the stored owner. The authorization activates a new or draft PO within its per-PO limit; activated_by is the person who granted it. Over the limit, the PO stays a draft." },
   "po.source_authorize": { tier: "routine", personOnly: true, summary: "Authorize one agent key, by its key id, to create, revise, activate, and externally close or cancel purchase orders for one source and named vendors, up to a per-PO amount. The source is stored here. The owner is the person recorded on those POs when the sync names none, and activated_by is the admin who grants this. Over the limit, a PO stays a draft. Another key with the same actor name is not this grant. Revoke with po.source_revoke. An operator key cannot grant it." },
   "po.source_list": { tier: "read", personOnly: false, summary: "List standing purchase-order authorizations (po.source_authorize): source, agent key, named vendors, per-PO limit, owner, who granted it, and whether it or its key was revoked. Standing ones first." },
@@ -3177,4 +3342,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "sso.reset_person": { tier: "routine", personOnly: true, summary: "Clear a person's recorded provider subject binding so their next SSO sign-in binds a new subject." },
   "sso.disable": { tier: "confirmed", personOnly: true, summary: "Disable single sign-on for this company and turn off SSO requirement while keeping the saved configuration." },
   "sso.history": { tier: "read", personOnly: true, summary: "Recent single sign-on attempts for this company, with coarse outcome word, email address, and timestamp (never tokens)." },
+  "custom_field.list": { tier: "read", personOnly: false, summary: "List company-defined custom fields in display order. Vendor owners see only vendor custom fields." },
+  "custom_field.define": { tier: "routine", personOnly: true, summary: "Define a new custom field for bills, purchase orders, and/or vendors (Admin only; at most 30 live fields per company). Custom fields never drive Payvy behaviour." },
+  "custom_field.update": { tier: "routine", personOnly: true, summary: "Update a live custom field's label, applies_to, choice options (add/retire only, never rename), required flags, or position (Admin only). Key and kind are immutable." },
+  "custom_field.retire": { tier: "routine", personOnly: true, summary: "Retire a live custom field (Admin only). Existing stored values stay readable and filterable, but can no longer be written." },
+  "custom_field.reactivate": { tier: "routine", personOnly: true, summary: "Reactivate a retired custom field (Admin only; subject to the 30 live fields limit and live key uniqueness)." },
 };

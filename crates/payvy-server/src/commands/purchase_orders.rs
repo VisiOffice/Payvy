@@ -120,7 +120,8 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
     let allocations = po_store::allocations_for(&mut cx.tx, po.id).await?;
     let outside_payments = po_store::outside_payments_for_po(&mut cx.tx, po.id).await?;
     let funding = funding_for_view(cx, po.id).await?;
-    Ok(json!({
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let mut out = json!({
         "id": po.id, "vendor_id": po.vendor_id, "vendor_name": po.vendor_name,
         "po_number": po.po_number, "status": po.status, "currency": po.currency,
         "owner": po.owner, "activated_by": po.activated_by,
@@ -145,7 +146,15 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
         },
         "lines": lines, "allocations": allocations, "outside_payments": outside_payments,
         "funding": funding,
-    }))
+    });
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        &po.metadata,
+        true,
+    );
+    Ok(out)
 }
 
 async fn must_po(cx: &mut Cx<'_>, id: Uuid) -> Result<po_store::PurchaseOrder, CommandError> {
@@ -230,8 +239,41 @@ pub struct Create {
     period_end: Option<NaiveDate>,
     external_source: Option<String>,
     external_id: Option<String>,
+    custom: Option<Value>,
+    metadata: Option<Value>,
     #[serde(default)]
     lines: Vec<LineIn>,
+}
+
+fn combine_po_custom_input(
+    custom: Option<Value>,
+    metadata: Option<Value>,
+) -> Result<Option<Value>, CommandError> {
+    match (custom, metadata) {
+        (None, None) => Ok(None),
+        (Some(c), None) => Ok(Some(c)),
+        (None, Some(m)) => Ok(Some(m)),
+        (Some(c), Some(m)) => {
+            let mut cm = c
+                .as_object()
+                .ok_or_else(|| CommandError::Invalid("custom must be an object".into()))?
+                .clone();
+            let mm = m
+                .as_object()
+                .ok_or_else(|| CommandError::Invalid("metadata must be an object".into()))?;
+            for (k, v) in mm {
+                if let Some(prev) = cm.get(k)
+                    && prev != v
+                {
+                    return Err(CommandError::Invalid(format!(
+                        "custom and metadata disagree on key {k:?}"
+                    )));
+                }
+                cm.insert(k.clone(), v.clone());
+            }
+            Ok(Some(Value::Object(cm)))
+        }
+    }
 }
 
 pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandError> {
@@ -248,6 +290,15 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
             "a purchase order {number} already exists"
         )));
     }
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let custom_in = combine_po_custom_input(input.custom, input.metadata)?;
+    let custom_outcome = super::custom_fields::validate_write(
+        cx,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        &json!({}),
+        custom_in.as_ref(),
+    )?;
     let external_source = text(input.external_source);
     let external_id = text(input.external_id);
     if let Some(source) = external_source.as_deref() {
@@ -270,6 +321,10 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
         cx.now,
     )
     .await?;
+    if custom_outcome.changed {
+        store::custom_fields::set_po_metadata(&mut cx.tx, id, &custom_outcome.merged, cx.now)
+            .await?;
+    }
     let po = must_po(cx, id).await?;
     if let Some(a) = input.authorized_cents {
         make_revision(cx, &po, a, Some(lines(&input.lines)?), None).await?;
@@ -278,12 +333,11 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
             "lines need authorized_cents (a revision) to attach to".into(),
         ));
     }
-    cx.emit(
-        "po.created",
-        id,
-        json!({ "po_number": number, "vendor_id": input.vendor_id }),
-    )
-    .await?;
+    let mut created_payload = json!({ "po_number": number, "vendor_id": input.vendor_id });
+    if !custom_outcome.after.is_empty() {
+        created_payload["custom"] = Value::Object(custom_outcome.after);
+    }
+    cx.emit("po.created", id, created_payload).await?;
     {
         let fresh = must_po(cx, id).await?;
         view(cx, &fresh).await
@@ -304,6 +358,8 @@ pub struct Update {
     period_start: Option<Option<NaiveDate>>,
     #[serde(default, deserialize_with = "some")]
     period_end: Option<Option<NaiveDate>>,
+    custom: Option<Value>,
+    metadata: Option<Value>,
     lines: Option<Vec<LineIn>>,
 }
 
@@ -316,6 +372,19 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             po.po_number, po.status
         )));
     }
+    let custom_in = combine_po_custom_input(input.custom, input.metadata)?;
+    let custom_outcome = if let Some(ref c) = custom_in {
+        let cf_defs = super::custom_fields::load_defs(cx).await?;
+        Some(super::custom_fields::validate_write(
+            cx,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+            &po.metadata,
+            Some(c),
+        )?)
+    } else {
+        None
+    };
     let mut edited = false;
     if input.owner.is_some()
         || input.service_address.is_some()
@@ -369,10 +438,31 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             .await?;
         edited = true;
     }
+    let mut custom_changed = false;
+    if let Some(outcome) = custom_outcome {
+        if outcome.changed {
+            store::custom_fields::set_po_metadata(&mut cx.tx, po.id, &outcome.merged, cx.now)
+                .await?;
+            cx.emit(
+                "po.custom_changed",
+                po.id,
+                json!({
+                    "po_id": po.id,
+                    "from": outcome.before,
+                    "to": outcome.after,
+                }),
+            )
+            .await?;
+            custom_changed = true;
+        } else if !edited {
+            return Err(CommandError::Conflict("no custom fields changed".into()));
+        }
+    }
     // A person's edit holds the PO. A later sync that would change it waits.
     if edited {
         po_store::hold_for_person(&mut cx.tx, input.po_id, cx.now).await?;
     }
+    let _ = custom_changed;
     {
         let fresh = must_po(cx, input.po_id).await?;
         view(cx, &fresh).await
@@ -753,11 +843,32 @@ async fn paid_view(
 #[serde(deny_unknown_fields)]
 pub struct List {
     vendor_id: Option<Uuid>,
+    q: Option<String>,
+    custom: Option<Value>,
 }
 
 pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let slots = super::custom_fields::parse_filter(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        input.custom.as_ref(),
+    )?;
+    let text_keys = payvy_domain::custom_fields::text_keys_for(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+    );
+    let q = text(input.q);
     let mut out = Vec::new();
-    for po in po_store::list_pos(&mut cx.tx, input.vendor_id).await? {
+    for po in po_store::list_pos_filtered(
+        &mut cx.tx,
+        input.vendor_id,
+        q.as_deref(),
+        &text_keys,
+        &slots,
+    )
+    .await?
+    {
         out.push(view(cx, &po).await?);
     }
     Ok(json!({ "purchase_orders": out }))
@@ -805,6 +916,8 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
             period_end: input.period_end,
             external_source: Some(input.external_source.clone()),
             external_id: Some(input.external_id.clone()),
+            custom: None,
+            metadata: None,
             lines: input.lines,
         },
     )
@@ -2851,6 +2964,8 @@ pub struct Upsert {
     final_period: bool,
     #[serde(default)]
     metadata: Option<Value>,
+    #[serde(default)]
+    custom: Option<Value>,
     lines: Vec<LineIn>,
 }
 
@@ -2868,7 +2983,21 @@ fn prepare_upsert(input: Upsert) -> Result<PreparedUpsert, CommandError> {
             "authorized_cents must be over 0".into(),
         ));
     }
-    let metadata = metadata_object(input.metadata)?;
+    // Sender path: keep accepting arbitrary metadata (and optional custom
+    // alias) without custom-field validation so integrations never fail when
+    // an Admin defines or changes a custom field.
+    let mut metadata = metadata_object(input.metadata)?;
+    if let Some(c) = input.custom
+        && !c.is_null()
+    {
+        let c_obj = c
+            .as_object()
+            .ok_or_else(|| CommandError::Invalid("custom must be an object".into()))?;
+        let m_obj = metadata.as_object_mut().expect("metadata is object");
+        for (k, v) in c_obj {
+            m_obj.insert(k.clone(), v.clone());
+        }
+    }
     let owner = text(input.owner);
     let address = text(input.service_address);
     let reference = text(input.vendor_reference);

@@ -1,6 +1,6 @@
 import type { ReviewPayload } from '../documents/LineReview';
 import { BillActivity, type BillEvent } from '../bills/BillActivity';
-import { Allowed, useAccessVersion } from '../permissions';
+import { Allowed, useAccessVersion, useCan } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Badge } from '@astryxdesign/core/Badge';
@@ -33,6 +33,11 @@ import { ReadFields } from '../documents/ReadFields';
 import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { waitingOnOthers, type ApprovalTurn } from '../approval';
 import { usePageTitle } from '../title';
+import {
+  CustomDetailsCard,
+  type CustomFieldDef,
+  type ProjectedCustomField,
+} from '../customFields/CustomFields';
 
 interface Step {
   id: string;
@@ -176,6 +181,9 @@ interface Detail extends ReleaseContext {
   /** The page arrangement of its document the bill pinned. */
   arrangement: { version: number; pages: PageRef[] | null } | null;
   history: BillEvent[];
+  custom?: Record<string, unknown>;
+  custom_fields?: ProjectedCustomField[];
+  missing_required_custom?: { key: string; label: string }[];
 }
 
 const STEP_STATE: Record<Step['state'], { label: string; variant: 'success' | 'info' | 'neutral' }> = {
@@ -189,6 +197,7 @@ type BillTab = 'details' | 'purchase-orders' | 'activity';
 
 export function BillPage() {
   const access = useAccessVersion();
+  const can = useCan();
   const { id } = useParams<{ id: string }>();
   const location = useLocation();
   const navigate = useNavigate();
@@ -196,6 +205,7 @@ export function BillPage() {
   const initialOffers = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers ?? [];
   const [pageRuleOffers, setPageRuleOffers] = useState<PageRuleOfferItem[]>(initialOffers);
   const [detail, setDetail] = useState<Detail | null>(null);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
   usePageTitle(detail ? `${detail.bill.vendor_name} ${detail.bill.invoice_number}` : 'Bill');
   const [read, setRead] = useState<Read | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -219,6 +229,9 @@ export function BillPage() {
         }
       })
       .catch((e) => setError(e.message));
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { include_retired: true, applies_to: 'bill' })
+      .then((r) => setCustomDefs(r.result.custom_fields))
+      .catch(() => {});
   }, [id]);
   useEffect(() => {
     const incoming = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers;
@@ -473,6 +486,18 @@ export function BillPage() {
               )}
               <MetadataListItem label="Entered by">{b.created_by}</MetadataListItem>
             </MetadataList>
+
+            <CustomDetailsCard
+              entity="bill"
+              fields={detail.custom_fields ?? []}
+              defs={customDefs}
+              canEdit={can('bill.update') && b.state !== 'void'}
+              onSave={async (custom) => {
+                await run('bill.update', { bill_id: b.id, custom });
+                toast({ body: 'Details saved' });
+                load();
+              }}
+            />
 
             {poNeedsPerson && (
               <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">

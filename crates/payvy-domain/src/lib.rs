@@ -5,6 +5,7 @@ pub mod ai_usage;
 pub mod bills;
 pub mod cards;
 pub mod commands;
+pub mod custom_fields;
 pub mod documents;
 pub mod duties;
 pub mod email;

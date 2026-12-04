@@ -3,11 +3,13 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { DateInput } from '@astryxdesign/core/DateInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
+import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
@@ -22,6 +24,16 @@ import { ReasonDialog } from '../inbox/ReasonDialog';
 import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import { useSession } from '../session';
 import { useCan } from '../permissions';
+import {
+  buildCustomFilterPayload,
+  CustomDetailsCard,
+  CustomFilterBar,
+  CustomValuesEditor,
+  draftsToPayload,
+  type CustomFieldDef,
+  type FieldKind,
+  type ProjectedCustomField,
+} from '../customFields/CustomFields';
 
 export interface PoAmounts {
   authorized_cents: number;
@@ -68,6 +80,11 @@ export interface PurchaseOrder extends Record<string, unknown> {
   period_end: string | null;
   final_period: boolean;
   metadata: Record<string, unknown>;
+  custom?: Record<string, unknown>;
+  custom_fields?: ProjectedCustomField[];
+  missing_required_custom?: { key: string; label: string }[];
+  other_metadata?: Record<string, unknown>;
+  custom_unrecognised?: string[];
   amounts: PoAmounts;
   revision: { revision: number; authorized_cents: number; allowance_cents: number } | null;
   lines: { description: string; amount_cents: number }[];
@@ -169,6 +186,10 @@ function PurchaseOrderList() {
   const can = useCan();
   const [pos, setPos] = useState<PurchaseOrder[] | null>(null);
   const [selected, setSelected] = useState<PurchaseOrder | null>(null);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
+  const [q, setQ] = useState('');
+  const [customFilters, setCustomFilters] = useState<Record<string, string[]>>({});
+  const [promotingKey, setPromotingKey] = useState<string | null>(null);
   const [declRemit, setDeclRemit] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -180,8 +201,23 @@ function PurchaseOrderList() {
   const [revise, setRevise] = useState('');
   const toast = useToast();
 
+  const loadDefs = useCallback(() => {
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', {
+      include_retired: true,
+      applies_to: 'purchase_order',
+    })
+      .then((r) => setCustomDefs(r.result.custom_fields))
+      .catch(() => {});
+  }, []);
+
+  useEffect(loadDefs, [loadDefs]);
+
   const load = useCallback(() => {
-    run<{ purchase_orders: PurchaseOrder[] }>('po.list', {})
+    const customPayload = buildCustomFilterPayload(customFilters);
+    run<{ purchase_orders: PurchaseOrder[] }>('po.list', {
+      ...(q.trim() ? { q: q.trim() } : {}),
+      ...(customPayload ? { custom: customPayload } : {}),
+    })
       .then((r) => {
         setPos(r.result.purchase_orders);
         setError(null);
@@ -192,8 +228,40 @@ function PurchaseOrderList() {
       })
       .catch((e) => setError(e.message));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected?.id]);
+  }, [selected?.id, q, customFilters]);
   useEffect(load, [load]);
+
+  async function promoteSenderKey(key: string, sampleValue: unknown) {
+    setPromotingKey(key);
+    try {
+      const kind: FieldKind =
+        typeof sampleValue === 'boolean'
+          ? 'boolean'
+          : typeof sampleValue === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sampleValue.trim())
+            ? 'date'
+            : typeof sampleValue === 'string' && /^-?\d+(?:\.\d+)?$/.test(sampleValue.trim()) && sampleValue.trim().length < 8
+              ? 'number'
+              : 'text';
+      const label = key
+        .split('_')
+        .filter(Boolean)
+        .map((part, i) => (i === 0 ? part.charAt(0).toUpperCase() + part.slice(1) : part))
+        .join(' ');
+      await run('custom_field.define', {
+        key,
+        label,
+        applies_to: ['purchase_order'],
+        kind,
+      });
+      toast({ body: `Defined custom field "${label}"` });
+      loadDefs();
+      load();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    } finally {
+      setPromotingKey(null);
+    }
+  }
 
   async function act(name: 'po.activate' | 'po.reactivate', po: PurchaseOrder) {
     try {
@@ -234,11 +302,25 @@ function PurchaseOrderList() {
       actions={pos && <Button label="New purchase order" variant="primary" onClick={() => setCreating(true)} />}
     >
       {error && <Banner status="error" title="Couldn't load purchase orders" description={error} />}
+      {(customDefs.length > 0 || q || Object.keys(customFilters).length > 0 || (pos && pos.length > 0)) && (
+        <CustomFilterBar
+          defs={customDefs}
+          q={q}
+          onQChange={setQ}
+          searchPlaceholder="Search PO number, vendor, or details…"
+          active={customFilters}
+          onChange={setCustomFilters}
+        />
+      )}
       {!pos && !error && <Spinner label="Loading purchase orders" />}
       {pos && pos.length === 0 && (
         <EmptyState
-          title="No purchase orders yet"
-          description="Create one for a vendor, have a person activate it, and bills can be reserved against it as they arrive."
+          title={q || Object.keys(customFilters).length > 0 ? 'No matching purchase orders' : 'No purchase orders yet'}
+          description={
+            q || Object.keys(customFilters).length > 0
+              ? 'Try clearing or changing the search and filters.'
+              : 'Create one for a vendor, have a person activate it, and bills can be reserved against it as they arrive.'
+          }
         />
       )}
       {pos && pos.length > 0 && (
@@ -273,6 +355,50 @@ function PurchaseOrderList() {
               {selected.vendor_reference ? ` · contract ${selected.vendor_reference}` : ''}
               {selected.service_address ? ` · ${selected.service_address}` : ''}
             </Text>
+          )}
+          <CustomDetailsCard
+            entity="purchase_order"
+            headingLevel={3}
+            fields={selected.custom_fields ?? []}
+            defs={customDefs}
+            canEdit={can('po.update') && selected.status !== 'closed' && selected.status !== 'canceled'}
+            onSave={async (custom) => {
+              const r = await run<PurchaseOrder>('po.update', { po_id: selected.id, custom });
+              setSelected(r.result);
+              toast({ body: 'Details saved' });
+              load();
+            }}
+          />
+          {selected.other_metadata && Object.keys(selected.other_metadata).length > 0 && (
+            <Collapsible
+              defaultIsOpen={false}
+              trigger={
+                <Text weight="semibold">
+                  Other data from the sender ({Object.keys(selected.other_metadata).length})
+                </Text>
+              }
+            >
+              <Card>
+                <MetadataList>
+                  {Object.entries(selected.other_metadata).map(([k, v]) => (
+                    <MetadataListItem key={k} label={k}>
+                      <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                        <Text>{typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : JSON.stringify(v)}</Text>
+                        {can('custom_field.define') && /^[a-z0-9_]{1,40}$/.test(k) && (
+                          <Button
+                            label={promotingKey === k ? 'Defining…' : 'Make this a field'}
+                            variant="secondary"
+                            size="sm"
+                            isDisabled={promotingKey !== null}
+                            onClick={() => void promoteSenderKey(k, v)}
+                          />
+                        )}
+                      </HStack>
+                    </MetadataListItem>
+                  ))}
+                </MetadataList>
+              </Card>
+            </Collapsible>
           )}
           {selected.lines.length > 0 && (
             <VStack gap={1}>
@@ -548,6 +674,8 @@ function CreatePoDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (p
   const [number, setNumber] = useState('');
   const [owner, setOwner] = useState('');
   const [amount, setAmount] = useState('');
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
+  const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -558,6 +686,9 @@ function CreatePoDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (p
         if (r.result.vendors[0]) setVendorId(r.result.vendors[0].id);
       })
       .catch(() => {});
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { applies_to: 'purchase_order' })
+      .then((r) => setCustomDefs(r.result.custom_fields))
+      .catch(() => {});
   }, []);
 
   const cents = amount.trim() === '' ? null : toCents(amount);
@@ -566,11 +697,13 @@ function CreatePoDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (p
     setBusy(true);
     setError(null);
     try {
+      const customPayload = draftsToPayload(customDefs, customDrafts, false);
       const r = await run<PurchaseOrder>('po.create', {
         vendor_id: vendorId,
         po_number: number.trim(),
         ...(owner.trim() ? { owner: owner.trim() } : {}),
         authorized_cents: cents,
+        ...(Object.keys(customPayload).length > 0 ? { custom: customPayload } : {}),
       });
       onSaved(r.result);
     } catch (e) {
@@ -595,6 +728,15 @@ function CreatePoDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (p
         <TextInput label="PO number" value={number} onChange={setNumber} isRequired isDisabled={busy} />
         <TextInput label="Owner" value={owner} onChange={setOwner} placeholder="Who is responsible for this PO" isDisabled={busy} />
         <TextInput label="Authorized amount ($)" value={amount} onChange={setAmount} isRequired isDisabled={busy} />
+        {customDefs.length > 0 && (
+          <CustomValuesEditor
+            defs={customDefs}
+            entity="purchase_order"
+            values={customDrafts}
+            onChange={setCustomDrafts}
+            disabled={busy}
+          />
+        )}
         {error && <Banner status="error" title="Couldn't create it" description={error} />}
         <HStack gap={2}>
           <Button label="Create draft" variant="primary" onClick={save} isDisabled={busy || !vendorId || !number.trim() || cents === null} />
