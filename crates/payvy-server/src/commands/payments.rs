@@ -164,6 +164,353 @@ fn note(bill: &Bill) -> String {
     format!("Payvy bill {}", bill.id)
 }
 
+/// The bank note for a group names the group, never a bill.
+fn group_note(group: &store::PaymentGroup) -> String {
+    format!("Payvy payment group {}", group.id)
+}
+
+/// The bank memo for a group: the invoices it pays.
+fn group_memo(bills: &[Bill]) -> String {
+    let numbers: Vec<&str> = bills.iter().map(|b| b.invoice_number.as_str()).collect();
+    format!("Invoices {}", numbers.join(", "))
+}
+
+// ── Paying several bills as one payment ─────────────────────────────────────
+
+/// Creates a payment group and one member row per bill, then sends ONE
+/// payment for the total. The caller (`bill.release_together`) has
+/// already run every release check per bill and released them; this
+/// re-checks the money facts under the same locks `submit` takes, in
+/// the same order. Bills must arrive sorted by id.
+///
+/// The group's key is deterministic for the attempt: a short hash of
+/// the sorted bill ids names the set, and the attempt number is the
+/// anchor (first) bill's payment count + 1, in the spirit of
+/// `payvy-{bill}-{attempt}`. A resend of this attempt reads the stored
+/// key back, so it is always the same; a new attempt after a failure
+/// counts the failed rows and gets a new key. Member keys derive from
+/// it and are never sent.
+pub(super) async fn submit_group(
+    cx: &mut Cx<'_>,
+    bills: &[Bill],
+    c: &store::BankConnection,
+    payee: &Payee,
+    remittance_suppressed_by: Option<&str>,
+) -> Result<store::PaymentGroup, CommandError> {
+    cx.require(crate::entitlements::Need::Payments).await?;
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    // Per-bill payable amounts, re-read now; every submit gate again.
+    let mut payables: Vec<(Bill, payvy_domain::Cents)> = Vec::new();
+    for bill in bills {
+        if let Some(reason) = super::purchase_orders::funding_block_reason(cx, bill).await? {
+            return Err(CommandError::Conflict(format!(
+                "bill {} ({}): {reason}",
+                bill.invoice_number, bill.id
+            )));
+        }
+        super::purchase_orders::ensure_no_outside_payment_for_submit(cx, bill, false).await?;
+        let earlier = store::bill_payments(&mut cx.tx, bill.id).await?;
+        if let Some(live) = earlier.iter().find(|p| is_live(&p.status)) {
+            return Err(CommandError::Conflict(format!(
+                "payment {} for bill {} is already {}",
+                live.id, bill.invoice_number, live.status
+            )));
+        }
+        let (_, payable) = super::bills::payable(cx, bill).await?;
+        payables.push((bill.clone(), payable));
+    }
+    let anchor = &payables[0].0;
+    let attempt = store::bill_payments(&mut cx.tx, anchor.id).await?.len() + 1;
+    let set = payables
+        .iter()
+        .map(|(b, _)| b.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let group_key = format!(
+        "payvy-together-{}-{}",
+        &crate::hash_key(&set)[..16],
+        attempt
+    );
+    let total: payvy_domain::Cents = payables.iter().map(|(_, p)| *p).sum();
+    let group = store::insert_payment_group(
+        &mut cx.tx,
+        cx.org,
+        &store::NewPaymentGroup {
+            id: Uuid::new_v4(),
+            connection_id: c.id,
+            payee_id: payee.id,
+            vendor_id: anchor.vendor_id,
+            amount_cents: total,
+            method: &payee.method,
+            idempotency_key: &group_key,
+            remittance_suppressed_by,
+            created_at: cx.now,
+            created_by: &cx.actor.name,
+        },
+    )
+    .await?;
+    let mut members: Vec<(PaymentRow, Bill)> = Vec::new();
+    for (bill, payable) in &payables {
+        let member_key = format!("{group_key}-{}", bill.id.simple());
+        let row = store::insert_payment(
+            &mut cx.tx,
+            cx.org,
+            &NewPayment {
+                id: Uuid::new_v4(),
+                bill_id: bill.id,
+                connection_id: c.id,
+                payee_id: payee.id,
+                amount_cents: *payable,
+                method: &payee.method,
+                idempotency_key: &member_key,
+                created_at: cx.now,
+                created_by: &cx.actor.name,
+            },
+        )
+        .await?;
+        let row = store::assign_payment_group(&mut cx.tx, row.id, group.id).await?;
+        cx.emit(
+            "payment.created",
+            bill.id,
+            json!({ "payment_id": row.id, "bill_id": bill.id, "amount_cents": row.amount_cents,
+                    "to": payee.recipient_name, "destination": payee.destination,
+                    "method": payee.method, "group_id": group.id, "group_total_cents": total }),
+        )
+        .await?;
+        members.push((row, bill.clone()));
+    }
+    cx.emit(
+        "payment.group_created",
+        group.id,
+        json!({ "group_id": group.id, "vendor_id": group.vendor_id,
+                "bill_ids": payables.iter().map(|(b, _)| b.id).collect::<Vec<_>>(),
+                "amount_cents": total, "to": payee.recipient_name,
+                "destination": payee.destination, "method": payee.method }),
+    )
+    .await?;
+    let only_bills: Vec<Bill> = payables.iter().map(|(b, _)| b.clone()).collect();
+    let outcome = send_group(cx, c, payee, &group, &only_bills).await?;
+    apply_group(cx, group, members, outcome).await
+}
+
+async fn send_group(
+    cx: &Cx<'_>,
+    c: &store::BankConnection,
+    payee: &Payee,
+    group: &store::PaymentGroup,
+    bills: &[Bill],
+) -> Result<Result<Observed, BankError>, CommandError> {
+    let client = bank::mercury(cx, c)?;
+    let method = Method::parse(&payee.method)
+        .ok_or_else(|| anyhow::anyhow!("payee {} has unknown method {}", payee.id, payee.method))?;
+    let mode = Mode::parse(&c.mode)
+        .ok_or_else(|| anyhow::anyhow!("connection {} has unknown mode {}", c.id, c.mode))?;
+    Ok(client
+        .pay(
+            mode,
+            &Payment {
+                account_id: &c.account_id,
+                recipient_id: &payee.recipient_id,
+                amount_cents: group.amount_cents,
+                method,
+                idempotency_key: &group.idempotency_key,
+                note: &group_note(group),
+                memo: &group_memo(bills),
+            },
+        )
+        .await)
+}
+
+/// Asks the bank where a group stands; a closed request is searched for
+/// by the group's note, recipient and total, as for one bill.
+async fn observe_group(
+    cx: &mut Cx<'_>,
+    c: &store::BankConnection,
+    group: &store::PaymentGroup,
+) -> Result<Result<Observed, BankError>, CommandError> {
+    let client = bank::mercury(cx, c)?;
+    let seen = client
+        .status(
+            &c.account_id,
+            group.transaction_id.as_deref(),
+            group.request_id.as_deref(),
+        )
+        .await;
+    let closed_request =
+        matches!(&seen, Ok(o) if o.status.did_not_pay() && o.transaction_id.is_none());
+    if !closed_request {
+        return Ok(seen);
+    }
+    let Some(payee) = store::get_payee(&mut cx.tx, group.payee_id).await? else {
+        return Ok(seen);
+    };
+    Ok(
+        match client
+            .find_noted(
+                &c.account_id,
+                &group_note(group),
+                &payee.recipient_id,
+                group.amount_cents,
+            )
+            .await
+        {
+            Ok(Some(mut made)) => {
+                made.request_id = made.request_id.or(group.request_id.clone());
+                Ok(made)
+            }
+            Ok(None) => seen,
+            Err(e) => Err(e),
+        },
+    )
+}
+
+/// Records the bank's answer on a group and moves every member's bill
+/// to match — the group form of `apply`.
+async fn apply_group(
+    cx: &mut Cx<'_>,
+    group: store::PaymentGroup,
+    members: Vec<(PaymentRow, Bill)>,
+    outcome: Result<Observed, BankError>,
+) -> Result<store::PaymentGroup, CommandError> {
+    let observed = match outcome {
+        Ok(o) => o,
+        Err(BankError::Refused(m) | BankError::Unauthorized(m)) => Observed {
+            status: Status::Failed,
+            transaction_id: None,
+            request_id: None,
+            failure: Some(m),
+            link: None,
+        },
+        Err(BankError::Unclear(m)) => {
+            tracing::warn!(group = %group.id, "bank unclear: {m}");
+            store::touch_payment_group(&mut cx.tx, group.id, cx.now).await?;
+            return store::get_payment_group(&mut cx.tx, group.id)
+                .await?
+                .ok_or(CommandError::NotFound("payment group"));
+        }
+    };
+    let before = group.status.clone();
+    let after = observed.status.as_str();
+    let updated = store::update_payment_group(
+        &mut cx.tx,
+        group.id,
+        &PaymentUpdate {
+            status: after,
+            request_id: observed.request_id.as_deref(),
+            transaction_id: observed.transaction_id.as_deref(),
+            failure: observed.failure.as_deref(),
+            link: observed.link.as_deref(),
+        },
+        cx.now,
+    )
+    .await?;
+    if before == "sent" && after != "sent" {
+        store::mark_remittance_payment_later(
+            &mut cx.tx,
+            group.id,
+            if after == "returned" {
+                "returned"
+            } else {
+                "failed"
+            },
+        )
+        .await?;
+    }
+    let fresh = store::payment_group_members(&mut cx.tx, group.id).await?;
+    if before == after {
+        for row in &fresh {
+            super::ledger::on_bank_reference(cx, row).await?;
+        }
+        return Ok(updated);
+    }
+    for (row, bill) in &members {
+        let member = fresh
+            .iter()
+            .find(|m| m.id == row.id)
+            .cloned()
+            .unwrap_or_else(|| row.clone());
+        cx.emit(
+            &format!("payment.{after}"),
+            bill.id,
+            json!({ "payment_id": member.id, "bill_id": bill.id, "from": before, "to": after,
+                    "transaction_id": member.transaction_id, "failure": member.failure,
+                    "group_id": group.id }),
+        )
+        .await?;
+        match observed.status {
+            Status::Sent if bill.state == State::Open => {
+                let paid_on = cx.now.date_naive();
+                store::mark_paid(
+                    &mut cx.tx,
+                    bill.id,
+                    paid_on,
+                    &member.method,
+                    member.transaction_id.as_deref(),
+                )
+                .await?;
+                cx.emit(
+                    "bill.paid",
+                    bill.id,
+                    json!({ "bill_id": bill.id, "amount_cents": member.amount_cents,
+                            "invoiced_cents": bill.amount_cents,
+                            "disputed_cents": bill.amount_cents - member.amount_cents,
+                            "paid_on": paid_on,
+                            "method": member.method, "reference": member.transaction_id,
+                            "payment_id": member.id, "via": "bank", "group_id": group.id }),
+                )
+                .await?;
+                super::ledger::on_payment_sent(cx, &member, bill, paid_on).await?;
+            }
+            Status::Returned if bill.state == State::Paid => {
+                store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+                cx.emit(
+                    "bill.payment_returned",
+                    bill.id,
+                    json!({ "bill_id": bill.id, "payment_id": member.id, "failure": member.failure,
+                            "group_id": group.id }),
+                )
+                .await?;
+            }
+            s if s.did_not_pay() && bill.state == State::Open => {
+                store::unrelease_bill(&mut cx.tx, bill.id).await?;
+                cx.emit(
+                    "bill.payment_failed",
+                    bill.id,
+                    json!({ "bill_id": bill.id, "payment_id": member.id, "status": after,
+                            "failure": member.failure,
+                            "next": "the bill waits for release again", "group_id": group.id }),
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    if matches!(observed.status, Status::Sent) {
+        // One remittance for the whole payment, when it settles.
+        let lines: Vec<(Bill, payvy_domain::Cents)> = members
+            .iter()
+            .map(|(row, bill)| (bill.clone(), row.amount_cents))
+            .collect();
+        super::remittances::enqueue_group(cx, &updated, &lines).await?;
+    }
+    Ok(updated)
+}
+
+/// The group's members with their bills, in member (bill id) order.
+async fn group_members_with_bills(
+    cx: &mut Cx<'_>,
+    group_id: Uuid,
+) -> Result<Vec<(PaymentRow, Bill)>, CommandError> {
+    let mut out = Vec::new();
+    for row in store::payment_group_members(&mut cx.tx, group_id).await? {
+        let bill = store::get_bill(&mut cx.tx, row.bill_id)
+            .await?
+            .ok_or(CommandError::NotFound("bill"))?;
+        out.push((row, bill));
+    }
+    Ok(out)
+}
+
 /// Asks the bank where a payment it already has stands. A request the bank
 /// closed (cancelled, rejected) with no transaction under its id is not
 /// yet proof that nothing was paid: the money can go out as a transaction
@@ -381,6 +728,10 @@ pub struct Refresh {
 /// Asks the bank where a payment stands and records it. The payment checker
 /// runs this for every open payment; anyone may run it to check now.
 pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandError> {
+    // A grouped payment locks its group before any member row.
+    if let Some(group_id) = store::payment_group_id(&mut cx.tx, input.payment_id).await? {
+        return refresh_group(cx, group_id, input.payment_id).await;
+    }
     let row = store::get_payment(&mut cx.tx, input.payment_id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
@@ -414,6 +765,49 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
     Ok(json!({ "payment": updated, "changed": changed }))
 }
 
+/// Refresh the group a member belongs to: the bank is asked once, and
+/// the answer is applied to the group and all members together.
+async fn refresh_group(
+    cx: &mut Cx<'_>,
+    group_id: Uuid,
+    member_id: Uuid,
+) -> Result<Value, CommandError> {
+    let group = store::get_payment_group(&mut cx.tx, group_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment group"))?;
+    let members = group_members_with_bills(cx, group_id).await?;
+    let member = members
+        .iter()
+        .find(|(r, _)| r.id == member_id)
+        .map(|(r, _)| r.clone())
+        .ok_or(CommandError::NotFound("payment"))?;
+    if !is_live(&group.status) || cx.preview {
+        return Ok(json!({ "payment": member, "group": group, "changed": false }));
+    }
+    let c = store::get_connection(&mut cx.tx, group.connection_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("payment group {} has no connection", group.id))?;
+    let before = group.status.clone();
+    let outcome = if group.status == "submitting" {
+        let payee = store::get_payee(&mut cx.tx, group.payee_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("payment group {} has no payee", group.id))?;
+        let bills: Vec<Bill> = members.iter().map(|(_, b)| b.clone()).collect();
+        send_group(cx, &c, &payee, &group, &bills).await?
+    } else {
+        observe_group(cx, &c, &group).await?.map_err(|e| match e {
+            BankError::Refused(m) | BankError::Unauthorized(m) => BankError::Unclear(m),
+            unclear => unclear,
+        })
+    };
+    let updated = apply_group(cx, group, members, outcome).await?;
+    let fresh_member = store::get_payment(&mut cx.tx, member_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment"))?;
+    Ok(json!({ "payment": fresh_member, "group": updated,
+                "changed": updated.status != before }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recheck {
@@ -426,6 +820,10 @@ pub struct Recheck {
 /// changed) stays wrong until someone asks. Only the bank's answer changes
 /// anything, and only away from "did not pay".
 pub async fn recheck(cx: &mut Cx<'_>, input: Recheck) -> Result<Value, CommandError> {
+    // A grouped payment locks its group before any member row.
+    if let Some(group_id) = store::payment_group_id(&mut cx.tx, input.payment_id).await? {
+        return recheck_group(cx, group_id, input.payment_id).await;
+    }
     let row = store::get_payment(&mut cx.tx, input.payment_id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
@@ -479,6 +877,79 @@ pub async fn recheck(cx: &mut Cx<'_>, input: Recheck) -> Result<Value, CommandEr
     Ok(json!({ "payment": updated, "changed": updated.status != before, "was": before }))
 }
 
+/// Recheck the group a member belongs to, as `recheck` does for one
+/// payment: only away from "did not pay", and nothing changes while any
+/// member bill has another live payment.
+async fn recheck_group(
+    cx: &mut Cx<'_>,
+    group_id: Uuid,
+    member_id: Uuid,
+) -> Result<Value, CommandError> {
+    let group = store::get_payment_group(&mut cx.tx, group_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment group"))?;
+    if !matches!(group.status.as_str(), "failed" | "cancelled" | "rejected") {
+        return Err(CommandError::Conflict(format!(
+            "this payment is {}; only one recorded as failed, cancelled or rejected is checked again",
+            group.status
+        )));
+    }
+    if group.request_id.is_none() && group.transaction_id.is_none() {
+        return Err(CommandError::Conflict(
+            "the bank never created this payment, so there is nothing to check; release the bills to pay them"
+                .into(),
+        ));
+    }
+    if cx.preview {
+        let members = group_members_with_bills(cx, group_id).await?;
+        let member = members
+            .iter()
+            .find(|(r, _)| r.id == member_id)
+            .map(|(r, _)| r.clone())
+            .ok_or(CommandError::NotFound("payment"))?;
+        return Ok(json!({ "payment": member, "group": group, "changed": false }));
+    }
+    let c = store::get_connection(&mut cx.tx, group.connection_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("payment group {} has no connection", group.id))?;
+    let observed = observe_group(cx, &c, &group).await?.map_err(|e| {
+            let (BankError::Unauthorized(m) | BankError::Refused(m) | BankError::Unclear(m)) = e;
+            CommandError::Conflict(format!(
+                "the bank didn't answer the lookup, so nothing changed; the bank token may not be allowed to read this payment ({})",
+            payvy_pay::redact_numbers(&m)
+        ))
+    })?;
+    if observed.status.did_not_pay() {
+        return Err(CommandError::Conflict(format!(
+            "the bank still reports this payment as {}; nothing changed",
+            observed.status.as_str()
+        )));
+    }
+    let members = group_members_with_bills(cx, group_id).await?;
+    for (_, bill) in &members {
+        let others = store::bill_payments(&mut cx.tx, bill.id).await?;
+        if let Some(live) = others
+            .iter()
+            .find(|p| p.group_id != Some(group_id) && is_live(&p.status))
+        {
+            return Err(CommandError::Conflict(format!(
+                "the bank reports this payment as {}, and another payment for bill {} ({}) is {}: the bill may have been paid twice; check both in the bank. Nothing changed",
+                observed.status.as_str(),
+                bill.invoice_number,
+                live.id,
+                live.status
+            )));
+        }
+    }
+    let before = group.status.clone();
+    let updated = apply_group(cx, group, members, Ok(observed)).await?;
+    let fresh_member = store::get_payment(&mut cx.tx, member_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment"))?;
+    Ok(json!({ "payment": fresh_member, "group": updated,
+                "changed": updated.status != before, "was": before }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
@@ -489,5 +960,29 @@ pub struct List {
 
 pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
     let limit = input.limit.unwrap_or(100).clamp(1, 500);
-    Ok(json!({ "payments": store::list_payments(&mut cx.tx, input.open, limit).await? }))
+    let rows = store::list_payments(&mut cx.tx, input.open, limit).await?;
+    // A grouped payment shows once, for its total, with its bills.
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen_groups: Vec<Uuid> = Vec::new();
+    for row in &rows {
+        match row.group_id {
+            None => out.push(json!(row)),
+            Some(group_id) => {
+                if seen_groups.contains(&group_id) {
+                    continue;
+                }
+                seen_groups.push(group_id);
+                let group = store::read_payment_group(&mut cx.tx, group_id).await?;
+                let members = store::payment_group_members(&mut cx.tx, group_id).await?;
+                let mut value = json!(row);
+                if let Some(group) = &group {
+                    value["amount_cents"] = json!(group.amount_cents);
+                    value["status"] = json!(group.status);
+                }
+                value["bills"] = json!(members.iter().map(|m| m.bill_id).collect::<Vec<_>>());
+                out.push(value);
+            }
+        }
+    }
+    Ok(json!({ "payments": out }))
 }

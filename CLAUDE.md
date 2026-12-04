@@ -83,9 +83,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   readings stay out of date so the background reader re-reads once and stops. See
   `docs/document-pages.md`.
 - **Payvy never moves money; the customer's bank does** (`payvy-pay`, `commands/bank.rs`,
-  `commands/payments.rs`). Store the bank's recipient id and the last four digits, never an
-  account or routing number. Bank tokens are sealed with `PAYVY_SECRETS_KEY` (`secrets.rs`) and
-  never appear in a result or event. Payees are proposed by anyone and accepted only by a person,
+  `commands/payments.rs`, `commands/nacha.rs`). For **Mercury**, store only the bank's recipient
+  id and last four digits — never an account or routing number. Bank tokens are sealed with
+  `PAYVY_SECRETS_KEY` (`secrets.rs`) and never appear in a result or event. The sole storage
+  exception is **NACHA file export** (`nacha_originators`, `nacha_recipients`): vendor bank
+  account numbers and originator IDs are encrypted via `BankVault` under a dedicated
+  `PAYVY_NACHA_KEY` (distinct from `PAYVY_SECRETS_KEY`), recipient rows are immutable in Postgres
+  (`BEFORE UPDATE OR DELETE` trigger), and raw numbers never appear in any result, event, error,
+  or log. Payees are proposed by anyone and accepted only by a person,
   and not by the person it came from when someone else can.
   Every attempt has a deterministic idempotency key; an unclear answer (`BankError::Unclear`)
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the
@@ -97,6 +102,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   resend. This is an intentional two-transaction command. Its preview skips the
   checkpoint and the POST. Completion only proposes a payee; the payment worker checks open invitations every five minutes (`check_invites`), and only a person recovers one by its Mercury ID. Invite error bodies
   and onboarding links must never reach events or logs. See `docs/payments.md`.
+- **Several bills can pay as one bank payment; automatic payments never group**
+  (`bill.release_together`, person-only Confirmed, migration 0054). Every bill keeps its own
+  `payments` row; rows sharing a `payment_groups` row share one bank instruction, one idempotency
+  key (`payvy-together-{set hash}-{attempt}`) and one bank answer, and a member's status never
+  differs from its group's. Release checks are shared with `bill.release` (`check_pay_step`,
+  `check_release_duties`, `bank_target`), never copied; grouping refuses cards on file, outside
+  declarations and live payments, takes bills in sorted id order under the advisory lock, and
+  the confirm token binds the sorted set. One remittance per group. See `docs/payments.md`.
 - **Auto-pay is pre-authorization, not a bypass.** `bill.auto_pay` (the payment worker runs it as
   agent `workflow`) pays only `ready_to_pay` bills, only through Mercury, only to an accepted payee,
   via the same `payments::submit`. A payment that doesn't go sets `bills.release_by_person`, which

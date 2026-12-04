@@ -13,6 +13,7 @@ mod ledger;
 pub use ledger::*;
 mod disputes;
 pub use disputes::*;
+pub mod nacha;
 mod notifications;
 mod oauth;
 mod remittances;
@@ -75,7 +76,22 @@ impl Store {
 
     /// A transaction scoped to one organization by row-level security.
     pub async fn begin(&self, org_id: Uuid) -> anyhow::Result<Tx> {
-        let mut tx = self.pool.begin().await?;
+        Self::scope(self.pool.begin().await?, org_id).await
+    }
+
+    /// Keep an entire list response (totals, workflow facts and rows) on one
+    /// snapshot, including the role check that authorizes it.
+    pub async fn begin_list(&self, org_id: Uuid) -> anyhow::Result<Tx> {
+        Self::scope(
+            self.pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .await?,
+            org_id,
+        )
+        .await
+    }
+
+    async fn scope(mut tx: Tx, org_id: Uuid) -> anyhow::Result<Tx> {
         sqlx::query("SELECT set_config('payvy.org_id', $1, true)")
             .bind(org_id.to_string())
             .execute(&mut *tx)
@@ -982,6 +998,8 @@ pub async fn bill_id_by_external_ref(
         .await?;
     Ok(row.map(|r| r.get("id")))
 }
+
+pub mod bill_list;
 
 pub async fn list_bills(
     tx: &mut Tx,
@@ -2789,11 +2807,14 @@ pub struct PaymentRow {
     pub created_by: String,
     pub updated_at: DateTime<Utc>,
     pub checked_at: DateTime<Utc>,
+    /// The payment group this row is one bill's share of, when several
+    /// bills were paid as one bank payment.
+    pub group_id: Option<Uuid>,
 }
 
 macro_rules! payment_cols {
     () => {
-        "id, bill_id, connection_id, payee_id, amount_cents, method, idempotency_key, status, request_id, transaction_id, failure, link, created_at, created_by, updated_at, checked_at"
+        "id, bill_id, connection_id, payee_id, amount_cents, method, idempotency_key, status, request_id, transaction_id, failure, link, created_at, created_by, updated_at, checked_at, group_id"
     };
 }
 
@@ -2815,6 +2836,7 @@ fn payment(r: &PgRow) -> PaymentRow {
         created_by: r.get("created_by"),
         updated_at: r.get("updated_at"),
         checked_at: r.get("checked_at"),
+        group_id: r.get("group_id"),
     }
 }
 
@@ -2852,6 +2874,23 @@ pub async fn insert_payment(
     .bind(new.idempotency_key)
     .bind(new.created_at)
     .bind(new.created_by)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(payment(&row))
+}
+
+/// Puts a just-inserted payment into a group.
+pub async fn assign_payment_group(
+    tx: &mut Tx,
+    payment_id: Uuid,
+    group_id: Uuid,
+) -> anyhow::Result<PaymentRow> {
+    let row = sqlx::query(concat!(
+        "UPDATE payments SET group_id = $2 WHERE id = $1 RETURNING ",
+        payment_cols!()
+    ))
+    .bind(payment_id)
+    .bind(group_id)
     .fetch_one(&mut **tx)
     .await?;
     Ok(payment(&row))
@@ -2916,6 +2955,233 @@ pub async fn touch_payment(tx: &mut Tx, id: Uuid, at: DateTime<Utc>) -> anyhow::
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+// ── Payment groups: several bills paid as one bank payment ──────────────────
+
+/// One instruction to the bank standing behind several bills' payment
+/// rows. Members mirror its status; their amounts sum to its total.
+#[derive(Debug, Clone, Serialize)]
+pub struct PaymentGroup {
+    pub id: Uuid,
+    pub connection_id: Uuid,
+    pub payee_id: Uuid,
+    pub vendor_id: Uuid,
+    pub amount_cents: Cents,
+    pub method: String,
+    pub idempotency_key: String,
+    pub request_id: Option<String>,
+    pub transaction_id: Option<String>,
+    pub link: Option<String>,
+    pub status: String,
+    pub failure: Option<String>,
+    pub remittance_suppressed_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub created_by: String,
+    pub updated_at: DateTime<Utc>,
+    pub checked_at: DateTime<Utc>,
+}
+
+macro_rules! payment_group_cols {
+    () => {
+        "id, connection_id, payee_id, vendor_id, amount_cents, method, idempotency_key, request_id, transaction_id, link, status, failure, remittance_suppressed_by, created_at, created_by, updated_at, checked_at"
+    };
+}
+
+fn payment_group(r: &PgRow) -> PaymentGroup {
+    PaymentGroup {
+        id: r.get("id"),
+        connection_id: r.get("connection_id"),
+        payee_id: r.get("payee_id"),
+        vendor_id: r.get("vendor_id"),
+        amount_cents: r.get("amount_cents"),
+        method: r.get("method"),
+        idempotency_key: r.get("idempotency_key"),
+        request_id: r.get("request_id"),
+        transaction_id: r.get("transaction_id"),
+        link: r.get("link"),
+        status: r.get("status"),
+        failure: r.get("failure"),
+        remittance_suppressed_by: r.get("remittance_suppressed_by"),
+        created_at: r.get("created_at"),
+        created_by: r.get("created_by"),
+        updated_at: r.get("updated_at"),
+        checked_at: r.get("checked_at"),
+    }
+}
+
+pub struct NewPaymentGroup<'a> {
+    pub id: Uuid,
+    pub connection_id: Uuid,
+    pub payee_id: Uuid,
+    pub vendor_id: Uuid,
+    pub amount_cents: Cents,
+    pub method: &'a str,
+    pub idempotency_key: &'a str,
+    pub remittance_suppressed_by: Option<&'a str>,
+    pub created_at: DateTime<Utc>,
+    pub created_by: &'a str,
+}
+
+/// Starts as `submitting`, like a member row.
+pub async fn insert_payment_group(
+    tx: &mut Tx,
+    org_id: Uuid,
+    new: &NewPaymentGroup<'_>,
+) -> anyhow::Result<PaymentGroup> {
+    let row = sqlx::query(concat!(
+        "INSERT INTO payment_groups (id, org_id, connection_id, payee_id, vendor_id, amount_cents, method,
+                               idempotency_key, status, remittance_suppressed_by, created_at, created_by, updated_at, checked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'submitting', $9, $10, $11, $10, $10) RETURNING ",
+        payment_group_cols!()
+    ))
+    .bind(new.id)
+    .bind(org_id)
+    .bind(new.connection_id)
+    .bind(new.payee_id)
+    .bind(new.vendor_id)
+    .bind(new.amount_cents)
+    .bind(new.method)
+    .bind(new.idempotency_key)
+    .bind(new.remittance_suppressed_by)
+    .bind(new.created_at)
+    .bind(new.created_by)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(payment_group(&row))
+}
+
+/// Locks the group for the rest of the transaction.
+pub async fn get_payment_group(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PaymentGroup>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        payment_group_cols!(),
+        " FROM payment_groups WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(payment_group))
+}
+
+/// The group a payment belongs to, without locking anything. Callers
+/// that will change a grouped payment read this first and then lock the
+/// group before any member row, so two of them working from different
+/// members of one group queue up instead of deadlocking.
+pub async fn payment_group_id(tx: &mut Tx, payment_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_scalar("SELECT group_id FROM payments WHERE id = $1")
+            .bind(payment_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten(),
+    )
+}
+
+/// A group as it stands, for reads: takes no lock, so a read never
+/// waits behind a bank call in flight.
+pub async fn read_payment_group(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PaymentGroup>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        payment_group_cols!(),
+        " FROM payment_groups WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(payment_group))
+}
+
+/// A group's member rows, oldest bill first (by bill id, the stable
+/// order the group was created in).
+pub async fn payment_group_members(tx: &mut Tx, group_id: Uuid) -> anyhow::Result<Vec<PaymentRow>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        payment_cols!(),
+        " FROM payments WHERE group_id = $1 ORDER BY bill_id, seq"
+    ))
+    .bind(group_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(payment).collect())
+}
+
+/// Records what the bank said on the group and every member together:
+/// a member's status never differs from its group's.
+pub async fn update_payment_group(
+    tx: &mut Tx,
+    id: Uuid,
+    u: &PaymentUpdate<'_>,
+    at: DateTime<Utc>,
+) -> anyhow::Result<PaymentGroup> {
+    let row = sqlx::query(concat!(
+        "UPDATE payment_groups SET
+             updated_at = CASE WHEN status IS DISTINCT FROM $2 THEN $7 ELSE updated_at END,
+             status = $2,
+             request_id = coalesce($3, request_id),
+             transaction_id = coalesce($4, transaction_id),
+             failure = $5,
+             link = coalesce($6, link),
+             checked_at = $7
+         WHERE id = $1 RETURNING ",
+        payment_group_cols!()
+    ))
+    .bind(id)
+    .bind(u.status)
+    .bind(u.request_id)
+    .bind(u.transaction_id)
+    .bind(u.failure)
+    .bind(u.link)
+    .bind(at)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE payments SET \
+             updated_at = CASE WHEN status IS DISTINCT FROM $2 THEN $7 ELSE updated_at END, \
+             status = $2, \
+             request_id = coalesce($3, request_id), \
+             transaction_id = coalesce($4, transaction_id), \
+             failure = $5, \
+             link = coalesce($6, link), \
+             checked_at = $7 \
+         WHERE group_id = $1",
+    )
+    .bind(id)
+    .bind(u.status)
+    .bind(u.request_id)
+    .bind(u.transaction_id)
+    .bind(u.failure)
+    .bind(u.link)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(payment_group(&row))
+}
+
+pub async fn touch_payment_group(tx: &mut Tx, id: Uuid, at: DateTime<Utc>) -> anyhow::Result<()> {
+    sqlx::query("UPDATE payment_groups SET checked_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE payments SET checked_at = $2 WHERE group_id = $1")
+        .bind(id)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Bills whose live payment is one share of a group.
+pub async fn grouped_bill_ids(tx: &mut Tx, bill_ids: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {
+    let ids = sqlx::query_scalar(
+        "SELECT DISTINCT bill_id FROM payments WHERE bill_id = ANY($1) AND group_id IS NOT NULL \
+         AND status IN ('submitting', 'awaiting_bank_approval', 'pending', 'sent')",
+    )
+    .bind(bill_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(ids)
 }
 
 /// Newest first.
@@ -3031,11 +3297,15 @@ pub async fn payments_to_check(
     limit: i64,
 ) -> anyhow::Result<Vec<Uuid>> {
     let rows = sqlx::query(
-        "SELECT id FROM payments
-         WHERE checked_at < $1 - $2
-           AND (status IN ('submitting', 'awaiting_bank_approval', 'pending')
-                OR (status = 'sent' AND updated_at > $1 - $3))
-         ORDER BY checked_at LIMIT $4",
+        // One row per bank payment: a group's members share one answer,
+        // so the bank is asked once for the group, not once per bill.
+        "SELECT id FROM (
+             SELECT DISTINCT ON (coalesce(group_id, id)) id, checked_at FROM payments
+             WHERE checked_at < $1 - $2
+               AND (status IN ('submitting', 'awaiting_bank_approval', 'pending')
+                    OR (status = 'sent' AND updated_at > $1 - $3))
+             ORDER BY coalesce(group_id, id), checked_at, id
+         ) p ORDER BY checked_at LIMIT $4",
     )
     .bind(now)
     .bind(every)

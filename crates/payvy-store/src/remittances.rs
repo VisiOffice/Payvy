@@ -78,6 +78,9 @@ pub struct Remittance {
     pub finished_at: Option<DateTime<Utc>>,
     pub reason: Option<String>,
     pub payment_later: Option<String>,
+    /// The payment group this row advises for, when one email covers
+    /// several bills paid as one payment.
+    pub group_id: Option<Uuid>,
 }
 
 fn remittance(r: &PgRow) -> Remittance {
@@ -99,6 +102,7 @@ fn remittance(r: &PgRow) -> Remittance {
         finished_at: r.get("finished_at"),
         reason: r.get("reason"),
         payment_later: r.get("payment_later"),
+        group_id: r.get("group_id"),
     }
 }
 
@@ -115,6 +119,7 @@ pub struct NewRemittance<'a> {
     pub status: &'a str,
     pub reason: Option<&'a str>,
     pub now: DateTime<Utc>,
+    pub group_id: Option<Uuid>,
 }
 
 /// False when a row for this payment already exists: replays add nothing.
@@ -125,9 +130,9 @@ pub async fn insert_remittance(
 ) -> anyhow::Result<bool> {
     let done = sqlx::query(
         "INSERT INTO remittances (id, org_id, kind, source_id, payment_id, bill_id, vendor_id, \
-         email, bank_memo, suppressed_by, status, created_at, next_attempt_at, reason, finished_at) \
+         email, bank_memo, suppressed_by, status, created_at, next_attempt_at, reason, finished_at, group_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13, \
-         CASE WHEN $11 = 'cancelled' THEN $12 END) ON CONFLICT DO NOTHING",
+         CASE WHEN $11 = 'cancelled' THEN $12 END, $14) ON CONFLICT DO NOTHING",
     )
     .bind(n.id)
     .bind(org)
@@ -142,13 +147,14 @@ pub async fn insert_remittance(
     .bind(n.status)
     .bind(n.now)
     .bind(n.reason)
+    .bind(n.group_id)
     .execute(&mut **tx)
     .await?;
     Ok(done.rows_affected() == 1)
 }
 
 pub async fn remittance_get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Remittance>> {
-    let row = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later FROM remittances WHERE id=$1")
+    let row = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later, group_id FROM remittances WHERE id=$1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -156,7 +162,7 @@ pub async fn remittance_get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Remi
 }
 
 pub async fn remittance_lock(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Remittance>> {
-    let row = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later FROM remittances WHERE id=$1 FOR UPDATE")
+    let row = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later, group_id FROM remittances WHERE id=$1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -164,7 +170,7 @@ pub async fn remittance_lock(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Rem
 }
 
 pub async fn remittance_history(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Vec<Remittance>> {
-    let rows = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later FROM remittances WHERE bill_id=$1 ORDER BY created_at DESC, id DESC LIMIT 50")
+    let rows = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later, group_id FROM remittances WHERE bill_id=$1 OR group_id IN (SELECT group_id FROM payments WHERE bill_id=$1 AND group_id IS NOT NULL) ORDER BY created_at DESC, id DESC LIMIT 50")
     .bind(bill)
     .fetch_all(&mut **tx)
     .await?;

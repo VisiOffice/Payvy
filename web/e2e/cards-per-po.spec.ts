@@ -118,7 +118,7 @@ test('an ambiguous bill can be released to pay another way', async ({ page }) =>
     await expect(dialog.getByText(/scoped to this bill's purchase orders/)).toBeVisible();
     await dialog.getByRole('button', { name: 'Pay it another way' }).click();
     await dialog.getByRole('button', { name: 'Release', exact: true }).click();
-    await expect(page.getByText('Released', { exact: true })).toBeVisible();
+    await expect(page.getByText('To be marked paid', { exact: true })).toBeVisible();
   } finally {
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
     if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false }).catch(() => undefined);

@@ -357,6 +357,27 @@ export interface VendorCreateRecipientInput {
   };
 }
 
+export interface NachaRecipientCreateInput {
+  vendor_id: string;
+  /**
+   * ASCII name shown on the ACH entry (max 22 chars; defaults to vendor name)
+   */
+  beneficiary_name?: string;
+  /**
+   * Exact 9-digit ABA routing number
+   */
+  routing_number: string;
+  /**
+   * Exact 4 to 17 letters, digits or hyphens (no spaces)
+   */
+  account_number: string;
+  account_type: "checking" | "savings";
+  /**
+   * Defaults to the NACHA connection's default_sec_code
+   */
+  sec_code?: "CCD" | "PPD";
+}
+
 export interface VendorAcceptPayeeInput {
   proposal_id: string;
   reason?: string;
@@ -547,6 +568,28 @@ export interface BillListInput {
    */
   mine?: boolean;
   limit?: number;
+  q?: string;
+  vendor_ids?: string[];
+  states?: ("open" | "rejected" | "void" | "paid")[];
+  statuses?: (
+    | "awaiting_approval"
+    | "held"
+    | "waiting_for"
+    | "awaiting_release"
+    | "ready_to_pay"
+    | "released"
+    | "paid"
+    | "rejected"
+    | "void"
+  )[];
+  date_field?: "invoice" | "due" | "paid" | "received";
+  date_from?: string;
+  date_to?: string;
+  min_cents?: number;
+  max_cents?: number;
+  sort?: "received_desc" | "due_asc" | "amount_desc" | "paid_desc" | "released_desc" | "vendor_asc";
+  cursor?: string;
+  counts?: boolean;
 }
 
 export interface BillGetInput {
@@ -604,6 +647,18 @@ export interface BillSignalInput {
    */
   signal: string;
   note?: string;
+}
+
+export interface BillReleaseTogetherInput {
+  /**
+   * @minItems 2
+   * @maxItems 50
+   */
+  bill_ids: [string, string, ...string[]];
+  /**
+   * Set false to not email a remittance for this payment
+   */
+  send_remittance?: boolean;
 }
 
 export interface BillReleaseInput {
@@ -1210,11 +1265,14 @@ export interface BankRenewInput {
 }
 
 export interface BankConnectInput {
-  provider: "mercury" | "rho";
-  token: string;
+  provider: "mercury" | "rho" | "nacha";
+  /**
+   * Mercury or Rho API token (not used for NACHA)
+   */
+  token?: string;
   environment?: "production" | "sandbox";
   /**
-   * Mercury only: how payments are sent. Rho is always read-only.
+   * Mercury only: how payments are sent. Rho is always read-only; NACHA is always file_export.
    */
   mode?: "request" | "direct";
   /**
@@ -1225,6 +1283,62 @@ export interface BankConnectInput {
    * Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token
    */
   replace?: boolean;
+  /**
+   * NACHA: receiving bank name (max 23 ASCII chars)
+   */
+  bank_name?: string;
+  /**
+   * NACHA: 9-digit Immediate Destination ABA routing number
+   */
+  destination_routing?: string;
+  /**
+   * NACHA: 9-digit Originating DFI ABA routing number (defaults to destination_routing)
+   */
+  odfi_routing?: string;
+  /**
+   * NACHA: 10-character Immediate Origin ID or 9-digit routing/EIN
+   */
+  immediate_origin?: string;
+  /**
+   * NACHA: 10-character Company Identification (defaults to immediate_origin)
+   */
+  company_id?: string;
+  /**
+   * NACHA: originating company name (max 16 ASCII chars)
+   */
+  company_name?: string;
+  /**
+   * NACHA: 10-char uppercase entry description (default VENDOR PAY)
+   */
+  entry_description?: string;
+  /**
+   * NACHA: default SEC code (default CCD)
+   */
+  default_sec_code?: "CCD" | "PPD";
+  /**
+   * NACHA: record line ending (default crlf)
+   */
+  line_ending?: "crlf" | "lf";
+  /**
+   * NACHA: include offsetting debit entry per batch
+   */
+  balanced?: boolean;
+  /**
+   * NACHA: 9-digit ABA routing number for balanced offset debit
+   */
+  offset_routing?: string;
+  /**
+   * NACHA: account number for balanced offset debit
+   */
+  offset_account?: string;
+  /**
+   * NACHA: account type for balanced offset debit
+   */
+  offset_account_type?: "checking" | "savings";
+  /**
+   * NACHA: include Type 05 addenda with invoice references
+   */
+  include_addenda?: boolean;
 }
 
 export interface BankReplaceTokenInput {
@@ -1238,7 +1352,7 @@ export interface BankReplaceTokenInput {
 export interface BankGetInput {}
 
 export interface BankDisconnectInput {
-  provider?: "mercury" | "rho" | "ramp";
+  provider?: "mercury" | "rho" | "ramp" | "nacha";
 }
 
 export interface BankAccountsInput {}
@@ -2538,6 +2652,7 @@ export interface CommandInputs {
   "vendor.refresh_payee_invite": VendorRefreshPayeeInviteInput;
   "vendor.propose_payee": VendorProposePayeeInput;
   "vendor.create_recipient": VendorCreateRecipientInput;
+  "nacha.recipient_create": NachaRecipientCreateInput;
   "vendor.accept_payee": VendorAcceptPayeeInput;
   "vendor.decline_payee": VendorDeclinePayeeInput;
   "workflow.get": WorkflowGetInput;
@@ -2555,6 +2670,7 @@ export interface CommandInputs {
   "bill.approve": BillApproveInput;
   "bill.reject": BillRejectInput;
   "bill.signal": BillSignalInput;
+  "bill.release_together": BillReleaseTogetherInput;
   "bill.release": BillReleaseInput;
   "bill.auto_pay": BillAutoPayInput;
   "bill.mark_paid": BillMarkPaidInput;
@@ -2740,6 +2856,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.refresh_payee_invite": { tier: "routine", personOnly: false, summary: "Check a Mercury invitation. Once completed, propose its recipient for the vendor without accepting it. Payvy also checks open invitations itself every few minutes. If delivery was uncertain, a person can recover it by supplying the invitation ID from Mercury; the email and method must match." },
   "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to: a recipient already set up in the connected bank (see bank.recipients) and a method. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
   "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a recipient in the connected Mercury account from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Preview shows the last four and sends nothing. The numbers go to Mercury and are never stored. Prefer vendor.invite_payee, which keeps the numbers out of Payvy entirely. An unclear answer is never retried: check Mercury's recipients first." },
+  "nacha.recipient_create": { tier: "confirmed", personOnly: true, summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log." },
   "vendor.accept_payee": { tier: "routine", personOnly: true, summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens." },
   "vendor.decline_payee": { tier: "routine", personOnly: true, summary: "Decline a payee proposal." },
   "workflow.get": { tier: "read", personOnly: false, summary: "The workflow a vendor's bills follow (or, without vendor_id, the organization default): its steps, a Mermaid chart, where it comes from, and open proposals." },
@@ -2747,7 +2864,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "workflow.accept": { tier: "routine", personOnly: true, summary: "Accept a workflow proposal. It applies to bills received from now on." },
   "workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a workflow proposal." },
   "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
-  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
+  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount or date, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
@@ -2757,6 +2874,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.approve": { tier: "routine", personOnly: true, summary: "Approve a bill at its current approval step. You must be one of that step's approvers. One person gives a bill one approval, so you can't approve a second step, or a step a later one needs you for; and when approval_rules has submitter_cannot_approve on, whoever entered the bill or uploaded its document can't approve it. A refusal says who else can. bill.get shows it in approval before you try." },
   "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final." },
   "bill.signal": { tier: "routine", personOnly: false, summary: "Report that something outside Payvy happened for a bill, e.g. customer_funded when the customer has paid for this cost. A workflow's wait_for step waits for its signal. Name the bill by bill_id or by the external_ref it was created with." },
+  "bill.release_together": { tier: "confirmed", personOnly: true, summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group." },
   "bill.release": { tier: "confirmed", personOnly: true, summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent. Preview first; commit with the returned token." },
   "bill.auto_pay": { tier: "routine", personOnly: false, summary: "Pay a bill whose workflow pays automatically (status ready_to_pay) through the connected Mercury account, to the vendor's accepted payee. Payvy does this on its own within a minute of the bill getting there; run it to pay one now. A bill over the auto-pay limit (auto_pay.limits) is never paid this way; it waits for a person to release it. If the payment doesn't go, the bill waits for a person to release it and is never retried automatically." },
   "bill.mark_paid": { tier: "confirmed", personOnly: false, summary: "Record that a released or ready bill was paid outside Payvy (a check, a payment made in the bank's own app). Payments sent through the connected bank are recorded on their own. Preview first; commit with the returned token." },
@@ -2831,7 +2949,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.activate": { tier: "confirmed", personOnly: true, summary: "Select a staged Ramp connection for setup and payee mapping, explicitly replacing the current paying bank. Preview and confirm the exact account fingerprint and previous connection ID (null if none). Ramp sending and auto-pay remain disabled." },
   "bank.maintain": { tier: "routine", personOnly: false, summary: "Check or renew an existing Ramp grant when due. The background worker uses this command. It cannot authorize or activate connections, accept payees or send payments. Failures persist a bounded retry schedule or require reconnection. Preview sends nothing." },
   "bank.renew": { tier: "routine", personOnly: true, summary: "Check a live Ramp connection and renew access when needed. A person can resume checks paused after repeated temporary failures, once cooldown permits. Rejected grants require reconnecting. Preview sends nothing." },
-  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank with an API token from its dashboard. Mercury pays bills: mode request (default) waits in Mercury for a Mercury admin (Custom token: read accounts, transactions and recipients, plus RequestSendMoney); mode direct sends at once (Read and Write token, server IP allowlisted). Rho is always read-only (no mode to choose): it never pays and never replaces the paying bank; create its token in Rho Settings > API > Access Tokens with accounts:read and transactions:read. Payvy keeps tokens encrypted and never holds money or account numbers." },
+  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
   "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token with a new one, on the same connection: accepted payees and cards on file keep applying, and the webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
   "bank.get": { tier: "read", personOnly: false, summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
   "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank (the paying one by default, or provider rho for the read-only one). No new payments are sent through a disconnected paying bank; ones already sent are still tracked." },

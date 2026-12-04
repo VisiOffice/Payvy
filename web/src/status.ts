@@ -14,7 +14,21 @@ const STATUS: Record<string, { label: string; variant: Variant }> = {
 };
 
 /** A bill's evaluated status (or its closed state) as a badge. */
-export function billStatus(s: string): { label: string; variant: Variant } {
+export interface ReleaseContext {
+  payment_status?: string | null;
+  payment_bank?: string | null;
+  released_to_card?: boolean;
+  outside_payment?: { state: string } | null;
+}
+export function billStatus(s: string, context?: ReleaseContext): { label: string; variant: Variant } {
+  if (s === 'released' && context) {
+    if (context.payment_status === 'awaiting_bank_approval') {
+      const bank = context.payment_bank;
+      return { label: 'Waiting for approval at ' + (bank ? bank[0]!.toUpperCase() + bank.slice(1) : 'the bank'), variant: 'warning' };
+    }
+    if (context.payment_status === 'submitting' || context.payment_status === 'pending') return { label: 'Payment on its way', variant: 'info' };
+    if (!context.released_to_card && !context.outside_payment && 'payment_status' in context) return { label: 'To be marked paid', variant: 'neutral' };
+  }
   return STATUS[s] ?? { label: sentence(s), variant: 'neutral' };
 }
 

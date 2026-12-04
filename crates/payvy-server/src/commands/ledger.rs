@@ -1353,6 +1353,7 @@ pub async fn execute_job(
         extractor: state.extractor.as_deref(),
         reader_key_origin: state.reader_key_origin.as_deref(),
         bank: state.bank.as_deref(),
+        nacha_vault: state.nacha_vault.as_deref(),
         auth: state.auth.as_deref(),
         ledger: state.ledger.as_deref(),
         hosted: state.hosted,

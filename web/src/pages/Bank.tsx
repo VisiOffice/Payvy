@@ -12,6 +12,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { RadioList, RadioListItem } from '@astryxdesign/core/RadioList';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
@@ -25,12 +26,30 @@ import { Allowed } from '../permissions';
 import { RampConnection } from './RampConnection';
 import { RampHealth, type RampHealthState } from './RampHealth';
 
+interface NachaOriginator {
+  bank_name: string;
+  destination_routing: string;
+  odfi_routing: string;
+  immediate_origin_last_four: string;
+  company_id_last_four: string;
+  company_name: string;
+  entry_description: string;
+  default_sec_code: 'CCD' | 'PPD';
+  line_ending: 'crlf' | 'lf';
+  balanced: boolean;
+  offset_routing?: string | null;
+  offset_account_last_four?: string | null;
+  offset_account_type?: 'checking' | 'savings' | null;
+  include_addenda: boolean;
+}
+
 interface Connection {
   health?: RampHealthState;
+  nacha?: NachaOriginator;
   id: string;
-  provider: 'mercury' | 'rho' | 'ramp';
+  provider: 'mercury' | 'rho' | 'ramp' | 'nacha';
   environment: 'production' | 'sandbox';
-  mode: 'request' | 'direct' | 'read_only' | 'setup';
+  mode: 'request' | 'direct' | 'read_only' | 'setup' | 'file_export';
   account_name: string;
   created_at: string;
   created_by: string;
@@ -39,6 +58,7 @@ interface Connection {
 
 interface BankState {
   ramp_available: boolean;
+  nacha_available?: boolean;
   /** The addresses this server calls a bank from, if it was told them. */
   outbound_ips?: string[];
   connection: Connection | null;
@@ -85,7 +105,12 @@ export function Bank() {
       {!bank && !error && <Spinner label="Loading" />}
       {bank && (
         <>
-          <PayingBank connection={bank.connection} outboundIps={bank.outbound_ips ?? []} onChange={load} />
+          <PayingBank
+            connection={bank.connection}
+            outboundIps={bank.outbound_ips ?? []}
+            nachaAvailable={Boolean(bank.nacha_available)}
+            onChange={load}
+          />
           <section id="ramp-connect" style={{ scrollMarginTop: 24 }}>
             <RampConnection available={bank.ramp_available} onChanged={load} />
           </section>
@@ -108,7 +133,8 @@ function Disconnect({ c, consequence, onDone }: { c: Connection; consequence: st
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const toast = useToast();
-  const name = c.provider === 'rho' ? 'Rho' : c.provider === 'ramp' ? 'Ramp' : 'Mercury';
+  const name =
+    c.provider === 'rho' ? 'Rho' : c.provider === 'ramp' ? 'Ramp' : c.provider === 'nacha' ? 'NACHA file export' : 'Mercury';
   return (
     <>
       <Button label="Disconnect" variant="ghost" onClick={() => setOpen(true)} />
@@ -142,40 +168,86 @@ function Disconnect({ c, consequence, onDone }: { c: Connection; consequence: st
 const MODE: Record<string, string> = {
   request: 'Each payment waits in Mercury for an admin to approve it',
   direct: 'Payments are sent as soon as a bill is released',
+  file_export: 'Exported as standard 94-character NACHA .ach batch files for your bank portal',
 };
 
-function PayingBank({ connection, outboundIps, onChange }: { connection: Connection | null; outboundIps: string[]; onChange: () => void }) {
+function PayingBank({
+  connection,
+  outboundIps,
+  nachaAvailable,
+  onChange,
+}: {
+  connection: Connection | null;
+  outboundIps: string[];
+  nachaAvailable: boolean;
+  onChange: () => void;
+}) {
   const [replacing, setReplacing] = useState(false);
+  const [providerTab, setProviderTab] = useState<'mercury' | 'nacha'>('mercury');
   const [tokenForm, setTokenForm] = useState(false);
   const c = connection;
   return (
     <VStack gap={3}>
       <VStack gap={1}>
         <Heading level={2}>{c?.provider === 'ramp' ? 'Selected bank' : 'Pays bills'}</Heading>
-        <Text type="supporting">{c?.provider === 'ramp' ? 'Ramp is selected for setup. Payments are not enabled.' : 'When a person releases a bill, Payvy asks this bank to pay the vendor.'}</Text>
+        <Text type="supporting">
+          {c?.provider === 'ramp'
+            ? 'Ramp is selected for setup. Payments are not enabled.'
+            : c?.provider === 'nacha'
+              ? 'Payvy exports standard NACHA .ach batch files for upload to your US commercial bank portal.'
+              : 'When a person releases a bill, Payvy asks this bank to pay the vendor.'}
+        </Text>
       </VStack>
       <Card>
         {c && !replacing ? (
           <VStack gap={4}>
             <HStack gap={2} vAlign="center" wrap="wrap">
-              <Text weight="semibold">{c.provider === 'ramp' ? 'Ramp' : 'Mercury'}</Text>
+              <Text weight="semibold">
+                {c.provider === 'ramp' ? 'Ramp' : c.provider === 'nacha' ? 'NACHA file export' : 'Mercury'}
+              </Text>
               {c.environment === 'sandbox' && <Badge label="Sandbox" variant="warning" />}
+              {c.provider === 'nacha' && <Badge label="File export" variant="info" />}
             </HStack>
-            <MetadataList>
-              <MetadataListItem label="Pays from">{c.account_name}</MetadataListItem>
-              <MetadataListItem label="Payments">{c.mode === 'setup' ? 'Disabled — setup only' : MODE[c.mode] ?? c.mode}</MetadataListItem>
-              <MetadataListItem label="Updates">
-                {c.provider === 'ramp' ? 'Access renews automatically' : c.webhook_id ? 'As they happen' : 'Checked every minute'}
-              </MetadataListItem>
-              {c.provider === 'mercury' && c.mode === 'direct' && outboundIps.length > 0 && (
-                <MetadataListItem label="Payvy's IP address">
-                  <VStack gap={1}>
-                    <AllowedAddresses ips={outboundIps} />
-                    <Text type="supporting">Keep it on the token's allowlist in Mercury, or Mercury refuses payments.</Text>
-                  </VStack>
+            {c.provider === 'nacha' && c.nacha ? (
+              <MetadataList>
+                <MetadataListItem label="Bank">{c.nacha.bank_name}</MetadataListItem>
+                <MetadataListItem label="Routing">
+                  {c.nacha.destination_routing}
+                  {c.nacha.odfi_routing !== c.nacha.destination_routing ? ` (ODFI ${c.nacha.odfi_routing})` : ''}
                 </MetadataListItem>
-              )}
-            </MetadataList>
+                <MetadataListItem label="Origin">
+                  {c.nacha.company_name} · ID ••{c.nacha.immediate_origin_last_four}
+                  {c.nacha.company_id_last_four !== c.nacha.immediate_origin_last_four
+                    ? ` · Company ID ••${c.nacha.company_id_last_four}`
+                    : ''}
+                </MetadataListItem>
+                <MetadataListItem label="Format">
+                  {c.nacha.default_sec_code} · {c.nacha.entry_description} · {c.nacha.line_ending.toUpperCase()} ·{' '}
+                  {c.nacha.balanced
+                    ? `Balanced (offset ••${c.nacha.offset_account_last_four ?? ''})`
+                    : 'Unbalanced'}
+                  {c.nacha.include_addenda ? ' · Addenda' : ''}
+                </MetadataListItem>
+              </MetadataList>
+            ) : (
+              <MetadataList>
+                <MetadataListItem label="Pays from">{c.account_name}</MetadataListItem>
+                <MetadataListItem label="Payments">
+                  {c.mode === 'setup' ? 'Disabled — setup only' : MODE[c.mode] ?? c.mode}
+                </MetadataListItem>
+                <MetadataListItem label="Updates">
+                  {c.provider === 'ramp' ? 'Access renews automatically' : c.webhook_id ? 'As they happen' : 'Checked every minute'}
+                </MetadataListItem>
+                {c.provider === 'mercury' && c.mode === 'direct' && outboundIps.length > 0 && (
+                  <MetadataListItem label="Payvy's IP address">
+                    <VStack gap={1}>
+                      <AllowedAddresses ips={outboundIps} />
+                      <Text type="supporting">Keep it on the token's allowlist in Mercury, or Mercury refuses payments.</Text>
+                    </VStack>
+                  </MetadataListItem>
+                )}
+              </MetadataList>
+            )}
             {c.provider === 'ramp' && <RampHealth connectionId={c.id} health={c.health} onChanged={onChange} />}
             <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
               <Connected c={c} />
@@ -185,10 +257,16 @@ function PayingBank({ connection, outboundIps, onChange }: { connection: Connect
                     <Button label="Replace token…" variant="ghost" onClick={() => setTokenForm(true)} />
                   </Allowed>
                 )}
-                <Button label="Replace with Mercury" variant="ghost" onClick={() => setReplacing(true)} />
+                <Button label="Replace bank" variant="ghost" onClick={() => setReplacing(true)} />
                 <Disconnect
                   c={c}
-                  consequence={c.provider === 'ramp' ? 'Ramp setup is disconnected. Bills released afterwards are paid outside Payvy.' : 'No new payments go through Mercury. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'}
+                  consequence={
+                    c.provider === 'ramp'
+                      ? 'Ramp setup is disconnected. Bills released afterwards are paid outside Payvy.'
+                      : c.provider === 'nacha'
+                        ? 'NACHA file export is disconnected. Bills released afterwards are paid outside Payvy.'
+                        : 'No new payments go through Mercury. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'
+                  }
                   onDone={onChange}
                 />
               </HStack>
@@ -206,14 +284,34 @@ function PayingBank({ connection, outboundIps, onChange }: { connection: Connect
               </Text>
             )}
             {c && <Text type="supporting">Connecting again replaces {c.account_name}.</Text>}
-            <ConnectMercury
-              outboundIps={outboundIps}
-              onCancel={c ? () => setReplacing(false) : undefined}
-              onConnected={() => {
-                setReplacing(false);
-                onChange();
-              }}
-            />
+            <SegmentedControl
+              label="Paying bank"
+              size="sm"
+              value={providerTab}
+              onChange={(v) => setProviderTab(v === 'nacha' ? 'nacha' : 'mercury')}
+            >
+              <SegmentedControlItem value="mercury" label="Mercury" />
+              <SegmentedControlItem value="nacha" label="NACHA file export (any US bank)" />
+            </SegmentedControl>
+            {providerTab === 'mercury' ? (
+              <ConnectMercury
+                outboundIps={outboundIps}
+                onCancel={c ? () => setReplacing(false) : undefined}
+                onConnected={() => {
+                  setReplacing(false);
+                  onChange();
+                }}
+              />
+            ) : (
+              <ConnectNacha
+                available={nachaAvailable}
+                onCancel={c ? () => setReplacing(false) : undefined}
+                onConnected={() => {
+                  setReplacing(false);
+                  onChange();
+                }}
+              />
+            )}
           </VStack>
         )}
       </Card>
@@ -412,6 +510,202 @@ function ConnectMercury({ outboundIps, onConnected, onCancel }: { outboundIps: s
           isDisabled={!token.trim() || (!!choices && !account)}
           clickAction={connect}
         />
+        {onCancel && <Button label="Cancel" variant="ghost" onClick={onCancel} />}
+      </HStack>
+    </VStack>
+  );
+}
+
+function abaCheck(r: string): boolean {
+  if (!/^\d{9}$/.test(r) || r === '000000000') return false;
+  const d = [...r].map((c) => Number(c));
+  return (3 * (d[0]! + d[3]! + d[6]!) + 7 * (d[1]! + d[4]! + d[7]!) + (d[2]! + d[5]! + d[8]!)) % 10 === 0;
+}
+
+function ConnectNacha({
+  available,
+  onConnected,
+  onCancel,
+}: {
+  available: boolean;
+  onConnected: () => void;
+  onCancel?: () => void;
+}) {
+  const [bankName, setBankName] = useState('');
+  const [destinationRouting, setDestinationRouting] = useState('');
+  const [immediateOrigin, setImmediateOrigin] = useState('');
+  const [companyName, setCompanyName] = useState('');
+  const [defaultSec, setDefaultSec] = useState<'CCD' | 'PPD'>('CCD');
+  const [entryDescription, setEntryDescription] = useState('VENDOR PAY');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [odfiRouting, setOdfiRouting] = useState('');
+  const [companyId, setCompanyId] = useState('');
+  const [lineEnding, setLineEnding] = useState<'crlf' | 'lf'>('crlf');
+  const [includeAddenda, setIncludeAddenda] = useState(false);
+  const [balanced, setBalanced] = useState(false);
+  const [offsetRouting, setOffsetRouting] = useState('');
+  const [offsetAccount, setOffsetAccount] = useState('');
+  const [offsetAccountType, setOffsetAccountType] = useState<'checking' | 'savings'>('checking');
+  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
+
+  if (!available) {
+    return (
+      <Banner
+        status="info"
+        title="NACHA file export isn't configured on this server"
+        description="Set PAYVY_NACHA_KEY (64 hex characters, distinct from PAYVY_SECRETS_KEY) in the server environment to enable NACHA batch export."
+      />
+    );
+  }
+
+  const badRouting = destinationRouting.length === 9 && !abaCheck(destinationRouting);
+
+  async function connect() {
+    setError(null);
+    try {
+      await run('bank.connect', {
+        provider: 'nacha',
+        bank_name: bankName,
+        destination_routing: destinationRouting,
+        immediate_origin: immediateOrigin,
+        company_name: companyName,
+        default_sec_code: defaultSec,
+        entry_description: entryDescription,
+        line_ending: lineEnding,
+        include_addenda: includeAddenda,
+        balanced,
+        ...(odfiRouting.trim() ? { odfi_routing: odfiRouting.trim() } : {}),
+        ...(companyId.trim() ? { company_id: companyId.trim() } : {}),
+        ...(balanced
+          ? {
+              offset_routing: offsetRouting,
+              offset_account: offsetAccount,
+              offset_account_type: offsetAccountType,
+            }
+          : {}),
+      });
+      toast({ body: 'NACHA file export connected' });
+      onConnected();
+    } catch (e) {
+      setError(message(e));
+    }
+  }
+
+  const ready =
+    bankName.trim() &&
+    destinationRouting.trim() &&
+    immediateOrigin.trim() &&
+    companyName.trim() &&
+    (!balanced || (offsetRouting.trim() && offsetAccount.trim()));
+
+  return (
+    <VStack gap={4}>
+      <Text type="supporting">
+        Export standard 94-character NACHA .ach files to upload into Chase, Bank of America, Wells Fargo, Citi, or any
+        US commercial bank portal. Vendor bank numbers are encrypted under PAYVY_NACHA_KEY.
+      </Text>
+      <TextInput label="Bank name" description="Immediate Destination Name (up to 23 ASCII characters)." value={bankName} onChange={setBankName} isRequired />
+      <TextInput
+        label="Destination routing number"
+        description={badRouting ? 'That 9-digit routing number fails the ABA check digit.' : '9-digit ABA routing number from your bank’s ACH spec.'}
+        value={destinationRouting}
+        onChange={setDestinationRouting}
+        isRequired
+      />
+      <TextInput
+        label="Immediate Origin ID"
+        description="10-character bank-assigned origin ID (e.g. 1 + 9-digit EIN) or 9-digit routing number."
+        type="password"
+        value={immediateOrigin}
+        onChange={setImmediateOrigin}
+        isRequired
+        autoComplete="off"
+      />
+      <TextInput label="Company name" description="Up to 16 ASCII characters shown on vendor bank statements." value={companyName} onChange={setCompanyName} isRequired />
+      <HStack gap={2} wrap="wrap">
+        <Selector
+          label="Default SEC code"
+          value={defaultSec}
+          onChange={(v) => setDefaultSec(v === 'PPD' ? 'PPD' : 'CCD')}
+          options={[
+            { value: 'CCD', label: 'CCD (business)' },
+            { value: 'PPD', label: 'PPD (individual)' },
+          ]}
+        />
+        <TextInput
+          label="Entry description"
+          description="Up to 10 ASCII characters."
+          value={entryDescription}
+          onChange={setEntryDescription}
+        />
+      </HStack>
+
+      <Button
+        label={showAdvanced ? 'Hide bank-specific options' : 'Bank-specific options'}
+        variant="ghost"
+        size="sm"
+        onClick={() => setShowAdvanced((v) => !v)}
+      />
+
+      {showAdvanced && (
+        <VStack gap={3}>
+          <TextInput
+            label="ODFI routing number (optional)"
+            description="Leave blank to use Destination routing."
+            value={odfiRouting}
+            onChange={setOdfiRouting}
+          />
+          <TextInput
+            label="Company ID (optional)"
+            description="Leave blank to use Immediate Origin ID."
+            type="password"
+            value={companyId}
+            onChange={setCompanyId}
+            autoComplete="off"
+          />
+          <Selector
+            label="Line ending"
+            value={lineEnding}
+            onChange={(v) => setLineEnding(v === 'lf' ? 'lf' : 'crlf')}
+            options={[
+              { value: 'crlf', label: 'CRLF (\\r\\n — standard)' },
+              { value: 'lf', label: 'LF (\\n)' },
+            ]}
+          />
+          <CheckboxInput
+            label="Include addenda records"
+            description="Appends a Type 05 addenda record with the invoice reference after each entry."
+            value={includeAddenda}
+            onChange={setIncludeAddenda}
+          />
+          <CheckboxInput
+            label="Balanced file (include offset debit)"
+            description="Appends an offsetting debit entry to your own account in each batch. Verify with your bank before enabling."
+            value={balanced}
+            onChange={setBalanced}
+          />
+          {balanced && (
+            <VStack gap={3}>
+              <TextInput label="Offset routing number" value={offsetRouting} onChange={setOffsetRouting} isRequired />
+              <TextInput label="Offset account number" type="password" value={offsetAccount} onChange={setOffsetAccount} isRequired autoComplete="off" />
+              <Selector
+                label="Offset account type"
+                value={offsetAccountType}
+                onChange={(v) => setOffsetAccountType(v === 'savings' ? 'savings' : 'checking')}
+                options={[
+                  { value: 'checking', label: 'Checking' },
+                  { value: 'savings', label: 'Savings' },
+                ]}
+              />
+            </VStack>
+          )}
+        </VStack>
+      )}
+
+      {error && <Banner status="error" title={error} />}
+      <HStack gap={2}>
+        <Button label="Connect NACHA" variant="primary" isDisabled={!ready} clickAction={connect} />
         {onCancel && <Button label="Cancel" variant="ghost" onClick={onCancel} />}
       </HStack>
     </VStack>

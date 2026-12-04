@@ -10,7 +10,7 @@ use payvy_domain::duties::{self, Refusal, Rules, Turn};
 use payvy_domain::workflow::{
     self, Approval, AutoPayLimit, Facts, Progress, Signal, Status, Workflow,
 };
-use payvy_store::{self as store, ActorKind, Bill, InsertBill, NewBill};
+use payvy_store::{self as store, ActorKind, Bill, InsertBill, NewBill, Payee};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -40,11 +40,26 @@ async fn evaluate_with_outside(
 ) -> Result<Progress, CommandError> {
     // A bill payable only by override waits for a person even at an
     // automatic pay step, so it is never ready_to_pay.
-    let payable_by_override = super::purchase_orders::payable_by_override(cx, bill).await?;
-    let card_conflict = super::cards::card_conflict(cx, bill).await?;
-    let disputed = dispute_reason(cx, bill).await?;
-    let funded = super::purchase_orders::bill_customer_funded(cx, bill.id).await?;
-    let customer_funded = funded.mark.clone();
+    let needs_bank_facts = automatic_step_can_apply(workflow, bill);
+    let (payable_by_override, card_conflict, disputed) = if needs_bank_facts {
+        (
+            super::purchase_orders::payable_by_override(cx, bill).await?,
+            super::cards::card_conflict(cx, bill).await?,
+            dispute_reason(cx, bill).await?,
+        )
+    } else {
+        (false, None, None)
+    };
+    let needs_po_funding = workflow.steps.iter().any(
+        |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
+    ) && !signals.iter().any(|s| s.key == "customer_funded");
+    let customer_funded = if needs_po_funding {
+        super::purchase_orders::bill_customer_funded(cx, bill.id)
+            .await?
+            .mark
+    } else {
+        None
+    };
     Ok(workflow::evaluate(
         workflow,
         &Facts {
@@ -65,6 +80,18 @@ async fn evaluate_with_outside(
     ))
 }
 
+fn automatic_step_can_apply(wf: &Workflow, bill: &Bill) -> bool {
+    bill.released_at.is_none()
+        && !bill.release_by_person
+        && matches!(
+            wf.steps.last().map(|s| &s.kind),
+            Some(workflow::StepKind::Pay {
+                release: workflow::Release::Auto,
+                ..
+            })
+        )
+}
+
 async fn evaluate(
     cx: &mut Cx<'_>,
     bill: &Bill,
@@ -73,8 +100,11 @@ async fn evaluate(
     signals: &[Signal],
     auto_pay_limit: AutoPayLimit,
 ) -> Result<Progress, CommandError> {
-    let declared_paid_outside =
-        super::purchase_orders::bill_outside_payment_reason(cx, bill).await?;
+    let declared_paid_outside = if automatic_step_can_apply(workflow, bill) {
+        super::purchase_orders::bill_outside_payment_reason(cx, bill).await?
+    } else {
+        None
+    };
     evaluate_with_outside(
         cx,
         bill,
@@ -236,8 +266,38 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         None => None,
     };
     let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
+    // When this bill's payment is one share of a group: the group, its
+    // total, and every bill in it.
+    let payment_group = match payments.iter().find_map(|p| p.group_id) {
+        Some(group_id) => {
+            let group = store::read_payment_group(&mut cx.tx, group_id).await?;
+            let members = store::payment_group_members(&mut cx.tx, group_id).await?;
+            let mut member_bills = Vec::new();
+            for m in &members {
+                let b = store::get_bill(&mut cx.tx, m.bill_id).await?;
+                member_bills.push(json!({
+                    "bill_id": m.bill_id,
+                    "invoice_number": b.map(|b| b.invoice_number),
+                    "amount_cents": m.amount_cents,
+                }));
+            }
+            Some(json!({
+                "id": group_id,
+                "total_cents": group.map(|g| g.amount_cents),
+                "bills": member_bills,
+            }))
+        }
+        None => None,
+    };
     let outside_payment =
         super::purchase_orders::bill_outside_payment_view_from(&outside_state, &payments);
+    let release_context = if bill.state == State::Open && bill.released_at.is_some() {
+        store::bill_list::release_context(&mut cx.tx, &[bill.id])
+            .await?
+            .pop()
+    } else {
+        None
+    };
     let card_charge = store::cards::charge_for_bill(&mut cx.tx, bill.id).await?;
     let card_on_file = match super::cards::resolve_bill(cx, &bill).await? {
         super::cards::Resolved::One(k) => {
@@ -288,6 +348,10 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "pending_revision": pending_revision,
         "carried_balance": carried_balance,
         "payments": payments,
+        "group": payment_group,
+        "payment_status": release_context.as_ref().and_then(|r|r.1.as_ref()),
+        "payment_bank": release_context.as_ref().and_then(|r|r.2.as_ref()),
+        "released_to_card": release_context.is_some_and(|r|r.3),
         "outside_payment": outside_payment,
         "card_charge": card_charge,
         "card_on_file": card_on_file,
@@ -667,22 +731,8 @@ async fn stack_arrival(
 
 // ── Read ────────────────────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct List {
-    state: Option<State>,
-    status: Option<String>,
-    vendor_id: Option<Uuid>,
-    /// Compared by invoice key, as duplicate detection does.
-    invoice_number: Option<String>,
-    #[serde(default)]
-    mine: bool,
-    limit: Option<usize>,
-    /// With mine: also bills waiting on you that the approval rules keep
-    /// you from approving (the inbox shows them as waiting on others).
-    #[serde(skip)]
-    pub(super) include_blocked: bool,
-}
+mod list;
+pub use list::{List, list};
 
 /// Whether a step is waiting on this person: named, or open to anyone.
 fn waits_on(status: &Status, who: &str) -> bool {
@@ -701,27 +751,11 @@ fn can_release(cx: &Cx<'_>, status: &Status) -> bool {
         && waits_on(status, &cx.actor.name)
 }
 
-pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
-    let limit = input.limit.unwrap_or(100).clamp(1, 500);
-    let derived_filter = input.status.is_some() || input.mine;
-    let state = if derived_filter {
-        Some(State::Open)
-    } else {
-        input.state
-    };
-    if derived_filter && input.state.is_some_and(|s| s != State::Open) {
-        return Err(CommandError::Invalid(
-            "status and mine only apply to open bills".into(),
-        ));
-    }
-    // Status is derived, so filtering by it reads open bills and evaluates
-    // them. Fine at small-business volumes; revisit with an index on a
-    // cached status if a customer has many thousands open.
-    let fetch = if derived_filter { 5_000 } else { limit as i64 };
-    let key = input.invoice_number.as_deref().map(rules::invoice_key);
-    let bills =
-        store::list_bills(&mut cx.tx, state, input.vendor_id, key.as_deref(), fetch).await?;
-
+async fn list_rows(
+    cx: &mut Cx<'_>,
+    entries: &[store::bill_list::Entry],
+) -> Result<Vec<Value>, CommandError> {
+    let bills: Vec<_> = entries.iter().map(|entry| &entry.bill).collect();
     let wf_ids: Vec<Uuid> = bills.iter().filter_map(|b| b.workflow_id).collect();
     let workflows: HashMap<Uuid, Workflow> = store::workflows_by_id(&mut cx.tx, &wf_ids)
         .await?
@@ -749,18 +783,19 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             .map(|s| s.bill_id)
             .collect();
     let builtin = Workflow::builtin_default();
-    let disputed_map = store::disputed_for_bills(
-        &mut cx.tx,
-        &all_ids,
-        &bills
-            .iter()
-            .map(|b| (b.id, b.amount_cents))
-            .collect::<Vec<_>>(),
-    )
-    .await?;
-
+    let grouped_ids: std::collections::HashSet<Uuid> =
+        store::grouped_bill_ids(&mut cx.tx, &all_ids)
+            .await?
+            .into_iter()
+            .collect();
+    let contexts: HashMap<_, _> = store::bill_list::release_context(&mut cx.tx, &open_ids)
+        .await?
+        .into_iter()
+        .map(|(id, status, bank, card)| (id, (status, bank, card)))
+        .collect();
     let mut out = Vec::new();
-    for bill in &bills {
+    for entry in entries {
+        let bill = &entry.bill;
         let mut approval = None;
         let outside_state = super::purchase_orders::bill_outside_payment(cx, bill).await?;
         let progress = if bill.state == State::Open {
@@ -807,40 +842,6 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             }
             _ => false,
         };
-        if let Some(want) = &input.status
-            && progress.as_ref().map(status_name) != Some(want.as_str())
-        {
-            continue;
-        }
-        if input.mine
-            && !progress
-                .as_ref()
-                .is_some_and(|p| waits_on(&p.status, &cx.actor.name))
-        {
-            continue;
-        }
-        if input.mine
-            && progress.as_ref().is_some_and(|p| {
-                matches!(p.status, Status::AwaitingRelease { .. }) && !can_release(cx, &p.status)
-            })
-        {
-            continue;
-        }
-        if input.mine
-            && !cx.can("bill.approve")
-            && progress
-                .as_ref()
-                .is_some_and(|p| matches!(p.status, Status::AwaitingApproval { .. }))
-        {
-            continue;
-        }
-        if input.mine && !input.include_blocked && approval.as_ref().is_some_and(|t| !t.can_approve)
-        {
-            continue;
-        }
-        if input.mine && !input.include_blocked && release_blocked {
-            continue;
-        }
         let releaseable = !release_blocked
             && progress
                 .as_ref()
@@ -851,26 +852,26 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         let outside_payment =
             super::purchase_orders::bill_outside_payment_summary_from(cx, bill, &outside_state)
                 .await?;
-        let (row_disputed, row_payable) = disputed_map
-            .get(&bill.id)
-            .copied()
-            .unwrap_or((0, bill.amount_cents));
+        let row_payable = entry.payable;
+        let row_disputed = bill.amount_cents - row_payable;
         let mut item = json!({ "bill": bill, "progress": progress.map(|p| p.status),
             "disputed_cents": row_disputed, "payable_cents": row_payable,
             "can_release": releaseable, "overridden_by": overridden_by,
             "received_count": received_count,
             "pending_revision_amount_cents": pending_amount,
             "has_po_suggestion": po_suggestion_bills.contains(&bill.id),
+            "grouped": grouped_ids.contains(&bill.id),
             "outside_payment": outside_payment });
         if let Some(t) = approval {
             item["approval"] = json!(t);
         }
+        let context = contexts.get(&bill.id);
+        item["payment_status"] = json!(context.and_then(|c| c.0.as_ref()));
+        item["payment_bank"] = json!(context.and_then(|c| c.1.as_ref()));
+        item["released_to_card"] = json!(context.is_some_and(|c| c.2));
         out.push(item);
-        if out.len() == limit {
-            break;
-        }
     }
-    Ok(json!({ "bills": out }))
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -1457,34 +1458,36 @@ pub struct Release {
     send_remittance: Option<bool>,
 }
 
-pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandError> {
-    // Acquire the outside-payment advisory lock before locking the bill row
-    // so lock order is always: outside_payments lock -> declaration/PO -> bill.
-    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
-    let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
+/// The pay-step check `bill.release` runs: the bill is waiting for a
+/// release, by this person. Shared with `bill.release_together`, so a
+/// rule added here applies to both without anyone remembering.
+fn check_pay_step(cx: &Cx<'_>, progress: &Progress) -> Result<(), CommandError> {
     match &progress.status {
         Status::AwaitingRelease { by, .. } if !by.is_empty() && !by.contains(&cx.actor.name) => {
-            return Err(CommandError::Forbidden(format!(
+            Err(CommandError::Forbidden(format!(
                 "this bill is released by {}",
                 by.join(" or ")
-            )));
+            )))
         }
-        Status::AwaitingRelease { .. } => {}
-        Status::ReadyToPay => {
-            return Err(CommandError::Conflict(
-                "this bill pays automatically; it needs no release".into(),
-            ));
-        }
-        other => {
-            return Err(CommandError::Conflict(format!(
-                "this bill isn't at its pay step; it is {}",
-                other.name()
-            )));
-        }
+        Status::AwaitingRelease { .. } => Ok(()),
+        Status::ReadyToPay => Err(CommandError::Conflict(
+            "this bill pays automatically; it needs no release".into(),
+        )),
+        other => Err(CommandError::Conflict(format!(
+            "this bill isn't at its pay step; it is {}",
+            other.name()
+        ))),
     }
-    ensure_no_pending_revision(cx, &bill).await?;
-    super::purchase_orders::ensure_payable(cx, &bill).await?;
-    super::purchase_orders::ensure_not_overrider(cx, &bill).await?;
+}
+
+/// The rest of what `bill.release` checks before money is considered:
+/// no pending revision, PO exceptions permitted or absent, and the
+/// separation-of-duties rules for overrides and disputes. Shared with
+/// `bill.release_together`.
+async fn check_release_duties(cx: &mut Cx<'_>, bill: &Bill) -> Result<(), CommandError> {
+    ensure_no_pending_revision(cx, bill).await?;
+    super::purchase_orders::ensure_payable(cx, bill).await?;
+    super::purchase_orders::ensure_not_overrider(cx, bill).await?;
     // Whoever opened the dispute doesn't release the bill (the same
     // separation as for an override).
     if let Some(open) = store::open_for_bill(&mut cx.tx, bill.id).await?
@@ -1493,6 +1496,51 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     {
         return Err(CommandError::Forbidden(why.into()));
     }
+    Ok(())
+}
+
+/// Where a bank release of this bill would go: the live paying
+/// connection and the vendor's accepted payee on it, when both exist.
+/// Shared with `bill.release_together`.
+async fn bank_target(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+) -> Result<Option<(store::BankConnection, Payee)>, CommandError> {
+    let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
+        return Ok(None);
+    };
+    if c.provider == "ramp" {
+        return Err(CommandError::Conflict("Ramp payments are not enabled. Pay outside Payvy and use pay_elsewhere, or reconnect Mercury.".into()));
+    }
+    // A NACHA connection pays by exported batch. Refused here, in the
+    // one place both bill.release and bill.release_together ask where a
+    // bank payment would go.
+    if c.provider == "nacha" {
+        return Err(CommandError::Conflict("NACHA connections pay by batch export, not single-bill release. Export a NACHA batch or release with pay_elsewhere: true to pay outside Payvy.".into()));
+    }
+    let vendor = store::get_vendor(&mut cx.tx, bill.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
+        .await?
+        .filter(|p| p.connection_id == c.id)
+        .ok_or_else(|| {
+            CommandError::Conflict(format!(
+                "{} has no payee at {} yet: propose one with vendor.propose_payee and have a person \
+                 accept it, or release with pay_elsewhere: true to pay outside Payvy",
+                vendor.name, c.account_name
+            ))
+        })?;
+    Ok(Some((c, payee)))
+}
+
+pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandError> {
+    // Acquire the outside-payment advisory lock before locking the bill row
+    // so lock order is always: outside_payments lock -> declaration/PO -> bill.
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
+    check_pay_step(cx, &progress)?;
+    check_release_duties(cx, &bill).await?;
     // With a paying bank connected, a release pays through it, to the payee a
     // person accepted for this vendor. With no paying bank — Rho connected
     // or none — a release records that it will be paid elsewhere, exactly
@@ -1547,27 +1595,11 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         _ => (None, None),
     };
     let pay = match (&connection, input.pay_elsewhere, &card, &outside_decl) {
-        (Some(c), false, None, None) => {
+        (Some(_), false, None, None) => {
             // A new payment through the bank needs the plan; releasing to pay
             // elsewhere doesn't.
             cx.require(crate::entitlements::Need::Payments).await?;
-            if c.provider == "ramp" {
-                return Err(CommandError::Conflict("Ramp payments are not enabled. Pay outside Payvy and use pay_elsewhere, or reconnect Mercury.".into()));
-            }
-            let vendor = store::get_vendor(&mut cx.tx, bill.vendor_id)
-                .await?
-                .ok_or(CommandError::NotFound("vendor"))?;
-            let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
-                .await?
-                .filter(|p| p.connection_id == c.id)
-                .ok_or_else(|| {
-                    CommandError::Conflict(format!(
-                        "{} has no payee at {} yet: propose one with vendor.propose_payee and have a person \
-                         accept it, or release with pay_elsewhere: true to pay outside Payvy",
-                        vendor.name, c.account_name
-                    ))
-                })?;
-            Some((c.clone(), payee))
+            bank_target(cx, &bill).await?
         }
         _ => None,
     };
@@ -1639,6 +1671,175 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         out["next"] = json!("pay it outside Payvy, then record it with bill.mark_paid");
     }
     Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTogether {
+    bill_ids: Vec<Uuid>,
+    /// The person's choice not to email a remittance for this payment
+    /// (absent or true sends one), for the whole group.
+    send_remittance: Option<bool>,
+}
+
+/// Names the bill a refusal is about, keeping the refusal's kind.
+fn named_refusal(bill: &Bill, e: CommandError) -> CommandError {
+    let name = format!("bill {} ({})", bill.invoice_number, bill.id);
+    match e {
+        CommandError::Conflict(m) => CommandError::Conflict(format!("{name}: {m}")),
+        CommandError::Forbidden(m) => CommandError::Forbidden(format!("{name}: {m}")),
+        other => other,
+    }
+}
+
+/// Release several bills to one vendor as ONE bank payment for the sum
+/// of their payable amounts. All or nothing: every bill runs the same
+/// checks `bill.release` runs (shared, not copied — `check_pay_step`,
+/// `check_release_duties`, `bank_target`), plus the grouping refusals
+/// (a card on file, an outside-payment declaration paired or ambiguous,
+/// a live payment). Bills are locked in sorted id order under the
+/// outside-payment advisory lock, so two overlapping calls cannot
+/// deadlock; the loser then sees the winner's live payment and refuses.
+pub async fn release_together(
+    cx: &mut Cx<'_>,
+    input: ReleaseTogether,
+) -> Result<Value, CommandError> {
+    let mut ids = input.bill_ids.clone();
+    ids.sort_unstable();
+    if ids.len() < 2 || ids.len() > 50 {
+        return Err(CommandError::Invalid(
+            "release together takes 2 to 50 bills".into(),
+        ));
+    }
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(CommandError::Invalid("bill_ids must be distinct".into()));
+    }
+    // The same first lock bill.release takes.
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    // One payment needs the plan, once.
+    cx.require(crate::entitlements::Need::Payments).await?;
+
+    let mut bills: Vec<Bill> = Vec::new();
+    for id in &ids {
+        let (bill, _, progress) = open_bill(cx, *id).await?;
+        check_pay_step(cx, &progress).map_err(|e| named_refusal(&bill, e))?;
+        bills.push(bill);
+    }
+    let vendor_id = bills[0].vendor_id;
+    for bill in &bills {
+        if bill.vendor_id != vendor_id {
+            return Err(CommandError::Conflict(format!(
+                "bill {} ({}) is for a different vendor; pay together is one payment to one vendor",
+                bill.invoice_number, bill.id
+            )));
+        }
+    }
+    let mut target: Option<(store::BankConnection, Payee)> = None;
+    for bill in &bills {
+        check_release_duties(cx, bill)
+            .await
+            .map_err(|e| named_refusal(bill, e))?;
+        match super::cards::resolve_bill(cx, bill).await? {
+            super::cards::Resolved::None => {}
+            _ => {
+                return Err(CommandError::Conflict(format!(
+                    "bill {} ({}) resolves to a card on file; release it on its own",
+                    bill.invoice_number, bill.id
+                )));
+            }
+        }
+        match super::purchase_orders::bill_outside_payment(cx, bill).await? {
+            super::purchase_orders::BillOutsidePayment::Paired { po_number, .. } => {
+                return Err(CommandError::Conflict(format!(
+                    "bill {} ({}) is paired with an outside-payment declaration on PO {po_number}; release it on its own",
+                    bill.invoice_number, bill.id
+                )));
+            }
+            super::purchase_orders::BillOutsidePayment::Ambiguous { po_number, .. } => {
+                return Err(CommandError::Conflict(format!(
+                    "bill {} ({}) may be covered by an outside-payment declaration on PO {po_number}; release it on its own",
+                    bill.invoice_number, bill.id
+                )));
+            }
+            _ => {}
+        }
+        let earlier = store::bill_payments(&mut cx.tx, bill.id).await?;
+        if let Some(live) = earlier.iter().find(|p| payments::is_live(&p.status)) {
+            return Err(CommandError::Conflict(format!(
+                "payment {} for bill {} ({}) is already {}",
+                live.id, bill.invoice_number, bill.id, live.status
+            )));
+        }
+        let this = bank_target(cx, bill)
+            .await
+            .map_err(|e| named_refusal(bill, e))?;
+        match (&target, &this) {
+            (None, Some(_)) => target = this,
+            (Some((c1, p1)), Some((c2, p2))) if c1.id == c2.id && p1.id == p2.id => {}
+            (Some(_), Some(_)) => {
+                return Err(CommandError::Conflict(format!(
+                    "bill {} ({}) would go to a different payee or connection; pay together is one payment",
+                    bill.invoice_number, bill.id
+                )));
+            }
+            (_, None) => {
+                return Err(CommandError::Conflict(format!(
+                    "bill {} ({}): no paying bank is connected",
+                    bill.invoice_number, bill.id
+                )));
+            }
+        }
+    }
+    let Some((connection, payee)) = target else {
+        return Err(CommandError::Conflict("no paying bank is connected".into()));
+    };
+
+    // Release each bill exactly as bill.release records it, with the
+    // payment block showing the group's plan and the other bills.
+    let mut payables: Vec<payvy_domain::Cents> = Vec::new();
+    for bill in &bills {
+        payables.push(payable(cx, bill).await?.1);
+    }
+    let total: payvy_domain::Cents = payables.iter().sum();
+    let plan = payments::plan_for(&connection, &payee, total);
+    let suppressed = match input.send_remittance {
+        Some(false) if !cx.preview => Some(cx.actor.name.as_str()),
+        _ => None,
+    };
+    let summaries: Vec<Value> = bills
+        .iter()
+        .zip(&payables)
+        .map(|(b, p)| {
+            json!({ "bill_id": b.id, "invoice_number": b.invoice_number, "amount_cents": p })
+        })
+        .collect();
+    if cx.preview {
+        return Ok(json!({
+            "payment": plan,
+            "bills": summaries,
+            "group": null,
+            "next": "one payment for the total; the bank is asked once, on commit",
+        }));
+    }
+    for bill in bills.iter() {
+        store::release_bill(&mut cx.tx, bill.id, &cx.actor.name, cx.now).await?;
+        let others: Vec<Uuid> = ids.iter().filter(|id| **id != bill.id).copied().collect();
+        let mut payment = plan.clone();
+        payment["together_with"] = json!(others);
+        cx.emit(
+            "bill.released",
+            bill.id,
+            json!({ "bill_id": bill.id, "amount_cents": bill.amount_cents, "payment": payment }),
+        )
+        .await?;
+    }
+    let group = payments::submit_group(cx, &bills, &connection, &payee, suppressed).await?;
+    Ok(json!({
+        "payment": plan,
+        "bills": summaries,
+        "group": group,
+        "next": "one payment for the total was sent to the bank",
+    }))
 }
 
 /// Marks a released bill paid by an effective outside-payment declaration.
@@ -1850,13 +2051,24 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     super::purchase_orders::ensure_payable(cx, &bill).await?;
     let c = store::live_paying_connection(&mut cx.tx)
         .await?
-        .filter(|c| c.provider == "mercury")
         .ok_or_else(|| {
             CommandError::Conflict(
                 "no paying bank is connected: pay it outside Payvy, then record it with bill.mark_paid"
                     .into(),
             )
         })?;
+    if c.provider == "nacha" {
+        return Err(CommandError::Conflict(
+            "NACHA batches are exported by a person; automatic payments do not run on a NACHA connection"
+                .into(),
+        ));
+    }
+    if c.provider != "mercury" {
+        return Err(CommandError::Conflict(
+            "no paying bank is connected: pay it outside Payvy, then record it with bill.mark_paid"
+                .into(),
+        ));
+    }
     let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
         .await?
         .filter(|p| p.connection_id == c.id)

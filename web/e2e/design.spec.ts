@@ -32,7 +32,7 @@ test('company menu opens settings, which has its own navigation', async ({ page 
   await page.screenshot({ path: testInfo.outputPath('settings-desktop.png'), animations: 'disabled' });
   // Back to app returns to where you were, not the start.
   await page.getByRole('link', { name: 'Back to app' }).click();
-  await expect(page).toHaveURL('/bills');
+  await expect(page).toHaveURL(/\/bills(?:\?q=gs)?$/);
   await expect(page.getByRole('link', { name: 'Bank', exact: true })).toHaveCount(0);
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -100,11 +100,9 @@ test('bill search, status and sorting work together', async ({ page }, testInfo)
   await page.getByRole('combobox', { name: 'Sort bills' }).click();
   await page.getByRole('option', { name: 'Due date', exact: true }).click();
   await expect(page.locator('tbody tr').first()).toContainText('DESIGN-LOW');
-  await page.getByRole('combobox', { name: 'Bill status' }).click();
-  await page.getByRole('option', { name: 'Paid', exact: true }).click();
+  await page.getByRole('tab', { name: /^Paid/ }).click();
   await expect(page.getByRole('heading', { name: 'No matching bills' })).toBeVisible();
-  await page.getByRole('combobox', { name: 'Bill status' }).click();
-  await page.getByRole('option', { name: 'All statuses' }).click();
+  await page.getByRole('tab', { name: /^Open/ }).click();
   await page.getByRole('searchbox', { name: 'Search bills' }).fill('design-low');
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await expect(page.locator('tbody tr')).toContainText('DESIGN-LOW');

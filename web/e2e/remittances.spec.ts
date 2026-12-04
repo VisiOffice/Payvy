@@ -61,7 +61,7 @@ test('a vendor is emailed a remittance when the bank reports the payment sent', 
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByRole('checkbox', { name: `Email a remittance to ${name}` })).toBeChecked();
     await dialog.getByRole('button', { name: /^Release/ }).click();
-    await expect(page.getByText('Released', { exact: true })).toBeVisible();
+    await expect(page.getByText('Waiting for approval at Mercury', { exact: true })).toBeVisible();
 
     // The bank approves and reports it sent; Payvy records that, queues
     // the remittance, and the worker's deliver settles it.

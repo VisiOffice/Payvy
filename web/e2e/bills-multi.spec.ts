@@ -45,10 +45,15 @@ test('three bills release together through the fake bank', async ({ page }) => {
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByText(/Fake Bank Recipient/).first()).toBeVisible();
     await expect(dialog.getByText(/\$600\.00 will be sent through the bank to 1 payee/)).toBeVisible();
+    // Separate payments: this spec is about several bills released on
+    // their own; one payment for the total is bank-together.spec.ts.
+    await dialog.getByRole('combobox', { name: /Payment for Multi Release Vendor/ }).click();
+    await page.getByRole('option', { name: 'Separate payments' }).click();
     await dialog.getByRole('button', { name: 'Release 3 bills' }).click();
     await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
     await dialog.getByRole('button', { name: 'Done' }).click();
-    await expect(page.getByText('Released', { exact: true }).first()).toBeVisible();
+    await page.getByRole('tab', { name: /^In payment/ }).click();
+    await expect(page.getByText('Waiting for approval at Mercury', { exact: true })).toHaveCount(3);
 
     const sent = (await transfers()).slice(before);
     expect(sent).toHaveLength(3);
@@ -92,6 +97,7 @@ test('four bills mark paid together by card with one reference', async ({ page }
   await dialog.getByRole('button', { name: 'Mark 4 paid · $500.00' }).click();
   await expect(dialog.getByText(/Marked paid/).first()).toBeVisible();
   await dialog.getByRole('button', { name: 'Done' }).click();
+  await page.getByRole('tab', { name: /^Paid/ }).click();
   await expect(page.locator('table').getByText('Paid', { exact: true }).first()).toBeVisible();
 
   const today = new Date().toISOString().slice(0, 10);

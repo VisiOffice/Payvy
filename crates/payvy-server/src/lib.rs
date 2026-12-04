@@ -167,6 +167,9 @@ pub struct AppState {
     /// None when PAYVY_SECRETS_KEY isn't set: bank commands say so, and
     /// bills are paid outside Payvy and marked paid.
     pub bank: Option<Arc<Bank>>,
+    /// None when PAYVY_NACHA_KEY isn't set: NACHA connect and recipient/batch
+    /// writes return NotConfigured with a plain message.
+    pub nacha_vault: Option<Arc<dyn secrets::BankVault>>,
     /// None when PAYVY_PUBLIC_URL isn't set: nobody can sign in to the web
     /// app, and API keys still work.
     pub auth: Option<Arc<auth::Auth>>,
@@ -263,6 +266,7 @@ impl AppState {
             extractor: None,
             reader_key_origin: None,
             bank: None,
+            nacha_vault: None,
             auth: None,
             bill_batches: Arc::new(tokio::sync::Notify::new()),
             web_dir: None,
@@ -300,6 +304,11 @@ impl AppState {
 
     pub fn with_bank(mut self, bank: Bank) -> Self {
         self.bank = Some(Arc::new(bank));
+        self
+    }
+
+    pub fn with_nacha_vault(mut self, vault: Arc<dyn secrets::BankVault>) -> Self {
+        self.nacha_vault = Some(vault);
         self
     }
 
