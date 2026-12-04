@@ -1401,6 +1401,78 @@
       "tier": "read"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\",\"maxLength\":2000},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20,\"description\":\"Event kinds or prefixes ending in .*; empty means every kind\"}}}",
+      "name": "webhook.create",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Register an address to be nudged when events happen (Admin, person only). The delivery lists event ids and kinds only, signed the way Mercury signs to Payvy; the secret is shown once in this result and sealed at rest. A new endpoint starts from the newest event, not the beginning of time. https only; private, loopback or link-local addresses are refused.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+      "name": "webhook.list",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Webhook endpoints with health and cursor (Admin, person only). Never a secret.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20},\"url\":{\"type\":\"string\",\"maxLength\":2000}}}",
+      "name": "webhook.update",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Change a webhook's kinds or address (Admin, person only). A changed address is re-validated like a new one. Changing nothing is an error.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.pause",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Pause a webhook's deliveries (Admin, person only).",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.resume",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Resume a paused or failing webhook (Admin, person only). It continues from the event it had acknowledged: nothing was lost.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.rotate_secret",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Rotate a webhook's signing secret (Admin, person only). The new secret is shown once; the previous one keeps signing alongside it for 24 hours.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.delete",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Delete a webhook endpoint (Admin, person only). Deliveries stop; the row and its history stay.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.test",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Send one test delivery to a webhook now and report its outcome (Admin, person only). Preview sends nothing.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}",
+      "name": "webhook.deliveries",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Recent delivery attempts for a webhook (Admin, person only): times, event ranges, results. Never a response body.",
+      "tier": "read"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"properties\":{\"month\":{\"type\":\"string\",\"pattern\":\"^\\\\d{4}-\\\\d{2}$\",\"description\":\"UTC month as YYYY-MM; defaults to the current UTC month\"}}}",
       "name": "usage.summary",
       "permission": "admin",

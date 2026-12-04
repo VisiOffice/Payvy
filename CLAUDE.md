@@ -272,6 +272,15 @@ Conventions follow Visirent (`~/Code/visirent`).
   `vendor.invite_payee`. The Vendor owner role (`Role::reads_company` is false) sees only
   vendors whose `owner_actor` it is and requests it is party to; every company read needs
   `Permission::Read`, which it lacks. See `docs/requests.md`.
+- **Outgoing webhooks are nudges, not truth** (`webhook.*`, Admin person-only, migration 0058,
+  `webhook_worker`). A delivery lists event ids and kinds only — never payloads — signed with
+  HMAC-SHA256 in Mercury's header shape against a sealed secret shown once (24h overlap on
+  rotation). Only a 2xx advances `delivered_through_id`, so retries cover the same events plus
+  newer ones; backoff 1m→6h, then `failing` after 24h until an Admin resumes from the cursor.
+  The worker claims with `FOR UPDATE SKIP LOCKED`, commits the `sending` row, sends with no lock
+  held, and records in a new transaction; a result for an endpoint changed meanwhile moves no
+  cursor. Addresses are https-only and re-resolve-and-check at every delivery, connecting to the
+  checked address (`payvy_domain::webhooks::refused_ip`). See `docs/webhooks.md`.
 - **Workflow emails are a durable outbox, not approvals** (`notification.*`, `notification_worker`).
   Company opt-in, current roles, pinned workflow, and duties determine recipients; recheck before
   claiming. Commit `sending` before non-idempotent provider HTTP, release all business locks,
