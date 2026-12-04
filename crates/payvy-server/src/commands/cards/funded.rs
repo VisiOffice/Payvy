@@ -55,10 +55,20 @@ pub async fn issue(cx: &mut Cx<'_>, input: Issue) -> Result<Value, CommandError>
     {
         return Err(CommandError::Conflict("A card issue is uncertain. Check Mercury and recover the card before issuing another for this vendor.".into()));
     }
-    if input.kind == CardKind::Debit && input.account_id.is_none() {
-        return Err(CommandError::Invalid(
-            "Choose a Mercury checking account for the debit card".into(),
-        ));
+    if input.kind == CardKind::Debit {
+        let account = input.account_id.ok_or_else(|| {
+            CommandError::Invalid("Choose a Mercury checking account for the debit card".into())
+        })?;
+        if !client
+            .card_checking_accounts()
+            .await?
+            .iter()
+            .any(|a| a.id == account)
+        {
+            return Err(CommandError::Invalid(
+                "Choose an active Mercury checking account for the debit card".into(),
+            ));
+        }
     }
     let holder = client
         .list_card_holders()
@@ -100,8 +110,15 @@ pub async fn issue(cx: &mut Cx<'_>, input: Issue) -> Result<Value, CommandError>
     store::cards::rollback_link_preview(&mut cx.tx).await?;
     cx.events.truncate(event_count);
     if cx.preview {
+        let replaces = if input.po_ids.is_empty() && input.site_ids.is_empty() {
+            store::cards::general_vendor_card(&mut cx.tx, vendor.id)
+                .await?
+                .map(|card| card.last_four)
+        } else {
+            None
+        };
         return Ok(
-            json!({"nickname":nickname,"holder":holder,"kind":input.kind,"account_id":input.account_id,"site_ids":input.site_ids,"po_ids":input.po_ids,"limit_cents":0,"interval":"daily"}),
+            json!({"nickname":nickname,"replaces_last_four":replaces,"holder":holder,"kind":input.kind,"account_id":input.account_id,"site_ids":input.site_ids,"po_ids":input.po_ids,"limit_cents":0,"interval":"daily"}),
         );
     }
     store::cards::start_issue(
@@ -221,4 +238,16 @@ async fn finish(
     Ok(
         json!({"attempt_id":id,"state":"applied","card":linked["card"],"next":"Give the vendor the card details from the Mercury app."}),
     )
+}
+
+/// A managed card must never fall through to the ordinary card-on-file release
+/// while its limit has not been funded.
+pub(crate) fn require_open_card(card: &store::cards::VendorCard) -> Result<(), CommandError> {
+    if card.funding == "per_bill" {
+        return Err(CommandError::Conflict(format!(
+            "Card ••{} requires per-bill funding. Its limit has not been raised for this bill.",
+            card.last_four
+        )));
+    }
+    Ok(())
 }

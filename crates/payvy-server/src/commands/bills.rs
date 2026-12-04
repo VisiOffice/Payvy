@@ -1726,6 +1726,12 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         ),
         _ => (None, None),
     };
+    if let Some(k) = &card
+        && !input.pay_elsewhere
+        && outside_decl.is_none()
+    {
+        super::cards::funded::require_open_card(k)?;
+    }
     let pay = match (&connection, input.pay_elsewhere, &card, &outside_decl) {
         (Some(_), false, None, None) => {
             // A new payment through the bank needs the plan; releasing to pay
@@ -2174,6 +2180,7 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     // A vendor with a card on file charges it itself: the pay step clears
     // the bill for that charge and sends nothing.
     if let super::cards::Resolved::One(card) = super::cards::resolve_bill(cx, &bill).await? {
+        super::cards::funded::require_open_card(&card)?;
         payments::within_auto_pay_limit(cx, &bill).await?;
         ensure_no_pending_revision(cx, &bill).await?;
         super::purchase_orders::ensure_payable(cx, &bill).await?;

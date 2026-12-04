@@ -662,6 +662,13 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     tx.rollback().await.unwrap();
     bank.0.lock().unwrap().lose_issue_response = false;
     let another = vendor(&db.state, &admin, "Other supplier").await;
+    set_workflow(
+        &db.state,
+        &admin,
+        Some(&another),
+        json!([{"id":"pay","type":"pay","release":"manual"}]),
+    )
+    .await;
     let success = confirm(
         &db.state,
         &admin,
@@ -673,5 +680,16 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     assert_eq!(success["result"]["state"], "applied");
     assert_eq!(success["result"]["card"]["last_four"], "8402");
     assert_eq!(bank.0.lock().unwrap().issued.len(), 2);
+    let waiting = bill(&db, &another, "AWAIT-FUNDING", 10000, "2027-01-18").await;
+    let refused = confirm(
+        &db.state,
+        &admin,
+        "bill.release",
+        json!({"bill_id":waiting}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.to_string().contains("requires per-bill funding"));
+    assert!(get_bill(&db, &waiting).await["bill"]["released_at"].is_null());
     db.drop().await;
 }

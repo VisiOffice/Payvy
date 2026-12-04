@@ -356,13 +356,6 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         }
         return funded::recover(cx, id, &vendor, &c, card.id.as_str()).await;
     }
-    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
-    store::lock_bank(&mut cx.tx, cx.org).await?;
-    if let Some((id, _)) = cards::pending_issue(&mut cx.tx, vendor.id, c.id).await? {
-        return Err(CommandError::Conflict(format!(
-            "Card issuance is uncertain. Select the issued card in Mercury and recover it with issue_attempt_id {id}."
-        )));
-    }
     link_known(cx, input, &vendor, &c, &card, "open").await
 }
 
@@ -382,6 +375,13 @@ async fn link_known(
     }
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
+    if funding == "open"
+        && let Some((id, _)) = cards::pending_issue(&mut cx.tx, vendor.id, c.id).await?
+    {
+        return Err(CommandError::Conflict(format!(
+            "Card issuance is uncertain. Select the issued card in Mercury and recover it with issue_attempt_id {id}."
+        )));
+    }
     if store::live_paying_connection(&mut cx.tx)
         .await?
         .map(|x| x.id)

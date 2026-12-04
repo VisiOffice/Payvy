@@ -21,6 +21,7 @@ interface Reviewed {
   input: Input;
   token: string;
   name: string;
+  replaces: string | null;
 }
 
 export function IssueCard({
@@ -79,9 +80,17 @@ export function IssueCard({
           ...(scope === 'sites' && { site_ids: ids }),
           ...(scope === 'pos' && { po_ids: ids }),
         };
-        const result = await preview<{ nickname: string }>('vendor.issue_card', input);
+        const result = await preview<{ nickname: string; replaces_last_four: string | null }>(
+          'vendor.issue_card',
+          input,
+        );
         if (!result.confirm_token) throw new Error('Refresh the card preview to confirm it.');
-        setReview({ input, token: result.confirm_token, name: result.result.nickname });
+        setReview({
+          input,
+          token: result.confirm_token,
+          name: result.result.nickname,
+          replaces: result.result.replaces_last_four,
+        });
       } else {
         const { result } = await run<{ state: string; next: string; card?: { last_four: string } }>(
           'vendor.issue_card',
@@ -135,6 +144,9 @@ export function IssueCard({
                         .map((o) => o.label)
                         .join(', ')}
                 </MetadataListItem>
+                {review.replaces && (
+                  <MetadataListItem label="Replaces">General card ••{review.replaces}</MetadataListItem>
+                )}
                 <MetadataListItem label="Starting limit">$0.00 daily</MetadataListItem>
               </MetadataList>
             ) : (
