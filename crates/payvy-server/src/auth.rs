@@ -53,7 +53,7 @@ impl Auth {
         }
     }
 
-    fn secure(&self) -> bool {
+    pub(crate) fn secure(&self) -> bool {
         self.public_url.starts_with("https://")
     }
 }
@@ -118,6 +118,35 @@ async fn send_link(State(state): State<AppState>, Json(body): Json<LinkRequest>)
             "That doesn't look like an email address.",
         );
     }
+    // If the email's domain is verified for an active SSO connection, redirect
+    // to that provider regardless of whether the address belongs to a person
+    // (no membership oracle).
+    if let Some((_, domain)) = email.split_once('@')
+        && !domain.is_empty()
+    {
+        match state.store.sso_route_for_domain(domain).await {
+            Ok(Some((_org_id, connection_id))) => {
+                let mut u = reqwest::Url::parse("http://x/auth/sso/start").expect("valid base");
+                {
+                    let mut pairs = u.query_pairs_mut();
+                    pairs.append_pair("connection", &connection_id.to_string());
+                    pairs.append_pair("login_hint", &email);
+                    let rt = crate::oidc::sanitize_return_to(body.return_to.as_deref());
+                    if rt != "/" {
+                        pairs.append_pair("return_to", &rt);
+                    }
+                }
+                let sso_redirect = format!("/auth/sso/start?{}", u.query().unwrap_or_default());
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "sso_redirect": sso_redirect })),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(e) => return internal(e),
+        }
+    }
     // Only a bill route or `/connect/authorize?...` may survive sign-in;
     // never accept an external redirect.
     let return_to = body
@@ -172,7 +201,12 @@ pub(crate) async fn email_link(
     kind: LinkMail<'_>,
 ) -> anyhow::Result<bool> {
     let now = (state.clock)();
-    if state.store.companies_for_email(email).await?.is_empty() {
+    let companies = state.store.companies_for_email_link(email).await?;
+    let eligible = match org {
+        Some(id) => companies.iter().any(|c| c.id == id),
+        None => !companies.is_empty(),
+    };
+    if !eligible {
         return Ok(false);
     }
     let sent = state
@@ -239,8 +273,17 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
         .await?
         .is_some();
     tx.rollback().await?;
-    // The other companies this address can switch to.
-    let companies = state.store.companies_for_email(&s.person.email).await?;
+    // The other companies this address can switch to. An SSO session vouches
+    // only for its own company and cannot switch; companies requiring SSO
+    // cannot be switched into from a link session.
+    let companies = if s.auth_method == "sso" {
+        Vec::new()
+    } else {
+        state
+            .store
+            .companies_for_email_link(&s.person.email)
+            .await?
+    };
     let mut plan = crate::entitlements::view(state.hosted, stored.as_ref());
     if own_reader_key {
         plan["reader"] = json!(true);
@@ -253,6 +296,10 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
         "person": { "actor": s.person.actor, "name": s.person.name, "email": s.person.email },
         "organization": { "id": s.person.org_id, "name": s.org_name },
         "companies": companies,
+        "session": {
+            "auth_method": s.auth_method,
+            "sso_connection_id": s.sso_connection_id,
+        },
         "features": { "purchase_orders": purchase_orders },
         "plan": plan,
     }))
@@ -384,6 +431,8 @@ async fn choose(State(state): State<AppState>, Json(body): Json<ChooseRequest>) 
             "Choosing took too long or was already done. Ask for a new link.",
         ),
         Ok(Err(NotSignedIn::NotMember)) => not_member(),
+        Ok(Err(NotSignedIn::SsoRequired)) => sso_required(),
+        Ok(Err(NotSignedIn::SsoSession)) => sso_session(),
         Err(e) => internal(e),
     }
 }
@@ -393,6 +442,22 @@ fn not_member() -> Response {
         StatusCode::FORBIDDEN,
         "not_member",
         "You can't sign in to that company. Ask one of its admins to add you.",
+    )
+}
+
+fn sso_required() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "sso_required",
+        "That company requires single sign-on. Sign in through your company's provider.",
+    )
+}
+
+fn sso_session() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "sso_session",
+        "Sessions started with single sign-on can't switch companies. Sign out to open another company.",
     )
 }
 
@@ -443,6 +508,8 @@ async fn switch(
             error(StatusCode::UNAUTHORIZED, "signed_out", "Not signed in.")
         }
         Ok(Err(NotSignedIn::NotMember)) => not_member(),
+        Ok(Err(NotSignedIn::SsoRequired)) => sso_required(),
+        Ok(Err(NotSignedIn::SsoSession)) => sso_session(),
         Err(e) => internal(e),
     }
 }

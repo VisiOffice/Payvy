@@ -14,6 +14,7 @@ pub struct Entitlement {
     pub org_id: Uuid,
     pub reader: bool,
     pub payments: bool,
+    pub sso: bool,
     /// When the reader was last switched on; None while it is off.
     pub reader_since: Option<DateTime<Utc>>,
     pub version: i64,
@@ -25,6 +26,7 @@ pub struct SetEntitlement<'a> {
     pub org_id: Uuid,
     pub reader: bool,
     pub payments: bool,
+    pub sso: bool,
     pub version: i64,
     pub now: DateTime<Utc>,
     pub actor: &'a str,
@@ -36,6 +38,7 @@ pub enum SetEntitlementOutcome {
     Changed {
         before: Option<Entitlement>,
         after: Entitlement,
+        sso_required_turned_off: bool,
     },
     /// The same version with the same values: a retry of a write that
     /// already happened. Nothing changes and no event is appended.
@@ -50,6 +53,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> Entitlement {
         org_id: r.get("org_id"),
         reader: r.get("reader"),
         payments: r.get("payments"),
+        sso: r.get("sso"),
         reader_since: r.get("reader_since"),
         version: r.get("version"),
         updated_at: r.get("updated_at"),
@@ -60,7 +64,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> Entitlement {
 /// The company's stored entitlement, read inside its own transaction.
 pub async fn entitlement(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<Option<Entitlement>> {
     let row = sqlx::query(
-        "SELECT org_id, reader, payments, reader_since, version, updated_at, updated_by \
+        "SELECT org_id, reader, payments, sso, reader_since, version, updated_at, updated_by \
          FROM org_entitlements WHERE org_id = $1",
     )
     .bind(org_id)
@@ -95,7 +99,8 @@ impl Store {
         {
             let same = input.version == b.version
                 && input.reader == b.reader
-                && input.payments == b.payments;
+                && input.payments == b.payments
+                && input.sso == b.sso;
             tx.rollback().await?;
             return Ok(if same {
                 SetEntitlementOutcome::Replayed(b.clone())
@@ -111,14 +116,14 @@ impl Store {
         };
         let row = sqlx::query(
             "INSERT INTO org_entitlements \
-             (org_id, reader, payments, reader_since, version, updated_at, updated_by) \
-             VALUES ($1, $2, $3, $7, $4, $5, $6) \
+             (org_id, reader, payments, sso, reader_since, version, updated_at, updated_by) \
+             VALUES ($1, $2, $3, $8, $7, $4, $5, $6) \
              ON CONFLICT (org_id) DO UPDATE SET \
-             reader = EXCLUDED.reader, payments = EXCLUDED.payments, \
+             reader = EXCLUDED.reader, payments = EXCLUDED.payments, sso = EXCLUDED.sso, \
              reader_since = EXCLUDED.reader_since, \
              version = EXCLUDED.version, updated_at = EXCLUDED.updated_at, \
              updated_by = EXCLUDED.updated_by \
-             RETURNING org_id, reader, payments, reader_since, version, updated_at, updated_by",
+             RETURNING org_id, reader, payments, sso, reader_since, version, updated_at, updated_by",
         )
         .bind(input.org_id)
         .bind(input.reader)
@@ -127,10 +132,36 @@ impl Store {
         .bind(input.now)
         .bind(input.actor)
         .bind(reader_since)
+        .bind(input.sso)
         .fetch_one(&mut *tx)
         .await?;
         let after = from_row(&row);
-        let view = |e: &Entitlement| serde_json::json!({ "reader": e.reader, "payments": e.payments, "version": e.version });
+        // A billing lapse on `sso` must never lock a company out: turn
+        // `required` off in the same transaction while leaving existing SSO
+        // sign-in and disable working.
+        let mut sso_required_turned_off = false;
+        if !input.sso
+            && let Some(conn) = crate::sso::get_connection_for_update(&mut tx).await?
+            && conn.required
+        {
+            crate::sso::set_required(&mut tx, conn.id, false, input.actor, input.now).await?;
+            sso_required_turned_off = true;
+            append_event(
+                &mut tx,
+                input.org_id,
+                "sso.required_changed",
+                Some(conn.id),
+                input.actor,
+                &serde_json::json!({
+                    "connection_id": conn.id,
+                    "required": false,
+                    "reason": "entitlement_lapsed",
+                }),
+                input.now,
+            )
+            .await?;
+        }
+        let view = |e: &Entitlement| serde_json::json!({ "reader": e.reader, "payments": e.payments, "sso": e.sso, "version": e.version });
         append_event(
             &mut tx,
             input.org_id,
@@ -140,6 +171,7 @@ impl Store {
             &serde_json::json!({
                 "from": before.as_ref().map(view),
                 "to": view(&after),
+                "sso_required_turned_off": sso_required_turned_off,
             }),
             input.now,
         )
@@ -149,7 +181,11 @@ impl Store {
         } else {
             tx.commit().await?;
         }
-        Ok(SetEntitlementOutcome::Changed { before, after })
+        Ok(SetEntitlementOutcome::Changed {
+            before,
+            after,
+            sso_required_turned_off,
+        })
     }
 
     /// One company's stored entitlement, for the operator.

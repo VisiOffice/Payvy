@@ -43,9 +43,11 @@ export interface Me {
   /** Every company this address can sign in to, this one included.
    *  Optional: a server older than the app doesn't send it. */
   companies?: Company[];
+  /** How this browser session was authenticated. */
+  session?: { auth_method: 'link' | 'sso'; sso_connection_id: string | null };
   /** What the company's plan includes. Self-hosted: everything. Optional:
    *  a server older than the app doesn't send it, which means everything on. */
-  plan?: { hosted: boolean; provisional?: boolean; reader: boolean; payments: boolean; billing?: boolean; own_reader_key?: boolean };
+  plan?: { hosted: boolean; provisional?: boolean; reader: boolean; payments: boolean; sso?: boolean; billing?: boolean; own_reader_key?: boolean };
 }
 
 export interface Company {
@@ -60,9 +62,15 @@ export interface Choice {
   expires_in_minutes: number;
 }
 
+export type LinkResponse = { message: string } | { sso_redirect: string };
+
+export function isSsoRedirect(r: LinkResponse): r is { sso_redirect: string } {
+  return 'sso_redirect' in r;
+}
+
 export const auth = {
   requestLink: (email: string, return_to?: string) =>
-    request<{ message: string }>('POST', '/auth/link', { email, return_to }),
+    request<LinkResponse>('POST', '/auth/link', { email, return_to }),
   redeem: (token: string) => request<Me | Choice>('POST', '/auth/session', { token }),
   choose: (ticket: string, org_id: string) => request<Me>('POST', '/auth/session/choose', { ticket, org_id }),
   switchTo: (org_id: string) => request<Me>('POST', '/auth/session/switch', { org_id }),

@@ -10,7 +10,16 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { ApiError, auth, isChoice, type Choice, type Me } from '../api/client';
+import { ApiError, auth, isChoice, isSsoRedirect, type Choice, type Me } from '../api/client';
+
+const SSO_ERROR_COPY: Record<string, string> = {
+  account:
+    "Your account couldn't be matched in this company. Ask an Admin to check that you're listed as a person here or reset your sign-in binding.",
+  expired:
+    'That sign-in attempt expired or was opened in a different browser. Try signing in again.',
+  provider:
+    "Your company's identity provider returned an error or couldn't be verified. Try again, or ask an Admin to check single sign-on settings.",
+};
 
 /**
  * Asks for a sign-in link, and opens one: the emailed link lands here with
@@ -20,7 +29,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   usePageTitle('Sign in');
   const navigate = useNavigate();
   const location = useLocation();
-  const requested = (location.state as { from?: string } | null)?.from ?? new URLSearchParams(location.search).get('return_to');
+  const params = new URLSearchParams(location.search);
+  const requested = (location.state as { from?: string } | null)?.from ?? params.get('return_to');
+  const ssoErrorParam = params.get('sso_error');
   const isBillRoute = Boolean(requested && /^\/bills\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requested));
   const isConnectRoute = Boolean(requested && requested.startsWith('/connect/authorize?') && !requested.startsWith('//'));
   const from = requested && (isBillRoute || isConnectRoute) ? requested : '/';
@@ -29,9 +40,14 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   const [email, setEmail] = useState('');
   const [sent, setSent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [ssoError, setSsoError] = useState<string | null>(ssoErrorParam);
   const [redeeming, setRedeeming] = useState(Boolean(token));
   const [choice, setChoice] = useState<Choice | null>(null);
   const redeemed = useRef(false);
+
+  useEffect(() => {
+    setSsoError(ssoErrorParam);
+  }, [ssoErrorParam]);
 
   useEffect(() => {
     // Once, even under StrictMode's double effect: a link works only once.
@@ -61,6 +77,10 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
     setError(null);
     try {
       const r = await auth.requestLink(email, from);
+      if (isSsoRedirect(r)) {
+        window.location.assign(r.sso_redirect);
+        return;
+      }
       setSent(r.message);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Something went wrong. Try again.');
@@ -84,9 +104,71 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   }
 
   if (redeeming) {
+    if (ssoError) {
+    const reason = SSO_ERROR_COPY[ssoError] ?? SSO_ERROR_COPY.provider;
     return (
       <Center height="100%">
+        <div>
+          <div className="payvy-signin-brand">
+            <div className="payvy-wordmark">
+              Payvy<span>.</span>
+            </div>
+            <Text type="supporting">Your bills. Your bank. Your rules.</Text>
+          </div>
+          <Card width={420} maxWidth="calc(100vw - 32px)" padding={6}>
+            <VStack gap={4}>
+              <Heading level={1}>We couldn&apos;t sign you in through your company&apos;s provider</Heading>
+              <Text type="supporting">{reason}</Text>
+              <Button
+                label="Back to sign in"
+                variant="primary"
+                width="100%"
+                onClick={() => {
+                  setSsoError(null);
+                  navigate('/sign-in', { replace: true });
+                }}
+              />
+            </VStack>
+          </Card>
+        </div>
+      </Center>
+    );
+  }
+
+  return (
+      <Center height="100%">
         <Spinner size="lg" label="Signing you in" />
+      </Center>
+    );
+  }
+
+  if (ssoError) {
+    const reason = SSO_ERROR_COPY[ssoError] ?? SSO_ERROR_COPY.provider;
+    return (
+      <Center height="100%">
+        <div>
+          <div className="payvy-signin-brand">
+            <div className="payvy-wordmark">
+              Payvy<span>.</span>
+            </div>
+            <Text type="supporting">Your bills. Your bank. Your rules.</Text>
+          </div>
+          <Card width={420} maxWidth="calc(100vw - 32px)" padding={6}>
+            <VStack gap={4}>
+              <Heading level={1}>We couldn&apos;t sign you in through your company&apos;s provider</Heading>
+              <Text type="supporting">{reason}</Text>
+              <Button
+                label="Back to sign in"
+                variant="primary"
+                width="100%"
+                onClick={() => {
+                  setSsoError(null);
+                  navigate('/sign-in', { replace: true });
+                }}
+              />
+            </VStack>
+          </Card>
+        </div>
       </Center>
     );
   }

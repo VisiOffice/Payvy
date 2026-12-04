@@ -34,6 +34,7 @@ const BillingSettings = lazy(() => import('./pages/BillingSettings').then((m) =>
 const AutoPaySettings = lazy(() => import('./pages/AutoPaySettings').then((m) => ({ default: m.AutoPaySettings })));
 const NotificationSettings = lazy(() => import('./pages/NotificationSettings').then(m => ({ default: m.NotificationSettings })));
 const Webhooks = lazy(() => import('./pages/Webhooks').then(m => ({ default: m.Webhooks })));
+const SsoSettings = lazy(() => import('./pages/SsoSettings').then(m => ({ default: m.SsoSettings })));
 const ApprovalSettings = lazy(() => import('./pages/ApprovalSettings').then((m) => ({ default: m.ApprovalSettings })));
 const VendorPage = lazy(() => import('./pages/Vendor').then((m) => ({ default: m.VendorPage })));
 const PurchaseOrderSettings = lazy(() => import('./pages/PurchaseOrderSettings').then((m) => ({ default: m.PurchaseOrderSettings })));
@@ -209,6 +210,7 @@ export function App() {
           <Route path="/settings/auto-pay" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="auto_pay.raise_limit"><AutoPaySettings /></Access></Suspense>} />
           <Route path="/settings/notifications" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="notification.configure"><NotificationSettings /></Access></Suspense>} />
           <Route path="/settings/webhooks" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="webhook.list"><Webhooks /></Access></Suspense>} />
+          <Route path="/settings/sso" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="sso.get"><SsoSettings /></Access></Suspense>} />
           <Route path="/settings/purchase-orders" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="po.configure"><PurchaseOrderSettings /></Access></Suspense>} />
           <Route path="/settings/agents" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="agent_key.create"><AgentSettings /></Access></Suspense>} />
           <Route path="/connect/authorize" element={<Suspense fallback={<Spinner label="Loading" />}><ConnectAuthorize /></Suspense>} />
