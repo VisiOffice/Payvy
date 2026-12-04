@@ -12,7 +12,8 @@ export const STATE_FILE = path.join(STATE_DIR, 'state.json');
 export const PORT = Number(process.env.PAYVY_E2E_PORT ?? 7431);
 export const MODEL_PORT = Number(process.env.PAYVY_E2E_MODEL_PORT ?? 7432);
 export const BANK_PORT = Number(process.env.PAYVY_E2E_BANK_PORT ?? 7433);
-export const OIDC_PORT = Number(process.env.PAYVY_E2E_OIDC_PORT ?? 7434);
+// 7434 and 7435 are used by wrangler dev (PAYVY_E2E_EDGE_PORT + inspector) in CI.
+export const OIDC_PORT = Number(process.env.PAYVY_E2E_OIDC_PORT ?? 7436);
 export const EDGE_PORT = process.env.PAYVY_E2E_EDGE_PORT ? Number(process.env.PAYVY_E2E_EDGE_PORT) : null;
 export const API_URL = `http://127.0.0.1:${PORT}`;
 export const BASE_URL = `http://127.0.0.1:${EDGE_PORT ?? PORT}`;
