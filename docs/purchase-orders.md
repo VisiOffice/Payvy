@@ -456,7 +456,10 @@ a withdrawal or a full-to-partial correction and a payment never
 interleave (`tests/po_funding.rs` holds the lock, un-funds inside it,
 and proves auto-pay refuses). After a bill is released or paid nothing
 is reversed: the derived `funding_withdrawn` notice (released or paid,
-funding required, not now funded, and not permitted by an override)
+funding required, not now funded, not permitted by an override, and
+funding was taken away — a withdrawal or a full-to-partial correction —
+at or after the release; a bill released while funding was not required
+had nothing withdrawn and gets no notice)
 shows on the bill's Purchase orders tab and beside the bill on the PO
 with the latest withdrawal reason for as long as it holds, and in
 Waiting on you — for bills released and not yet paid, for people who

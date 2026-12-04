@@ -114,11 +114,9 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let mut funding_withdrawn = Vec::new();
     if cx.can("bill.release") {
         for bill in store::released_unpaid_bills(&mut cx.tx).await? {
-            if super::purchase_orders::funding_block_reason(cx, &bill)
-                .await?
-                .is_some()
+            if let Some(funding) =
+                super::purchase_orders::funding_withdrawn_notice(cx, &bill).await?
             {
-                let funding = super::purchase_orders::bill_customer_funded(cx, bill.id).await?;
                 let vendor_name = name_of(&mut cx.tx, bill.vendor_id).await?;
                 funding_withdrawn.push(json!({
                     "bill_id": bill.id, "vendor_id": bill.vendor_id,

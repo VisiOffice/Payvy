@@ -189,7 +189,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   row, and `payments::submit` re-checks the helper under it (an override-permitted funding
   exception was released knowingly and is honoured). Withdrawal after release/paid reverses
   nothing: a derived notice shows while the bill stands released/paid, requires funding, is
-  unfunded and was not override-permitted. See `docs/purchase-orders.md`.
+  unfunded, was not override-permitted, and funding was taken away after the release (switching
+  the requirement on later is not a withdrawal). See `docs/purchase-orders.md`.
 - **Quantity matching is cumulative, exact, and policy-gated** (`payvy-domain/src/quantity.rs`).
   Bill lines carry quantity/unit/unit-price as printed (extraction details, invoice review,
   or `bill.create`); a bill line maps to a PO line by normalized description (+unit when

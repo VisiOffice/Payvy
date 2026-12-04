@@ -1548,6 +1548,8 @@ pub struct FundingRow {
     pub note: Option<String>,
     pub recorded_by: String,
     pub recorded_at: DateTime<Utc>,
+    /// When an update last took this row from full to partial.
+    pub downgraded_at: Option<DateTime<Utc>>,
     pub withdrawn_by: Option<String>,
     pub withdrawn_at: Option<DateTime<Utc>>,
     pub withdrawn_reason: Option<String>,
@@ -1556,7 +1558,7 @@ pub struct FundingRow {
 macro_rules! funding_cols {
     () => {
         "id, po_id, event_key, status, received_cents, due_cents, funded_on, method, reference, \
-         note, recorded_by, recorded_at, withdrawn_by, withdrawn_at, withdrawn_reason"
+         note, recorded_by, recorded_at, downgraded_at, withdrawn_by, withdrawn_at, withdrawn_reason"
     };
 }
 
@@ -1574,6 +1576,7 @@ fn funding_row(r: &PgRow) -> FundingRow {
         note: r.get("note"),
         recorded_by: r.get("recorded_by"),
         recorded_at: r.get("recorded_at"),
+        downgraded_at: r.get("downgraded_at"),
         withdrawn_by: r.get("withdrawn_by"),
         withdrawn_at: r.get("withdrawn_at"),
         withdrawn_reason: r.get("withdrawn_reason"),
@@ -1677,14 +1680,18 @@ pub async fn insert_funding(
     Ok(funding_row(&row))
 }
 
+/// `downgraded_at` is set when this update takes the row from full to
+/// partial; otherwise the stored value stands.
 pub async fn update_funding(
     tx: &mut Tx,
     id: Uuid,
     n: &NewFunding<'_>,
+    downgraded_at: Option<DateTime<Utc>>,
 ) -> anyhow::Result<FundingRow> {
     let row = sqlx::query(concat!(
         "UPDATE po_funding SET status = $2, received_cents = $3, due_cents = $4, funded_on = $5, \
-         method = $6, reference = $7, note = $8 WHERE id = $1 RETURNING ",
+         method = $6, reference = $7, note = $8, \
+         downgraded_at = COALESCE($9, downgraded_at) WHERE id = $1 RETURNING ",
         funding_cols!()
     ))
     .bind(id)
@@ -1695,6 +1702,7 @@ pub async fn update_funding(
     .bind(n.method)
     .bind(n.reference)
     .bind(n.note)
+    .bind(downgraded_at)
     .fetch_one(&mut **tx)
     .await?;
     Ok(funding_row(&row))

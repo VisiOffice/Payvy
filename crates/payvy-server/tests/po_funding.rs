@@ -539,6 +539,87 @@ async fn withdraw_before_release_waits_and_after_payment_only_notices() {
     db.drop().await;
 }
 
+/// The notice is about funding taken away after release. A bill released
+/// while funding was not required gets none when the requirement is
+/// switched on later, even with an earlier withdrawal on its PO; a
+/// full-to-partial correction after release does raise it.
+#[tokio::test]
+async fn the_notice_needs_funding_taken_away_after_release() {
+    let Some((db, bank, _)) = setup().await else {
+        return;
+    };
+    let v = setup_vendor_with_payee(&db, "Notice Vendor", false).await;
+    let src = authorize_source(&db, &v, "orders").await;
+    let po_id = upsert_active_po(&db, &src, &v, "PO-N1", "ext-n1", 200_000).await;
+    let bill_id = create_and_match_bill(&db, &v, &po_id, "INV-N1", 75_000, "2026-11-01").await;
+
+    // Funded and withdrawn before release, while nothing requires funding.
+    commit(
+        &db.state,
+        &src,
+        "po.declare_funded",
+        declare("ext-n1", "pay-1", "full", 50_000),
+    )
+    .await
+    .unwrap();
+    commit(&db.state, &src, "po.withdraw_funded",
+        json!({ "external_source": "orders", "external_id": "ext-n1", "event_key": "pay-1", "reason": "returned early" }))
+        .await.unwrap();
+    db.advance(1);
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.release",
+        json!({ "bill_id": bill_id, "pay_elsewhere": true }),
+    )
+    .await
+    .unwrap();
+
+    // The requirement is switched on afterwards: nothing was withdrawn
+    // since the release, so there is no notice anywhere.
+    set_require_funding(&db, &v).await;
+    let detail = get_bill(&db, &bill_id).await;
+    assert!(detail["purchase_orders"]["funding_withdrawn"].is_null());
+    let inbox = commit(&db.state, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["result"]["funding_withdrawn"], json!([]));
+
+    // Funded again, then corrected from full to partial after release:
+    // that takes funding away, and the notice shows.
+    db.advance(1);
+    commit(
+        &db.state,
+        &src,
+        "po.declare_funded",
+        declare("ext-n1", "pay-2", "full", 50_000),
+    )
+    .await
+    .unwrap();
+    let detail = get_bill(&db, &bill_id).await;
+    assert!(detail["purchase_orders"]["funding_withdrawn"].is_null());
+    db.advance(1);
+    commit(
+        &db.state,
+        &src,
+        "po.declare_funded",
+        declare("ext-n1", "pay-2", "partial", 20_000),
+    )
+    .await
+    .unwrap();
+    let detail = get_bill(&db, &bill_id).await;
+    assert!(detail["purchase_orders"]["funding_withdrawn"].is_object());
+    let inbox = commit(&db.state, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox["result"]["funding_withdrawn"][0]["bill_id"],
+        json!(bill_id)
+    );
+    assert!(bank.transfers().is_empty());
+    db.drop().await;
+}
+
 /// Two POs: funded only when both are. An unmatched bill is not funded
 /// by a funded PO of the same vendor; its signal still funds it.
 #[tokio::test]
@@ -884,6 +965,7 @@ async fn withdrawal_and_correction_race_auto_pay() {
                     recorded_by: &live.recorded_by,
                     recorded_at: live.recorded_at,
                 },
+                Some(live.recorded_at),
             )
             .await
             .unwrap();

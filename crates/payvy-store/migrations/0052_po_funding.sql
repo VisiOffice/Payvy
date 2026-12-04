@@ -17,6 +17,9 @@ CREATE TABLE po_funding (
     note text,
     recorded_by text NOT NULL,
     recorded_at timestamptz NOT NULL,
+    -- When an update last took this row from full to partial: like a
+    -- withdrawal, the moment it stopped funding the PO.
+    downgraded_at timestamptz,
     withdrawn_by text,
     withdrawn_at timestamptz,
     withdrawn_reason text,

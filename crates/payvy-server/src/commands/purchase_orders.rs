@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use payvy_domain::Cents;
 use payvy_domain::purchase_orders::allowance_cents;
 use payvy_store as store;
@@ -693,14 +693,9 @@ async fn bills_paid(
         // The funding-withdrawn notice, derived as on the bill: this
         // bill was released or paid, funding is required, it is not now
         // funded, and no override permitted it knowingly.
-        let funding_notice = if (bill.released_at.is_some()
-            || bill.state == payvy_domain::bills::State::Paid)
-            && funding_block_reason(cx, &bill).await?.is_some()
-        {
-            let funding = bill_customer_funded(cx, bill.id).await?;
-            json!({ "reason": funding.withdrawal_reason })
-        } else {
-            Value::Null
+        let funding_notice = match funding_withdrawn_notice(cx, &bill).await? {
+            Some(funding) => json!({ "reason": funding.withdrawal_reason }),
+            None => Value::Null,
         };
         bills.push(json!({
             "bill_id": bill.id, "invoice_number": bill.invoice_number,
@@ -1788,6 +1783,9 @@ pub struct BillFunding {
     pub po_funded: Vec<(Uuid, String, bool)>,
     /// The latest withdrawal reason across the bill's POs, if any.
     pub withdrawal_reason: Option<String>,
+    /// When funding was last taken away on one of the bill's POs: a
+    /// withdrawal, or a correction from full to partial.
+    pub unfunded_at: Option<DateTime<Utc>>,
 }
 
 pub async fn bill_customer_funded(
@@ -1847,12 +1845,18 @@ pub async fn bill_customer_funded(
         .filter(|r| r.withdrawn_at.is_some())
         .max_by(|a, b| a.withdrawn_at.cmp(&b.withdrawn_at).then(a.id.cmp(&b.id)))
         .and_then(|r| r.withdrawn_reason.clone());
+    let unfunded_at = rows
+        .iter()
+        .flat_map(|r| [r.withdrawn_at, r.downgraded_at])
+        .flatten()
+        .max();
     Ok(BillFunding {
         funded,
         funded_by,
         mark,
         po_funded,
         withdrawal_reason,
+        unfunded_at,
     })
 }
 
@@ -1909,6 +1913,31 @@ pub async fn funding_block_reason(
     )))
 }
 
+/// The funding-withdrawn notice, derived, never stored: the bill is
+/// released or paid, funding gates it, it is not funded now, no override
+/// permitted that knowingly, and funding was taken away (a withdrawal or
+/// a full-to-partial correction) after the release. A bill released
+/// while funding was not required, or before any funding was recorded,
+/// had nothing withdrawn and gets no notice.
+pub async fn funding_withdrawn_notice(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+) -> Result<Option<BillFunding>, CommandError> {
+    if bill.released_at.is_none() && bill.state != payvy_domain::bills::State::Paid {
+        return Ok(None);
+    }
+    if funding_block_reason(cx, bill).await?.is_none() {
+        return Ok(None);
+    }
+    let funding = bill_customer_funded(cx, bill.id).await?;
+    let after_release = match (funding.unfunded_at, bill.released_at) {
+        (Some(unfunded), Some(released)) => unfunded >= released,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    Ok(after_release.then_some(funding))
+}
+
 /// Run what `bill.signal` runs for every open bill allocated on a PO
 /// whose funding just changed, so a bill that became ready is treated
 /// exactly as if it had been signalled.
@@ -1929,6 +1958,7 @@ fn funding_view(r: &po_store::FundingRow) -> Value {
         "received_cents": r.received_cents, "due_cents": r.due_cents, "funded_on": r.funded_on,
         "method": r.method, "reference": r.reference, "note": r.note,
         "recorded_by": r.recorded_by, "recorded_at": r.recorded_at,
+        "downgraded_at": r.downgraded_at,
         "withdrawn_by": r.withdrawn_by, "withdrawn_at": r.withdrawn_at,
         "withdrawn_reason": r.withdrawn_reason,
     })
@@ -2134,13 +2164,9 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     }
     // The funding-withdrawn notice, derived: released or paid, funding
     // required, not now funded, and not released knowingly by override.
-    let funding_notice = if (bill.released_at.is_some()
-        || bill.state == payvy_domain::bills::State::Paid)
-        && funding_block_reason(cx, bill).await?.is_some()
-    {
-        json!({ "reason": funding.withdrawal_reason })
-    } else {
-        Value::Null
+    let funding_notice = match funding_withdrawn_notice(cx, bill).await? {
+        Some(f) => json!({ "reason": f.withdrawal_reason }),
+        None => Value::Null,
     };
     let exceptions = bill_exceptions(cx, bill).await?;
     let ex = exceptions.first();
@@ -3838,7 +3864,8 @@ pub async fn declare_funded(cx: &mut Cx<'_>, input: DeclareFunded) -> Result<Val
                 )));
             }
             let before = funding_view(&row);
-            let updated = po_store::update_funding(&mut cx.tx, row.id, &new).await?;
+            let downgraded = (row.status == "full" && new.status == "partial").then_some(cx.now);
+            let updated = po_store::update_funding(&mut cx.tx, row.id, &new, downgraded).await?;
             cx.emit(
                 "po.funding_updated",
                 po.id,
