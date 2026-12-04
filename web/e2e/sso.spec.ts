@@ -122,4 +122,11 @@ test('admin configures, tests, activates, verifies domain, signs in via SSO, req
   await expect(
     page.getByRole('heading', { name: "We couldn't sign you in through your company's provider" }),
   ).toBeVisible();
+
+  // The address may belong to another company with no provider: an emailed
+  // link can still be asked for, and answers as it does for any address.
+  await page.getByRole('button', { name: 'Use an emailed link instead' }).click();
+  await page.getByLabel('Work email').fill('unknown-person@sso-corp.test');
+  await page.getByRole('button', { name: 'Email me a link', exact: true }).click();
+  await expect(page.getByText('Check unknown-person@sso-corp.test')).toBeVisible();
 });

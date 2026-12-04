@@ -59,7 +59,7 @@ Details to know:
 - **Unverified domains never redirect.** People continue getting emailed links until the domain is verified and the connection is **Active**.
 - **One verified domain per company.** A domain already verified by one company cannot be verified by another. If two companies share one email domain, use the direct sign-in URL (`/auth/sso/start?connection=<id>`) for the second company (e.g., as a bookmark or provider app tile).
 - **No membership oracle.** Once a domain is verified and active, *every* address at that domain redirects to the provider from `/sign-in`, whether or not that address is a person in Payvy.
-- **A verified domain routes sign-in; it does not own the address.** Someone at that domain may also be a person in another company that has no provider. After an attempt through the provider, the sign-in page offers **Email me a link instead** (`POST /auth/link` with `by_link: true`), which answers exactly as it does for any address and sends a link only for companies that do not require single sign-on.
+- **A verified domain routes sign-in; it does not own the address.** Someone at that domain may also be a person in another company that has no provider. After an attempt through the provider, the sign-in page offers **Use an emailed link instead** (`POST /auth/link` with `by_link: true`), which answers exactly as it does for any address and sends a link only for companies that do not require single sign-on.
 
 ## Requiring SSO and break-glass recovery
 

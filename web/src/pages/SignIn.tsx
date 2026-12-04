@@ -141,7 +141,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
               <Heading level={1}>We couldn&apos;t sign you in through your company&apos;s provider</Heading>
               <Text type="supporting">{reason}</Text>
               <Button label="Back to sign in" variant="primary" width="100%" onClick={() => back(false)} />
-              <Button label="Email me a link instead" variant="ghost" width="100%" onClick={() => back(true)} />
+              <Button label="Use an emailed link instead" variant="ghost" width="100%" onClick={() => back(true)} />
             </VStack>
           </Card>
         </div>
@@ -207,7 +207,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
                   width="100%"
                 />
                 {triedSso && !byLink && (
-                  <Button label="Email me a link instead" variant="ghost" width="100%" onClick={() => setByLink(true)} />
+                  <Button label="Use an emailed link instead" variant="ghost" width="100%" onClick={() => setByLink(true)} />
                 )}
               </VStack>
             )}
