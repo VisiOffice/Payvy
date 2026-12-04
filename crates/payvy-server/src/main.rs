@@ -556,8 +556,10 @@ async fn main() -> anyhow::Result<()> {
             }
             if let Some(key) = nacha_key {
                 if let Some(sec) = secrets_key {
+                    // Compared as keys, not as text: the same key in
+                    // another letter case is still the same key.
                     anyhow::ensure!(
-                        key.trim() != sec.trim(),
+                        !key.trim().eq_ignore_ascii_case(sec.trim()),
                         "PAYVY_NACHA_KEY must differ from PAYVY_SECRETS_KEY"
                     );
                 }

@@ -83,6 +83,11 @@ interface Detail {
     card: { last_four: string; nickname: string | null } | null;
     ambiguous_cards: { last_four: string; nickname: string | null }[];
   };
+  group?: {
+    id: string;
+    total_cents: number;
+    bills: { bill_id: string; invoice_number: string | null; amount_cents: number }[];
+  } | null;
   payments: {
     id: string;
     status: string;
@@ -558,6 +563,18 @@ export function BillPage() {
             {detail.payments.length > 0 && (
               <VStack gap={2}>
                 <Heading level={2}>Payments</Heading>
+                {detail.group && (
+                  <Text type="supporting">
+                    Paid together with{' '}
+                    {detail.group.bills.filter((g) => g.bill_id !== b.id).map((g, i, arr) => (
+                      <span key={g.bill_id}>
+                        <Link href={`/bills/${g.bill_id}`}>{g.invoice_number ?? 'another bill'}</Link>
+                        {i < arr.length - 1 ? ', ' : ''}
+                      </span>
+                    ))}{' '}
+                    in one payment of {money(detail.group.total_cents)}.
+                  </Text>
+                )}
                 {detail.payments.map((pm) => (
                   <Card key={pm.id}>
                     <HStack hAlign="between" gap={3}>

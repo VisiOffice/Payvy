@@ -245,6 +245,118 @@ pub async fn enqueue(
     }
 }
 
+/// One remittance for a whole payment group, queued when the bank
+/// reports the group sent. Anchored on the first bill for the existing
+/// per-bill reads; the email lists every invoice in the group.
+pub async fn enqueue_group(
+    cx: &mut Cx<'_>,
+    group: &store::PaymentGroup,
+    lines: &[(Bill, payvy_domain::Cents)],
+) -> Result<(), CommandError> {
+    let Some((anchor, _)) = lines.first() else {
+        return Ok(());
+    };
+    let settings = store::remittance_settings(&mut cx.tx, cx.org).await?;
+    let vendor = store::get_vendor(&mut cx.tx, group.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let in_play = settings.enabled || vendor.remittance_mode == "always";
+    let memo = {
+        let numbers: Vec<&str> = lines
+            .iter()
+            .map(|(b, _)| b.invoice_number.as_str())
+            .collect();
+        format!("Invoices {}", numbers.join(", "))
+    };
+    if let Some(by) = group.remittance_suppressed_by.as_deref() {
+        if !in_play {
+            return Ok(());
+        }
+        let email = vendor.remittance_email.clone().unwrap_or_default();
+        return insert_group_row(
+            cx,
+            group,
+            anchor,
+            &vendor,
+            "cancelled",
+            &email,
+            Some("opted_out"),
+            Some(by),
+            &memo,
+        )
+        .await;
+    }
+    match eligibility(settings.enabled, &vendor) {
+        Ok(email) => {
+            insert_group_row(
+                cx, group, anchor, &vendor, "queued", &email, None, None, &memo,
+            )
+            .await
+        }
+        Err(reason) => {
+            if !in_play {
+                return Ok(());
+            }
+            insert_group_row(
+                cx,
+                group,
+                anchor,
+                &vendor,
+                "cancelled",
+                "",
+                Some(reason),
+                None,
+                &memo,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_group_row(
+    cx: &mut Cx<'_>,
+    group: &store::PaymentGroup,
+    anchor: &Bill,
+    vendor: &store::Vendor,
+    status: &str,
+    email: &str,
+    reason: Option<&str>,
+    suppressed_by: Option<&str>,
+    memo: &str,
+) -> Result<(), CommandError> {
+    let row = store::NewRemittance {
+        id: Uuid::new_v4(),
+        kind: "bank",
+        source_id: group.id,
+        payment_id: None,
+        bill_id: anchor.id,
+        vendor_id: vendor.id,
+        email,
+        bank_memo: Some(memo),
+        suppressed_by,
+        status,
+        reason,
+        now: cx.now,
+        group_id: Some(group.id),
+    };
+    if store::insert_remittance(&mut cx.tx, cx.org, &row).await? {
+        cx.emit(
+            if status == "queued" {
+                "remittance.queued"
+            } else {
+                "remittance.not_sent"
+            },
+            anchor.id,
+            json!({ "remittance_id": row.id, "bill_id": anchor.id, "group_id": group.id,
+                    "kind": "bank", "email": if status == "queued" { email } else { "" },
+                    "reason": reason, "suppressed_by": suppressed_by }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert(
     cx: &mut Cx<'_>,
@@ -272,6 +384,7 @@ async fn insert(
         status,
         reason,
         now: cx.now,
+        group_id: None,
     };
     if store::insert_remittance(&mut cx.tx, cx.org, &row).await? {
         cx.emit(
@@ -343,7 +456,16 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
     // Recheck everything that was true at enqueue, immediately before
     // claiming: the switch, the override, the address, and that the
     // payment is still paid the way this row says it was.
+    let group = match r.group_id {
+        Some(gid) => Some(
+            store::get_payment_group(&mut cx.tx, gid)
+                .await?
+                .ok_or(CommandError::NotFound("payment group"))?,
+        ),
+        None => None,
+    };
     let still_paid = match r.kind.as_str() {
+        "bank" if group.is_some() => group.as_ref().is_some_and(|g| g.status == "sent"),
         "bank" => match r.payment_id {
             Some(pid) => store::get_payment(&mut cx.tx, pid)
                 .await?
@@ -382,6 +504,15 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
     // vendor); the bank's and the charge's own ids are never loaded
     // for the mail at all.
     let (on, method, card_last_four, reference) = match r.kind.as_str() {
+        "bank" if group.is_some() => {
+            let g = group.as_ref().unwrap();
+            (
+                bill.paid_on.unwrap_or(bill.invoice_date),
+                g.method.clone(),
+                None,
+                None,
+            )
+        }
         "bank" => {
             let p = store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
                 .await?
@@ -413,12 +544,44 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             bill.paid_reference.as_deref().map(redact_reference),
         ),
     };
-    let paid_cents = match r.kind.as_str() {
-        "bank" => store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
+    let paid_cents = match (&group, r.kind.as_str()) {
+        (Some(g), "bank") => g.amount_cents,
+        (_, "bank") => store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
             .await?
             .map_or(bill.amount_cents, |p| p.amount_cents),
         _ => super::bills::payable(cx, &bill).await?.1,
     };
+    // For a group: every invoice in it, with what was paid of it.
+    let mut group_lines: Vec<(
+        String,
+        chrono::NaiveDate,
+        payvy_domain::Cents,
+        payvy_domain::Cents,
+    )> = Vec::new();
+    if let Some(g) = &group {
+        for member in store::payment_group_members(&mut cx.tx, g.id).await? {
+            let b = store::get_bill(&mut cx.tx, member.bill_id)
+                .await?
+                .ok_or(CommandError::NotFound("bill"))?;
+            group_lines.push((
+                b.invoice_number.clone(),
+                b.invoice_date,
+                member.amount_cents,
+                b.amount_cents,
+            ));
+        }
+    }
+    let group_invoices: Vec<crate::emails::GroupInvoice<'_>> = group_lines
+        .iter()
+        .map(
+            |(number, date, paid, invoiced)| crate::emails::GroupInvoice {
+                number: number.as_str(),
+                date: *date,
+                paid_cents: *paid,
+                invoiced_cents: *invoiced,
+            },
+        )
+        .collect();
     let dispute = store::counting_for_bill(&mut cx.tx, bill.id)
         .await?
         .map(|d| (bill.amount_cents, d.disputed_cents, d.reason));
@@ -437,9 +600,18 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         bank_memo: r.bank_memo.as_deref(),
         card_last_four: card_last_four.as_deref(),
         reference: reference.as_deref(),
-        dispute: dispute
-            .as_ref()
-            .map(|(inv, withheld, reason)| (*inv, *withheld, reason.as_str())),
+        dispute: if group.is_some() {
+            None
+        } else {
+            dispute
+                .as_ref()
+                .map(|(inv, withheld, reason)| (*inv, *withheld, reason.as_str()))
+        },
+        invoices: if group.is_some() {
+            Some(group_invoices.as_slice())
+        } else {
+            None
+        },
     });
     if cx.preview {
         return Ok(json!({ "remittance": r, "subject": mail.subject, "would_send": true }));

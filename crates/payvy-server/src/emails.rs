@@ -353,6 +353,18 @@ pub struct Remittance<'a> {
     pub reference: Option<&'a str>,
     /// A dispute on this bill: (invoiced cents, withheld cents, reason).
     pub dispute: Option<(i64, i64, &'a str)>,
+    /// Several invoices paid as one payment: (number, date, paid cents,
+    /// invoiced cents) per invoice. The single-invoice fields name the
+    /// first invoice and are unused in the body when this is set.
+    pub invoices: Option<&'a [GroupInvoice<'a>]>,
+}
+
+/// One invoice inside a payment that paid several together.
+pub struct GroupInvoice<'a> {
+    pub number: &'a str,
+    pub date: chrono::NaiveDate,
+    pub paid_cents: i64,
+    pub invoiced_cents: i64,
 }
 
 /// The frame for mail that carries no link at all: the wordmark, the
@@ -390,11 +402,12 @@ fn row(label: &str, value: &str) -> String {
 /// A remittance advice: what was paid, how, when, and for which invoice.
 /// No account digits, no links, no ids, nothing about approvals.
 pub fn remittance(r: &Remittance<'_>) -> Mail {
-    let subject = match r.kind {
-        "outside" => format!(
+    let subject = match (r.kind, r.invoices) {
+        ("outside", _) => format!(
             "Invoice {} recorded as paid by {}",
             r.invoice_number, r.company
         ),
+        (_, Some(invoices)) => format!("Payment from {}: {} invoices", r.company, invoices.len()),
         _ => format!("Payment from {}: invoice {}", r.company, r.invoice_number),
     };
     let method = method_word(r.method);
@@ -429,11 +442,33 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
             lines.push(format!("Date sent: {}", day(r.on)));
         }
     }
-    lines.push(format!(
-        "Invoice: {} dated {}",
-        r.invoice_number,
-        day(r.invoice_date)
-    ));
+    match r.invoices {
+        Some(invoices) => {
+            for inv in invoices {
+                if inv.paid_cents < inv.invoiced_cents {
+                    lines.push(format!(
+                        "Invoice: {} dated {}: {} (of {} invoiced)",
+                        inv.number,
+                        day(inv.date),
+                        money(inv.paid_cents),
+                        money(inv.invoiced_cents)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Invoice: {} dated {}: {}",
+                        inv.number,
+                        day(inv.date),
+                        money(inv.paid_cents)
+                    ));
+                }
+            }
+        }
+        None => lines.push(format!(
+            "Invoice: {} dated {}",
+            r.invoice_number,
+            day(r.invoice_date)
+        )),
+    }
     if let Some(memo) = r.bill_memo {
         lines.push(format!("Invoice memo: {memo}"));
     }
@@ -689,6 +724,7 @@ mod tests {
                     card_last_four: None,
                     reference: None,
                     dispute: None,
+                    invoices: None,
                 }),
             ),
         ] {
@@ -719,6 +755,7 @@ mod remittance_tests {
             card_last_four: None,
             reference: None,
             dispute: None,
+            invoices: None,
         })
     }
 
@@ -763,6 +800,7 @@ mod remittance_tests {
             card_last_four: Some("4242"),
             reference: None,
             dispute: None,
+            invoices: None,
         });
         assert!(card.text.contains("charged the card on file"));
         assert!(card.text.contains("ending 4242"));
@@ -783,6 +821,7 @@ mod remittance_tests {
             card_last_four: None,
             reference: Some("CHK-77"),
             dispute: None,
+            invoices: None,
         });
         assert!(outside.subject.contains("recorded as paid"));
         assert!(outside.text.contains("recorded this invoice as paid"));
@@ -808,6 +847,7 @@ mod remittance_tests {
             card_last_four: None,
             reference: None,
             dispute: None,
+            invoices: None,
         });
         let html = escaped.html.unwrap();
         assert!(!html.contains("<script>"));

@@ -151,9 +151,17 @@ pub async fn run(
     state: &AppState,
     actor: &Actor,
     name: &str,
-    input: Value,
+    mut input: Value,
     mode: Mode,
 ) -> Result<Value, CommandError> {
+    // A set of bills is the same input in any order: canonicalize
+    // before the confirm token is issued or checked, so a preview's
+    // token commits the same set reordered (and no other).
+    if name == "bill.release_together"
+        && let Some(ids) = input.get_mut("bill_ids").and_then(|v| v.as_array_mut())
+    {
+        ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
     let Some(spec) = commands::find(name) else {
         if commands::find_operator(name).is_some() {
             return Err(CommandError::Forbidden(format!(
@@ -416,6 +424,7 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "bill.reject" => bills::reject(cx, parse(input)?).await,
         "bill.signal" => bills::signal(cx, parse(input)?).await,
         "bill.release" => bills::release(cx, parse(input)?).await,
+        "bill.release_together" => bills::release_together(cx, parse(input)?).await,
         "bill.auto_pay" => bills::auto_pay(cx, parse(input)?).await,
         "bill.mark_paid" => bills::mark_paid(cx, parse(input)?).await,
         "bill.void" => bills::void(cx, parse(input)?).await,

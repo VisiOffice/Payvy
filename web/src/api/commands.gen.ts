@@ -627,6 +627,18 @@ export interface BillSignalInput {
   note?: string;
 }
 
+export interface BillReleaseTogetherInput {
+  /**
+   * @minItems 2
+   * @maxItems 50
+   */
+  bill_ids: [string, string, ...string[]];
+  /**
+   * Set false to not email a remittance for this payment
+   */
+  send_remittance?: boolean;
+}
+
 export interface BillReleaseInput {
   bill_id: string;
   /**
@@ -2326,6 +2338,7 @@ export interface CommandInputs {
   "bill.approve": BillApproveInput;
   "bill.reject": BillRejectInput;
   "bill.signal": BillSignalInput;
+  "bill.release_together": BillReleaseTogetherInput;
   "bill.release": BillReleaseInput;
   "bill.auto_pay": BillAutoPayInput;
   "bill.mark_paid": BillMarkPaidInput;
@@ -2520,6 +2533,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.approve": { tier: "routine", personOnly: true, summary: "Approve a bill at its current approval step. You must be one of that step's approvers. One person gives a bill one approval, so you can't approve a second step, or a step a later one needs you for; and when approval_rules has submitter_cannot_approve on, whoever entered the bill or uploaded its document can't approve it. A refusal says who else can. bill.get shows it in approval before you try." },
   "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final." },
   "bill.signal": { tier: "routine", personOnly: false, summary: "Report that something outside Payvy happened for a bill, e.g. customer_funded when the customer has paid for this cost. A workflow's wait_for step waits for its signal. Name the bill by bill_id or by the external_ref it was created with." },
+  "bill.release_together": { tier: "confirmed", personOnly: true, summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group." },
   "bill.release": { tier: "confirmed", personOnly: true, summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent. Preview first; commit with the returned token." },
   "bill.auto_pay": { tier: "routine", personOnly: false, summary: "Pay a bill whose workflow pays automatically (status ready_to_pay) through the connected Mercury account, to the vendor's accepted payee. Payvy does this on its own within a minute of the bill getting there; run it to pay one now. A bill over the auto-pay limit (auto_pay.limits) is never paid this way; it waits for a person to release it. If the payment doesn't go, the bill waits for a person to release it and is never retried automatically." },
   "bill.mark_paid": { tier: "confirmed", personOnly: false, summary: "Record that a released or ready bill was paid outside Payvy (a check, a payment made in the bank's own app). Payments sent through the connected bank are recorded on their own. Preview first; commit with the returned token." },

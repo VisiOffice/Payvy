@@ -605,6 +605,30 @@ async fn nacha_connection_refuses_single_bill_release_and_auto_pay_but_allows_pa
     assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
     assert!(err.to_string().contains("NACHA"), "{err}");
 
+    // Releasing several bills as one payment is refused the same way.
+    let b0 = commit(
+        &db.state,
+        &agent("claude-ap"),
+        "bill.create",
+        json!({ "vendor_id": v, "invoice_number": "NACHA-0", "invoice_date": "2026-12-01", "amount_cents": 10000 }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let err = run(
+        &db.state,
+        &ann,
+        "bill.release_together",
+        json!({ "bill_ids": [b0, b1] }),
+        Mode::Preview,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
+    assert!(err.to_string().contains("NACHA"), "{err}");
+
     let elsewhere = confirm(
         &db.state,
         &ann,

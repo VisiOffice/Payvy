@@ -330,6 +330,72 @@ auto_pay.lower_limit { "vendor_id": "…", "limit_cents": null }              # 
   It was decided under the limit then in force, and the bank may already have it; refusing to ask
   again would only leave its state unknown. A person's release is never capped by the limit.
 
+## Paying several bills as one payment
+
+A person releasing several bills of one vendor can pay them as **one
+bank payment** for the sum of their payable amounts
+(`bill.release_together`, person-only, confirmed tier; the bulk release
+dialog offers it per vendor, with Separate payments as the other
+choice). One approval at a bank that holds payments, no repeat-amount
+refusals, and one deposit the vendor can match.
+
+**The model** (`payment_groups`, migration 0054): every bill keeps its
+own `payments` row, exactly as for a single payment — the live-payment
+index, `bill.get`, lists, the ledger hook and remittance choices read
+members unchanged. What is new is that several rows can share one
+instruction to the bank: the group carries the connection, payee,
+vendor, total, method, **one idempotency key**, and the bank's request
+and transaction ids. A member row's status never differs from its
+group's (`payments::submit_group` / `apply_group` update them in one
+transaction), a member's `amount_cents` is its bill's payable amount,
+and the members sum to the group's total. A member's own key is derived
+from the group's and is never sent. A payment with no `group_id`
+behaves exactly as before.
+
+**The command** is all or nothing: 2 to 50 distinct bills, all of one
+vendor, one accepted payee on the connected paying bank, the hosted
+`payments` entitlement required once. Each bill runs the same checks
+`bill.release` runs, through the same code (`check_pay_step`,
+`check_release_duties`, `bank_target` in `commands/bills.rs`), plus the
+grouping refusals: a card on file, an outside-payment declaration
+paired or ambiguous, or a live payment — those bills are released one
+at a time, as today. `pay_elsewhere` does not exist here. Bills are
+locked in sorted id order under the outside-payment advisory lock, so
+two overlapping calls cannot deadlock; the loser sees the winner's live
+payment and refuses. Preview returns one payment (the total) and the
+bills in it, and sends nothing; the confirm token is bound to the exact
+set of bills — the input is canonicalized (sorted) in `commands::run`,
+so the same ids in a different order are the same input and a different
+set is not. Each bill is released as `bill.release` records it, with its
+`bill.released` payment block showing the group's total and a
+`together_with` list; one `payment.group_created` is emitted.
+
+**The bank's answers** work on the group: `payment.refresh`, the
+payment checker, the Mercury webhook nudge and `payment.recheck` (from
+any member) ask the bank once per group and apply the answer to the
+group and all members together. Sent marks every bill paid with the
+bank's transaction id (each `bill.paid` and ledger post is per bill,
+for its own amount); failed, cancelled or rejected sends every bill
+back to waiting for release; returned reopens every bill. A closed
+request with no transaction is searched for by the group's note
+("Payvy payment group …"), the recipient and the **total**, exactly as
+the single-payment search works by a bill's note and amount.
+`payment.list` shows a grouped payment once, for its total, with its
+bills. While a group is live, whatever is refused for a bill with a
+live payment is refused for its members; a bill cannot be taken out of
+a group.
+
+**Remittance**: one email for the group, not one per bill — the total,
+the date, and each invoice number with its amount (and "of $X invoiced"
+where a dispute made a bill's payable smaller). The release-time
+`send_remittance` choice is kept on the group and honoured when it
+settles; the usual rules hold (a person's address only, queued when the
+bank says sent, rechecked before claiming, never at release or
+preview).
+
+**Automatic payments never group.** `bill.auto_pay` is unchanged and
+still sends one payment per bill.
+
 ## Never paying twice
 
 Every attempt has an idempotency key (`payvy-{bill}-{attempt}`) that Mercury honours. If the bank
@@ -339,6 +405,14 @@ second. A definite refusal fails the attempt; the next release is a new attempt 
 
 Mercury also refuses a payment that matches one to the same recipient, amount and method in the
 last 24 hours. Payvy shows that as a failed payment with Mercury's reason.
+
+A group's key follows the same rule, one level up:
+`payvy-together-{set-hash}-{attempt}`, where the set hash names the
+sorted bill ids and the attempt is the first bill's payment count + 1.
+A resend of a `submitting` group reads the stored key back, so it is
+always the same; a new attempt after a failure counts the failed member
+rows and gets a new key. Two equal invoices paid together are one
+payment for double, which the repeat-amount refusal never sees.
 
 ## Rho: read-only visibility
 
