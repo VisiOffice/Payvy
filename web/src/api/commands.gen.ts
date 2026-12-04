@@ -1590,6 +1590,10 @@ export interface VendorUnlinkCardInput {
 }
 
 export interface SiteCreateInput {
+  /**
+   * Invoice this site was created from, belonging to this vendor
+   */
+  source_bill_id?: string;
   vendor_id: string;
   service_address: string;
   name: string;
@@ -1815,6 +1819,10 @@ export interface DocumentSubmitReadingInput {
      * The business the document is from
      */
     vendor_name: string | null;
+    /**
+     * The vendor’s own identifier explicitly printed for the service location or unit. Copy the identifier verbatim. Return null for a PO number, a general billing account, or an unclear reference.
+     */
+    vendor_reference: string | null;
   };
   /**
    * The model your agent read it with, for the record, e.g. gpt-5.1

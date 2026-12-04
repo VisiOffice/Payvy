@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import fs from 'node:fs';
+import { pdf } from './pdf';
 import { TEST_CLOCK } from './env';
 import { agent, vendor } from './api';
 
@@ -110,5 +111,101 @@ test('a site keeps its card across periods and shows the invoice that is missing
     if (id) await agent('site.retire', { site_id: id, reason: 'End of test' });
     await person(page, 'bank.disconnect', { provider: 'mercury' });
     if (!settings.enabled) await person(page, 'po.configure', { enabled: false });
+  }
+});
+
+test('a filed invoice offers its grounded location and creates a site that matches the bill', async ({
+  page,
+}, info) => {
+  const po = await agent<{ enabled: boolean }>('po.settings', {});
+  const review = await agent<{ enabled: boolean; extraction_v2_enabled: boolean }>(
+    'invoice_review.settings',
+    {},
+  );
+  const v = await vendor('Harbor Equipment');
+  const action = page.getByRole('button', { name: 'Create site from this invoice' });
+  let created: string | undefined;
+  try {
+    if (!po.enabled) await person(page, 'po.configure', { enabled: true });
+    if (review.enabled) await person(page, 'invoice_review.configure', { enabled: false });
+    const order = await agent<{ id: string }>('po.create', {
+      vendor_id: v,
+      owner: 'robert',
+      po_number: 'H-501',
+      authorized_cents: 50000,
+      service_address: '18 Harbor Rd.',
+    });
+    await person(page, 'po.activate', { po_id: order.id });
+    const doc = await agent<{ id: string }>('document.upload', {
+      filename: 'harbor-service.pdf',
+      content_base64: pdf([
+        'Harbor Equipment',
+        'Invoice SITE-104',
+        'Date 2026-11-11',
+        'USD',
+        'Service at 18 Harbor Road',
+        'Location LOC-104',
+        'PO LOC-104',
+        'Disposal 2.5 ton 12.345 30.86',
+        'Total 30.86',
+      ]).toString('base64'),
+    });
+    await agent('document.extract', { document_id: doc.id });
+    await page.goto(`/inbox/${doc.id}`);
+    await expect(action).toHaveCount(0);
+    await page.getByRole('button', { name: 'Create bill', exact: true }).click();
+    await expect(page).toHaveURL(/\/bills\//);
+    const billURL = page.url();
+    await page.goto(`/inbox/${doc.id}`);
+    await action.click();
+    await expect(page.getByRole('dialog').getByLabel('Vendor reference')).toHaveValue('LOC-104');
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.goto(billURL + '?tab=purchase-orders');
+    await action.click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByLabel('Site name')).toHaveValue('');
+    await expect(dialog.getByLabel('Service address')).toHaveValue('18 Harbor Road');
+    await expect(dialog.getByLabel('Vendor reference')).toHaveValue('LOC-104');
+    await expect(dialog.getByLabel('Expected amount')).toHaveValue('30.86');
+    await expect(dialog.getByRole('combobox', { name: 'Expected invoice' })).toContainText('No expectation');
+    await expect(dialog.getByRole('button', { name: 'Create site', exact: true })).toBeDisabled();
+    for (const [width, scheme] of [
+      [1280, 'light'],
+      [390, 'dark'],
+    ] as const) {
+      await page.setViewportSize({ width, height: 850 });
+      await page.emulateMedia({ colorScheme: scheme });
+      const bounds = await dialog.boundingBox();
+      expect(bounds!.x).toBeGreaterThanOrEqual(0);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+      await page.screenshot({
+        path: info.outputPath(`site-from-invoice-${scheme}.png`),
+        animations: 'disabled',
+      });
+    }
+    await dialog.getByLabel('Site name').fill('Harbor depot');
+    await dialog.getByRole('button', { name: 'Create site', exact: true }).click();
+    await expect(
+      page
+        .getByRole('region', { name: 'Notifications' })
+        .getByText('Created Harbor depot. 1 purchase order joined. 1 waiting bill matched.'),
+    ).toBeVisible();
+    await expect(action).toHaveCount(0);
+    const link = page.getByRole('link', { name: 'Harbor depot' });
+    await expect(link).toBeVisible();
+    created = (await link.getAttribute('href'))!.split('/').pop();
+    const site = await agent<{ site: { expectation: unknown } }>('site.get', { site_id: created });
+    expect(site.site.expectation).toBeNull();
+    await page.goto(`/inbox/${doc.id}`);
+    await expect(page.getByText('This document is a bill')).toBeVisible();
+    await expect(action).toHaveCount(0);
+  } finally {
+    if (created) await agent('site.retire', { site_id: created, reason: 'End of test' });
+    if (review.enabled)
+      await person(page, 'invoice_review.configure', {
+        enabled: review.enabled,
+        extraction_v2_enabled: review.extraction_v2_enabled,
+      });
+    if (!po.enabled) await person(page, 'po.configure', { enabled: false });
   }
 });

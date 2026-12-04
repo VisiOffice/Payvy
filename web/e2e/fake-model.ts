@@ -31,6 +31,11 @@ const blank: Read = {
 
 /** Keyed by text found in the file itself. */
 const READS: [string, Read][] = [
+  ['SITE-104', {
+    ...blank, kind: 'invoice', vendor_name: 'Harbor Equipment', invoice_number: 'SITE-104',
+    invoice_date: '2026-11-11', currency: 'USD', total: '30.86', service_address: '18 Harbor Road',
+    po_number: 'LOC-104', vendor_reference: 'LOC-104', lines: [{ description: 'Disposal', amount: '30.86' }],
+  }],
   [
     'DP-5521',
     {
