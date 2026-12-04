@@ -100,9 +100,9 @@ test('bill search, status and sorting work together', async ({ page }, testInfo)
   await page.getByRole('combobox', { name: 'Sort bills' }).click();
   await page.getByRole('option', { name: 'Due date', exact: true }).click();
   await expect(page.locator('tbody tr').first()).toContainText('DESIGN-LOW');
-  await page.getByRole('tab', { name: /^Paid/ }).click();
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'Paid' }).click();
   await expect(page.getByRole('heading', { name: 'No matching bills' })).toBeVisible();
-  await page.getByRole('tab', { name: /^Open/ }).click();
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'Open' }).click();
   await page.getByRole('searchbox', { name: 'Search bills' }).fill('design-low');
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await expect(page.locator('tbody tr')).toContainText('DESIGN-LOW');

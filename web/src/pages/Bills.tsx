@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Kbd } from '@astryxdesign/core/Kbd';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
@@ -12,6 +13,7 @@ import { run } from '../api/client';
 import { BillsTable, type Listed } from '../bills/BillsTable';
 import { BulkBar } from '../bills/BulkActions';
 import { WaitingBills } from '../bills/WaitingBills';
+import { typing as typingIn } from '../documents/InboxViews';
 import { FilterChips, ListFilters, type Vendor } from '../bills/ListFilters';
 import { readView, sorts, tabs, type TabId, type Update } from '../bills/view';
 import { money } from '../money';
@@ -152,6 +154,18 @@ function AllBills() {
       status: null,
       ...(view.dateField === 'paid' && id !== 'all' && id !== 'paid' && { date: null, from: null, to: null }),
     });
+  // O, N, R, I, P and A pick a list, as R, F and N do in the inbox.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (typingIn(e) || e.shiftKey) return;
+      const t = tabs.find((x) => x.key === e.key.toLowerCase());
+      if (!t) return;
+      e.preventDefault();
+      if (t.id !== view.tab.id) changeTab(t.id);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
   return (
     <Page
       wide
@@ -167,8 +181,12 @@ function AllBills() {
               key={t.id}
               value={t.id}
               label={t.label}
+              aria-keyshortcuts={t.key.toUpperCase()}
               icon={
-                <span className="payvy-bill-count">{data?.tabs[t.id].count.toLocaleString() ?? '…'}</span>
+                <span className="payvy-bill-tab-end">
+                  <span className="payvy-bill-count">{data?.tabs[t.id].count.toLocaleString() ?? '…'}</span>
+                  <Kbd keys={t.key} aria-hidden />
+                </span>
               }
             />
           ))}
