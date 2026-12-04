@@ -81,7 +81,7 @@ test('four bills mark paid together by card with one reference', async ({ page }
   await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
   await dialog.getByRole('button', { name: 'Done' }).click();
 
-  await page.getByRole('tab', { name: /^In payment/ }).click();
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'In payment' }).click();
   for (const n of [1, 2, 3, 4]) await selectBox(page, `MC-${n}`).check();
   await expect(page.getByText('4 selected')).toBeVisible();
   await page.getByRole('button', { name: 'Mark paid…' }).click();
@@ -247,7 +247,7 @@ test('a preview refusal is shown per bill and the rest still mark paid', async (
   await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
   await dialog.getByRole('button', { name: 'Done' }).click();
 
-  await page.getByRole('tab', { name: /^In payment/ }).click();
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'In payment' }).click();
   // A paid_on before RF-1's invoice date is refused for that bill only.
   for (const n of [1, 2]) await selectBox(page, `RF-${n}`).check();
   await page.getByRole('button', { name: 'Mark paid…' }).click();
