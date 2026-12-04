@@ -643,3 +643,24 @@ body { -webkit-font-smoothing: antialiased; }
   .payvy-bill-filter-mobile { display: block; }
   .payvy-bill-toolbar > :first-child { flex-basis: 100%; max-width: none; }
 }
+
+/* Bulk release review: keep the invoice amounts aligned within each vendor. */
+.payvy-release-body { display: grid; gap: 14px; min-height: 0; overflow: auto; padding: 8px 16px 16px; }
+.payvy-release-vendor, .payvy-release-footer { color: var(--color-text-primary); }
+.payvy-release-vendor { min-width: 0; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-card); }
+.payvy-release-vendor header, .payvy-release-grouping { padding: 12px 14px; }
+.payvy-release-vendor h3 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.payvy-release-vendor header p, .payvy-release-detail, .payvy-release-total span { margin: 3px 0 0; color: var(--color-text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.payvy-release-vendor table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.payvy-release-vendor th, .payvy-release-vendor td { padding: 8px 14px; text-align: start; vertical-align: top; }
+.payvy-release-vendor th { background: var(--color-background-muted); color: var(--color-text-secondary); font-size: 12px; font-weight: 500; }
+.payvy-release-vendor tr + tr td { border-top: 1px solid var(--color-border); }
+.payvy-release-vendor td:first-child { overflow-wrap: anywhere; }
+.payvy-release-vendor tr > :last-child { text-align: end; width: 1%; white-space: nowrap; }
+.payvy-release-detail, .payvy-release-total span { display: block; }
+.payvy-release-detail[data-phase="refused"], .payvy-release-detail[data-phase="failed"] { color: var(--color-text-danger, var(--color-text-warning)); }
+.payvy-release-grouping { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; border-top: 1px solid var(--color-border); font-size: 13px; }
+.payvy-release-footer { display: grid; gap: 16px; padding: 14px 16px 16px; border-top: 1px solid var(--color-border); }
+.payvy-release-total { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.payvy-release-total strong { font-size: 14px; font-weight: 600; }
+.payvy-release-total b { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
