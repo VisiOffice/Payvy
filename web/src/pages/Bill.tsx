@@ -1,4 +1,5 @@
 import type { ReviewPayload } from '../documents/LineReview';
+import { toSystemClipboard } from '../documents/clickToCopy';
 import { BillActivity, type BillEvent } from '../bills/BillActivity';
 import { Allowed, useAccessVersion, useCan } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -675,6 +676,8 @@ export function BillPage() {
               arrangement={detail.arrangement?.pages}
               copy={{
                 onCopy: (text) => {
+                  // Usable outside the app too, as on invoice review.
+                  toSystemClipboard(text.trim());
                   if (onCopyRef.current) {
                     onCopyRef.current(text);
                   } else {
