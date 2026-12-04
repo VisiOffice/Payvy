@@ -1,6 +1,5 @@
 import type { ReviewPayload } from '../documents/LineReview';
-import { NotificationHistory } from '../notifications/History';
-import { RemittanceHistory } from '../notifications/RemittanceHistory';
+import { BillActivity, type BillEvent } from '../bills/BillActivity';
 import { Allowed, useAccessVersion } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
@@ -21,7 +20,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { preview as previewCommand, run } from '../api/client';
 import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
-import { type ReleaseContext, billStatus, eventLabel } from '../status';
+import { type ReleaseContext, billStatus } from '../status';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
@@ -176,7 +175,7 @@ interface Detail extends ReleaseContext {
   documents: { id: string; filename: string; content_type: string }[];
   /** The page arrangement of its document the bill pinned. */
   arrangement: { version: number; pages: PageRef[] | null } | null;
-  history: { id: string; kind: string; actor: string; at: string; payload?: { summary?: string } }[];
+  history: BillEvent[];
 }
 
 const STEP_STATE: Record<Step['state'], { label: string; variant: 'success' | 'info' | 'neutral' }> = {
@@ -561,6 +560,7 @@ export function BillPage() {
       {tab === 'activity' && (
         <div role="tabpanel" id="bill-activity">
           <VStack gap={5}>
+            <BillActivity key={b.id} billId={b.id} history={detail.history} />
             {detail.payments.length > 0 && (
               <VStack gap={2}>
                 <Heading level={2}>Payments</Heading>
@@ -603,9 +603,6 @@ export function BillPage() {
               </VStack>
             )}
 
-            <NotificationHistory billId={b.id} />
-            <RemittanceHistory billId={b.id} />
-
             {detail.arrivals.length > 1 && (
               <VStack gap={2}>
                 <Heading level={2}>Received {detail.received_count} times</Heading>
@@ -628,26 +625,6 @@ export function BillPage() {
                     </VStack>
                   </HStack>
                 ))}
-              </VStack>
-            )}
-
-            {detail.history.length > 0 && (
-              <VStack gap={2}>
-                <Heading level={2}>History</Heading>
-                <ol className="payvy-steps">
-                  {detail.history.map((h) => (
-                    <li key={h.id}>
-                      <span className="payvy-dot" aria-hidden="true" />
-                      <Text>
-                        {eventLabel(h.kind)}
-                        {h.kind === 'bill.pages_arranged' && h.payload?.summary ? `: ${h.payload.summary}` : ''}{' '}
-                        <Text type="supporting">
-                          {date(h.at)} · by {h.actor}
-                        </Text>
-                      </Text>
-                    </li>
-                  ))}
-                </ol>
               </VStack>
             )}
           </VStack>

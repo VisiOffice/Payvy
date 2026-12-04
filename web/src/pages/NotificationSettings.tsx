@@ -71,7 +71,7 @@ export function NotificationSettings() {
           description="Send the first reminder 48 hours after the initial notice, then once a day, up to three reminders per person and approval step. This measures waiting time, not the invoice due date." />
       </VStack></Card>
       <Text type="supporting">Recipients follow the bill's current step, company roles, and approval rules. Notices stop when the bill moves on or someone loses access. Automatic payment steps don't send a release notice unless they fall back to a person.</Text>
-      <Text type="supporting">Open Email notifications on a bill to see its delivery history. Turning notifications off pauses pending mail; a message already being sent may still arrive.</Text>
+      <Text type="supporting">Open Email activity on a bill to see its delivery history. Turning notifications off pauses pending mail; a message already being sent may still arrive.</Text>
       {data.settings.updated_by && <Text type="supporting">Last changed by {data.settings.updated_by}{data.settings.updated_at ? ` · ${new Date(data.settings.updated_at).toLocaleString()}` : ''}</Text>}
       {remit && <Card><VStack gap={4}>
         <Text weight="semibold">Remittance emails to vendors</Text>

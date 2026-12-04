@@ -27,7 +27,7 @@ function logText(from: number): string {
   return fs.readFileSync(state().serverLog, 'latin1').slice(from);
 }
 
-test('a vendor is emailed a remittance when the bank reports the payment sent', async ({ page }) => {
+test('a vendor is emailed a remittance when the bank reports the payment sent', async ({ page }, info) => {
   test.setTimeout(90_000);
   const name = 'Remittance Vendor';
   const v = await vendor(name);
@@ -38,6 +38,19 @@ test('a vendor is emailed a remittance when the bank reports the payment sent', 
     });
     await personCommand(page, 'vendor.accept_payee', { proposal_id: proposal.proposal.id });
     const billId = await bill({ vendor_id: v, invoice_number: 'REM-1', invoice_date: '2026-11-01', amount_cents: 42_500 });
+
+    await page.goto(`/bills/${billId}?tab=activity`);
+    const activity = page.getByRole('region', { name: 'Bill activity', exact: true });
+    await expect(activity.getByRole('heading', { name: 'Bill history' })).toBeVisible();
+    await expect(activity.getByText('Bill entered', { exact: true })).toBeVisible();
+    await expect(activity.getByText('No messages yet')).toBeVisible();
+    await expect(activity.getByRole('button', { name: 'Refresh' })).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await activity.screenshot({ path: info.outputPath('activity-empty-mobile.png') });
+    await activity.getByText('Email activity', { exact: true }).click();
+    await expect(activity.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     // An Admin turns remittances on and sets the reply-to.
     await page.goto('/settings/notifications');
@@ -82,7 +95,7 @@ test('a vendor is emailed a remittance when the bank reports the payment sent', 
     // The bill's Activity tab shows it sent, to that address.
     await page.goto(`/bills/${billId}`);
     await page.getByRole('tab', { name: 'Activity' }).click();
-    await page.getByText('Remittance email', { exact: true }).click();
+    await page.getByText('Email activity', { exact: true }).click();
     await expect(page.getByText('Bank payment')).toBeVisible();
     await expect(page.getByText('Logged only')).toBeVisible(); // the development sender logs mail
     await expect(page.getByText(/ar@remit\.example/)).toBeVisible();
