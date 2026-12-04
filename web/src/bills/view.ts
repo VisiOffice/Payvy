@@ -73,6 +73,34 @@ export function readView(params: URLSearchParams) {
     max = undefined;
   }
   const q = params.get('q')?.trim() || undefined;
+  const customFilters: Record<string, string[]> = {};
+  const customKeys: string[] = [];
+  for (const [k, v] of params.entries()) {
+    if (!k.startsWith('cf_')) continue;
+    const fieldKey = k.slice(3);
+    if (!/^[a-z0-9_]{1,40}$/.test(fieldKey)) continue;
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    let list = customFilters[fieldKey];
+    if (!list) {
+      if (customKeys.length >= 3) continue;
+      customKeys.push(fieldKey);
+      list = [];
+      customFilters[fieldKey] = list;
+    }
+    if (!list.includes(trimmed)) {
+      list.push(trimmed);
+    }
+  }
+  const customPayload: Record<string, string | string[]> | undefined =
+    customKeys.length > 0
+      ? Object.fromEntries(
+          customKeys.map((k) => {
+            const vals = customFilters[k] ?? [];
+            return [k, vals.length === 1 ? (vals[0] ?? '') : vals];
+          }),
+        )
+      : undefined;
   const input: BillListInput = {
     sort,
     limit: 100,
@@ -92,6 +120,7 @@ export function readView(params: URLSearchParams) {
         : tab.id === 'awaiting_approval'
           ? [tab.id]
           : undefined,
+    custom: customPayload,
   };
   return {
     tab,
@@ -107,6 +136,7 @@ export function readView(params: URLSearchParams) {
     min,
     max,
     q,
+    customFilters,
     input,
   };
 }
@@ -121,6 +151,11 @@ export const clearFilters = {
   status: null,
   q: null,
 };
+
+export function clearFiltersFor(view: View): Record<string, null> {
+  const customClears = Object.fromEntries(Object.keys(view.customFilters).map((k) => [`cf_${k}`, null]));
+  return { ...clearFilters, ...customClears };
+}
 
 function localDay(d: Date) {
   return [

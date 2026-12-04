@@ -28,6 +28,7 @@ pub struct List {
     cursor: Option<String>,
     #[serde(default)]
     counts: bool,
+    custom: Option<Value>,
     /// With mine: also bills waiting on you that the approval rules keep
     /// you from approving (the inbox shows them as waiting on others).
     #[serde(skip)]
@@ -236,6 +237,16 @@ async fn sql_filter(
         ),
         None => input.vendor_ids.clone(),
     };
+    let cf_defs = super::super::custom_fields::load_defs(cx).await?;
+    let custom = super::super::custom_fields::parse_filter(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        input.custom.as_ref(),
+    )?;
+    let custom_text_keys = payvy_domain::custom_fields::text_keys_for(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+    );
     Ok(Filter {
         recorded: None,
         still_open: Vec::new(),
@@ -257,6 +268,8 @@ async fn sql_filter(
             None => query::list_time(&mut cx.tx).await?,
         },
         adjustments: store::disputed_payables(&mut cx.tx).await?,
+        custom_text_keys,
+        custom,
     })
 }
 

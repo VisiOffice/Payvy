@@ -341,7 +341,16 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     };
     let dispute = store::current_for_bill(&mut cx.tx, bill.id).await?;
     let (disputed_cents, payable_cents) = payable(cx, &bill).await?;
-    Ok(json!({
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let mut bill_json = json!(bill);
+    super::custom_fields::attach_read_fields(
+        &mut bill_json,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        &bill.custom,
+        false,
+    );
+    let mut out = json!({
         "dispute": dispute, "invoiced_cents": bill.amount_cents,
         "disputed_cents": disputed_cents, "payable_cents": payable_cents,
         "arrivals": arrivals,
@@ -358,7 +367,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "card_on_file": card_on_file,
         "invoice_review": invoice_review,
         "invoice_review_pages_changed": invoice_review_pages_changed,
-        "bill": bill,
+        "bill": bill_json,
         "lines": lines,
         "progress": progress,
         "approval": approval,
@@ -371,7 +380,15 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "documents": documents,
         "arrangement": arrangement,
         "history": history,
-    }))
+    });
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        &bill.custom,
+        false,
+    );
+    Ok(out)
 }
 
 fn status_name(p: &Progress) -> &'static str {
@@ -426,6 +443,12 @@ pub struct Create {
     pages: Option<Vec<u32>>,
     /// The document's pages.version the caller saw.
     expected_version: Option<i32>,
+    /// Company-defined custom field values keyed by field key.
+    custom: Option<Value>,
+    /// Internal-only: skip `required` check for system-generated remainder bills
+    /// created by `bill.dispute_close` so a required field never blocks dispute closure.
+    #[serde(skip)]
+    skip_required_custom: bool,
 }
 
 pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, CommandError> {
@@ -506,6 +529,25 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         due_date,
     )
     .map_err(|e| CommandError::Invalid(e.to_string()))?;
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let custom_outcome = if input.skip_required_custom {
+        payvy_domain::custom_fields::validate_and_merge_write(
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &json!({}),
+            input.custom.as_ref(),
+            false,
+        )
+        .map_err(CommandError::Invalid)?
+    } else {
+        super::custom_fields::validate_write(
+            cx,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &json!({}),
+            input.custom.as_ref(),
+        )?
+    };
     for line in &input.lines {
         if let Some(q) = &line.quantity
             && payvy_domain::invoice_evidence::quantity_micro(q).is_none()
@@ -609,16 +651,18 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     if let Some(r) = &review {
         store::link_invoice_review(&mut cx.tx, cx.org, id, r.id).await?;
     }
-    cx.emit(
-        "bill.created",
-        id,
-        json!({ "bill_id": id, "vendor_id": vendor.id, "invoice_number": invoice_number,
+    if custom_outcome.changed {
+        store::custom_fields::set_bill_custom(&mut cx.tx, id, &custom_outcome.merged).await?;
+    }
+    let mut created_payload = json!({ "bill_id": id, "vendor_id": vendor.id, "invoice_number": invoice_number,
                 "amount_cents": input.amount_cents, "workflow_id": workflow_id, "duplicate_allowed": input.allow_duplicate,
                 "extraction_id": input.extraction_id, "corrected": corrected, "review_id": input.review_id,
                 "arrangement_id": arrangement_id, "document_id": document_id,
-                "split_from": split_from }),
-    )
-    .await?;
+                "split_from": split_from });
+    if !custom_outcome.after.is_empty() {
+        created_payload["custom"] = Value::Object(custom_outcome.after);
+    }
+    cx.emit("bill.created", id, created_payload).await?;
     if let Some(doc) = document_id {
         documents::file_with_bill(cx, doc, id).await?;
     }
@@ -807,6 +851,7 @@ async fn list_rows(
             .filter(|(_, status)| super::payments::is_live(status))
             .map(|(id, _)| id)
             .collect();
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
     let mut out = Vec::new();
     for entry in entries {
         let bill = &entry.bill;
@@ -864,7 +909,15 @@ async fn list_rows(
         );
         let row_payable = entry.payable;
         let row_disputed = bill.amount_cents - row_payable;
-        let mut item = json!({ "bill": bill, "progress": progress.map(|p| p.status),
+        let mut bill_json = json!(bill);
+        super::custom_fields::attach_read_fields(
+            &mut bill_json,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &bill.custom,
+            false,
+        );
+        let mut item = json!({ "bill": bill_json, "progress": progress.map(|p| p.status),
             "disputed_cents": row_disputed, "payable_cents": row_payable,
             "can_release": releaseable, "overridden_by": overridden_by,
             "received_count": received_count,
@@ -872,6 +925,13 @@ async fn list_rows(
             "has_po_suggestion": po_suggestion_bills.contains(&bill.id),
             "grouped": grouped_ids.contains(&bill.id),
             "outside_payment": outside_payment });
+        super::custom_fields::attach_read_fields(
+            &mut item,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &bill.custom,
+            false,
+        );
         if let Some(t) = approval {
             item["approval"] = json!(t);
         }
@@ -892,6 +952,49 @@ pub struct Get {
 
 pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     detail(cx, input.bill_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    bill_id: Uuid,
+    custom: Value,
+}
+
+/// Updates company-defined custom fields on a bill. Emits `bill.custom_changed`
+/// with old and new values; a no-op is refused.
+pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandError> {
+    let bill = store::get_bill(&mut cx.tx, input.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if bill.state == State::Void {
+        return Err(CommandError::Conflict(
+            "voided bills cannot be edited".into(),
+        ));
+    }
+    let defs = super::custom_fields::load_defs(cx).await?;
+    let outcome = super::custom_fields::validate_write(
+        cx,
+        &defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        &bill.custom,
+        Some(&input.custom),
+    )?;
+    if !outcome.changed {
+        return Err(CommandError::Conflict("no custom fields changed".into()));
+    }
+    store::custom_fields::set_bill_custom(&mut cx.tx, bill.id, &outcome.merged).await?;
+    cx.emit(
+        "bill.custom_changed",
+        bill.id,
+        json!({
+            "bill_id": bill.id,
+            "from": outcome.before,
+            "to": outcome.after,
+        }),
+    )
+    .await?;
+    detail(cx, bill.id).await
 }
 
 // ── Revised invoices ────────────────────────────────────────────────────────
@@ -1289,6 +1392,8 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
                 service_address: bill.service_address.clone(),
                 pages: None,
                 expected_version: None,
+                custom: None,
+                skip_required_custom: true,
             },
         )
         .await?;

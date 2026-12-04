@@ -16,6 +16,7 @@ import { WaitingBills } from '../bills/WaitingBills';
 import { typing as typingIn } from '../documents/InboxViews';
 import { FilterChips, ListFilters, type Vendor } from '../bills/ListFilters';
 import { readView, sorts, tabs, type TabId, type Update } from '../bills/view';
+import type { CustomFieldDef } from '../customFields/CustomFields';
 import { money } from '../money';
 
 interface Total {
@@ -91,6 +92,7 @@ function AllBills() {
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState(new Set<string>());
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
   const [vendorError, setVendorError] = useState('');
   const generation = useRef(0);
   const loading = useRef(false);
@@ -103,6 +105,11 @@ function AllBills() {
       .catch((e) => {
         if (live) setVendorError(e.message);
       });
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { include_retired: true, applies_to: 'bill' })
+      .then((r) => {
+        if (live) setCustomDefs(r.result.custom_fields);
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
@@ -196,7 +203,7 @@ function AllBills() {
       </div>
       <div className="payvy-bill-toolbar">
         <Search value={view.q ?? ''} update={update} onPending={setTyping} />
-        <ListFilters view={view} vendors={vendors} error={vendorError} update={update} />
+        <ListFilters view={view} vendors={vendors} customDefs={customDefs} error={vendorError} update={update} />
         <Selector
           label="Sort bills"
           isLabelHidden
@@ -206,7 +213,7 @@ function AllBills() {
           width={165}
         />
       </div>
-      <FilterChips view={view} vendors={vendors} update={update} />
+      <FilterChips view={view} vendors={vendors} customDefs={customDefs} update={update} />
       <section
         id="bill-results"
         role="region"

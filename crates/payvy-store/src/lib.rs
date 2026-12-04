@@ -11,6 +11,7 @@ mod invoice_reviews;
 pub use invoice_reviews::*;
 mod ledger;
 pub use ledger::*;
+pub mod custom_fields;
 mod disputes;
 pub use disputes::*;
 pub mod nacha;
@@ -404,6 +405,8 @@ pub struct Vendor {
     /// Who owns the relationship (request workflows). A Vendor owner sees
     /// only the vendors they own.
     pub owner_actor: Option<String>,
+    /// Company-defined custom field values (JSON object keyed by field key).
+    pub custom: serde_json::Value,
 }
 
 fn vendor(r: &PgRow) -> Vendor {
@@ -415,6 +418,7 @@ fn vendor(r: &PgRow) -> Vendor {
         remittance_email: r.get("remittance_email"),
         remittance_mode: r.get("remittance_mode"),
         owner_actor: r.get("owner_actor"),
+        custom: r.get("custom"),
     }
 }
 
@@ -426,7 +430,7 @@ pub async fn set_vendor_owner(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET owner_actor = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(owner)
@@ -438,10 +442,49 @@ pub async fn set_vendor_owner(
 /// The vendors one person owns, by name.
 pub async fn vendors_owned_by(tx: &mut Tx, owner: &str) -> anyhow::Result<Vec<Vendor>> {
     let rows = sqlx::query(
-        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor
+        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom
          FROM vendors WHERE owner_actor = $1 ORDER BY lower(name)",
     )
     .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(vendor).collect())
+}
+
+/// The vendors one person owns, optionally filtered by `q` and up to 3 custom
+/// field filter slots.
+pub async fn vendors_owned_by_filtered(
+    tx: &mut Tx,
+    owner: &str,
+    q: Option<&str>,
+    text_keys: &[String],
+    slots: &payvy_domain::custom_fields::CustomFilterSlots,
+) -> anyhow::Result<Vec<Vendor>> {
+    let rows = sqlx::query(
+        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom
+         FROM vendors v
+         WHERE v.owner_actor = $1
+           AND ($2::text IS NULL OR strpos(lower(v.name), lower($2)) > 0
+                OR strpos(lower(coalesce(v.email, '')), lower($2)) > 0
+                OR EXISTS (
+                    SELECT 1 FROM unnest($3::text[]) AS tk
+                    WHERE jsonb_typeof(v.custom->tk) = 'string'
+                      AND strpos(lower(v.custom->>tk), lower($2)) > 0
+                ))
+           AND ($4::text IS NULL OR (v.custom ? $4 AND (v.custom->>$4) = ANY($5::text[])))
+           AND ($6::text IS NULL OR (v.custom ? $6 AND (v.custom->>$6) = ANY($7::text[])))
+           AND ($8::text IS NULL OR (v.custom ? $8 AND (v.custom->>$8) = ANY($9::text[])))
+         ORDER BY lower(v.name)",
+    )
+    .bind(owner)
+    .bind(q)
+    .bind(text_keys)
+    .bind(slots.key(0))
+    .bind(slots.vals(0))
+    .bind(slots.key(1))
+    .bind(slots.vals(1))
+    .bind(slots.key(2))
+    .bind(slots.vals(2))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(vendor).collect())
@@ -456,7 +499,7 @@ pub async fn insert_vendor(
 ) -> anyhow::Result<Vendor> {
     let row = sqlx::query(
         "INSERT INTO vendors (id, org_id, name, email, terms_days) VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(Uuid::new_v4())
     .bind(org_id)
@@ -469,7 +512,7 @@ pub async fn insert_vendor(
 }
 
 pub async fn get_vendor(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Vendor>> {
-    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor FROM vendors WHERE id = $1")
+    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom FROM vendors WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -487,7 +530,7 @@ pub async fn update_vendor(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET name = $2, email = $3, terms_days = $4 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(name)
@@ -505,7 +548,7 @@ pub async fn set_vendor_remittance_email(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET remittance_email = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(email)
@@ -521,7 +564,7 @@ pub async fn set_vendor_remittance_mode(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET remittance_mode = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(mode)
@@ -544,16 +587,49 @@ pub struct VendorSummary {
 }
 
 pub async fn list_vendors(tx: &mut Tx) -> anyhow::Result<Vec<VendorSummary>> {
+    list_vendors_filtered(
+        tx,
+        None,
+        &[],
+        &payvy_domain::custom_fields::CustomFilterSlots::default(),
+    )
+    .await
+}
+
+pub async fn list_vendors_filtered(
+    tx: &mut Tx,
+    q: Option<&str>,
+    text_keys: &[String],
+    slots: &payvy_domain::custom_fields::CustomFilterSlots,
+) -> anyhow::Result<Vec<VendorSummary>> {
     let rows = sqlx::query(
-        "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode, v.owner_actor,
+        "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode, v.owner_actor, v.custom,
                 count(b.id) AS open_bills, coalesce(sum(b.amount_cents), 0)::bigint AS open_cents,
                 EXISTS (SELECT 1 FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'active')
                     AS own_workflow,
                 (SELECT count(*) FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'proposed')
                     AS workflow_proposals
          FROM vendors v LEFT JOIN bills b ON b.vendor_id = v.id AND b.state = 'open'
+         WHERE ($1::text IS NULL OR strpos(lower(v.name), lower($1)) > 0
+                OR strpos(lower(coalesce(v.email, '')), lower($1)) > 0
+                OR EXISTS (
+                    SELECT 1 FROM unnest($2::text[]) AS tk
+                    WHERE jsonb_typeof(v.custom->tk) = 'string'
+                      AND strpos(lower(v.custom->>tk), lower($1)) > 0
+                ))
+           AND ($3::text IS NULL OR (v.custom ? $3 AND (v.custom->>$3) = ANY($4::text[])))
+           AND ($5::text IS NULL OR (v.custom ? $5 AND (v.custom->>$5) = ANY($6::text[])))
+           AND ($7::text IS NULL OR (v.custom ? $7 AND (v.custom->>$7) = ANY($8::text[])))
          GROUP BY v.id ORDER BY lower(v.name)",
     )
+    .bind(q)
+    .bind(text_keys)
+    .bind(slots.key(0))
+    .bind(slots.vals(0))
+    .bind(slots.key(1))
+    .bind(slots.vals(1))
+    .bind(slots.key(2))
+    .bind(slots.vals(2))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
@@ -816,6 +892,8 @@ pub struct Bill {
     pub po_reference: Option<String>,
     /// Where the work was done, as the invoice printed it.
     pub service_address: Option<String>,
+    /// Company-defined custom field values (JSON object keyed by field key).
+    pub custom: serde_json::Value,
 }
 
 macro_rules! bill_cols {
@@ -823,7 +901,7 @@ macro_rules! bill_cols {
         "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_date,
     b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by,
     b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
-    b.po_reference, b.service_address"
+    b.po_reference, b.service_address, b.custom"
     };
 }
 
@@ -854,6 +932,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
         policy_version_id: r.get("policy_version_id"),
         po_reference: r.get("po_reference"),
         service_address: r.get("service_address"),
+        custom: r.get("custom"),
     })
 }
 

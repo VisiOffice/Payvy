@@ -11,6 +11,7 @@ pub struct Create {
     name: String,
     email: Option<String>,
     terms_days: Option<i32>,
+    custom: Option<Value>,
 }
 
 pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandError> {
@@ -19,7 +20,15 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
     if input.terms_days.is_some_and(|d| !(0..=365).contains(&d)) {
         return Err(CommandError::Invalid("terms_days is 0 to 365".into()));
     }
-    let v = store::insert_vendor(
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let custom_outcome = super::custom_fields::validate_write(
+        cx,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+        &json!({}),
+        input.custom.as_ref(),
+    )?;
+    let mut v = store::insert_vendor(
         &mut cx.tx,
         cx.org,
         &name,
@@ -27,29 +36,89 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
         input.terms_days,
     )
     .await?;
-    cx.emit(
-        "vendor.created",
-        v.id,
-        json!({ "vendor_id": v.id, "name": v.name }),
-    )
-    .await?;
-    Ok(json!(v))
+    if custom_outcome.changed {
+        store::custom_fields::set_vendor_custom(&mut cx.tx, v.id, &custom_outcome.merged).await?;
+        v.custom = custom_outcome.merged;
+    }
+    let mut created_payload = json!({ "vendor_id": v.id, "name": v.name });
+    if !custom_outcome.after.is_empty() {
+        created_payload["custom"] = Value::Object(custom_outcome.after);
+    }
+    cx.emit("vendor.created", v.id, created_payload).await?;
+    let mut out = json!(v);
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+        &v.custom,
+        false,
+    );
+    Ok(out)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct List {
+    q: Option<String>,
+    custom: Option<Value>,
 }
 
 /// Every vendor, with company-wide access. A Vendor owner alone sees only
 /// the vendors they own, and only what isn't the company's business: no
 /// open bill totals or workflow details.
-pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
+pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let slots = super::custom_fields::parse_filter(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+        input.custom.as_ref(),
+    )?;
+    let text_keys = payvy_domain::custom_fields::text_keys_for(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+    );
+    let q = text(input.q);
     if !requests::company_wide(cx) {
-        let mine = store::vendors_owned_by(&mut cx.tx, &cx.actor.name).await?;
+        let mine = store::vendors_owned_by_filtered(
+            &mut cx.tx,
+            &cx.actor.name,
+            q.as_deref(),
+            &text_keys,
+            &slots,
+        )
+        .await?;
         let mut out = Vec::new();
         for v in mine {
             let setup = payment_setup(cx, v.id).await?;
-            out.push(owner_summary(&v, setup));
+            let mut row = owner_summary(&v, setup);
+            super::custom_fields::attach_read_fields(
+                &mut row,
+                &cf_defs,
+                payvy_domain::custom_fields::EntityKind::Vendor,
+                &v.custom,
+                false,
+            );
+            out.push(row);
         }
         return Ok(json!({ "vendors": out, "scope": "owned" }));
     }
-    Ok(json!({ "vendors": store::list_vendors(&mut cx.tx).await?, "scope": "company" }))
+    let rows = store::list_vendors_filtered(&mut cx.tx, q.as_deref(), &text_keys, &slots).await?;
+    let vendors: Vec<Value> = rows
+        .into_iter()
+        .map(|s| {
+            let raw_custom = s.vendor.custom.clone();
+            let mut row = json!(s);
+            super::custom_fields::attach_read_fields(
+                &mut row,
+                &cf_defs,
+                payvy_domain::custom_fields::EntityKind::Vendor,
+                &raw_custom,
+                false,
+            );
+            row
+        })
+        .collect();
+    Ok(json!({ "vendors": vendors, "scope": "company" }))
 }
 
 /// What a Vendor owner may see of their vendor.
@@ -104,13 +173,28 @@ pub struct Get {
 pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     // Another owner's vendor is "not found", so ids can't be probed.
     let v = requests::visible_vendor(cx, input.vendor_id).await?;
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
     if !requests::company_wide(cx) {
         let setup = payment_setup(cx, v.id).await?;
         let extras = requests::vendor_extras(cx, v.id).await?;
-        return Ok(
-            json!({ "vendor": owner_summary(&v, setup), "documents": extras["documents"],
-                          "requests": extras["requests"], "scope": "owned" }),
+        let mut summary = owner_summary(&v, setup);
+        super::custom_fields::attach_read_fields(
+            &mut summary,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Vendor,
+            &v.custom,
+            false,
         );
+        let mut out = json!({ "vendor": summary, "documents": extras["documents"],
+                              "requests": extras["requests"], "scope": "owned" });
+        super::custom_fields::attach_read_fields(
+            &mut out,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Vendor,
+            &v.custom,
+            false,
+        );
+        return Ok(out);
     }
     let extras = requests::vendor_extras(cx, v.id).await?;
     let accounts = store::vendor_accounts(&mut cx.tx, v.id).await?;
@@ -150,12 +234,26 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let field_examples =
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
     let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
-    Ok(
-        json!({ "vendor": v, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
+    let mut vendor_json = json!(v);
+    super::custom_fields::attach_read_fields(
+        &mut vendor_json,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+        &v.custom,
+        false,
+    );
+    let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
                "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "card_charges": card_charges,
                "open_disputes": open_disputes, "field_examples": field_examples, "page_rules": page_rules,
-               "documents": extras["documents"], "requests": extras["requests"], "scope": "company" }),
-    )
+               "documents": extras["documents"], "requests": extras["requests"], "scope": "company" });
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+        &v.custom,
+        false,
+    );
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -210,6 +308,7 @@ pub struct Update {
     terms_days: Option<Option<i32>>,
     #[serde(default, deserialize_with = "present")]
     owner_actor: Option<Option<String>>,
+    custom: Option<Value>,
 }
 
 /// Changes a vendor's name, email or payment terms. Name and email decide
@@ -276,8 +375,32 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             json!({ "from": current.owner_actor, "to": owner }),
         );
     }
-    if changes.is_empty() {
-        return Ok(json!(current));
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let custom_outcome = if input.custom.is_some() {
+        Some(super::custom_fields::validate_write(
+            cx,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Vendor,
+            &current.custom,
+            input.custom.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let custom_changed = custom_outcome.as_ref().is_some_and(|o| o.changed);
+    if changes.is_empty() && !custom_changed {
+        if input.custom.is_some() {
+            return Err(CommandError::Conflict("no custom fields changed".into()));
+        }
+        let mut out = json!(current);
+        super::custom_fields::attach_read_fields(
+            &mut out,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Vendor,
+            &current.custom,
+            false,
+        );
+        return Ok(out);
     }
     if cx.actor.kind != ActorKind::Person
         && (changes.contains_key("name") || changes.contains_key("email"))
@@ -291,21 +414,51 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             "only a person can change who owns a vendor: the owner sees the vendor and its requests".into(),
         ));
     }
-    let mut v = store::update_vendor(&mut cx.tx, current.id, &name, email.as_deref(), terms_days)
-        .await?
-        .ok_or(CommandError::NotFound("vendor"))?;
-    if owner != current.owner_actor {
-        v = store::set_vendor_owner(&mut cx.tx, current.id, owner.as_deref())
-            .await?
-            .ok_or(CommandError::NotFound("vendor"))?;
+    let mut v = if !changes.is_empty() {
+        let mut updated =
+            store::update_vendor(&mut cx.tx, current.id, &name, email.as_deref(), terms_days)
+                .await?
+                .ok_or(CommandError::NotFound("vendor"))?;
+        if owner != current.owner_actor {
+            updated = store::set_vendor_owner(&mut cx.tx, current.id, owner.as_deref())
+                .await?
+                .ok_or(CommandError::NotFound("vendor"))?;
+        }
+        cx.emit(
+            "vendor.updated",
+            updated.id,
+            json!({ "vendor_id": updated.id, "changes": changes }),
+        )
+        .await?;
+        updated
+    } else {
+        current
+    };
+    if let Some(outcome) = custom_outcome
+        && outcome.changed
+    {
+        store::custom_fields::set_vendor_custom(&mut cx.tx, v.id, &outcome.merged).await?;
+        v.custom = outcome.merged;
+        cx.emit(
+            "vendor.custom_changed",
+            v.id,
+            json!({
+                "vendor_id": v.id,
+                "from": outcome.before,
+                "to": outcome.after,
+            }),
+        )
+        .await?;
     }
-    cx.emit(
-        "vendor.updated",
-        v.id,
-        json!({ "vendor_id": v.id, "changes": changes }),
-    )
-    .await?;
-    Ok(json!(v))
+    let mut out = json!(v);
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Vendor,
+        &v.custom,
+        false,
+    );
+    Ok(out)
 }
 
 #[derive(Deserialize)]

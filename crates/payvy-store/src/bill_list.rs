@@ -40,6 +40,10 @@ pub struct Filter {
     /// Recorded releases whose workflow still waits at an earlier step.
     pub still_open: Vec<Uuid>,
     pub adjustments: (Vec<Uuid>, Vec<i64>),
+    /// Defined `text` custom field keys (matched by `q`).
+    pub custom_text_keys: Vec<String>,
+    /// Up to 3 static custom field exact-match filter slots.
+    pub custom: payvy_domain::custom_fields::CustomFilterSlots,
 }
 
 macro_rules! matching {
@@ -54,10 +58,18 @@ macro_rules! matching {
           AND ($2::text IS NULL OR b.invoice_key=$2)
           AND ($3::text IS NULL OR strpos(lower(v.name),lower($3))>0
                OR strpos(lower(b.invoice_number),lower($3))>0
-               OR ($4::text <> '' AND strpos(split_part(b.invoice_key,'~',1),$4)>0))
+               OR ($4::text <> '' AND strpos(split_part(b.invoice_key,'~',1),$4)>0)
+               OR EXISTS (
+                   SELECT 1 FROM unnest($17::text[]) AS tk
+                   WHERE jsonb_typeof(b.custom->tk) = 'string'
+                     AND strpos(lower(b.custom->>tk), lower($3)) > 0
+               ))
           AND ($13::text[] IS NULL OR b.state=ANY($13))
           AND ($14::uuid[] IS NULL OR b.state <> 'open' OR b.id=ANY($14))
           AND ($15::boolean IS NULL OR ((b.released_at IS NOT NULL AND NOT b.id=ANY($16::uuid[]))=$15))
+          AND ($18::text IS NULL OR (b.custom ? $18 AND (b.custom->>$18) = ANY($19::text[])))
+          AND ($20::text IS NULL OR (b.custom ? $20 AND (b.custom->>$20) = ANY($21::text[])))
+          AND ($22::text IS NULL OR (b.custom ? $22 AND (b.custom->>$22) = ANY($23::text[])))
       ), matches AS (
         SELECT * FROM candidates WHERE ($6::date IS NULL OR filter_date >= $6)
           AND ($7::date IS NULL OR filter_date <= $7)
@@ -83,6 +95,13 @@ macro_rules! bind_filter {
             .bind($ids)
             .bind($f.recorded)
             .bind(&$f.still_open)
+            .bind(&$f.custom_text_keys)
+            .bind($f.custom.key(0))
+            .bind($f.custom.vals(0))
+            .bind($f.custom.key(1))
+            .bind($f.custom.vals(1))
+            .bind($f.custom.key(2))
+            .bind($f.custom.vals(2))
     };
 }
 
@@ -135,26 +154,26 @@ pub async fn page(
                 "SELECT *, (",
                 $key,
                 ")::text AS cursor_value FROM matches
-            WHERE $17::uuid IS NULL OR ((",
+            WHERE $24::uuid IS NULL OR ((",
                 $key,
                 ") ",
                 $op,
-                " $18::text::",
+                " $25::text::",
                 $type,
                 ")
             OR ((",
                 $key,
-                ") IS NULL AND $18::text IS NOT NULL)
+                ") IS NULL AND $25::text IS NOT NULL)
             OR ((",
                 $key,
-                ") IS NOT DISTINCT FROM $18::text::",
+                ") IS NOT DISTINCT FROM $25::text::",
                 $type,
-                " AND id > $17)
+                " AND id > $24)
             ORDER BY ",
                 $key,
                 " ",
                 $dir,
-                " NULLS LAST, id LIMIT $19"
+                " NULLS LAST, id LIMIT $26"
             )
         };
     }
@@ -201,8 +220,8 @@ pub async fn releases_with_prerequisites(
             matching!(),
             "SELECT m.*,m.received_at::text AS cursor_value FROM matches m
              LEFT JOIN workflows w ON w.id=m.workflow_id
-             WHERE m.released_at IS NOT NULL AND NOT m.id=ANY($17::uuid[])
-             AND coalesce(jsonb_array_length(w.definition->'steps')>1,$18)"
+             WHERE m.released_at IS NOT NULL AND NOT m.id=ANY($24::uuid[])
+             AND coalesce(jsonb_array_length(w.definition->'steps')>1,$25)"
         )),
         f,
         Some(&["open".to_owned()][..]),

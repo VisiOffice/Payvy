@@ -10,6 +10,12 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
+import {
+  CustomValuesEditor,
+  draftsToPayload,
+  toDraftString,
+  type CustomFieldDef,
+} from '../customFields/CustomFields';
 
 export interface VendorFields {
   id: string;
@@ -17,6 +23,7 @@ export interface VendorFields {
   email: string | null;
   terms_days: number | null;
   owner_actor?: string | null;
+  custom?: Record<string, unknown>;
 }
 
 /** Without `vendor` it adds one; with it, it edits that vendor. */
@@ -31,11 +38,28 @@ export function VendorDialog({ vendor, onClose, onSaved }: {
   const [terms, setTerms] = useState(vendor?.terms_days == null ? '' : String(vendor.terms_days));
   const [owner, setOwner] = useState(vendor?.owner_actor ?? '');
   const [people, setPeople] = useState<{ actor: string; name: string }[]>([]);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
+  const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
+  const [initialCustom, setInitialCustom] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (vendor) run<{ people: { actor: string; name: string }[] }>('request.people', {}).then((r) => setPeople(r.result.people), () => {});
+  }, [vendor]);
+
+  useEffect(() => {
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { applies_to: 'vendor' })
+      .then((r) => {
+        setCustomDefs(r.result.custom_fields);
+        const init: Record<string, string> = {};
+        for (const def of r.result.custom_fields) {
+          init[def.key] = toDraftString(vendor?.custom?.[def.key]);
+        }
+        setCustomDrafts(init);
+        setInitialCustom(init);
+      })
+      .catch(() => {});
   }, [vendor]);
 
   useEffect(() => {
@@ -54,15 +78,25 @@ export function VendorDialog({ vendor, onClose, onSaved }: {
     setError(null);
     try {
       const fields = { name: name.trim(), email: email.trim() || null, terms_days: termsDays };
+      const customChanged = customDefs.some(
+        (d) => (customDrafts[d.key] ?? '').trim() !== (initialCustom[d.key] ?? '').trim(),
+      );
+      const customPayload = vendor
+        ? customChanged
+          ? draftsToPayload(customDefs, customDrafts, true)
+          : undefined
+        : draftsToPayload(customDefs, customDrafts, false);
       const r = vendor
         ? await run<VendorFields>('vendor.update', {
             vendor_id: vendor.id, ...fields,
             ...((vendor.owner_actor ?? '') !== owner ? { owner_actor: owner || null } : {}),
+            ...(customPayload ? { custom: customPayload } : {}),
           })
         : await run<VendorFields>('vendor.create', {
             name: fields.name,
             ...(fields.email ? { email: fields.email } : {}),
             ...(fields.terms_days !== null ? { terms_days: fields.terms_days } : {}),
+            ...(customPayload && Object.keys(customPayload).length > 0 ? { custom: customPayload } : {}),
           });
       await onSaved(r.result);
     } catch (e) {
@@ -96,6 +130,15 @@ export function VendorDialog({ vendor, onClose, onSaved }: {
           <Selector label="Owner" value={owner} onChange={setOwner} isDisabled={busy}
             description="Who owns the relationship. A Vendor owner sees only the vendors they own."
             options={[{ value: '', label: 'Nobody' }, ...people.map((p) => ({ value: p.actor, label: p.name }))]} />
+        )}
+        {customDefs.length > 0 && (
+          <CustomValuesEditor
+            defs={customDefs}
+            entity="vendor"
+            values={customDrafts}
+            onChange={setCustomDrafts}
+            disabled={busy}
+          />
         )}
         {!termsOk && <Banner status="warning" title="Payment terms are 0 to 365 days" />}
         {same && (

@@ -294,6 +294,18 @@ Conventions follow Visirent (`~/Code/visirent`).
   `vendor.invite_payee`. The Vendor owner role (`Role::reads_company` is false) sees only
   vendors whose `owner_actor` it is and requests it is party to; every company read needs
   `Permission::Read`, which it lacks. See `docs/requests.md`.
+- **Custom fields never drive Payvy behaviour** (`payvy_domain::custom_fields`,
+  `commands/custom_fields.rs`, migration 0061). Defined per company (max 30 live, Admin
+  person-only, never deleted, choice values added/retired never renamed) and stored on the
+  entity (`bills.custom`, `vendors.custom`, existing `purchase_orders.metadata`). No workflow,
+  approval, matching, card, limit, or payment code may read a custom field (enforced by
+  `custom_fields_never_drive_behavior`). Bank words (`requests::mentions_bank`) and
+  account/card number patterns are refused at define and write. `required` applies only to
+  person saves and never blocks agents, PO senders (`po.upsert`), email import, extraction, or
+  payments. PO sender metadata is never refused by custom field definitions; mismatched values
+  show as unrecognised and undefined keys stay in `other_metadata`. Filtering uses 3 static SQL
+  slots (`custom`) plus `q` on `text` fields; Vendor owners see only vendor definitions and
+  custom values on their own vendors. See `docs/custom-fields.md`.
 - **Outgoing webhooks are nudges, not truth** (`webhook.*`, Admin person-only, migration 0058,
   `webhook_worker`). A delivery lists event ids and kinds only — never payloads — signed with
   HMAC-SHA256 in Mercury's header shape against a sealed secret shown once (24h overlap on
