@@ -19,6 +19,24 @@ Conventions follow Visirent (`~/Code/visirent`).
   tokens authenticate only `/mcp` (never `/api/commands`), and removing an approver or their Admin
   role revokes their connections in the same transaction. See `docs/agent-connections.md`.
   Don't clear `person_only` to make an agent flow easier.
+- **OpenID Connect SSO vouches only for existing people in one company** (`oidc.rs`, `sso_auth.rs`,
+  `commands/sso.rs`, `dns.rs`, migration 0059). General OIDC only (no provider-specific code, no
+  provider SDK); RS256 and ES256 ID tokens verified via `ring` (`none`/`HS*` refused), full
+  `iss`/`aud`/`azp`/`exp`/`iat`/`nonce`/`email`/`email_verified` checks, PKCE `S256`, single-use
+  state consumed before outbound HTTP, HttpOnly browser-binding cookie, and webhook-shared SSRF
+  rules (`https://`, no private/loopback IPs, no redirects, bounded responses). Never creates people
+  or sets roles; first sign-in binds `(connection_id, person_id) ↔ sub` and refuses changed `sub`
+  until `sso.reset_person`; non-member, other-company member, and changed `sub` return the identical
+  browser redirect (`/sign-in?sso_error=account`) and differ only in Admin `sso.history`. An SSO
+  session (`auth_method = 'sso'`) expires in `session_hours` (1–24h, default 12) and cannot switch
+  companies. `sso.require { required: true }` is guarded by an active connection and a current SSO
+  session, ends link sessions, and suppresses links for that company; break-glass recovery is
+  operator `sso.disable` (hosted) or `payvy sso disable --org <id>` (self-hosted). Client secrets
+  are sealed under `PAYVY_SECRETS_KEY` and neither secrets nor provider error bodies ever reach
+  results, events, history, or logs. Tenant SSO tables have forced RLS; narrow pre-auth routing
+  tables (`sso_org_routes`, `sso_domain_routes`, `sso_attempt_routes`) hold only opaque lookup keys
+  to `org_id`. Hosted `sso` entitlement gates `sso.configure`/`sso.activate`, and a lapse
+  automatically clears `required` without blocking sign-in or `sso.disable`. See `docs/sso.md`.
 - **Confirmed tier** (release, mark paid, void): preview → single-use token bound to the input →
   commit. A preview runs the real command and rolls back.
 - **A resent invoice stacks, never pays twice.** Every copy of an invoice (vendor +

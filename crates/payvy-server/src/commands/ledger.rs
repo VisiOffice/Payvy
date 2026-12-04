@@ -1355,6 +1355,7 @@ pub async fn execute_job(
         ledger: state.ledger.as_deref(),
         hosted: state.hosted,
         billing: state.billing.as_deref(),
+        txt_resolver: state.txt_resolver.as_ref(),
     };
     let result = run_job(&mut cx, job).await;
     let Cx { tx, .. } = cx;

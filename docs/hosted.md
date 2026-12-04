@@ -7,6 +7,7 @@ enforces both on the server for the browser, the API, MCP and the workers:
 | --- | --- | --- | --- |
 | `reader` | Every paid model call: `document.extract` (direct, retried or a split part), the background reader, and the reads behind *Create N bills* | off | on |
 | `payments` | Every new payment through the bank: `bill.release` with a paying bank, `bill.auto_pay`, and `payments::submit` | on | on |
+| `sso` | Configuring and activating OpenID Connect single sign-on (`sso.configure`, `sso.activate`, turning `sso.require` on) | optional | optional |
 
 On `byoa` the company's own agent reads instead and submits its reading with
 `document.submit_reading`, which Payvy checks like its own (docs/extraction.md). That makes no
@@ -34,13 +35,13 @@ without it), because only the operator can grant a plan. The mode is set explici
 inferred from which secrets are present.
 
 In hosted mode a company with no stored entitlement is **provisional**: reader off, payments
-off. `org.get` returns the company's `plan` (`hosted`, `provisional`, `reader`, `payments`) so
+off, sso off. `org.get` returns the company's `plan` (`hosted`, `provisional`, `reader`, `payments`, `sso`) so
 the app can say so up front; the server still checks on every command.
 
 ## Setting a plan
 
 Only the operator command `entitlement.set` (`/operator/commands/entitlement.set`, or
-`payvy org entitle --org … --reader … --payments … --version …`) changes a plan:
+`payvy org entitle --org … --reader … --payments … --sso … --version …`) changes a plan:
 
 - The `version` must be higher than the stored one. The management app uses its own ordering
   (for example the Stripe event's time), so a late or reordered call can't undo a newer one.
@@ -53,7 +54,8 @@ An outage of the management app changes nothing: only an explicit `entitlement.s
 
 ## What a lapse never stops
 
-- Signing in, reading, exporting, and the audit history.
+- Signing in (including existing SSO connections), reading, exporting, and the audit history.
+- `sso.disable`: turning SSO off is never blocked. If a company had *Require single sign-on* on when `sso` is removed, `entitlement.set` automatically turns `required` off (and records `sso.required_changed`) so a billing lapse can never lock a company out.
 - `payment.refresh`, bank webhooks and the payment checker, so settlements and ACH returns
   still land.
 - Resending an attempt that is already `submitting`, with its own idempotency key.

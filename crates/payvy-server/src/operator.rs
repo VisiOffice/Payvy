@@ -175,7 +175,7 @@ async fn run_command(
 }
 
 /// Runs one operator command (`org.create`, `org.list`, `usage.summary`,
-/// `entitlement.set`, `entitlement.get`).
+/// `entitlement.set`, `entitlement.get`, `sso.disable`).
 pub async fn run(
     state: &AppState,
     name: &str,
@@ -198,6 +198,7 @@ pub async fn run(
         "usage.summary" => (usage_summary(state, parse(&input)?).await?, Vec::new()),
         "entitlement.set" => set_entitlement(state, parse(&input)?, preview).await?,
         "entitlement.get" => (get_entitlement(state, parse(&input)?).await?, Vec::new()),
+        "sso.disable" => disable_sso(state, parse(&input)?, preview).await?,
         other => return Err(CommandError::Unknown(other.to_owned())),
     };
 
@@ -397,6 +398,8 @@ struct SetEntitlementInput {
     org_id: Uuid,
     reader: bool,
     payments: bool,
+    #[serde(default)]
+    sso: bool,
     version: i64,
 }
 
@@ -417,6 +420,7 @@ async fn set_entitlement(
                 org_id: input.org_id,
                 reader: input.reader,
                 payments: input.payments,
+                sso: input.sso,
                 version: input.version,
                 now: (state.clock)(),
                 actor: "operator",
@@ -425,11 +429,26 @@ async fn set_entitlement(
         )
         .await?;
     match outcome {
-        SetEntitlementOutcome::Changed { before, after } => Ok((
-            json!({ "changed": true, "before": before, "entitlement": after,
-                    "in_force": crate::entitlements::view(true, Some(&after)) }),
-            vec!["entitlement.set".to_owned()],
-        )),
+        SetEntitlementOutcome::Changed {
+            before,
+            after,
+            sso_required_turned_off,
+        } => {
+            let mut events = vec!["entitlement.set".to_owned()];
+            if sso_required_turned_off {
+                events.push("sso.required_changed".to_owned());
+            }
+            Ok((
+                json!({
+                    "changed": true,
+                    "before": before,
+                    "entitlement": after,
+                    "in_force": crate::entitlements::view(true, Some(&after)),
+                    "sso_required_turned_off": sso_required_turned_off,
+                }),
+                events,
+            ))
+        }
         SetEntitlementOutcome::Replayed(current) => Ok((
             json!({ "changed": false, "entitlement": current,
                     "in_force": crate::entitlements::view(true, Some(&current)) }),
@@ -467,6 +486,84 @@ async fn get_entitlement(
         "entitlement": stored,
         "in_force": crate::entitlements::view(true, stored.as_ref()),
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisableSsoInput {
+    org_id: Uuid,
+    reason: Option<String>,
+}
+
+/// Break-glass recovery for hosted operators and self-hosted CLI: disables SSO
+/// and clears `required` so an Admin can sign in with an emailed link again.
+async fn disable_sso(
+    state: &AppState,
+    input: DisableSsoInput,
+    preview: bool,
+) -> Result<(Value, Vec<String>), CommandError> {
+    let reason = match input.reason.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(r) => {
+            if r.chars().count() > 500 || r.chars().any(char::is_control) {
+                return Err(CommandError::Invalid(
+                    "reason must be at most 500 printable characters".into(),
+                ));
+            }
+            Some(r.to_owned())
+        }
+    };
+    let now = (state.clock)();
+    let mut tx = state.store.begin(input.org_id).await?;
+    if payvy_store::organization(&mut tx, input.org_id)
+        .await?
+        .is_none()
+    {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+        return Err(CommandError::NotFound("organization"));
+    }
+    payvy_store::sso::lock_sso(&mut tx, input.org_id).await?;
+    let Some(conn) = payvy_store::sso::get_connection_for_update(&mut tx).await? else {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+        return Err(CommandError::NotFound("sso connection"));
+    };
+    if conn.status == "disabled" && !conn.required {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+        return Err(CommandError::Conflict(
+            "single sign-on is already disabled".into(),
+        ));
+    }
+    let was_required = conn.required;
+    let updated =
+        payvy_store::sso::set_status(&mut tx, conn.id, "disabled", false, "operator", now).await?;
+    payvy_store::append_event(
+        &mut tx,
+        input.org_id,
+        "sso.disabled",
+        Some(updated.id),
+        "operator",
+        &json!({
+            "connection_id": updated.id,
+            "was_required": was_required,
+            "break_glass": true,
+            "reason": reason,
+        }),
+        now,
+    )
+    .await?;
+    if preview {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+    } else {
+        tx.commit().await.map_err(anyhow::Error::from)?;
+    }
+    Ok((
+        json!({
+            "org_id": input.org_id,
+            "connection": updated,
+            "was_required": was_required,
+        }),
+        vec!["sso.disabled".to_owned()],
+    ))
 }
 
 fn summary_fields(s: &AiUsageSummary) -> Value {

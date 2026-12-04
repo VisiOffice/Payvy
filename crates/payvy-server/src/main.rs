@@ -71,6 +71,10 @@ enum Command {
         /// The same for a sandbox Rho connection.
         #[arg(long, env = "PAYVY_RHO_SANDBOX_URL")]
         rho_sandbox_url: Option<String>,
+        /// Debug builds only: local HTTP stub for SSO DNS TXT verification
+        /// in end-to-end tests (`http://127.0.0.1:...`).
+        #[arg(long, env = "PAYVY_SSO_TEST_DNS_URL")]
+        sso_test_dns_url: Option<String>,
         /// Where Mercury can reach this server, e.g. https://dev.payvy.com.
         /// Connecting Mercury then registers a webhook at
         /// {url}/webhooks/mercury/… so payment updates arrive at once.
@@ -115,6 +119,14 @@ enum Command {
         org: uuid::Uuid,
         #[command(subcommand)]
         command: KeyCommand,
+    },
+    /// Break-glass single sign-on recovery for self-hosted installs.
+    Sso {
+        /// Organization UUID (defaults to the initial single-company org).
+        #[arg(long, global = true, default_value_t = payvy_store::DEFAULT_ORG)]
+        org: uuid::Uuid,
+        #[command(subcommand)]
+        command: SsoCommand,
     },
 }
 
@@ -336,6 +348,9 @@ enum OrgCommand {
         /// This company may send new payments through its bank.
         #[arg(long, action = clap::ArgAction::Set)]
         payments: bool,
+        /// This company may configure and activate OpenID Connect single sign-on.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        sso: bool,
         #[arg(long)]
         version: i64,
     },
@@ -374,6 +389,17 @@ enum KeyCommand {
         /// A person can approve, release and accept workflows; an agent can't.
         #[arg(long, value_enum)]
         kind: Kind,
+    },
+}
+
+#[derive(Subcommand)]
+enum SsoCommand {
+    /// Disable SSO and turn off SSO requirement for a company so an Admin can
+    /// sign back in with an emailed link.
+    Disable {
+        /// Optional reason recorded in the audit event.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -423,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
             ref nacha_key,
             ref mercury_sandbox_url,
             ref rho_sandbox_url,
+            ref sso_test_dns_url,
             ref webhook_url,
             ref outbound_ip,
             ref web,
@@ -567,6 +594,23 @@ async fn main() -> anyhow::Result<()> {
                 state = state.with_nacha_vault(std::sync::Arc::new(vault));
                 tracing::info!("NACHA file export configured");
             }
+            if let Some(url) = sso_test_dns_url {
+                anyhow::ensure!(
+                    cfg!(debug_assertions),
+                    "PAYVY_SSO_TEST_DNS_URL is for tests and only works in debug builds"
+                );
+                let parsed = reqwest::Url::parse(url)?;
+                anyhow::ensure!(
+                    parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1"),
+                    "PAYVY_SSO_TEST_DNS_URL must be an http://127.0.0.1 URL"
+                );
+                #[cfg(debug_assertions)]
+                {
+                    state = state.with_txt_resolver(std::sync::Arc::new(
+                        payvy_server::dns::HttpTestTxtResolver::new(url.clone())?,
+                    ));
+                }
+            }
             if let Some(raw_origins) = &web.mcp_allowed_origins {
                 let origins: Vec<String> = raw_origins
                     .split(',')
@@ -666,11 +710,12 @@ async fn main() -> anyhow::Result<()> {
                     org,
                     reader,
                     payments,
+                    sso,
                     version,
                 } => (
                     "entitlement.set",
                     serde_json::json!({ "org_id": org, "reader": reader,
-                                        "payments": payments, "version": version }),
+                                        "payments": payments, "sso": sso, "version": version }),
                 ),
                 OrgCommand::Entitlement { org } => {
                     ("entitlement.get", serde_json::json!({ "org_id": org }))
@@ -754,6 +799,24 @@ async fn main() -> anyhow::Result<()> {
                 "Key for {} {actor} in organization {org}. Shown once; store it now.",
                 kind.as_str()
             );
+        }
+        Command::Sso {
+            org,
+            command: SsoCommand::Disable { reason },
+        } => {
+            let store = payvy_store::Store::connect(&database_url()?).await?;
+            let (unused, _) = payvy_server::new_api_key()?;
+            let state = payvy_server::AppState::new(store, &unused);
+            let out = payvy_server::operator::run(
+                &state,
+                "sso.disable",
+                serde_json::json!({ "org_id": org, "reason": reason }),
+                payvy_server::commands::Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out["result"])?);
         }
     }
     Ok(())

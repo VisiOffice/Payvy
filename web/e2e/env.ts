@@ -12,6 +12,8 @@ export const STATE_FILE = path.join(STATE_DIR, 'state.json');
 export const PORT = Number(process.env.PAYVY_E2E_PORT ?? 7431);
 export const MODEL_PORT = Number(process.env.PAYVY_E2E_MODEL_PORT ?? 7432);
 export const BANK_PORT = Number(process.env.PAYVY_E2E_BANK_PORT ?? 7433);
+// 7434 and 7435 are used by wrangler dev (PAYVY_E2E_EDGE_PORT + inspector) in CI.
+export const OIDC_PORT = Number(process.env.PAYVY_E2E_OIDC_PORT ?? 7436);
 export const EDGE_PORT = process.env.PAYVY_E2E_EDGE_PORT ? Number(process.env.PAYVY_E2E_EDGE_PORT) : null;
 export const API_URL = `http://127.0.0.1:${PORT}`;
 export const BASE_URL = `http://127.0.0.1:${EDGE_PORT ?? PORT}`;
@@ -27,11 +29,17 @@ export const S3 = {
 };
 
 export const PERSON = { email: 'robert@example.com', name: 'Robert', actor: 'robert' };
+export const SSO_PERSON = { email: 'sso-admin@sso-corp.test', name: 'SSO Admin', actor: 'sso-admin' };
 
 export interface State {
   /** An agent key (claude-ap) for setting up data the way an agent would. */
   agentKey: string;
   mercuryUrl: string;
+  /** The fake OIDC provider + DNS TXT stub URL for `sso.spec.ts`. */
+  oidcUrl: string;
+  /** Dedicated second company used by `sso.spec.ts` so requiring SSO never
+   *  invalidates the shared `SIGNED_IN` link cookie for other specs. */
+  ssoOrgId: string;
   /** The run's one company. */
   orgId: string;
   serverLog: string;

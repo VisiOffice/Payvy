@@ -37,6 +37,7 @@ mod ramp_health;
 mod reader_key;
 mod remittances;
 mod requests;
+mod sso;
 mod usage;
 mod vendors;
 mod webhooks;
@@ -253,6 +254,7 @@ pub async fn run(
         ledger: state.ledger.as_deref(),
         hosted: state.hosted,
         billing: state.billing.as_deref(),
+        txt_resolver: state.txt_resolver.as_ref(),
     };
     let result = execute(&mut cx, spec.name, &input).await;
     let Cx {
@@ -540,6 +542,17 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "request.complete" => requests::complete(cx, input.clone()).await,
         "request.send_back" => requests::send_back(cx, parse(input)?).await,
         "request.decline" => requests::decline(cx, parse(input)?).await,
+        "sso.get" => sso::get(cx, parse(input)?).await,
+        "sso.configure" => sso::configure(cx, parse(input)?).await,
+        "sso.activate" => sso::activate(cx, parse(input)?).await,
+        "sso.require" => sso::require(cx, parse(input)?).await,
+        "sso.set_session_hours" => sso::set_session_hours(cx, parse(input)?).await,
+        "sso.domain_add" => sso::domain_add(cx, parse(input)?).await,
+        "sso.domain_verify" => sso::domain_verify(cx, parse(input)?).await,
+        "sso.domain_remove" => sso::domain_remove(cx, parse(input)?).await,
+        "sso.reset_person" => sso::reset_person(cx, parse(input)?).await,
+        "sso.disable" => sso::disable(cx, parse(input)?).await,
+        "sso.history" => sso::history(cx, parse(input)?).await,
         other => Err(CommandError::Unknown(other.to_owned())),
     }
 }
@@ -573,6 +586,7 @@ pub(crate) struct Cx<'a> {
     ledger: Option<&'a (dyn payvy_ledger::Ledger + Send + Sync)>,
     hosted: bool,
     billing: Option<&'a crate::billing::Billing>,
+    txt_resolver: &'a dyn crate::dns::TxtResolver,
 }
 
 impl<'a> Cx<'a> {

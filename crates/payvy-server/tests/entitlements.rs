@@ -122,7 +122,7 @@ async fn each_company_has_its_own_plan() {
     .unwrap();
     assert_eq!(
         theirs["result"]["plan"],
-        json!({ "hosted": true, "provisional": true, "reader": false, "payments": false })
+        json!({ "hosted": true, "provisional": true, "reader": false, "payments": false, "sso": false })
     );
 
     // The other company's version history is its own.

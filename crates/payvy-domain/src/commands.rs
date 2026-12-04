@@ -1694,6 +1694,94 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Request,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["request_id","reason"],"properties":{"request_id":{"type":"string","format":"uuid"},"reason":{"type":"string"}}}"#,
     },
+    CommandSpec {
+        name: "sso.get",
+        summary: "Show this company's OpenID Connect single sign-on connection (never the client secret), domains, health, redirect URI, start URL, and bound people.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false}"#,
+    },
+    CommandSpec {
+        name: "sso.configure",
+        summary: "Configure or update OpenID Connect single sign-on for this company. Validates the provider via OIDC discovery on commit and leaves the connection in draft until tested and activated.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["issuer","client_id"],"properties":{"issuer":{"type":"string","description":"HTTPS issuer URL (exact match for discovery issuer and token iss)"},"client_id":{"type":"string","description":"OIDC client ID registered at the provider"},"client_secret":{"type":"string","description":"OIDC client secret (required on initial setup; omit on update to keep the existing secret)"}}}"#,
+    },
+    CommandSpec {
+        name: "sso.activate",
+        summary: "Activate a draft single sign-on connection so people in this company can sign in with it. Refused until a test sign-in has succeeded for the caller.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false}"#,
+    },
+    CommandSpec {
+        name: "sso.require",
+        summary: "Require or stop requiring single sign-on for this company. Turning it on requires an active connection and a current SSO session for this company, ends existing emailed-link sessions, and stops emailed links from signing people into this company.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["required"],"properties":{"required":{"type":"boolean"}}}"#,
+    },
+    CommandSpec {
+        name: "sso.set_session_hours",
+        summary: "Set how long single sign-on sessions stay valid before requiring a fresh sign-in at the provider (1 to 24 hours, default 12).",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["hours"],"properties":{"hours":{"type":"integer","minimum":1,"maximum":24}}}"#,
+    },
+    CommandSpec {
+        name: "sso.domain_add",
+        summary: "Add an email domain to this company's single sign-on connection and generate its DNS TXT verification token.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["domain"],"properties":{"domain":{"type":"string","description":"Domain name, e.g. acme.com"}}}"#,
+    },
+    CommandSpec {
+        name: "sso.domain_verify",
+        summary: "Verify ownership of a domain by checking its DNS TXT record for payvy-verify=<token>.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["domain"],"properties":{"domain":{"type":"string"}}}"#,
+    },
+    CommandSpec {
+        name: "sso.domain_remove",
+        summary: "Remove a domain from this company's single sign-on connection.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["domain"],"properties":{"domain":{"type":"string"}}}"#,
+    },
+    CommandSpec {
+        name: "sso.reset_person",
+        summary: "Clear a person's recorded provider subject binding so their next SSO sign-in binds a new subject.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["actor"],"properties":{"actor":{"type":"string","description":"The person's actor handle in this company"}}}"#,
+    },
+    CommandSpec {
+        name: "sso.disable",
+        summary: "Disable single sign-on for this company and turn off SSO requirement while keeping the saved configuration.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false}"#,
+    },
+    CommandSpec {
+        name: "sso.history",
+        summary: "Recent single sign-on attempts for this company, with coarse outcome word, email address, and timestamp (never tokens).",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum attempts to return (default 50)"}}}"#,
+    },
 ];
 
 /// Cross-company commands exposed only on `/operator/commands/*` to the
@@ -1728,15 +1816,21 @@ pub const OPERATOR_COMMANDS: &[OperatorCommandSpec] = &[
     },
     OperatorCommandSpec {
         name: "entitlement.set",
-        summary: "Set what a company's plan allows: reader (Payvy's built-in invoice reader) and payments (new payments through the bank). Applies only when version is higher than the stored one; the same version with the same values is a replay and changes nothing; a lower version is refused.",
+        summary: "Set what a company's plan allows: reader (Payvy's built-in invoice reader), payments (new payments through the bank), and sso (OpenID Connect single sign-on). Applies only when version is higher than the stored one; the same version with the same values is a replay and changes nothing; a lower version is refused. Removing sso automatically turns off required SSO so a billing lapse never locks a company out.",
         tier: RiskTier::Routine,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["org_id","reader","payments","version"],"properties":{"org_id":{"type":"string","format":"uuid","description":"The company"},"reader":{"type":"boolean","description":"Payvy's built-in reader may read this company's documents"},"payments":{"type":"boolean","description":"This company may release or auto-pay bills through its bank"},"version":{"type":"integer","minimum":1,"description":"Must be higher than the stored version; the caller's own ordering (e.g. a Stripe event time)"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["org_id","reader","payments","version"],"properties":{"org_id":{"type":"string","format":"uuid","description":"The company"},"reader":{"type":"boolean","description":"Payvy's built-in reader may read this company's documents"},"payments":{"type":"boolean","description":"This company may release or auto-pay bills through its bank"},"sso":{"type":"boolean","description":"This company may configure and activate OpenID Connect single sign-on (default false)"},"version":{"type":"integer","minimum":1,"description":"Must be higher than the stored version; the caller's own ordering (e.g. a Stripe event time)"}}}"#,
     },
     OperatorCommandSpec {
         name: "entitlement.get",
-        summary: "A company's stored entitlement and what is in force, in hosted mode (no stored entitlement means provisional: reader and payments off).",
+        summary: "A company's stored entitlement and what is in force, in hosted mode (no stored entitlement means provisional: reader, payments and sso off).",
         tier: RiskTier::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["org_id"],"properties":{"org_id":{"type":"string","format":"uuid","description":"The company"}}}"#,
+    },
+    OperatorCommandSpec {
+        name: "sso.disable",
+        summary: "Break-glass recovery: disable single sign-on and turn off SSO requirement for a company so an Admin can sign in with an emailed link again.",
+        tier: RiskTier::Routine,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["org_id"],"properties":{"org_id":{"type":"string","format":"uuid","description":"The company"},"reason":{"type":"string","maxLength":500,"description":"Optional reason recorded in the audit event"}}}"#,
     },
 ];
 
@@ -1813,7 +1907,11 @@ mod tests {
                 c.person_only,
                 matches!(
                     c.name,
-                    "bank.authorization" | "webhook.list" | "webhook.deliveries"
+                    "bank.authorization"
+                        | "webhook.list"
+                        | "webhook.deliveries"
+                        | "sso.get"
+                        | "sso.history"
                 ),
                 "{}",
                 c.name

@@ -24,6 +24,9 @@ pub enum Need {
     /// A new payment through the bank (`bill.release` with a paying bank,
     /// `bill.auto_pay`, `payments::submit`).
     Payments,
+    /// Configuring or activating single sign-on (`sso.configure`, `sso.activate`).
+    /// A lapse turns `required` off and never blocks signing in or `sso.disable`.
+    Sso,
 }
 
 impl Need {
@@ -35,6 +38,9 @@ impl Need {
             Need::Payments => {
                 "this company's plan doesn't include payments right now: an Admin can check Settings > Billing. You can still pay outside Payvy and record it with bill.mark_paid"
             }
+            Need::Sso => {
+                "this company's plan doesn't include single sign-on right now: an Admin can check Settings > Billing"
+            }
         }
     }
 }
@@ -44,6 +50,7 @@ pub fn allows(stored: Option<&Entitlement>, need: Need) -> bool {
     stored.is_some_and(|e| match need {
         Need::Reader => e.reader,
         Need::Payments => e.payments,
+        Need::Sso => e.sso,
     })
 }
 
@@ -86,13 +93,14 @@ pub async fn auto_read_since(
 /// What a company sees about its own plan (`org.get`).
 pub fn view(hosted: bool, stored: Option<&Entitlement>) -> serde_json::Value {
     if !hosted {
-        return serde_json::json!({ "hosted": false, "reader": true, "payments": true });
+        return serde_json::json!({ "hosted": false, "reader": true, "payments": true, "sso": true });
     }
     serde_json::json!({
         "hosted": true,
         "provisional": stored.is_none(),
         "reader": allows(stored, Need::Reader),
         "payments": allows(stored, Need::Payments),
+        "sso": allows(stored, Need::Sso),
     })
 }
 
@@ -100,11 +108,12 @@ pub fn view(hosted: bool, stored: Option<&Entitlement>) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    fn stored(reader: bool, payments: bool) -> Entitlement {
+    fn stored(reader: bool, payments: bool, sso: bool) -> Entitlement {
         Entitlement {
             org_id: Uuid::nil(),
             reader,
             payments,
+            sso,
             reader_since: None,
             version: 1,
             updated_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
@@ -116,15 +125,19 @@ mod tests {
     fn nothing_stored_is_provisional() {
         assert!(!allows(None, Need::Reader));
         assert!(!allows(None, Need::Payments));
+        assert!(!allows(None, Need::Sso));
     }
 
     #[test]
     fn each_flag_gates_only_its_own_need() {
-        let byoa = stored(false, true);
+        let byoa = stored(false, true, false);
         assert!(!allows(Some(&byoa), Need::Reader));
         assert!(allows(Some(&byoa), Need::Payments));
-        let lapsed = stored(false, false);
+        assert!(!allows(Some(&byoa), Need::Sso));
+        let lapsed = stored(false, false, false);
         assert!(!allows(Some(&lapsed), Need::Payments));
+        let with_sso = stored(true, true, true);
+        assert!(allows(Some(&with_sso), Need::Sso));
     }
 
     #[test]
@@ -132,6 +145,7 @@ mod tests {
         let v = view(false, None);
         assert_eq!(v["reader"], true);
         assert_eq!(v["payments"], true);
+        assert_eq!(v["sso"], true);
         assert_eq!(view(true, None)["provisional"], true);
     }
 }

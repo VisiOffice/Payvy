@@ -10,7 +10,18 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { ApiError, auth, isChoice, type Choice, type Me } from '../api/client';
+import { ApiError, auth, isChoice, isSsoRedirect, type Choice, type Me } from '../api/client';
+
+const TRIED_SSO = 'payvy.sso.tried';
+
+const SSO_ERROR_COPY: Record<string, string> = {
+  account:
+    "Your account couldn't be matched in this company. Ask an Admin to check that you're listed as a person here or reset your sign-in binding.",
+  expired:
+    'That sign-in attempt expired or was opened in a different browser. Try signing in again.',
+  provider:
+    "Your company's identity provider returned an error or couldn't be verified. Try again, or ask an Admin to check single sign-on settings.",
+};
 
 /**
  * Asks for a sign-in link, and opens one: the emailed link lands here with
@@ -20,7 +31,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   usePageTitle('Sign in');
   const navigate = useNavigate();
   const location = useLocation();
-  const requested = (location.state as { from?: string } | null)?.from ?? new URLSearchParams(location.search).get('return_to');
+  const params = new URLSearchParams(location.search);
+  const requested = (location.state as { from?: string } | null)?.from ?? params.get('return_to');
+  const ssoErrorParam = params.get('sso_error');
   const isBillRoute = Boolean(requested && /^\/bills\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requested));
   const isConnectRoute = Boolean(requested && requested.startsWith('/connect/authorize?') && !requested.startsWith('//'));
   const from = requested && (isBillRoute || isConnectRoute) ? requested : '/';
@@ -29,9 +42,24 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   const [email, setEmail] = useState('');
   const [sent, setSent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [ssoError, setSsoError] = useState<string | null>(ssoErrorParam);
+  // After this tab was sent to a company's provider, offer the emailed link
+  // too: the address may belong to another company that has no provider.
+  const [triedSso] = useState(() => {
+    try {
+      return sessionStorage.getItem(TRIED_SSO) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [byLink, setByLink] = useState(false);
   const [redeeming, setRedeeming] = useState(Boolean(token));
   const [choice, setChoice] = useState<Choice | null>(null);
   const redeemed = useRef(false);
+
+  useEffect(() => {
+    setSsoError(ssoErrorParam);
+  }, [ssoErrorParam]);
 
   useEffect(() => {
     // Once, even under StrictMode's double effect: a link works only once.
@@ -60,7 +88,16 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   async function ask() {
     setError(null);
     try {
-      const r = await auth.requestLink(email, from);
+      const r = await auth.requestLink(email, from, byLink);
+      if (isSsoRedirect(r)) {
+        try {
+          sessionStorage.setItem(TRIED_SSO, '1');
+        } catch {
+          // Without storage the option simply isn't offered on return.
+        }
+        window.location.assign(r.sso_redirect);
+        return;
+      }
       setSent(r.message);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Something went wrong. Try again.');
@@ -83,8 +120,37 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
     }
   }
 
-  if (redeeming) {
+  if (ssoError) {
+    const reason = SSO_ERROR_COPY[ssoError] ?? SSO_ERROR_COPY.provider;
+    const back = (link: boolean) => {
+      setByLink(link);
+      setSsoError(null);
+      navigate('/sign-in', { replace: true });
+    };
     return (
+      <Center height="100%">
+        <div>
+          <div className="payvy-signin-brand">
+            <div className="payvy-wordmark">
+              Payvy<span>.</span>
+            </div>
+            <Text type="supporting">Your bills. Your bank. Your rules.</Text>
+          </div>
+          <Card width={420} maxWidth="calc(100vw - 32px)" padding={6}>
+            <VStack gap={4}>
+              <Heading level={1}>We couldn&apos;t sign you in through your company&apos;s provider</Heading>
+              <Text type="supporting">{reason}</Text>
+              <Button label="Back to sign in" variant="primary" width="100%" onClick={() => back(false)} />
+              <Button label="Use an emailed link instead" variant="ghost" width="100%" onClick={() => back(true)} />
+            </VStack>
+          </Card>
+        </div>
+      </Center>
+    );
+  }
+
+  if (redeeming) {
+  return (
       <Center height="100%">
         <Spinner size="lg" label="Signing you in" />
       </Center>
@@ -119,7 +185,11 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
               </VStack>
             ) : (
               <VStack gap={3}>
-                <Text type="supporting">We'll email you a link. No password needed.</Text>
+                <Text type="supporting">
+                  {byLink
+                    ? "We'll email you a link, without going through a company's provider. A company that requires its provider won't be offered."
+                    : "We'll email you a link. No password needed."}
+                </Text>
                 <TextInput
                   label="Work email"
                   type="email"
@@ -136,6 +206,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
                   isDisabled={!email.includes('@')}
                   width="100%"
                 />
+                {triedSso && !byLink && (
+                  <Button label="Use an emailed link instead" variant="ghost" width="100%" onClick={() => setByLink(true)} />
+                )}
               </VStack>
             )}
             {from !== '/' && !sent && (

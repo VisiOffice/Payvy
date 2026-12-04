@@ -61,10 +61,12 @@ test('an admin adds a webhook and a signed delivery names the bill events', asyn
       data: { mode: 'commit', input: { bill_id: billId }, confirm_token: token },
     });
 
-    await expect.poll(() => hits.length, { timeout: 60_000 }).toBeGreaterThan(0);
-    const hit = hits[hits.length - 1]!;
-    const delivered = JSON.parse(hit.body) as { events: { kind: string }[] };
-    expect(delivered.events.map((e) => e.kind)).toContain('bill.released');
+    // The worker may deliver the webhook's own creation first, on its own:
+    // wait for the delivery that names the release.
+    const kinds = (body: string) => (JSON.parse(body) as { events: { kind: string }[] }).events.map((e) => e.kind);
+    const released = () => hits.find((h) => kinds(h.body).includes('bill.released'));
+    await expect.poll(() => Boolean(released()), { timeout: 60_000 }).toBe(true);
+    const hit = released()!;
     const sig = String(hit.headers['payvy-signature']);
     const [tPart, v1] = sig.split(',');
     const t = tPart!.split('=')[1];

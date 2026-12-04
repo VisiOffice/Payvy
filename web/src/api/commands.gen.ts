@@ -2681,6 +2681,64 @@ export interface RequestDeclineInput {
   reason: string;
 }
 
+export interface SsoGetInput {}
+
+export interface SsoConfigureInput {
+  /**
+   * HTTPS issuer URL (exact match for discovery issuer and token iss)
+   */
+  issuer: string;
+  /**
+   * OIDC client ID registered at the provider
+   */
+  client_id: string;
+  /**
+   * OIDC client secret (required on initial setup; omit on update to keep the existing secret)
+   */
+  client_secret?: string;
+}
+
+export interface SsoActivateInput {}
+
+export interface SsoRequireInput {
+  required: boolean;
+}
+
+export interface SsoSetSessionHoursInput {
+  hours: number;
+}
+
+export interface SsoDomainAddInput {
+  /**
+   * Domain name, e.g. acme.com
+   */
+  domain: string;
+}
+
+export interface SsoDomainVerifyInput {
+  domain: string;
+}
+
+export interface SsoDomainRemoveInput {
+  domain: string;
+}
+
+export interface SsoResetPersonInput {
+  /**
+   * The person's actor handle in this company
+   */
+  actor: string;
+}
+
+export interface SsoDisableInput {}
+
+export interface SsoHistoryInput {
+  /**
+   * Maximum attempts to return (default 50)
+   */
+  limit?: number;
+}
+
 export interface CommandInputs {
   "invoice_review.settings": InvoiceReviewSettingsInput;
   "invoice_review.configure": InvoiceReviewConfigureInput;
@@ -2886,6 +2944,17 @@ export interface CommandInputs {
   "request.complete": RequestCompleteInput;
   "request.send_back": RequestSendBackInput;
   "request.decline": RequestDeclineInput;
+  "sso.get": SsoGetInput;
+  "sso.configure": SsoConfigureInput;
+  "sso.activate": SsoActivateInput;
+  "sso.require": SsoRequireInput;
+  "sso.set_session_hours": SsoSetSessionHoursInput;
+  "sso.domain_add": SsoDomainAddInput;
+  "sso.domain_verify": SsoDomainVerifyInput;
+  "sso.domain_remove": SsoDomainRemoveInput;
+  "sso.reset_person": SsoResetPersonInput;
+  "sso.disable": SsoDisableInput;
+  "sso.history": SsoHistoryInput;
 }
 
 export type CommandName = keyof CommandInputs;
@@ -3097,4 +3166,15 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "request.complete": { tier: "routine", personOnly: true, summary: "Complete an approved request: create the new vendor (optionally adjusting name, email and terms) or file the documents with the existing vendor." },
   "request.send_back": { tier: "routine", personOnly: true, summary: "Send the request back to its requester for changes, with a note. Resubmitting starts approvals over." },
   "request.decline": { tier: "routine", personOnly: true, summary: "Decline a request, with a reason. It closes for good." },
+  "sso.get": { tier: "read", personOnly: true, summary: "Show this company's OpenID Connect single sign-on connection (never the client secret), domains, health, redirect URI, start URL, and bound people." },
+  "sso.configure": { tier: "confirmed", personOnly: true, summary: "Configure or update OpenID Connect single sign-on for this company. Validates the provider via OIDC discovery on commit and leaves the connection in draft until tested and activated." },
+  "sso.activate": { tier: "confirmed", personOnly: true, summary: "Activate a draft single sign-on connection so people in this company can sign in with it. Refused until a test sign-in has succeeded for the caller." },
+  "sso.require": { tier: "confirmed", personOnly: true, summary: "Require or stop requiring single sign-on for this company. Turning it on requires an active connection and a current SSO session for this company, ends existing emailed-link sessions, and stops emailed links from signing people into this company." },
+  "sso.set_session_hours": { tier: "routine", personOnly: true, summary: "Set how long single sign-on sessions stay valid before requiring a fresh sign-in at the provider (1 to 24 hours, default 12)." },
+  "sso.domain_add": { tier: "routine", personOnly: true, summary: "Add an email domain to this company's single sign-on connection and generate its DNS TXT verification token." },
+  "sso.domain_verify": { tier: "routine", personOnly: true, summary: "Verify ownership of a domain by checking its DNS TXT record for payvy-verify=<token>." },
+  "sso.domain_remove": { tier: "routine", personOnly: true, summary: "Remove a domain from this company's single sign-on connection." },
+  "sso.reset_person": { tier: "routine", personOnly: true, summary: "Clear a person's recorded provider subject binding so their next SSO sign-in binds a new subject." },
+  "sso.disable": { tier: "confirmed", personOnly: true, summary: "Disable single sign-on for this company and turn off SSO requirement while keeping the saved configuration." },
+  "sso.history": { tier: "read", personOnly: true, summary: "Recent single sign-on attempts for this company, with coarse outcome word, email address, and timestamp (never tokens)." },
 };
