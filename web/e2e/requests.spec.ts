@@ -25,8 +25,15 @@ test('a vendor owner requests a new vendor, an admin approves and creates it', a
   await expect(page).toHaveURL(/\/settings\/workflows\?tab=requests/);
   await page.getByRole('button', { name: 'Start from New Vendor template' }).click();
   await expect(page.getByRole('textbox', { name: /^Name/ })).toHaveValue('New vendor');
-  await page.screenshot({ path: info.outputPath('request-builder.png'), fullPage: true });
-  await page.getByRole('button', { name: 'Save workflow' }).click();
+  await page.screenshot({ path: info.outputPath('request-builder-basics.png'), fullPage: true });
+  await page.getByRole('tab', { name: /^2\. Form/ }).click();
+  await page.screenshot({ path: info.outputPath('request-builder-form.png'), fullPage: true });
+  await page.getByRole('tab', { name: /^3\. Approvals/ }).click();
+  await page.screenshot({ path: info.outputPath('request-builder-approvals.png'), fullPage: true });
+  await page.getByRole('tab', { name: 'Preview' }).click();
+  await expect(page.getByText('Interactive preview')).toBeVisible();
+  await page.screenshot({ path: info.outputPath('request-builder-preview.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Save workflow' }).first().click();
   await expect(page.getByRole('heading', { name: 'New vendor', level: 3 })).toBeVisible();
 
   await command(page, 'person.add', { email: 'vera-owner@example.com', name: 'Vera Owner', actor: 'vera', roles: ['vendor_owner'] });
@@ -92,11 +99,22 @@ test('a vendor owner requests a new vendor, an admin approves and creates it', a
   }
 });
 
-test('the request workflow builder keeps what a person types', async ({ page }) => {
+test('the request workflow builder keeps what a person types', async ({ page }, info) => {
   await page.goto('/settings/workflows?tab=requests');
   await page.getByRole('button', { name: 'Blank workflow' }).click();
+  await page.screenshot({ path: info.outputPath('request-builder-blank.png'), fullPage: true });
+
+  // Asking for a W-9 on a new vendor, then switching to an existing one,
+  // doesn't leave a requirement that can no longer be unticked.
+  await page.getByRole('radio', { name: /^New vendor/ }).click();
+  await page.getByText('Require a W-9 or W-8 before the vendor is created').click();
+  await expect(page.getByText(/needs a file field for a W-9 or W-8/)).toBeVisible();
+  await page.getByRole('radio', { name: /^Existing vendor/ }).click();
+  await expect(page.getByText('Require a W-9 or W-8 before the vendor is created')).toHaveCount(0);
+  await expect(page.getByText(/Requiring a W-9/)).toHaveCount(0);
 
   // A choice's options: the comma that starts the next option stays.
+  await page.getByRole('tab', { name: /^2\. Form/ }).click();
   await page.getByRole('button', { name: 'Add section' }).click();
   await page.getByRole('button', { name: 'Add field' }).click();
   await select(page, 'Type', 'Choice');
@@ -108,16 +126,8 @@ test('the request workflow builder keeps what a person types', async ({ page }) 
   await expect(optionsBox).toHaveValue('Design, Legal');
 
   // A step's amount isn't reformatted while it's typed.
-  const amount = page.getByRole('textbox', { name: /^Only from/ });
+  await page.getByRole('tab', { name: /^3\. Approvals/ }).click();
+  const amount = page.getByRole('textbox', { name: /^Minimum amount/ });
   await amount.pressSequentially('12.5');
   await expect(amount).toHaveValue('12.5');
-
-  // Asking for a W-9 on a new vendor, then switching to an existing one,
-  // doesn't leave a requirement that can no longer be unticked.
-  await select(page, 'When approved', /^New vendor/);
-  await page.getByText('Require a W-9 or W-8 before the vendor is created').click();
-  await expect(page.getByText(/needs a file field for a W-9 or W-8/)).toBeVisible();
-  await select(page, 'When approved', /^Existing vendor/);
-  await expect(page.getByText('Require a W-9 or W-8 before the vendor is created')).toHaveCount(0);
-  await expect(page.getByText(/Requiring a W-9/)).toHaveCount(0);
 });

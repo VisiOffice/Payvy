@@ -30,19 +30,21 @@ const columns: TableColumn<VendorSummary>[] = [
 export function Workflows() {
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'requests' ? 'requests' : 'bills';
+  const tabs = (
+    <TabList value={tab} onChange={v => setParams(v === 'bills' ? {} : { tab: v }, { replace: true })} hasDivider role="tablist">
+      <Tab value="bills" label="Bill workflows" panelId="workflows-bills" />
+      <Tab value="requests" label="Request workflows" panelId="workflows-requests" />
+    </TabList>
+  );
+  if (tab === 'requests') return <RequestWorkflows tabs={tabs} />;
   return (
     <Page
       title="Workflows"
-      description={tab === 'bills'
-        ? "The path each bill takes before it's paid. Every vendor follows the default unless it has its own, which you set on the vendor's page. A bill keeps the workflow it arrived under."
-        : 'Intake forms for asking for a vendor, and the approvals each request goes through before the vendor is created.'}
+      description="The path each bill takes before it's paid. Every vendor follows the default unless it has its own, which you set on the vendor's page. A bill keeps the workflow it arrived under."
     >
-      <TabList value={tab} onChange={v => setParams(v === 'bills' ? {} : { tab: v }, { replace: true })} hasDivider role="tablist">
-        <Tab value="bills" label="Bill workflows" panelId="workflows-bills" />
-        <Tab value="requests" label="Request workflows" panelId="workflows-requests" />
-      </TabList>
-      <div role="tabpanel" id={tab === 'bills' ? 'workflows-bills' : 'workflows-requests'}>
-        {tab === 'bills' ? <BillWorkflows /> : <RequestWorkflows />}
+      {tabs}
+      <div role="tabpanel" id="workflows-bills">
+        <BillWorkflows />
       </div>
     </Page>
   );
