@@ -1208,9 +1208,13 @@ async fn post_outside_leg(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    // The books record what was paid (the payable amount); the bill
+    // itself posts at the invoiced amount, so a withheld dispute stays
+    // visible as a balance in the books until it is settled there.
+    let (_, payable_cents) = super::bills::payable(cx, bill).await?;
     let draft = payvy_ledger::PaymentDraft {
         payment_id: bill.id,
-        amount_cents: bill.amount_cents,
+        amount_cents: payable_cents,
         tran_date,
         memo: method.to_owned(),
         bank_account_id: account,
@@ -1305,6 +1309,7 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
             payable_by_override: false,
             declared_paid_outside: None,
             card_conflict: None,
+            disputed: None,
             auto_pay_limit: limits.for_vendor(bill.vendor_id),
             now: cx.now,
         },

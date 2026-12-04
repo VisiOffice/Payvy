@@ -18,6 +18,7 @@ interface BillRow extends Record<string, unknown> {
   status: string;
   sent: string | null;
   revised: boolean;
+  disputed: boolean;
   poSuggested: boolean;
   outsideState: string | null;
 }
@@ -40,6 +41,8 @@ export interface Listed {
   pending_revision_amount_cents?: number | null;
   has_po_suggestion?: boolean;
   outside_payment?: { state: string; po_number: string } | null;
+  disputed_cents?: number;
+  payable_cents?: number;
 }
 
 /** Open bills' progress is a status object, closed ones have none. */
@@ -61,6 +64,7 @@ const COLUMNS: TableColumn<BillRow>[] = [
         <Link href={`/bills/${row.id}`}>{row.invoice}</Link>
         {row.sent && <> <Badge label={row.sent} variant="info" /></>}
         {row.revised && <> <Badge label="Revised" variant="warning" /></>}
+        {row.disputed && <> <Badge label="Disputed" variant="warning" /></>}
         {row.poSuggested && <> <Badge label="PO suggested" variant="info" /></>}
         {row.outsideState && (
           <>
@@ -136,10 +140,11 @@ export function rows(bills: Listed[]): BillRow[] {
     invoice: l.bill.invoice_number,
     due: date(l.bill.due_date),
     dueIso: l.bill.due_date,
-    amount: money(l.bill.amount_cents),
+    amount: money(l.payable_cents && l.disputed_cents ? l.payable_cents : l.bill.amount_cents),
     status: statusOf(l),
     sent: l.received_count && l.received_count > 1 ? `Sent ${l.received_count}×` : null,
     revised: l.pending_revision_amount_cents != null,
+    disputed: !!l.disputed_cents,
     poSuggested: !!l.has_po_suggestion,
     outsideState: l.outside_payment?.state ?? null,
   }));

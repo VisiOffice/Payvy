@@ -471,4 +471,4 @@ can ask the configured extraction model to locate printed text on the invoice.
   has an active PO. At most one model attempt is made per bill per candidate PO fingerprint, capped
   at 3 total attempts per bill; failed calls are recorded and counted so nothing loops.
 
-
+Cover, matching and declaration pairing judge a bill by what it will pay (the payable amount), not the invoiced amount, when part of it is disputed. See `docs/disputes.md`.
