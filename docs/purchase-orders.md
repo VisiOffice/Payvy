@@ -89,8 +89,10 @@ answer is plain (`payvy_domain::purchase_orders::auto_match`):
 - it prints no PO number, and its service address (`bills.service_address`)
   is that of exactly one active PO of the vendor whose period holds the
   invoice date. Addresses compare by house number and street name
-  ("8932 Beverlywood Street, Los Angeles" = "8932 BEVERLYWOOD ST."); an
-  address with no house number never matches;
+  ("8932 Beverlywood Street, Los Angeles" = "8932 BEVERLYWOOD ST."); a
+  block that opens with a name ("Acme LLC, 8932 Beverlywood St") is read
+  from its first part that starts with a house number; an address with
+  no house number never matches;
 - and that PO's unbilled amount (authorized less reserved and consumed,
   never the overage allowance) covers the whole bill, and the bill is open,
   unreleased and has no allocation yet.

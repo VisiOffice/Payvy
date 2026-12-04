@@ -518,9 +518,17 @@ pub fn reference_key(s: &str) -> String {
 /// The street part of an address as compared: house number and street
 /// name, lowercased, with the street type and punctuation dropped, so
 /// "8932 Beverlywood Street, Los Angeles, CA" and "8932 BEVERLYWOOD ST."
-/// agree. None unless it starts with a house number: a street name alone
-/// is too loose to match on.
+/// agree. An address block that opens with a name ("Acme LLC, 8932
+/// Beverlywood St") is read from its first part that starts with a
+/// house number. None when no part does: a street name alone is too
+/// loose to match on.
 pub fn street_key(address: &str) -> Option<String> {
+    address.split([',', '\n']).find_map(street_part_key)
+}
+
+/// One comma- or line-separated part of an address as a street key, or
+/// None unless it is a house number followed by a street name.
+fn street_part_key(part: &str) -> Option<String> {
     const TYPES: [&str; 26] = [
         "street",
         "st",
@@ -549,8 +557,7 @@ pub fn street_key(address: &str) -> Option<String> {
         "highway",
         "hwy",
     ];
-    let first = address.split([',', '\n']).next()?;
-    let words: Vec<String> = first
+    let words: Vec<String> = part
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
@@ -1130,6 +1137,16 @@ mod tests {
         );
         assert_eq!(street_key("Beverlywood Street"), None, "no house number");
         assert_eq!(street_key("8932"), None, "no street");
+        // A block that opens with a name is read from its street line.
+        assert_eq!(
+            street_key("Acme LLC (2), 8932 BEVERLYWOOD STREET, LOS ANGELES, CA 90034").as_deref(),
+            Some("8932 beverlywood")
+        );
+        assert_eq!(
+            street_key("Acme LLC\n8932 Beverlywood St\nLos Angeles, CA 90034").as_deref(),
+            Some("8932 beverlywood")
+        );
+        assert_eq!(street_key("Acme LLC, Los Angeles, CA 90034"), None);
         assert_ne!(
             street_key("8932 Beverlywood St"),
             street_key("8934 Beverlywood St")
