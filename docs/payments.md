@@ -4,6 +4,30 @@ Payvy never holds or moves money. When a person releases a bill, Payvy asks **yo
 it, then watches the bank until the payment has gone. Mercury is the first bank; Ramp, Brex, Wise
 and Airwallex fit the same shape (`payvy-pay`).
 
+## NACHA batch ACH file export (any US commercial bank)
+
+Companies that pay bills by uploading NACHA `.ach` files to their commercial bank portal (Chase,
+Bank of America, Wells Fargo, Citi, First Citizens, regional banks) can connect a NACHA originator
+instead of Mercury:
+
+1. Set a dedicated `PAYVY_NACHA_KEY` on the server (`openssl rand -hex 32`, distinct from
+   `PAYVY_SECRETS_KEY`). Without it, connecting NACHA or storing NACHA recipients returns
+   `not_configured`.
+2. An Admin connects the originator in **Settings → Bank → NACHA file export** (or via
+   `bank.connect` with `provider: "nacha"`), supplying the receiving bank name, 9-digit
+   Destination routing number, Immediate Origin ID, company name, default SEC code (`CCD` or
+   `PPD`), entry description, and optional bank-specific settings (separate ODFI routing, separate
+   Company ID, `crlf`/`lf` line endings, Type `05` addenda, or balanced offset debit account).
+3. On a vendor's **Payment** tab, a person with the Payment releaser or Admin role adds ACH bank
+   details (`nacha.recipient_create`, person-only, confirmed). Account numbers are strictly
+   validated (never stripped), encrypted via `BankVault` under `PAYVY_NACHA_KEY`, stored in an
+   immutable `nacha_recipients` row (a Postgres trigger rejects `UPDATE` and `DELETE`), and
+   proposed as the vendor's payee (`Checking ••4821` / `Savings ••4821`) for two-person
+   acceptance. Raw account numbers never appear in results, events, errors, or logs.
+
+Single-bill `bill.release` without `pay_elsewhere: true` and automatic payments (`bill.auto_pay`)
+never run on a NACHA connection.
+
 ## Setup
 
 1. Set `PAYVY_SECRETS_KEY` on the server (`openssl rand -hex 32`). Bank tokens are sealed with it
