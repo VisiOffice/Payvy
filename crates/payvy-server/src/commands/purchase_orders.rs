@@ -848,7 +848,7 @@ pub async fn vendor_settings(
         .ok_or(CommandError::NotFound("vendor"))?;
     let s = po_store::vendor_settings(&mut cx.tx, input.vendor_id).await?;
     Ok(
-        json!({ "vendor_id": input.vendor_id, "require_po": s.require_po, "overage_cents_cap": s.overage_cents_cap, "overage_percent_bp": s.overage_percent_bp }),
+        json!({ "vendor_id": input.vendor_id, "require_po": s.require_po, "require_funding": s.require_funding, "overage_cents_cap": s.overage_cents_cap, "overage_percent_bp": s.overage_percent_bp }),
     )
 }
 
