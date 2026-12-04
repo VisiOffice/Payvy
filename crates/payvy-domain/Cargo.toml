@@ -13,3 +13,6 @@ thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 mail-parser.workspace = true
+
+[dev-dependencies]
+bryl-nacha = { version = "0.2", default-features = false }

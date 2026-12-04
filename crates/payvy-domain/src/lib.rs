@@ -11,6 +11,7 @@ pub mod email;
 pub mod extraction;
 pub mod invoice_evidence;
 pub mod invoice_review;
+pub mod nacha;
 pub mod pages;
 pub mod permissions;
 pub mod purchase_orders;
