@@ -4725,11 +4725,14 @@ async fn diagnose_bill(
     let (bill_policies, _) = policies_for_bill(cx, bill).await?;
     let (_, cover_cents) = super::bills::payable(cx, bill).await?;
     let sites = store::sites::list(&mut cx.tx, bill.vendor_id).await?;
-    let site = super::sites::plain_site(
-        &sites,
-        bill.service_address.as_deref(),
-        bill.po_reference.as_deref(),
-    )
+    // Diagnosis can explain either piece of evidence, even when the other
+    // one fails. Conflicting evidence cannot name a single site.
+    let address = super::sites::plain_site(&sites, bill.service_address.as_deref(), None);
+    let reference = super::sites::plain_site(&sites, None, bill.po_reference.as_deref());
+    let site = match (address, reference) {
+        (Some(a), Some(r)) if a.id != r.id => None,
+        (a, r) => a.or(r),
+    }
     .map(|s| DiagnosedSite {
         id: s.id,
         name: s.name.clone(),

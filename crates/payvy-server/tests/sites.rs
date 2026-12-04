@@ -250,3 +250,62 @@ async fn expectation_pins_enforce_and_overrides_require_a_person() {
     );
     db.drop().await;
 }
+
+#[tokio::test]
+async fn a_site_reference_explains_a_failed_match_even_with_an_unrecognized_bill_address() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    call(
+        &db,
+        "person.add",
+        json!({"name":"Manager","actor":"manager","email":"manager@example.com","roles":["admin"]}),
+    )
+    .await;
+    let v = vendor(&db.state, &person("admin"), "Equipment hire").await;
+    for number in ["s1", "s2"] {
+        call(
+            &db,
+            "po.create",
+            json!({"vendor_id":v,"po_number":number,"service_address":"71 Walnut Road"}),
+        )
+        .await;
+    }
+    let suggestions = call(&db, "site.suggest", json!({"vendor_id":v})).await;
+    assert_eq!(suggestions["suggestions"][0]["po_count"], 2);
+    let site = call(
+        &db,
+        "site.create",
+        json!({"vendor_id":v,"name":"Workshop",
+        "service_address":"71 Walnut Road","vendor_reference":"WH-85902"}),
+    )
+    .await["site"]["id"]
+        .clone();
+    assert_eq!(
+        call(&db, "site.suggest", json!({"vendor_id":v})).await["suggestions"],
+        json!([])
+    );
+    let po = call(
+        &db,
+        "po.create",
+        json!({"vendor_id":v,"po_number":"s3","owner":"manager",
+        "authorized_cents":10000,"service_address":"71 Walnut Rd."}),
+    )
+    .await;
+    call(&db, "po.activate", json!({"po_id":po["id"]})).await;
+    let inv = call(
+        &db,
+        "bill.create",
+        json!({"vendor_id":v,"invoice_number":"R-1",
+       "invoice_date":"2027-01-02","amount_cents":9700,"po_number":"WH-85902",
+       "service_address":"75 Walnut Road"}),
+    )
+    .await["bill"]["id"]
+        .clone();
+    let diagnosis = call(&db, "po.match_retry", json!({"bill_id":inv})).await;
+    assert!(diagnosis["matched"].is_null());
+    assert_eq!(diagnosis["diagnosis"]["site"]["id"], site);
+    assert_eq!(diagnosis["diagnosis"]["site"]["pos"][0]["id"], po["id"]);
+    db.drop().await;
+}
