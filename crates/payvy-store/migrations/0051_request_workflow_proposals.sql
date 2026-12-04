@@ -7,6 +7,9 @@ CREATE TABLE request_workflow_proposals (
     id uuid PRIMARY KEY,
     org_id uuid NOT NULL REFERENCES organizations(id),
     family_id uuid,
+    -- The family's latest version when this was proposed. Accepting is
+    -- refused once the workflow has changed since.
+    base_workflow_id uuid,
     status text NOT NULL CHECK (status IN ('proposed', 'accepted', 'declined')),
     name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 120),
     description text NOT NULL DEFAULT '',

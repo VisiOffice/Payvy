@@ -723,6 +723,7 @@ pub async fn propose_workflow(
         &input.definition,
     )
     .await?;
+    let mut base_workflow_id = None;
     if let Some(family) = input.family_id {
         let latest = st::latest_workflow(&mut cx.tx, family)
             .await?
@@ -745,6 +746,7 @@ pub async fn propose_workflow(
                 "nothing changed: that is already the active version".into(),
             ));
         }
+        base_workflow_id = Some(latest.id);
     }
     let reason = text(input.reason);
     let proposal = st::insert_proposal(
@@ -752,6 +754,7 @@ pub async fn propose_workflow(
         cx.org,
         st::NewProposal {
             family_id: input.family_id,
+            base_workflow_id,
             name: &name,
             description: &description,
             outcome: input.outcome.as_str(),
@@ -795,6 +798,20 @@ pub async fn accept_workflow(
             "this proposal has already been {}",
             proposal.status
         )));
+    }
+    // A proposal replaces the whole definition. If the workflow was
+    // saved, archived or replaced after it was drafted, accepting it
+    // would silently undo that change, so it is refused.
+    if let Some(family) = proposal.family_id {
+        st::lock_family(&mut cx.tx, family).await?;
+        let latest = st::latest_workflow(&mut cx.tx, family)
+            .await?
+            .ok_or(CommandError::NotFound("request workflow"))?;
+        if proposal.base_workflow_id != Some(latest.id) {
+            return Err(CommandError::Conflict(
+                "this workflow has changed since the proposal was made; decline it and ask for a new one".into(),
+            ));
+        }
     }
     let outcome = outcome_of(&proposal.outcome)?;
     let (name, description, _def, stored) = validate_workflow(

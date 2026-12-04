@@ -55,6 +55,9 @@ An Admin accepts (`request_workflow.accept`, person-only) or declines
 (`request_workflow.decline`, person-only, with an optional reason). Acceptance re-validates the
 definition and named approvers, then creates the new version through the same transaction as
 `save`, so requests in flight keep their pinned version. Declining burns no version number.
+A proposal records the version it was drafted against; once that workflow has been saved or
+replaced since, accepting is refused (it would undo the newer change) and the proposal can only
+be declined.
 Proposals are never shown to VendorOwner-only callers.
 
 ## A request's life

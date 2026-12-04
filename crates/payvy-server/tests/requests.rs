@@ -1193,6 +1193,60 @@ async fn a_declined_update_burns_no_version_and_in_flight_requests_keep_v1() {
 }
 
 #[tokio::test]
+async fn a_proposal_is_refused_once_the_workflow_has_changed() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    let wf = save(&db, None, "new_vendor", new_vendor_def(true)).await;
+    let family = wf["family_id"].as_str().unwrap().to_owned();
+
+    // An agent proposes an update on v1.
+    let mut proposed = new_vendor_def(true);
+    proposed["sections"][1]["title"] = json!("Proposed title");
+    let upd = commit(
+        &db.state,
+        &agent("ops"),
+        "request_workflow.propose",
+        propose_input(Some(&family), "New vendor", proposed),
+    )
+    .await
+    .unwrap();
+    let pid = upd["result"]["proposal"]["id"].as_str().unwrap().to_owned();
+
+    // Meanwhile an Admin saves v2 with a different change.
+    let mut saved = new_vendor_def(true);
+    saved["sections"][1]["title"] = json!("Saved by hand");
+    let v2 = save(&db, Some(&family), "new_vendor", saved).await;
+    assert_eq!(v2["version"], 2);
+
+    // Accepting the stale proposal would undo v2: refused, v2 stands.
+    let err = run(
+        &db,
+        "frank",
+        "request_workflow.accept",
+        json!({ "proposal_id": pid }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("has changed since"), "{err}");
+    let list = commit(&db.state, &agent("ops"), "request_workflow.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["workflows"][0]["version"], 2);
+    // It can still be declined.
+    run(
+        &db,
+        "frank",
+        "request_workflow.decline",
+        json!({ "proposal_id": pid }),
+    )
+    .await
+    .unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn accepting_revalidates_named_approvers() {
     let Some(db) = TestDb::new().await else {
         return;

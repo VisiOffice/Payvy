@@ -119,10 +119,16 @@ export function buildPageRuleOffers({
   return offers;
 }
 
+// A short question as the title; what happened and what the rule does
+// go underneath, so the banner reads well in a narrow column.
 function offerTitle(offer: PageRuleOfferItem): string {
+  return `Always hide ${offer.pageKind} pages?`;
+}
+
+function offerDetail(offer: PageRuleOfferItem): string {
   const pages = `${offer.count} ${offer.pageKind} ${offer.count === 1 ? 'page' : 'pages'}`;
   const verb = offer.via === 'hidden' ? 'hid' : 'left out';
-  return `You ${verb} ${pages}. Always hide ${offer.pageKind} pages on files from ${offer.vendorName}?`;
+  return `You ${verb} ${pages}. Future files from ${offer.vendorName} can arrive with them already hidden. You can show them again any time.`;
 }
 
 export function PageRuleOfferBanner({
@@ -168,24 +174,26 @@ export function PageRuleOfferBanner({
           key={`${offer.vendorId}:${offer.pageKind}`}
           status="info"
           title={offerTitle(offer)}
-          description="Matching pages will arrive hidden on future files from this vendor. You can always show them again."
-          endContent={
-            <HStack gap={2} wrap="wrap">
-              <Button
-                label="Always hide"
-                size="sm"
-                variant="primary"
-                isDisabled={busyKind !== null}
-                clickAction={() => accept(offer)}
-              />
-              <Button
-                label="Not now"
-                size="sm"
-                variant="ghost"
-                isDisabled={busyKind !== null}
-                onClick={() => dismiss(offer)}
-              />
-            </HStack>
+          description={
+            <VStack gap={2}>
+              <span>{offerDetail(offer)}</span>
+              <HStack gap={2} wrap="wrap">
+                <Button
+                  label="Always hide"
+                  size="sm"
+                  variant="primary"
+                  isDisabled={busyKind !== null}
+                  clickAction={() => accept(offer)}
+                />
+                <Button
+                  label="Not now"
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={busyKind !== null}
+                  onClick={() => dismiss(offer)}
+                />
+              </HStack>
+            </VStack>
           }
         />
       ))}

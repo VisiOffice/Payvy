@@ -556,8 +556,32 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-milestones li[data-state="active"]::before { background: var(--color-accent); border-color: var(--color-accent); }
 .payvy-milestones li[data-state="skipped"] { opacity: .55; }
 .payvy-milestones li[data-state="skipped"]::before { border-style: dashed; }
-.payvy-milestones-inline { display: flex; flex-wrap: wrap; gap: 0 24px; }
+.payvy-milestones-inline { display: flex; flex-wrap: wrap; gap: 10px 24px; }
 .payvy-milestones-inline li { border-left: none; margin-left: 0; padding-bottom: 0; }
 .payvy-dropzone { border: 1.5px dashed var(--color-border); border-radius: 8px; padding: 12px 14px; background: var(--color-background-muted); }
 .payvy-dropzone-over { border-color: var(--color-accent); background: var(--color-accent-muted); }
-.payvy-builder-row { border: 1px solid var(--color-border); border-radius: 8px; padding: 14px; background: var(--color-background-card); }
+
+/* Request workflow builder (requests/Builder.tsx) */
+.payvy-choice-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 640px) { .payvy-choice-grid { grid-template-columns: 1fr; } }
+.payvy-choice-card { all: unset; box-sizing: border-box; display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-surface); cursor: pointer; text-align: left; transition: border-color 120ms ease, background 120ms ease; }
+.payvy-choice-card:hover:not(:disabled) { border-color: var(--color-border-emphasized); background: var(--color-background-muted); }
+.payvy-choice-card[aria-checked="true"] { border-color: var(--color-accent); background: var(--color-accent-muted); }
+.payvy-choice-card:disabled { opacity: .65; cursor: default; }
+.payvy-choice-card:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.payvy-builder-section-head { display: flex; align-items: center; gap: 8px; }
+.payvy-builder-section-head > :first-child { flex: 1; min-width: 0; }
+.payvy-builder-list { border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-surface); overflow: hidden; }
+.payvy-builder-item + .payvy-builder-item { border-top: 1px solid var(--color-border); }
+.payvy-builder-summary { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.payvy-builder-summary-btn { all: unset; box-sizing: border-box; flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 2px 0; }
+.payvy-builder-summary-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 4px; }
+.payvy-builder-summary-text { min-width: 0; display: grid; gap: 2px; }
+.payvy-builder-summary-title { font-size: 13px; font-weight: 600; color: var(--color-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.payvy-builder-summary-meta { font-size: 12px; color: var(--color-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.payvy-builder-summary-actions { flex: none; display: inline-flex; align-items: center; gap: 2px; }
+.payvy-builder-item-body { padding: 14px 14px 16px; border-top: 1px solid var(--color-border); background: var(--color-background-card); }
+.payvy-builder-pair { display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 12px; align-items: end; }
+@media (max-width: 640px) { .payvy-builder-pair { grid-template-columns: 1fr; } }
+.payvy-builder-step-num { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--color-border-emphasized); color: var(--color-text-secondary); font-size: 11px; font-weight: 600; }
+.payvy-builder-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 4px; }

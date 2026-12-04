@@ -46,11 +46,11 @@ test('vendor page rules: hide + Read again offer, untick offer, auto-hide with S
   await page.getByRole('button', { name: 'Create bill' }).click();
   await expect(page).toHaveURL(/\/bills\//);
   await expect(
-    page.getByText('You hid 2 statement pages. Always hide statement pages on files from Canyon Box Storage?'),
+    page.getByText('You hid 2 statement pages. Future files from Canyon Box Storage can arrive with them already hidden.', { exact: false }),
   ).toBeVisible();
   await page.getByRole('button', { name: 'Always hide' }).click();
   await expect(
-    page.getByText('You hid 2 statement pages. Always hide statement pages on files from Canyon Box Storage?'),
+    page.getByText('You hid 2 statement pages. Future files from Canyon Box Storage can arrive with them already hidden.', { exact: false }),
   ).toHaveCount(0);
 
   // Vendor's Rules tab shows the rule.
@@ -96,10 +96,10 @@ test('vendor page rules: hide + Read again offer, untick offer, auto-hide with S
   await page.getByRole('button', { name: 'Create bill from 1 page' }).click();
   await expect(page).toHaveURL(/\/bills\//);
   await expect(
-    page.getByText('You left out 2 statement pages. Always hide statement pages on files from Untick Box Storage?'),
+    page.getByText('You left out 2 statement pages. Future files from Untick Box Storage can arrive with them already hidden.', { exact: false }),
   ).toBeVisible();
   await page.getByRole('button', { name: 'Not now' }).click();
   await expect(
-    page.getByText('You left out 2 statement pages. Always hide statement pages on files from Untick Box Storage?'),
+    page.getByText('You left out 2 statement pages. Future files from Untick Box Storage can arrive with them already hidden.', { exact: false }),
   ).toHaveCount(0);
 });
