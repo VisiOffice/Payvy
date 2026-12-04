@@ -57,6 +57,12 @@ enum Command {
         /// Payvy and marked paid. Losing it means reconnecting every bank.
         #[arg(long, env = "PAYVY_SECRETS_KEY", hide_env_values = true)]
         secrets_key: Option<String>,
+        /// Dedicated key sealing NACHA vendor bank details and exported batch
+        /// files in Postgres: 64 hex characters (`openssl rand -hex 32`),
+        /// distinct from PAYVY_SECRETS_KEY. Without it, NACHA connections and
+        /// writes are disabled.
+        #[arg(long, env = "PAYVY_NACHA_KEY", hide_env_values = true)]
+        nacha_key: Option<String>,
         /// Where a sandbox Mercury connection talks to, instead of
         /// Mercury's own sandbox. For tests against a fake bank; production
         /// connections always go to Mercury.
@@ -414,6 +420,7 @@ async fn main() -> anyhow::Result<()> {
             extract,
             extract_auto,
             ref secrets_key,
+            ref nacha_key,
             ref mercury_sandbox_url,
             ref rho_sandbox_url,
             ref webhook_url,
@@ -546,6 +553,17 @@ async fn main() -> anyhow::Result<()> {
                     tracing::info!("paying through connected banks");
                 }
                 None => tracing::warn!("PAYVY_SECRETS_KEY not set; bills are paid outside Payvy"),
+            }
+            if let Some(key) = nacha_key {
+                if let Some(sec) = secrets_key {
+                    anyhow::ensure!(
+                        key.trim() != sec.trim(),
+                        "PAYVY_NACHA_KEY must differ from PAYVY_SECRETS_KEY"
+                    );
+                }
+                let vault = payvy_server::secrets::SealerVault::from_hex(key)?;
+                state = state.with_nacha_vault(std::sync::Arc::new(vault));
+                tracing::info!("NACHA file export configured");
             }
             if let Some(raw_origins) = &web.mcp_allowed_origins {
                 let origins: Vec<String> = raw_origins

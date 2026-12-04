@@ -83,9 +83,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   readings stay out of date so the background reader re-reads once and stops. See
   `docs/document-pages.md`.
 - **Payvy never moves money; the customer's bank does** (`payvy-pay`, `commands/bank.rs`,
-  `commands/payments.rs`). Store the bank's recipient id and the last four digits, never an
-  account or routing number. Bank tokens are sealed with `PAYVY_SECRETS_KEY` (`secrets.rs`) and
-  never appear in a result or event. Payees are proposed by anyone and accepted only by a person,
+  `commands/payments.rs`, `commands/nacha.rs`). For **Mercury**, store only the bank's recipient
+  id and last four digits — never an account or routing number. Bank tokens are sealed with
+  `PAYVY_SECRETS_KEY` (`secrets.rs`) and never appear in a result or event. The sole storage
+  exception is **NACHA file export** (`nacha_originators`, `nacha_recipients`): vendor bank
+  account numbers and originator IDs are encrypted via `BankVault` under a dedicated
+  `PAYVY_NACHA_KEY` (distinct from `PAYVY_SECRETS_KEY`), recipient rows are immutable in Postgres
+  (`BEFORE UPDATE OR DELETE` trigger), and raw numbers never appear in any result, event, error,
+  or log. Payees are proposed by anyone and accepted only by a person,
   and not by the person it came from when someone else can.
   Every attempt has a deterministic idempotency key; an unclear answer (`BankError::Unclear`)
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the

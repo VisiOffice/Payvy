@@ -257,6 +257,14 @@
       "tier": "confirmed"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"routing_number\",\"account_number\",\"account_type\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"beneficiary_name\":{\"type\":\"string\",\"description\":\"ASCII name shown on the ACH entry (max 22 chars; defaults to vendor name)\"},\"routing_number\":{\"type\":\"string\",\"description\":\"Exact 9-digit ABA routing number\"},\"account_number\":{\"type\":\"string\",\"description\":\"Exact 4 to 17 letters, digits or hyphens (no spaces)\"},\"account_type\":{\"type\":\"string\",\"enum\":[\"checking\",\"savings\"]},\"sec_code\":{\"type\":\"string\",\"enum\":[\"CCD\",\"PPD\"],\"description\":\"Defaults to the NACHA connection's default_sec_code\"}}}",
+      "name": "nacha.recipient_create",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log.",
+      "tier": "confirmed"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"proposal_id\"],\"properties\":{\"proposal_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
       "name": "vendor.accept_payee",
       "permission": "pay",
@@ -985,11 +993,11 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"provider\",\"token\"],\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"mercury\",\"rho\"]},\"token\":{\"type\":\"string\"},\"environment\":{\"type\":\"string\",\"enum\":[\"production\",\"sandbox\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"request\",\"direct\"],\"description\":\"Mercury only: how payments are sent. Rho is always read-only.\"},\"account_id\":{\"type\":\"string\",\"description\":\"The account to pay from (Mercury) or display (Rho), if there is more than one\"},\"replace\":{\"type\":\"boolean\",\"description\":\"Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"provider\"],\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"mercury\",\"rho\",\"nacha\"]},\"token\":{\"type\":\"string\",\"description\":\"Mercury or Rho API token (not used for NACHA)\"},\"environment\":{\"type\":\"string\",\"enum\":[\"production\",\"sandbox\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"request\",\"direct\"],\"description\":\"Mercury only: how payments are sent. Rho is always read-only; NACHA is always file_export.\"},\"account_id\":{\"type\":\"string\",\"description\":\"The account to pay from (Mercury) or display (Rho), if there is more than one\"},\"replace\":{\"type\":\"boolean\",\"description\":\"Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token\"},\"bank_name\":{\"type\":\"string\",\"description\":\"NACHA: receiving bank name (max 23 ASCII chars)\"},\"destination_routing\":{\"type\":\"string\",\"description\":\"NACHA: 9-digit Immediate Destination ABA routing number\"},\"odfi_routing\":{\"type\":\"string\",\"description\":\"NACHA: 9-digit Originating DFI ABA routing number (defaults to destination_routing)\"},\"immediate_origin\":{\"type\":\"string\",\"description\":\"NACHA: 10-character Immediate Origin ID or 9-digit routing/EIN\"},\"company_id\":{\"type\":\"string\",\"description\":\"NACHA: 10-character Company Identification (defaults to immediate_origin)\"},\"company_name\":{\"type\":\"string\",\"description\":\"NACHA: originating company name (max 16 ASCII chars)\"},\"entry_description\":{\"type\":\"string\",\"description\":\"NACHA: 10-char uppercase entry description (default VENDOR PAY)\"},\"default_sec_code\":{\"type\":\"string\",\"enum\":[\"CCD\",\"PPD\"],\"description\":\"NACHA: default SEC code (default CCD)\"},\"line_ending\":{\"type\":\"string\",\"enum\":[\"crlf\",\"lf\"],\"description\":\"NACHA: record line ending (default crlf)\"},\"balanced\":{\"type\":\"boolean\",\"description\":\"NACHA: include offsetting debit entry per batch\"},\"offset_routing\":{\"type\":\"string\",\"description\":\"NACHA: 9-digit ABA routing number for balanced offset debit\"},\"offset_account\":{\"type\":\"string\",\"description\":\"NACHA: account number for balanced offset debit\"},\"offset_account_type\":{\"type\":\"string\",\"enum\":[\"checking\",\"savings\"],\"description\":\"NACHA: account type for balanced offset debit\"},\"include_addenda\":{\"type\":\"boolean\",\"description\":\"NACHA: include Type 05 addenda with invoice references\"}}}",
       "name": "bank.connect",
       "permission": "admin",
       "person_only": true,
-      "summary": "Connect a bank with an API token from its dashboard. Mercury pays bills: mode request (default) waits in Mercury for a Mercury admin (Custom token: read accounts, transactions and recipients, plus RequestSendMoney); mode direct sends at once (Read and Write token, server IP allowlisted). Rho is always read-only (no mode to choose): it never pays and never replaces the paying bank; create its token in Rho Settings > API > Access Tokens with accounts:read and transactions:read. Payvy keeps tokens encrypted and never holds money or account numbers.",
+      "summary": "Connect a bank. Mercury pays bills via API token (mode request or direct). Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token).",
       "tier": "routine"
     },
     {
@@ -1009,7 +1017,7 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"mercury\",\"rho\",\"ramp\"]}}}",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"mercury\",\"rho\",\"ramp\",\"nacha\"]}}}",
       "name": "bank.disconnect",
       "permission": "admin",
       "person_only": true,

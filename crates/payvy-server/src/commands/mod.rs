@@ -24,6 +24,7 @@ pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
 mod agents;
 pub(crate) mod connections;
+mod nacha;
 mod notifications;
 mod org;
 mod payee_invites;
@@ -232,6 +233,7 @@ pub async fn run(
         extractor: state.extractor.as_deref(),
         reader_key_origin: state.reader_key_origin.as_deref(),
         bank: state.bank.as_deref(),
+        nacha_vault: state.nacha_vault.as_deref(),
         auth: state.auth.as_deref(),
         ledger: state.ledger.as_deref(),
         hosted: state.hosted,
@@ -343,6 +345,7 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "vendor.refresh_payee_invite" => payee_invites::refresh(cx, parse(input)?).await,
         "vendor.propose_payee" => bank::propose_payee(cx, parse(input)?).await,
         "vendor.create_recipient" => bank::create_recipient(cx, parse(input)?).await,
+        "nacha.recipient_create" => nacha::recipient_create(cx, parse(input)?).await,
         "vendor.accept_payee" => bank::decide_payee(cx, parse(input)?, true).await,
         "vendor.decline_payee" => bank::decide_payee(cx, parse(input)?, false).await,
         "auto_pay.limits" => auto_pay::limits(cx, parse(input)?).await,
@@ -531,6 +534,7 @@ pub(crate) struct Cx<'a> {
     extractor: Option<&'a payvy_extract::Extractor>,
     pub(crate) reader_key_origin: Option<&'a str>,
     bank: Option<&'a crate::Bank>,
+    nacha_vault: Option<&'a dyn crate::secrets::BankVault>,
     auth: Option<&'a crate::auth::Auth>,
     ledger: Option<&'a (dyn payvy_ledger::Ledger + Send + Sync)>,
     hosted: bool,
@@ -573,6 +577,12 @@ impl<'a> Cx<'a> {
     pub fn bank(&self) -> Result<&'a crate::Bank, CommandError> {
         self.bank.ok_or(CommandError::NotConfigured(
             "paying through a bank isn't configured (set PAYVY_SECRETS_KEY)",
+        ))
+    }
+
+    pub fn nacha_vault(&self) -> Result<&'a dyn crate::secrets::BankVault, CommandError> {
+        self.nacha_vault.ok_or(CommandError::NotConfigured(
+            "NACHA file export isn't configured on this server (set PAYVY_NACHA_KEY)",
         ))
     }
 

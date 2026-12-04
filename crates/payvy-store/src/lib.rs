@@ -13,6 +13,7 @@ mod ledger;
 pub use ledger::*;
 mod disputes;
 pub use disputes::*;
+pub mod nacha;
 mod notifications;
 mod oauth;
 mod remittances;
