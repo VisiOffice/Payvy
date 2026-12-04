@@ -240,7 +240,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     // total, and every bill in it.
     let payment_group = match payments.iter().find_map(|p| p.group_id) {
         Some(group_id) => {
-            let group = store::get_payment_group(&mut cx.tx, group_id).await?;
+            let group = store::read_payment_group(&mut cx.tx, group_id).await?;
             let members = store::payment_group_members(&mut cx.tx, group_id).await?;
             let mut member_bills = Vec::new();
             for m in &members {

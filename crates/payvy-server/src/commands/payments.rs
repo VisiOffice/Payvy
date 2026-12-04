@@ -728,12 +728,13 @@ pub struct Refresh {
 /// Asks the bank where a payment stands and records it. The payment checker
 /// runs this for every open payment; anyone may run it to check now.
 pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandError> {
+    // A grouped payment locks its group before any member row.
+    if let Some(group_id) = store::payment_group_id(&mut cx.tx, input.payment_id).await? {
+        return refresh_group(cx, group_id, input.payment_id).await;
+    }
     let row = store::get_payment(&mut cx.tx, input.payment_id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
-    if let Some(group_id) = row.group_id {
-        return refresh_group(cx, group_id, row.id).await;
-    }
     let bill = store::get_bill(&mut cx.tx, row.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
@@ -819,12 +820,13 @@ pub struct Recheck {
 /// changed) stays wrong until someone asks. Only the bank's answer changes
 /// anything, and only away from "did not pay".
 pub async fn recheck(cx: &mut Cx<'_>, input: Recheck) -> Result<Value, CommandError> {
+    // A grouped payment locks its group before any member row.
+    if let Some(group_id) = store::payment_group_id(&mut cx.tx, input.payment_id).await? {
+        return recheck_group(cx, group_id, input.payment_id).await;
+    }
     let row = store::get_payment(&mut cx.tx, input.payment_id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
-    if let Some(group_id) = row.group_id {
-        return recheck_group(cx, group_id, row.id).await;
-    }
     let bill = store::get_bill(&mut cx.tx, row.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
@@ -970,7 +972,7 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
                     continue;
                 }
                 seen_groups.push(group_id);
-                let group = store::get_payment_group(&mut cx.tx, group_id).await?;
+                let group = store::read_payment_group(&mut cx.tx, group_id).await?;
                 let members = store::payment_group_members(&mut cx.tx, group_id).await?;
                 let mut value = json!(row);
                 if let Some(group) = &group {

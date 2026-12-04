@@ -170,7 +170,7 @@ pub async fn remittance_lock(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Rem
 }
 
 pub async fn remittance_history(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Vec<Remittance>> {
-    let rows = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later, group_id FROM remittances WHERE bill_id=$1 ORDER BY created_at DESC, id DESC LIMIT 50")
+    let rows = sqlx::query("SELECT id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, suppressed_by, status, attempts, created_at, next_attempt_at, attempted_at, finished_at, reason, payment_later, group_id FROM remittances WHERE bill_id=$1 OR group_id IN (SELECT group_id FROM payments WHERE bill_id=$1 AND group_id IS NOT NULL) ORDER BY created_at DESC, id DESC LIMIT 50")
     .bind(bill)
     .fetch_all(&mut **tx)
     .await?;

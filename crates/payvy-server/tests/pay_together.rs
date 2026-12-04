@@ -46,6 +46,8 @@ struct Bank0 {
     request_lookup_failure: Option<u16>,
     /// The transaction list ignores its `requestId` filter, as a bank may.
     ignore_request_filter: bool,
+    /// How many times a transaction was read back.
+    transaction_gets: usize,
 }
 
 #[derive(Clone, Default)]
@@ -239,6 +241,7 @@ async fn request(
 }
 
 async fn transaction(State(f): State<Fake>, Path((_, id)): Path<(String, String)>) -> Reply {
+    f.0.lock().unwrap().transaction_gets += 1;
     match f.0.lock().unwrap().transactions.get(&id) {
         Some(t) => (StatusCode::OK, Json(t.clone())),
         None => (StatusCode::NOT_FOUND, Json(json!({}))),
@@ -573,9 +576,9 @@ async fn three_bills_one_payment_paid_together() {
         assert_eq!(paid.len(), 1);
         assert_eq!(paid[0]["payload"]["group_id"], group_id.as_str());
     }
-    // One remittance for the group, listing all three invoices, queued
-    // against the anchor bill only.
-    let mut rows = 0;
+    // One remittance for the group, listing all three invoices; every
+    // bill in the group shows that same one.
+    let mut ids = std::collections::HashSet::new();
     for b in [&b1, &b2, &b3] {
         let r = commit(
             &db.state,
@@ -585,9 +588,11 @@ async fn three_bills_one_payment_paid_together() {
         )
         .await
         .unwrap();
-        rows += r["result"]["remittances"].as_array().unwrap().len();
+        let list = r["result"]["remittances"].as_array().unwrap().clone();
+        assert_eq!(list.len(), 1, "bill {b}");
+        ids.insert(list[0]["id"].as_str().unwrap().to_owned());
     }
-    assert_eq!(rows, 1);
+    assert_eq!(ids.len(), 1);
     db.drop().await;
 }
 
@@ -1162,5 +1167,49 @@ async fn no_payee_opener_and_permission_refuse() {
     .unwrap_err();
     assert!(matches!(e, CommandError::Forbidden(_)), "{e}");
     assert!(fake.posts().is_empty());
+    db.drop().await;
+}
+
+/// The checker asks the bank once for a group, not once per bill.
+#[tokio::test]
+async fn the_checker_asks_once_per_group() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "direct").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "remittance.configure",
+        json!({ "enabled": true }),
+    )
+    .await
+    .unwrap();
+    let v = king_vendor(&db).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.set_remittance_email",
+        json!({ "vendor_id": v, "email": "ar@king.example" }),
+    )
+    .await
+    .unwrap();
+    let b1 = bill_n(&db, &v, "T-51", 10_000).await;
+    let b2 = bill_n(&db, &v, "T-52", 20_000).await;
+    let b3 = bill_n(&db, &v, "T-53", 30_000).await;
+    together(&db, &[b1.clone(), b2.clone(), b3.clone()])
+        .await
+        .unwrap();
+
+    // Still on its way: one pass of the checker reads the bank once.
+    let before = fake.0.lock().unwrap().transaction_gets;
+    check(&db).await;
+    assert_eq!(fake.0.lock().unwrap().transaction_gets, before + 1);
+    // Sent: one more read settles all three bills.
+    fake.set_transaction("txn-1", "sent");
+    let before = fake.0.lock().unwrap().transaction_gets;
+    assert_eq!(check(&db).await, 1);
+    assert_eq!(fake.0.lock().unwrap().transaction_gets, before + 1);
+    for b in [&b1, &b2, &b3] {
+        assert_eq!(get_bill(&db, b).await["bill"]["state"], "paid");
+    }
     db.drop().await;
 }

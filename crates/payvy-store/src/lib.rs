@@ -3045,6 +3045,34 @@ pub async fn get_payment_group(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<P
     Ok(row.as_ref().map(payment_group))
 }
 
+/// The group a payment belongs to, without locking anything. Callers
+/// that will change a grouped payment read this first and then lock the
+/// group before any member row, so two of them working from different
+/// members of one group queue up instead of deadlocking.
+pub async fn payment_group_id(tx: &mut Tx, payment_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_scalar("SELECT group_id FROM payments WHERE id = $1")
+            .bind(payment_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten(),
+    )
+}
+
+/// A group as it stands, for reads: takes no lock, so a read never
+/// waits behind a bank call in flight.
+pub async fn read_payment_group(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PaymentGroup>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        payment_group_cols!(),
+        " FROM payment_groups WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(payment_group))
+}
+
 /// A group's member rows, oldest bill first (by bill id, the stable
 /// order the group was created in).
 pub async fn payment_group_members(tx: &mut Tx, group_id: Uuid) -> anyhow::Result<Vec<PaymentRow>> {
@@ -3250,11 +3278,15 @@ pub async fn payments_to_check(
     limit: i64,
 ) -> anyhow::Result<Vec<Uuid>> {
     let rows = sqlx::query(
-        "SELECT id FROM payments
-         WHERE checked_at < $1 - $2
-           AND (status IN ('submitting', 'awaiting_bank_approval', 'pending')
-                OR (status = 'sent' AND updated_at > $1 - $3))
-         ORDER BY checked_at LIMIT $4",
+        // One row per bank payment: a group's members share one answer,
+        // so the bank is asked once for the group, not once per bill.
+        "SELECT id FROM (
+             SELECT DISTINCT ON (coalesce(group_id, id)) id, checked_at FROM payments
+             WHERE checked_at < $1 - $2
+               AND (status IN ('submitting', 'awaiting_bank_approval', 'pending')
+                    OR (status = 'sent' AND updated_at > $1 - $3))
+             ORDER BY coalesce(group_id, id), checked_at, id
+         ) p ORDER BY checked_at LIMIT $4",
     )
     .bind(now)
     .bind(every)
