@@ -272,7 +272,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   `vendor.invite_payee`. The Vendor owner role (`Role::reads_company` is false) sees only
   vendors whose `owner_actor` it is and requests it is party to; every company read needs
   `Permission::Read`, which it lacks. See `docs/requests.md`.
-- **Outgoing webhooks are nudges, not truth** (`webhook.*`, Admin person-only, migration 0057,
+- **Outgoing webhooks are nudges, not truth** (`webhook.*`, Admin person-only, migration 0058,
   `webhook_worker`). A delivery lists event ids and kinds only — never payloads — signed with
   HMAC-SHA256 in Mercury's header shape against a sealed secret shown once (24h overlap on
   rotation). Only a 2xx advances `delivered_through_id`, so retries cover the same events plus
