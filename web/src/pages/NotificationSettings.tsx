@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -20,12 +20,15 @@ export function NotificationSettings() {
   const [replyTo, setReplyTo] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Latest remittance settings, for changeRemit: two saves in quick
+  // succession must build on each other, not on a stale render.
+  const remitRef = useRef<RemitData | null>(null);
   const toast = useToast();
   const load = useCallback(async () => {
     try {
       setData((await run<Data>('notification.settings', {})).result);
       const r = (await run<RemitData>('remittance.settings', {})).result;
-      setRemit(r); setReplyTo(r.settings.reply_to ?? '');
+      remitRef.current = r; setRemit(r); setReplyTo(r.settings.reply_to ?? '');
       setError(null);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   }, []);
@@ -41,12 +44,16 @@ export function NotificationSettings() {
     finally { setBusy(false); }
   }
   async function changeRemit(patch: { enabled?: boolean; reply_to?: string | null }) {
-    if (!remit) return;
+    const current = remitRef.current;
+    if (!current) return;
     setBusy(true);
     try {
-      const next = { enabled: remit.settings.enabled, reply_to: remit.settings.reply_to, ...patch };
+      const next = { enabled: current.settings.enabled, reply_to: current.settings.reply_to, ...patch };
+      // Record it before the save lands, so a second save started
+      // meanwhile builds on this one instead of overwriting it.
+      remitRef.current = { ...current, settings: { ...current.settings, ...next } };
       const r = (await run<RemitData>('remittance.configure', next)).result;
-      setRemit(r);
+      remitRef.current = r; setRemit(r);
       toast({ body: 'Remittance settings saved' });
     } catch (e) { toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }); await load(); }
     finally { setBusy(false); }

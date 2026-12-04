@@ -223,7 +223,12 @@ Conventions follow Visirent (`~/Code/visirent`).
   remain unchanged. See `docs/roles.md` for migration and operator recovery.
 - **Requests are company-wide intake, decided like bills** (`payvy_domain::requests`,
   `commands/requests.rs`, migration 0049). Request workflows are immutable versions an Admin
-  saves (`request_workflow.save`); a request pins its version at creation. Where a request
+  saves (`request_workflow.save`); a request pins its version at creation. Agents with prepare
+  scope draft whole workflows as proposals (`request_workflow.propose`, migration 0051) that an
+  Admin accepts or declines (`request_workflow.accept`/`decline`, person-only); acceptance
+  re-validates and creates the version through save's transaction, and declines burn no
+  version number. `save`/`archive` stay person-only, and proposals are hidden from
+  VendorOwner-only callers. Where a request
   stands is derived (`requests::evaluate` over `request_approvals` of the current revision);
   `lifecycle` records only what a person did (submit, send back, decline, withdraw, complete),
   and a send-back starts a new revision whose approvals start over. Submit, approve, send back,

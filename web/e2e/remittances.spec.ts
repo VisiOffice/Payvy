@@ -70,7 +70,14 @@ test('a vendor is emailed a remittance when the bank reports the payment sent', 
     await personCommand(page, 'payment.refresh', { payment_id: detail.payments[0]!.id });
     const rows = await agent<{ remittances: { id: string; status: string }[] }>('remittance.list', { bill_id: billId });
     expect(rows.remittances).toHaveLength(1);
-    await personCommand(page, 'remittance.deliver', { remittance_id: rows.remittances[0]!.id });
+    // The worker ticks every minute and may deliver this first; deliver
+    // by hand only while it is still queued, then wait for it to settle.
+    if (rows.remittances[0]!.status === 'queued') {
+      await personCommand(page, 'remittance.deliver', { remittance_id: rows.remittances[0]!.id }).catch(() => undefined);
+    }
+    await expect.poll(async () =>
+      (await agent<{ remittances: { status: string }[] }>('remittance.list', { bill_id: billId })).remittances[0]?.status,
+    ).toMatch(/^(sent|logged)$/);
 
     // The bill's Activity tab shows it sent, to that address.
     await page.goto(`/bills/${billId}`);

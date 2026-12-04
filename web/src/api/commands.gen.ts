@@ -1887,6 +1887,130 @@ export interface RequestWorkflowSaveInput {
   };
 }
 
+export interface RequestWorkflowProposeInput {
+  /**
+   * Omit to create a new workflow
+   */
+  family_id?: string;
+  name: string;
+  description?: string;
+  /**
+   * Why, for the Admin reviewing it
+   */
+  reason?: string;
+  outcome: "new_vendor" | "existing_vendor";
+  definition: {
+    require_amount?: boolean;
+    sections?: {
+      id: string;
+      title: string;
+      description?: string;
+      /**
+       * Why, for the Admin reviewing it
+       */
+      reason?: string;
+      fields: {
+        /**
+         * a-z 0-9 _ -, unique in the workflow
+         */
+        id: string;
+        label: string;
+        help?: string;
+        required?: boolean;
+        type:
+          | "text"
+          | "long_text"
+          | "money"
+          | "number"
+          | "single_select"
+          | "yes_no"
+          | "date"
+          | "person"
+          | "file"
+          | "notice";
+        /**
+         * single_select
+         */
+        options?: string[];
+        /**
+         * file
+         */
+        doc_kind?: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+        /**
+         * notice: plain text
+         */
+        text?: string;
+        links?: {
+          label: string;
+          /**
+           * https:// only
+           */
+          url: string;
+        }[];
+        show_when?: {
+          field: string;
+          op: "eq" | "neq" | "in" | "gte" | "lt";
+          value: unknown;
+        };
+      }[];
+    }[];
+    /**
+     * @minItems 1
+     */
+    steps: [
+      {
+        id: string;
+        label: string;
+        /**
+         * actors who review this step; empty means any Admin or Payment releaser
+         */
+        approvers?: string[];
+        require?: "any" | "all";
+        /**
+         * requests expecting less skip the step
+         */
+        min_amount_cents?: number;
+        when?: {
+          field: string;
+          op: "eq" | "neq" | "in" | "gte" | "lt";
+          value: unknown;
+        };
+      },
+      ...{
+        id: string;
+        label: string;
+        /**
+         * actors who review this step; empty means any Admin or Payment releaser
+         */
+        approvers?: string[];
+        require?: "any" | "all";
+        /**
+         * requests expecting less skip the step
+         */
+        min_amount_cents?: number;
+        when?: {
+          field: string;
+          op: "eq" | "neq" | "in" | "gte" | "lt";
+          value: unknown;
+        };
+      }[]
+    ];
+    complete?: {
+      mode?: "auto" | "manual";
+      require_w9?: boolean;
+    };
+  };
+}
+
+export interface RequestWorkflowAcceptInput {
+  proposal_id: string;
+}
+
+export interface RequestWorkflowDeclineInput {
+  proposal_id: string;
+  reason?: string;
+}
+
 export interface RequestWorkflowArchiveInput {
   /**
    * A version or family id
@@ -2212,6 +2336,9 @@ export interface CommandInputs {
   "request_workflow.list": RequestWorkflowListInput;
   "request_workflow.get": RequestWorkflowGetInput;
   "request_workflow.save": RequestWorkflowSaveInput;
+  "request_workflow.propose": RequestWorkflowProposeInput;
+  "request_workflow.accept": RequestWorkflowAcceptInput;
+  "request_workflow.decline": RequestWorkflowDeclineInput;
   "request_workflow.archive": RequestWorkflowArchiveInput;
   "request.people": RequestPeopleInput;
   "request.create": RequestCreateInput;
@@ -2397,9 +2524,12 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "ledger.void": { tier: "confirmed", personOnly: true, summary: "Void the ledger's copy of a bill. Every posted payment is voided first, oldest first, including one the bank later returned. If a payment void is refused the bill stays posted. This cannot be undone, so it asks for confirmation. Only a person with admin may do this. Preview sends nothing." },
   "event.list": { tier: "read", personOnly: false, summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. The margin does not cover a transaction that stays open longer than the margin: it can still be passed over, so do not rely on the feed alone; also re-read (po.get) the POs you still hold as unpaid, on a schedule. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment." },
   "usage.summary": { tier: "read", personOnly: false, summary: "Monthly AI extraction usage and estimated cost for this organization in UTC." },
-  "request_workflow.list": { tier: "read", personOnly: false, summary: "List request workflows (intake forms with approval steps): active ones, and for an Admin archived ones too." },
+  "request_workflow.list": { tier: "read", personOnly: false, summary: "List request workflows (intake forms with approval steps): active ones, and for an Admin archived ones too. Open proposals are included for Admin people and company-wide agents, never for VendorOwner-only callers." },
   "request_workflow.get": { tier: "read", personOnly: false, summary: "Read a request workflow's current definition; an Admin also gets its version history. Optionally the starter New Vendor template." },
   "request_workflow.save": { tier: "routine", personOnly: true, summary: "Save a request workflow: a new one (version 1) or a new version of an existing family, which supersedes the active version. Requests in flight keep the version they started under." },
+  "request_workflow.propose": { tier: "routine", personOnly: false, summary: "Propose a request workflow definition for an Admin to review. Agents with prepare scope and Admin people can propose; nothing becomes active until an Admin accepts it with request_workflow.accept." },
+  "request_workflow.accept": { tier: "routine", personOnly: true, summary: "Accept a request workflow proposal, making its exact definition the active version. The proposal is re-validated before anything is created. Admin, person-only." },
+  "request_workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a request workflow proposal, with an optional reason. Admin, person-only." },
   "request_workflow.archive": { tier: "routine", personOnly: true, summary: "Archive a request workflow so no new requests start under it. Requests in flight finish under their pinned version." },
   "request.people": { tier: "read", personOnly: false, summary: "List people by actor and name only, for owner and person fields." },
   "request.create": { tier: "routine", personOnly: false, summary: "Start a request under a workflow's active version, as a draft. A person may pass submit: true to submit it at once; an agent only prepares drafts." },

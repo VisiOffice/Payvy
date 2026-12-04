@@ -20,6 +20,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     if !super::requests::company_wide(cx) {
         return Ok(json!({
             "bills": [], "payee_changes": [], "workflow_proposals": [],
+            "request_workflow_proposals": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
         }));
@@ -93,12 +94,28 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }));
     }
 
+    let mut request_workflow_proposals = Vec::new();
+    if cx.can("request_workflow.accept") {
+        for proposal in store::requests::open_proposals(&mut cx.tx).await? {
+            let current = match proposal.family_id {
+                Some(family) => store::requests::active_workflow(&mut cx.tx, family).await?,
+                None => None,
+            };
+            request_workflow_proposals.push(json!({
+                "proposal": super::requests::proposal_view(&proposal),
+                "current": current.map(|w| super::requests::workflow_view(&w)),
+            }));
+        }
+    }
+
     Ok(json!({
         "bills": bills,
         "payee_changes": payees,
         "workflow_proposals": workflows,
+        "request_workflow_proposals": request_workflow_proposals,
         "requests": requests,
         "requests_sent_back": requests_sent_back,
-        "count": yours + payees.len() + workflows.len() + request_count,
+        "count": yours + payees.len() + workflows.len()
+            + request_workflow_proposals.len() + request_count,
     }))
 }
