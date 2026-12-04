@@ -96,6 +96,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   resend. This is an intentional two-transaction command. Its preview skips the
   checkpoint and the POST. Completion only proposes a payee; the payment worker checks open invitations every five minutes (`check_invites`), and only a person recovers one by its Mercury ID. Invite error bodies
   and onboarding links must never reach events or logs. See `docs/payments.md`.
+- **Several bills can pay as one bank payment; automatic payments never group**
+  (`bill.release_together`, person-only Confirmed, migration 0054). Every bill keeps its own
+  `payments` row; rows sharing a `payment_groups` row share one bank instruction, one idempotency
+  key (`payvy-together-{set hash}-{attempt}`) and one bank answer, and a member's status never
+  differs from its group's. Release checks are shared with `bill.release` (`check_pay_step`,
+  `check_release_duties`, `bank_target`), never copied; grouping refuses cards on file, outside
+  declarations and live payments, takes bills in sorted id order under the advisory lock, and
+  the confirm token binds the sorted set. One remittance per group. See `docs/payments.md`.
 - **Auto-pay is pre-authorization, not a bypass.** `bill.auto_pay` (the payment worker runs it as
   agent `workflow`) pays only `ready_to_pay` bills, only through Mercury, only to an accepted payee,
   via the same `payments::submit`. A payment that doesn't go sets `bills.release_by_person`, which

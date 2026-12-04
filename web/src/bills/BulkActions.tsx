@@ -153,6 +153,9 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const [rows, setRows] = useState<Row[]>(() => bills.map((listed) => ({ listed, phase: 'previewing' as const })));
   const [payElsewhere, setPayElsewhere] = useState(false);
   const [sendRemittance, setSendRemittance] = useState(true);
+  // Per vendor: pay its bank-ready bills as one payment (the default)
+  // or separately, as before.
+  const [together, setTogether] = useState<Record<string, boolean>>({});
   const [running, setRunning] = useState(false);
   const [finished, setFinished] = useState(false);
   const stopRef = useRef(false);
@@ -196,6 +199,23 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const payees = new Set(ready.map((r) => r.plan?.to).filter(Boolean)).size;
   const sendsNothing = ready.filter((r) => !r.plan).length;
   const previewing = rows.some((r) => r.phase === 'previewing');
+  // Bills that can pay together: bank plan, no card plan, no outside
+  // declaration in play, grouped by vendor.
+  const groupable = (r: Row) => r.phase === 'ready' && !!r.plan && !r.cardPlan && !r.outsidePlan && !r.outsideWarning;
+  const vendorGroups = useMemo(() => {
+    const byVendor = new Map<string, Row[]>();
+    for (const r of rows.filter(groupable)) {
+      byVendor.set(r.listed.bill.vendor_id, [...(byVendor.get(r.listed.bill.vendor_id) ?? []), r]);
+    }
+    return [...byVendor.entries()].filter(([, rs]) => rs.length >= 2);
+  }, [rows]);
+  const separateNote = (r: Row): string | null => {
+    if (r.phase !== 'ready' || !r.plan) return null;
+    if (r.cardPlan) return 'card on file';
+    if (r.outsidePlan || r.outsideWarning) return 'outside payment declaration';
+    return null;
+  };
+  const separateRows = rows.filter((r) => separateNote(r) !== null);
   const cant = rows.filter((r) => r.phase === 'refused' && r.why);
   const reasons = new Set(cant.map((r) => r.why));
   const noPayee = new Map(cant.filter((r) => r.why === 'no_payee').map((r) => [r.listed.bill.vendor_id, r.listed.bill.vendor_name]));
@@ -206,10 +226,40 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
     : noPayee.size === 1 ? `No bank details in Payvy for ${[...noPayee.values()][0]}`
     : `No bank details in Payvy for ${noPayee.size} vendors`;
 
+  async function commitGroup(members: Row[]) {
+    const ids = members.map((r) => r.listed.bill.id) as [string, string, ...string[]];
+    const mark = (phase: Row['phase'], message?: string) =>
+      setRows((prev) => prev.map((r) => ids.includes(r.listed.bill.id) ? { ...r, phase, message } : r));
+    mark('committing');
+    try {
+      const p = await preview<{ payment: Plan; bills: { bill_id: string }[] }>(
+        'bill.release_together',
+        { bill_ids: ids, send_remittance: sendRemittance },
+      );
+      await run('bill.release_together', { bill_ids: ids, send_remittance: sendRemittance }, p.confirm_token);
+      mark('done', 'Released as one payment');
+    } catch (e) {
+      // Never retry a failed group commit automatically: it can send money.
+      mark('failed', e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function commitAll() {
     setRunning(true);
+    const grouped = new Set<string>();
+    if (!payElsewhere) {
+      for (const [vendorId, members] of vendorGroups) {
+        if (stopRef.current) break;
+        if (together[vendorId] === false) continue;
+        const live = members.filter((m) => rowsRef.current.find((r) => r.listed.bill.id === m.listed.bill.id)?.phase === 'ready');
+        if (live.length < 2) continue;
+        live.forEach((m) => grouped.add(m.listed.bill.id));
+        await commitGroup(live);
+      }
+    }
     for (const row of rowsRef.current) {
       if (stopRef.current) break;
+      if (grouped.has(row.listed.bill.id)) continue;
       if (row.phase !== 'ready' || !row.token) continue;
       setRows((prev) => prev.map((r) => r.listed.bill.id === row.listed.bill.id ? { ...r, phase: 'committing' } : r));
       try {
@@ -255,6 +305,34 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         <VStack gap={2}>
           {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
         </VStack>
+        {!payElsewhere && vendorGroups.map(([vendorId, members]) => {
+          const name = members[0]!.listed.bill.vendor_name;
+          const total = members.reduce((s, r) => s + (r.plan?.amount_cents ?? 0), 0);
+          const one = together[vendorId] !== false;
+          return (
+            <VStack key={vendorId} gap={2}>
+              <Selector
+                label={`Payment for ${name}`}
+                value={one ? 'one' : 'separate'}
+                onChange={(v) => setTogether((prev) => ({ ...prev, [vendorId]: v === 'one' }))}
+                options={[
+                  { value: 'one', label: `One payment of ${money(total)}` },
+                  { value: 'separate', label: 'Separate payments' },
+                ]}
+              />
+              {one && (
+                <Text type="supporting">
+                  {members.map((r) => `${r.listed.bill.invoice_number} ${money(r.plan?.amount_cents ?? 0)}`).join(' · ')}
+                </Text>
+              )}
+            </VStack>
+          );
+        })}
+        {!payElsewhere && separateRows.length > 0 && (
+          <Text type="supporting">
+            Released separately: {separateRows.map((r) => `${r.listed.bill.invoice_number} (${separateNote(r)})`).join(', ')}.
+          </Text>
+        )}
         {!previewing && ready.length > 0 && (
           <Text>{money(bankTotal)} will be sent through the bank to {payees} {payees === 1 ? 'payee' : 'payees'}; {sendsNothing} {sendsNothing === 1 ? 'bill sends' : 'bills send'} nothing.</Text>
         )}
