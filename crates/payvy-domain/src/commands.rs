@@ -298,6 +298,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["vendor_id","method","address"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"method":{"type":"string","enum":["ach","check","domestic_wire","real_time_payment"]},"name":{"type":"string","description":"Defaults to the vendor's name"},"email":{"type":"string","format":"email","description":"Defaults to the vendor's email"},"account_number":{"type":"string","description":"Not for check"},"routing_number":{"type":"string","description":"9-digit ABA routing number; not for check"},"account_type":{"type":"string","enum":["business_checking","business_savings","personal_checking","personal_savings"],"description":"ACH only; default business_checking"},"address":{"type":"object","required":["address1","city","region","postal_code"],"description":"The vendor's legal address (the mailing address for a check)","properties":{"address1":{"type":"string"},"address2":{"type":"string"},"city":{"type":"string"},"region":{"type":"string","description":"State, e.g. AZ"},"postal_code":{"type":"string"},"country":{"type":"string","description":"ISO 3166 alpha-2; default US"}}}}}"#,
     },
     CommandSpec {
+        name: "nacha.recipient_create",
+        summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["vendor_id","routing_number","account_number","account_type"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"beneficiary_name":{"type":"string","description":"ASCII name shown on the ACH entry (max 22 chars; defaults to vendor name)"},"routing_number":{"type":"string","description":"Exact 9-digit ABA routing number"},"account_number":{"type":"string","description":"Exact 4 to 17 letters, digits or hyphens (no spaces)"},"account_type":{"type":"string","enum":["checking","savings"]},"sec_code":{"type":"string","enum":["CCD","PPD"],"description":"Defaults to the NACHA connection's default_sec_code"}}}"#,
+    },
+    CommandSpec {
         name: "vendor.accept_payee",
         summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens.",
         tier: RiskTier::Routine,
@@ -1049,11 +1057,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "bank.connect",
-        summary: "Connect a bank with an API token from its dashboard. Mercury pays bills: mode request (default) waits in Mercury for a Mercury admin (Custom token: read accounts, transactions and recipients, plus RequestSendMoney); mode direct sends at once (Read and Write token, server IP allowlisted). Rho is always read-only (no mode to choose): it never pays and never replaces the paying bank; create its token in Rho Settings > API > Access Tokens with accounts:read and transactions:read. Payvy keeps tokens encrypted and never holds money or account numbers.",
+        summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token).",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","required":["provider","token"],"properties":{"provider":{"type":"string","enum":["mercury","rho"]},"token":{"type":"string"},"environment":{"type":"string","enum":["production","sandbox"]},"mode":{"type":"string","enum":["request","direct"],"description":"Mercury only: how payments are sent. Rho is always read-only."},"account_id":{"type":"string","description":"The account to pay from (Mercury) or display (Rho), if there is more than one"},"replace":{"type":"boolean","description":"Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token"}}}"#,
+        input_schema: r#"{"type":"object","required":["provider"],"properties":{"provider":{"type":"string","enum":["mercury","rho","nacha"]},"token":{"type":"string","description":"Mercury or Rho API token (not used for NACHA)"},"environment":{"type":"string","enum":["production","sandbox"]},"mode":{"type":"string","enum":["request","direct"],"description":"Mercury only: how payments are sent. Rho is always read-only; NACHA is always file_export."},"account_id":{"type":"string","description":"The account to pay from (Mercury) or display (Rho), if there is more than one"},"replace":{"type":"boolean","description":"Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token"},"bank_name":{"type":"string","description":"NACHA: receiving bank name (max 23 ASCII chars)"},"destination_routing":{"type":"string","description":"NACHA: 9-digit Immediate Destination ABA routing number"},"odfi_routing":{"type":"string","description":"NACHA: 9-digit Originating DFI ABA routing number (defaults to destination_routing)"},"immediate_origin":{"type":"string","description":"NACHA: 10-character Immediate Origin ID or 9-digit routing/EIN"},"company_id":{"type":"string","description":"NACHA: 10-character Company Identification (defaults to immediate_origin)"},"company_name":{"type":"string","description":"NACHA: originating company name (max 16 ASCII chars)"},"entry_description":{"type":"string","description":"NACHA: 10-char uppercase entry description (default VENDOR PAY)"},"default_sec_code":{"type":"string","enum":["CCD","PPD"],"description":"NACHA: default SEC code (default CCD)"},"line_ending":{"type":"string","enum":["crlf","lf"],"description":"NACHA: record line ending (default crlf)"},"balanced":{"type":"boolean","description":"NACHA: include offsetting debit entry per batch"},"offset_routing":{"type":"string","description":"NACHA: 9-digit ABA routing number for balanced offset debit"},"offset_account":{"type":"string","description":"NACHA: account number for balanced offset debit"},"offset_account_type":{"type":"string","enum":["checking","savings"],"description":"NACHA: account type for balanced offset debit"},"include_addenda":{"type":"boolean","description":"NACHA: include Type 05 addenda with invoice references"}}}"#,
     },
     CommandSpec {
         name: "bank.replace_token",
@@ -1077,7 +1085,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","properties":{"provider":{"type":"string","enum":["mercury","rho","ramp"]}}}"#,
+        input_schema: r#"{"type":"object","properties":{"provider":{"type":"string","enum":["mercury","rho","ramp","nacha"]}}}"#,
     },
     CommandSpec {
         name: "bank.accounts",

@@ -357,6 +357,27 @@ export interface VendorCreateRecipientInput {
   };
 }
 
+export interface NachaRecipientCreateInput {
+  vendor_id: string;
+  /**
+   * ASCII name shown on the ACH entry (max 22 chars; defaults to vendor name)
+   */
+  beneficiary_name?: string;
+  /**
+   * Exact 9-digit ABA routing number
+   */
+  routing_number: string;
+  /**
+   * Exact 4 to 17 letters, digits or hyphens (no spaces)
+   */
+  account_number: string;
+  account_type: "checking" | "savings";
+  /**
+   * Defaults to the NACHA connection's default_sec_code
+   */
+  sec_code?: "CCD" | "PPD";
+}
+
 export interface VendorAcceptPayeeInput {
   proposal_id: string;
   reason?: string;
@@ -1222,11 +1243,14 @@ export interface BankRenewInput {
 }
 
 export interface BankConnectInput {
-  provider: "mercury" | "rho";
-  token: string;
+  provider: "mercury" | "rho" | "nacha";
+  /**
+   * Mercury or Rho API token (not used for NACHA)
+   */
+  token?: string;
   environment?: "production" | "sandbox";
   /**
-   * Mercury only: how payments are sent. Rho is always read-only.
+   * Mercury only: how payments are sent. Rho is always read-only; NACHA is always file_export.
    */
   mode?: "request" | "direct";
   /**
@@ -1237,6 +1261,62 @@ export interface BankConnectInput {
    * Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token
    */
   replace?: boolean;
+  /**
+   * NACHA: receiving bank name (max 23 ASCII chars)
+   */
+  bank_name?: string;
+  /**
+   * NACHA: 9-digit Immediate Destination ABA routing number
+   */
+  destination_routing?: string;
+  /**
+   * NACHA: 9-digit Originating DFI ABA routing number (defaults to destination_routing)
+   */
+  odfi_routing?: string;
+  /**
+   * NACHA: 10-character Immediate Origin ID or 9-digit routing/EIN
+   */
+  immediate_origin?: string;
+  /**
+   * NACHA: 10-character Company Identification (defaults to immediate_origin)
+   */
+  company_id?: string;
+  /**
+   * NACHA: originating company name (max 16 ASCII chars)
+   */
+  company_name?: string;
+  /**
+   * NACHA: 10-char uppercase entry description (default VENDOR PAY)
+   */
+  entry_description?: string;
+  /**
+   * NACHA: default SEC code (default CCD)
+   */
+  default_sec_code?: "CCD" | "PPD";
+  /**
+   * NACHA: record line ending (default crlf)
+   */
+  line_ending?: "crlf" | "lf";
+  /**
+   * NACHA: include offsetting debit entry per batch
+   */
+  balanced?: boolean;
+  /**
+   * NACHA: 9-digit ABA routing number for balanced offset debit
+   */
+  offset_routing?: string;
+  /**
+   * NACHA: account number for balanced offset debit
+   */
+  offset_account?: string;
+  /**
+   * NACHA: account type for balanced offset debit
+   */
+  offset_account_type?: "checking" | "savings";
+  /**
+   * NACHA: include Type 05 addenda with invoice references
+   */
+  include_addenda?: boolean;
 }
 
 export interface BankReplaceTokenInput {
@@ -1250,7 +1330,7 @@ export interface BankReplaceTokenInput {
 export interface BankGetInput {}
 
 export interface BankDisconnectInput {
-  provider?: "mercury" | "rho" | "ramp";
+  provider?: "mercury" | "rho" | "ramp" | "nacha";
 }
 
 export interface BankAccountsInput {}
@@ -2240,6 +2320,7 @@ export interface CommandInputs {
   "vendor.refresh_payee_invite": VendorRefreshPayeeInviteInput;
   "vendor.propose_payee": VendorProposePayeeInput;
   "vendor.create_recipient": VendorCreateRecipientInput;
+  "nacha.recipient_create": NachaRecipientCreateInput;
   "vendor.accept_payee": VendorAcceptPayeeInput;
   "vendor.decline_payee": VendorDeclinePayeeInput;
   "workflow.get": WorkflowGetInput;
@@ -2434,6 +2515,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.refresh_payee_invite": { tier: "routine", personOnly: false, summary: "Check a Mercury invitation. Once completed, propose its recipient for the vendor without accepting it. Payvy also checks open invitations itself every few minutes. If delivery was uncertain, a person can recover it by supplying the invitation ID from Mercury; the email and method must match." },
   "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to: a recipient already set up in the connected bank (see bank.recipients) and a method. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
   "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a recipient in the connected Mercury account from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Preview shows the last four and sends nothing. The numbers go to Mercury and are never stored. Prefer vendor.invite_payee, which keeps the numbers out of Payvy entirely. An unclear answer is never retried: check Mercury's recipients first." },
+  "nacha.recipient_create": { tier: "confirmed", personOnly: true, summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log." },
   "vendor.accept_payee": { tier: "routine", personOnly: true, summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens." },
   "vendor.decline_payee": { tier: "routine", personOnly: true, summary: "Decline a payee proposal." },
   "workflow.get": { tier: "read", personOnly: false, summary: "The workflow a vendor's bills follow (or, without vendor_id, the organization default): its steps, a Mermaid chart, where it comes from, and open proposals." },
@@ -2526,7 +2608,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.activate": { tier: "confirmed", personOnly: true, summary: "Select a staged Ramp connection for setup and payee mapping, explicitly replacing the current paying bank. Preview and confirm the exact account fingerprint and previous connection ID (null if none). Ramp sending and auto-pay remain disabled." },
   "bank.maintain": { tier: "routine", personOnly: false, summary: "Check or renew an existing Ramp grant when due. The background worker uses this command. It cannot authorize or activate connections, accept payees or send payments. Failures persist a bounded retry schedule or require reconnection. Preview sends nothing." },
   "bank.renew": { tier: "routine", personOnly: true, summary: "Check a live Ramp connection and renew access when needed. A person can resume checks paused after repeated temporary failures, once cooldown permits. Rejected grants require reconnecting. Preview sends nothing." },
-  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank with an API token from its dashboard. Mercury pays bills: mode request (default) waits in Mercury for a Mercury admin (Custom token: read accounts, transactions and recipients, plus RequestSendMoney); mode direct sends at once (Read and Write token, server IP allowlisted). Rho is always read-only (no mode to choose): it never pays and never replaces the paying bank; create its token in Rho Settings > API > Access Tokens with accounts:read and transactions:read. Payvy keeps tokens encrypted and never holds money or account numbers." },
+  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
   "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token with a new one, on the same connection: accepted payees and cards on file keep applying, and the webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
   "bank.get": { tier: "read", personOnly: false, summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
   "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank (the paying one by default, or provider rho for the read-only one). No new payments are sent through a disconnected paying bank; ones already sent are still tracked." },

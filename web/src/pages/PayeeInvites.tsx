@@ -13,6 +13,7 @@ import type { CommandInputs } from '../api/commands.gen';
 import { METHOD } from '../inbox/types';
 import { RecipientDialog } from './RecipientDialog';
 import { ChooseRecipientDialog } from './ChooseRecipientDialog';
+import { NachaRecipientDialog } from './NachaRecipientDialog';
 
 export interface PayeeInvite {
   id: string;
@@ -36,15 +37,20 @@ export function PayeeInvites({ vendor, invites, payees, onChanged }: {
   payees: { id: string; status: string }[];
   onChanged: () => Promise<void>;
 }) {
-  const [connection, setConnection] = useState<{ id: string; provider: string } | null>(null);
+  const [connection, setConnection] = useState<{
+    id: string;
+    provider: string;
+    nacha?: { default_sec_code: 'CCD' | 'PPD' };
+  } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [open, setOpen] = useState(false);
   const [entering, setEntering] = useState(false);
   const [choosing, setChoosing] = useState(false);
+  const [addingNacha, setAddingNacha] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
-    run<{ connection: { id: string; provider: string } | null }>('bank.get', {})
+    run<{ connection: { id: string; provider: string; nacha?: { default_sec_code: 'CCD' | 'PPD' } } | null }>('bank.get', {})
       .then(r => { if (active) { setConnection(r.result.connection); setLoaded(true); } })
       .catch(e => { if (active) setError(message(e)); });
     return () => { active = false; };
@@ -54,15 +60,26 @@ export function PayeeInvites({ vendor, invites, payees, onChanged }: {
   return <VStack gap={3}>
     {error && <Banner status="error" title={error} />}
     {current.map(invite => <InviteStatus key={invite.id} invite={invite} proposalStatus={payees.find(p => p.id === invite.proposal_id)?.status} onChanged={onChanged} />)}
-    {loaded && !connection && <Text type="supporting">Connect Mercury to invite this vendor to supply payment details.</Text>}
+    {loaded && !connection && <Text type="supporting">Connect Mercury or NACHA file export in Settings › Bank to set where this vendor is paid.</Text>}
     {connection?.provider === 'mercury' && !pending && <HStack gap={2} wrap="wrap">
       <Allowed command="vendor.propose_payee"><Button label="Choose from your bank…" variant="secondary" onClick={() => setChoosing(true)} /></Allowed>
       <Allowed command="vendor.invite_payee"><Button label="Invite payment details…" variant="secondary" onClick={() => setOpen(true)} /></Allowed>
       <Allowed command="vendor.create_recipient"><Button label="Enter bank details…" variant="ghost" onClick={() => setEntering(true)} /></Allowed>
     </HStack>}
+    {connection?.provider === 'nacha' && <HStack gap={2} wrap="wrap">
+      <Allowed command="nacha.recipient_create"><Button label="Add ACH bank details…" variant="secondary" onClick={() => setAddingNacha(true)} /></Allowed>
+    </HStack>}
     {choosing && <ChooseRecipientDialog vendor={vendor} onClose={() => setChoosing(false)} onChanged={onChanged} />}
     {entering && <RecipientDialog vendor={vendor} onClose={() => setEntering(false)} onChanged={onChanged} />}
     {open && <InviteDialog vendor={vendor} onClose={() => setOpen(false)} onChanged={onChanged} />}
+    {addingNacha && (
+      <NachaRecipientDialog
+        vendor={vendor}
+        defaultSecCode={connection?.nacha?.default_sec_code ?? 'CCD'}
+        onClose={() => setAddingNacha(false)}
+        onChanged={onChanged}
+      />
+    )}
   </VStack>;
 }
 

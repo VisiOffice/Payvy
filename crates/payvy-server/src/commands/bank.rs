@@ -99,9 +99,14 @@ pub(super) async fn remove_webhook(cx: &Cx<'_>, c: &BankConnection) {
 
 /// A client for this connection, with its token unsealed.
 pub(super) fn mercury(cx: &Cx<'_>, c: &BankConnection) -> Result<Mercury, CommandError> {
-    if c.provider != "mercury" {
+    if c.provider == "ramp" {
         return Err(CommandError::Conflict(
             "This operation requires Mercury; Ramp payments are not enabled".into(),
+        ));
+    }
+    if c.provider != "mercury" {
+        return Err(CommandError::Conflict(
+            "This operation requires an active Mercury connection".into(),
         ));
     }
     let bank = cx.bank()?;
@@ -152,7 +157,7 @@ pub(super) async fn live_rho(cx: &mut Cx<'_>) -> Result<BankConnection, CommandE
 #[serde(deny_unknown_fields)]
 pub struct Connect {
     provider: String,
-    token: String,
+    token: Option<String>,
     environment: Option<String>,
     mode: Option<String>,
     account_id: Option<String>,
@@ -161,6 +166,23 @@ pub struct Connect {
     /// connecting again for the same account is refused.
     #[serde(default)]
     replace: bool,
+    // NACHA originator fields (when provider == "nacha")
+    bank_name: Option<String>,
+    destination_routing: Option<String>,
+    odfi_routing: Option<String>,
+    immediate_origin: Option<String>,
+    company_id: Option<String>,
+    company_name: Option<String>,
+    entry_description: Option<String>,
+    default_sec_code: Option<String>,
+    line_ending: Option<String>,
+    #[serde(default)]
+    balanced: bool,
+    offset_routing: Option<String>,
+    offset_account: Option<String>,
+    offset_account_type: Option<String>,
+    #[serde(default)]
+    include_addenda: bool,
 }
 
 /// Rho is read-only: it validates with accounts:read, never retires the
@@ -185,7 +207,7 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
             ));
         }
     };
-    let token = input.token.trim();
+    let token = input.token.as_deref().map(str::trim).unwrap_or("");
     if token.is_empty() {
         return Err(CommandError::Invalid("token can't be empty".into()));
     }
@@ -254,13 +276,40 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
 
 pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
+    if input.provider == "nacha" {
+        if input.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            return Err(CommandError::Invalid(
+                "NACHA connections do not take an API token".into(),
+            ));
+        }
+        return super::nacha::connect(
+            cx,
+            super::nacha::ConnectNacha {
+                bank_name: input.bank_name.as_deref(),
+                destination_routing: input.destination_routing.as_deref(),
+                odfi_routing: input.odfi_routing.as_deref(),
+                immediate_origin: input.immediate_origin.as_deref(),
+                company_id: input.company_id.as_deref(),
+                company_name: input.company_name.as_deref(),
+                entry_description: input.entry_description.as_deref(),
+                default_sec_code: input.default_sec_code.as_deref(),
+                line_ending: input.line_ending.as_deref(),
+                balanced: input.balanced,
+                offset_routing: input.offset_routing.as_deref(),
+                offset_account: input.offset_account.as_deref(),
+                offset_account_type: input.offset_account_type.as_deref(),
+                include_addenda: input.include_addenda,
+            },
+        )
+        .await;
+    }
     let bank = cx.bank()?;
     if input.provider == "rho" {
         return connect_rho(cx, &input).await;
     }
     if input.provider != "mercury" {
         return Err(CommandError::Invalid(
-            "provider is mercury or rho (Ramp, Brex, Wise and Airwallex are planned)".into(),
+            "provider is mercury, rho, or nacha (Ramp connects via OAuth)".into(),
         ));
     }
     let environment = input.environment.unwrap_or_else(|| "production".into());
@@ -278,7 +327,7 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
         Some(m) => Mode::parse(m)
             .ok_or_else(|| CommandError::Invalid("mode is request or direct".into()))?,
     };
-    let token = input.token.trim();
+    let token = input.token.as_deref().map(str::trim).unwrap_or("");
     if token.is_empty() {
         return Err(CommandError::Invalid("token can't be empty".into()));
     }
@@ -500,6 +549,10 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         v["capability"] = json!(capability(c));
         if c.provider == "ramp" {
             v["health"] = super::ramp_health::get(cx, c).await?;
+        } else if c.provider == "nacha"
+            && let Some(orig) = store::nacha::get_originator(&mut cx.tx, c.id).await?
+        {
+            v["nacha"] = json!(orig);
         }
         connections.push(v);
     }
@@ -515,6 +568,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         "connection": paying,
         "connections": connections,
         "ramp_available": bank.is_some_and(|b| b.ramp.is_some()),
+        "nacha_available": cx.nacha_vault().is_ok(),
         "outbound_ips": bank.map(|b| b.outbound_ips.clone()).unwrap_or_default(),
     }))
 }
@@ -604,6 +658,11 @@ pub struct Recipients {
 
 pub async fn recipients(cx: &mut Cx<'_>, input: Recipients) -> Result<Value, CommandError> {
     let c = live(cx).await?;
+    if c.provider == "nacha" {
+        return Err(CommandError::Invalid(
+            "NACHA connections do not list recipients from a bank API; add ACH bank details with nacha.recipient_create".into(),
+        ));
+    }
     if c.provider == "ramp" {
         let client = super::ramp::client(cx, &c).await?;
         if let Some(id) = input.recipient_id {
@@ -716,6 +775,12 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     let c = live(cx).await?;
+    if c.provider == "nacha" {
+        return Err(CommandError::Invalid(
+            "Add NACHA bank details with nacha.recipient_create instead of vendor.propose_payee"
+                .into(),
+        ));
+    }
     if c.provider == "ramp" {
         if input.method != "ach" || input.connection_id != Some(c.id) {
             return Err(CommandError::Invalid(
