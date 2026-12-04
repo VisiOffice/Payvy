@@ -516,6 +516,7 @@ mod tests {
                     card_conflict: None,
                     disputed: None,
                     customer_funded: None,
+                    po_period_ends: &[],
                     now: at(),
                     auto_pay_limit: crate::workflow::AutoPayLimit::effective(None, None),
                 },

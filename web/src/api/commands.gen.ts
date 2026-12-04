@@ -489,7 +489,7 @@ export interface WorkflowProposeInput {
          * Stable step id, a-z 0-9 _ -
          */
         id: string;
-        type: "approve" | "hold" | "wait_for" | "pay";
+        type: "approve" | "hold" | "wait_for" | "wait_until" | "pay";
         /**
          * approve: people who may sign off; empty means anyone
          */
@@ -514,6 +514,14 @@ export interface WorkflowProposeInput {
          * wait_for: what the signal means, for people
          */
         label?: string;
+        /**
+         * wait_until: what date to wait for (po_period_end)
+         */
+        what?: "po_period_end";
+        /**
+         * wait_until: extra days after the target date (0-60, default 0)
+         */
+        days_after?: number;
         /**
          * pay: wait for a person to release, or pay as soon as the bill gets here
          */
@@ -528,7 +536,7 @@ export interface WorkflowProposeInput {
          * Stable step id, a-z 0-9 _ -
          */
         id: string;
-        type: "approve" | "hold" | "wait_for" | "pay";
+        type: "approve" | "hold" | "wait_for" | "wait_until" | "pay";
         /**
          * approve: people who may sign off; empty means anyone
          */
@@ -553,6 +561,14 @@ export interface WorkflowProposeInput {
          * wait_for: what the signal means, for people
          */
         label?: string;
+        /**
+         * wait_until: what date to wait for (po_period_end)
+         */
+        what?: "po_period_end";
+        /**
+         * wait_until: extra days after the target date (0-60, default 0)
+         */
+        days_after?: number;
         /**
          * pay: wait for a person to release, or pay as soon as the bill gets here
          */
@@ -658,7 +674,8 @@ export interface BillListInput {
    */
   tab?: "open" | "in_payment";
   state?: "open" | "rejected" | "void" | "paid";
-  status?: "awaiting_approval" | "held" | "waiting_for" | "awaiting_release" | "ready_to_pay" | "released";
+  status?:
+    "awaiting_approval" | "held" | "waiting_for" | "waiting_until" | "awaiting_release" | "ready_to_pay" | "released";
   vendor_id?: string;
   /**
    * Bills with this invoice number, compared the way duplicates are
@@ -676,6 +693,7 @@ export interface BillListInput {
     | "awaiting_approval"
     | "held"
     | "waiting_for"
+    | "waiting_until"
     | "awaiting_release"
     | "ready_to_pay"
     | "released"
@@ -3274,7 +3292,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a workflow proposal." },
   "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
   "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
-  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
+  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, waiting_until, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },

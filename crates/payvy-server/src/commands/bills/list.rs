@@ -118,7 +118,9 @@ async fn matching_open(
             .unwrap_or(&default);
         if index < workflow_window && (input.mine || automatic_step_can_apply(wf, bill)) {
             pay_inputs.push(bill);
-        } else if needs_po_funding(wf, signals.get(&bill.id).map_or(&[], Vec::as_slice)) {
+        } else if needs_po_funding(wf, signals.get(&bill.id).map_or(&[], Vec::as_slice))
+            || needs_po_period_ends(wf)
+        {
             funding_only.push(bill.id);
         }
     }

@@ -57,6 +57,11 @@ async fn evaluate_with_outside(
     } else {
         None
     };
+    let po_period_ends = if needs_po_period_ends(workflow) {
+        super::purchase_orders::bill_po_period_ends(cx, bill.id).await?
+    } else {
+        Vec::new()
+    };
     Ok(workflow::evaluate(
         workflow,
         &Facts {
@@ -71,6 +76,7 @@ async fn evaluate_with_outside(
             card_conflict,
             disputed,
             customer_funded,
+            po_period_ends: &po_period_ends,
             auto_pay_limit,
             now: cx.now,
         },
@@ -81,6 +87,13 @@ fn needs_po_funding(workflow: &Workflow, signals: &[Signal]) -> bool {
     workflow.steps.iter().any(
         |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
     ) && !signals.iter().any(|s| s.key == "customer_funded")
+}
+
+fn needs_po_period_ends(workflow: &Workflow) -> bool {
+    workflow
+        .steps
+        .iter()
+        .any(|s| matches!(&s.kind, workflow::StepKind::WaitUntil { .. }))
 }
 
 fn automatic_step_can_apply(wf: &Workflow, bill: &Bill) -> bool {

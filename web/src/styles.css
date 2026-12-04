@@ -230,7 +230,7 @@ button.payvy-wf-node { cursor: pointer; }
 button.payvy-wf-node:hover { background: rgb(127 127 127 / 0.06); }
 .payvy-wf-node:focus-visible { outline: 2px solid var(--payvy-ink); outline-offset: 2px; }
 .payvy-wf-approve { border-left-color: var(--payvy-ink); }
-.payvy-wf-hold, .payvy-wf-wait_for { border-left-color: var(--color-warning); }
+.payvy-wf-hold, .payvy-wf-wait_for, .payvy-wf-wait_until { border-left-color: var(--color-warning); }
 .payvy-wf-pay { border-left-color: var(--color-success); }
 .payvy-wf-on { border-color: var(--payvy-ink); box-shadow: 0 0 0 2px color-mix(in srgb, var(--payvy-ink) 25%, transparent); }
 .payvy-wf-bad { border-color: var(--color-border-error); }
