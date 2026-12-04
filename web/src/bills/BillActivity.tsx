@@ -50,7 +50,8 @@ function timeline(history: BillEvent[], mail: BillEmail[]) {
       items.push({ key: message.id, at: message.at, title: problemTitle(message.source, message.status), problem: message });
     }
   }
-  items.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  // Events written together share a timestamp: the later one still comes first.
+  items.sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || (Number(b.key) || 0) - (Number(a.key) || 0));
   const days = new Map<string, ActivityItem[]>();
   for (const item of items) {
     const day = date(item.at);
