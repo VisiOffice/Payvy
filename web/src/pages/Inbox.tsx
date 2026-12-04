@@ -132,7 +132,38 @@ export function Inbox() {
 
       {queue('approve')}
       {queue('release')}
-      {data && data.count > 0 && ((view === 'approve' || view === 'release') && !data.bills.some(b => b.action === view)
+      {data && (view === 'all' || view === 'release') && (data.stale_nacha_batches?.length ?? 0) > 0 && (
+        <VStack gap={3}>
+          <HStack gap={3} vAlign="center" wrap="wrap">
+            <Heading level={2}>NACHA batches awaiting confirmation</Heading>
+            <Text type="supporting">
+              {data.stale_nacha_batches!.length} exported {data.stale_nacha_batches!.length === 1 ? 'batch is' : 'batches are'} more than 5 days past effective date
+            </Text>
+          </HStack>
+          {data.stale_nacha_batches!.map((b) => (
+            <Card key={b.id}>
+              <VStack gap={2}>
+                <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Link href={`/nacha-batches/${b.id}`}>{b.filename}</Link>
+                    <Badge label="Exported" variant="warning" />
+                  </HStack>
+                  <Text hasTabularNumbers weight="semibold">{money(b.total_cents)}</Text>
+                </HStack>
+                <Text type="supporting">
+                  {b.bill_count} {b.bill_count === 1 ? 'bill' : 'bills'} · Effective {date(b.effective_date)} ·{' '}
+                  {b.download_count === 0 ? 'Never downloaded' : `Downloaded ${b.download_count}×`}. Mark the batch paid once it settles, or cancel it if it was never uploaded.
+                </Text>
+                <HStack gap={2} hAlign="end">
+                  <Button label="Open batch" variant="secondary" size="sm" href={`/nacha-batches/${b.id}`} />
+                </HStack>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
+      {data && data.count > 0 && ((view === 'approve' && !data.bills.some(b => b.action === 'approve'))
+        || (view === 'release' && !data.bills.some(b => b.action === 'release') && !(data.stale_nacha_batches?.length))
         || view === 'changes' && !changes(data) && data.payee_changes.length === 0) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
 

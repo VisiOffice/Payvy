@@ -306,6 +306,62 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["vendor_id","routing_number","account_number","account_type"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"beneficiary_name":{"type":"string","description":"ASCII name shown on the ACH entry (max 22 chars; defaults to vendor name)"},"routing_number":{"type":"string","description":"Exact 9-digit ABA routing number"},"account_number":{"type":"string","description":"Exact 4 to 17 letters, digits or hyphens (no spaces)"},"account_type":{"type":"string","enum":["checking","savings"]},"sec_code":{"type":"string","enum":["CCD","PPD"],"description":"Defaults to the NACHA connection's default_sec_code"}}}"#,
     },
     CommandSpec {
+        name: "nacha.batch_create",
+        summary: "Export 1 to 500 approved bills into a standard 94-character NACHA .ach file for upload to your bank's commercial portal. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY and a live NACHA connection. Preview validates every bill via the shared release checks and flags first-time or recently accepted vendor bank details without writing a batch or consuming a daily File ID Modifier.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["bill_ids"],"properties":{"bill_ids":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"string","format":"uuid"}},"effective_date":{"type":"string","format":"date","description":"US Federal Reserve business day (YYYY-MM-DD); defaults to the next business day"},"send_remittance":{"type":"boolean","description":"Whether to email remittance advice when the batch is later marked paid (default true)"}}}"#,
+    },
+    CommandSpec {
+        name: "nacha.batch_download",
+        summary: "Issue a single-use, 60-second download ticket for an exported NACHA .ach file and record the download event. Only a person with Pay permission may run it. Redeem the ticket via POST /api/nacha-batches/download with JSON body {\"ticket\": \"...\"}.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["batch_id"],"properties":{"batch_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "nacha.batch_list",
+        summary: "List exported NACHA batches with their derived status, download count, totals, and whether the encrypted .ach file is still available for download (purged 14 days after close).",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":500},"status":{"type":"string","enum":["exported","paid","partially_returned","all_returned","cancelled"]}}}"#,
+    },
+    CommandSpec {
+        name: "nacha.batch_get",
+        summary: "Show one exported NACHA batch with its derived status, download history, SHA-256 hash, and included bill payments (never raw account numbers or file bytes).",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","required":["batch_id"],"properties":{"batch_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "nacha.batch_mark_paid",
+        summary: "Record bank settlement for the remaining exported payments in a NACHA batch, marking those bills paid and queuing remittance advice for opted-in vendors. Refused if the .ach file has never been downloaded. Only a person with Pay permission may run it.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["batch_id"],"properties":{"batch_id":{"type":"string","format":"uuid"},"settled_on":{"type":"string","format":"date","description":"Settlement date (YYYY-MM-DD); defaults to today"}}}"#,
+    },
+    CommandSpec {
+        name: "nacha.payment_return",
+        summary: "Record an ACH return or bank rejection on a single payment in a NACHA batch (works while exported before settlement or after marked sent), reopening only that bill. Only a person with Pay permission may run it.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["payment_id","return_code","reason"],"properties":{"payment_id":{"type":"string","format":"uuid"},"return_code":{"type":"string","description":"NACHA return or rejection code, e.g. R01, R03, R04"},"reason":{"type":"string","description":"Explanation of the return"}}}"#,
+    },
+    CommandSpec {
+        name: "nacha.batch_cancel",
+        summary: "Cancel an exported NACHA batch while all its payments are still exported, reopening every included bill. If the file was downloaded at least once, commit requires confirmed_not_uploaded: true to avoid paying twice. Only a person with Pay permission may run it.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["batch_id","reason"],"properties":{"batch_id":{"type":"string","format":"uuid"},"reason":{"type":"string"},"confirmed_not_uploaded":{"type":"boolean","description":"Required true when the batch file has been downloaded at least once"}}}"#,
+    },
+    CommandSpec {
         name: "vendor.accept_payee",
         summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens.",
         tier: RiskTier::Routine,
@@ -1404,6 +1460,79 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","properties":{"entity_id":{"type":"string","format":"uuid"},"kinds":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20,"description":"Only these event kinds"},"after_id":{"type":"integer","minimum":0,"description":"Read forward: events with a higher id, oldest first"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
     },
+    // ── Outgoing webhooks ───────────────────────────────────────────────────
+    CommandSpec {
+        name: "webhook.create",
+        summary: "Register an address to be nudged when events happen (Admin, person only). The delivery lists event ids and kinds only, signed the way Mercury signs to Payvy; the secret is shown once in this result and sealed at rest. A new endpoint starts from the newest event, not the beginning of time. https only; private, loopback or link-local addresses are refused.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["url"],"properties":{"url":{"type":"string","maxLength":2000},"kinds":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Event kinds or prefixes ending in .*; empty means every kind"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.list",
+        summary: "Webhook endpoints with health and cursor (Admin, person only). Never a secret.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","properties":{}}"#,
+    },
+    CommandSpec {
+        name: "webhook.update",
+        summary: "Change a webhook's kinds or address (Admin, person only). A changed address is re-validated like a new one. Changing nothing is an error.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"},"kinds":{"type":"array","items":{"type":"string"},"maxItems":20},"url":{"type":"string","maxLength":2000}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.pause",
+        summary: "Pause a webhook's deliveries (Admin, person only).",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.resume",
+        summary: "Resume a paused or failing webhook (Admin, person only). It continues from the event it had acknowledged: nothing was lost.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.rotate_secret",
+        summary: "Rotate a webhook's signing secret (Admin, person only). The new secret is shown once; the previous one keeps signing alongside it for 24 hours.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.delete",
+        summary: "Delete a webhook endpoint (Admin, person only). Deliveries stop; the row and its history stay.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.test",
+        summary: "Send one test delivery to a webhook now and report its outcome (Admin, person only). Preview sends nothing.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "webhook.deliveries",
+        summary: "Recent delivery attempts for a webhook (Admin, person only): times, event ranges, results. Never a response body.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["endpoint_id"],"properties":{"endpoint_id":{"type":"string","format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":200}}}"#,
+    },
     // ── Usage ───────────────────────────────────────────────────────────────
     CommandSpec {
         name: "usage.summary",
@@ -1677,7 +1806,18 @@ mod tests {
         for c in COMMANDS.iter().filter(|c| c.tier == RiskTier::Read) {
             // A pending OAuth grant belongs to the initiating person, not an
             // organization-wide connection. Its setup discovery is private.
-            assert_eq!(c.person_only, c.name == "bank.authorization", "{}", c.name);
+            // Webhook endpoints are the same kind of exception: where a
+            // company's activity is sent is an Admin's decision, so even
+            // reading them is a person's.
+            assert_eq!(
+                c.person_only,
+                matches!(
+                    c.name,
+                    "bank.authorization" | "webhook.list" | "webhook.deliveries"
+                ),
+                "{}",
+                c.name
+            );
         }
     }
 

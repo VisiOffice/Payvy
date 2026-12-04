@@ -86,11 +86,17 @@ Conventions follow Visirent (`~/Code/visirent`).
   `commands/payments.rs`, `commands/nacha.rs`). For **Mercury**, store only the bank's recipient
   id and last four digits — never an account or routing number. Bank tokens are sealed with
   `PAYVY_SECRETS_KEY` (`secrets.rs`) and never appear in a result or event. The sole storage
-  exception is **NACHA file export** (`nacha_originators`, `nacha_recipients`): vendor bank
-  account numbers and originator IDs are encrypted via `BankVault` under a dedicated
-  `PAYVY_NACHA_KEY` (distinct from `PAYVY_SECRETS_KEY`), recipient rows are immutable in Postgres
-  (`BEFORE UPDATE OR DELETE` trigger), and raw numbers never appear in any result, event, error,
-  or log. Payees are proposed by anyone and accepted only by a person,
+  exception is **NACHA file export** (`nacha_originators`, `nacha_recipients`, `nacha_batches`,
+  `nacha_download_tickets`): vendor bank account numbers, originator IDs, and exported `.ach`
+  files are encrypted via `BankVault` under a dedicated `PAYVY_NACHA_KEY` (distinct from
+  `PAYVY_SECRETS_KEY`), recipient rows are immutable in Postgres (`BEFORE UPDATE OR DELETE`
+  trigger), sealed `.ach` files are purged 14 days after a batch closes while retaining SHA-256
+  and totals, batch status is derived (`BatchStatus::derive`, never stored), downloads go through
+  `nacha.batch_download` (single-use 60s ticket) + `POST /api/nacha-batches/download` (JSON body,
+  fresh `actor_roles` check, zero business events), NACHA payments (`nacha_batch_id IS NOT NULL`)
+  are never polled by `payment_worker`, `payment.refresh`, `payment.recheck`, or Mercury webhooks,
+  and raw numbers or file bytes never appear in any result, event, error, or log. Payees are
+  proposed by anyone and accepted only by a person,
   and not by the person it came from when someone else can.
   Every attempt has a deterministic idempotency key; an unclear answer (`BankError::Unclear`)
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the
@@ -266,6 +272,15 @@ Conventions follow Visirent (`~/Code/visirent`).
   `vendor.invite_payee`. The Vendor owner role (`Role::reads_company` is false) sees only
   vendors whose `owner_actor` it is and requests it is party to; every company read needs
   `Permission::Read`, which it lacks. See `docs/requests.md`.
+- **Outgoing webhooks are nudges, not truth** (`webhook.*`, Admin person-only, migration 0058,
+  `webhook_worker`). A delivery lists event ids and kinds only — never payloads — signed with
+  HMAC-SHA256 in Mercury's header shape against a sealed secret shown once (24h overlap on
+  rotation). Only a 2xx advances `delivered_through_id`, so retries cover the same events plus
+  newer ones; backoff 1m→6h, then `failing` after 24h until an Admin resumes from the cursor.
+  The worker claims with `FOR UPDATE SKIP LOCKED`, commits the `sending` row, sends with no lock
+  held, and records in a new transaction; a result for an endpoint changed meanwhile moves no
+  cursor. Addresses are https-only and re-resolve-and-check at every delivery, connecting to the
+  checked address (`payvy_domain::webhooks::refused_ip`). See `docs/webhooks.md`.
 - **Workflow emails are a durable outbox, not approvals** (`notification.*`, `notification_worker`).
   Company opt-in, current roles, pinned workflow, and duties determine recipients; recheck before
   claiming. Commit `sending` before non-idempotent provider HTTP, release all business locks,

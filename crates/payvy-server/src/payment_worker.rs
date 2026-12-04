@@ -24,6 +24,8 @@ const PER_TICK: i64 = 50;
 const INVITES_EVERY: chrono::Duration = chrono::Duration::minutes(5);
 /// Card charges post within a day; a few minutes is prompt enough.
 const CARDS_EVERY: Duration = Duration::from_secs(300);
+/// Exported NACHA files are purged 14 days after the batch closes.
+const NACHA_FILE_RETENTION_DAYS: i64 = 14;
 
 pub async fn run(state: AppState) {
     let mut cards_at: Option<std::time::Instant> = None;
@@ -32,6 +34,9 @@ pub async fn run(state: AppState) {
             cards_at = Some(std::time::Instant::now());
             if let Err(e) = sync_cards(&state).await {
                 tracing::warn!("card checker: {e:#}");
+            }
+            if let Err(e) = purge_expired_nacha_files(&state).await {
+                tracing::warn!("nacha file purge: {e:#}");
             }
         }
         if let Err(e) = tick(&state).await {
@@ -205,6 +210,22 @@ pub async fn sync_cards(state: &AppState) -> anyhow::Result<usize> {
         }
     }
     Ok(paid)
+}
+
+/// Clears `file_sealed` on NACHA batches that closed at least 14 days ago,
+/// preserving `sha256`, totals, and audit metadata forever. Returns the total
+/// number of files purged across all organizations.
+pub async fn purge_expired_nacha_files(state: &AppState) -> anyhow::Result<u64> {
+    let now = (state.clock)();
+    let cutoff = now - chrono::Duration::days(NACHA_FILE_RETENTION_DAYS);
+    let mut purged = 0u64;
+    for org in state.store.org_ids().await? {
+        let mut tx = state.store.begin(org).await?;
+        let n = store::nacha::purge_expired_files(&mut tx, cutoff, now).await?;
+        tx.commit().await?;
+        purged += n;
+    }
+    Ok(purged)
 }
 
 /// One pass over open, unallocated bills whose vendor has active POs: runs

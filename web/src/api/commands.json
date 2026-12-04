@@ -265,6 +265,62 @@
       "tier": "confirmed"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_ids\"],\"properties\":{\"bill_ids\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":500,\"items\":{\"type\":\"string\",\"format\":\"uuid\"}},\"effective_date\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"US Federal Reserve business day (YYYY-MM-DD); defaults to the next business day\"},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Whether to email remittance advice when the batch is later marked paid (default true)\"}}}",
+      "name": "nacha.batch_create",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Export 1 to 500 approved bills into a standard 94-character NACHA .ach file for upload to your bank's commercial portal. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY and a live NACHA connection. Preview validates every bill via the shared release checks and flags first-time or recently accepted vendor bank details without writing a batch or consuming a daily File ID Modifier.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"batch_id\"],\"properties\":{\"batch_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "nacha.batch_download",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Issue a single-use, 60-second download ticket for an exported NACHA .ach file and record the download event. Only a person with Pay permission may run it. Redeem the ticket via POST /api/nacha-batches/download with JSON body {\"ticket\": \"...\"}.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"status\":{\"type\":\"string\",\"enum\":[\"exported\",\"paid\",\"partially_returned\",\"all_returned\",\"cancelled\"]}}}",
+      "name": "nacha.batch_list",
+      "permission": "read",
+      "person_only": false,
+      "summary": "List exported NACHA batches with their derived status, download count, totals, and whether the encrypted .ach file is still available for download (purged 14 days after close).",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"batch_id\"],\"properties\":{\"batch_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "nacha.batch_get",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Show one exported NACHA batch with its derived status, download history, SHA-256 hash, and included bill payments (never raw account numbers or file bytes).",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"batch_id\"],\"properties\":{\"batch_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"settled_on\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Settlement date (YYYY-MM-DD); defaults to today\"}}}",
+      "name": "nacha.batch_mark_paid",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Record bank settlement for the remaining exported payments in a NACHA batch, marking those bills paid and queuing remittance advice for opted-in vendors. Refused if the .ach file has never been downloaded. Only a person with Pay permission may run it.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"payment_id\",\"return_code\",\"reason\"],\"properties\":{\"payment_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"return_code\":{\"type\":\"string\",\"description\":\"NACHA return or rejection code, e.g. R01, R03, R04\"},\"reason\":{\"type\":\"string\",\"description\":\"Explanation of the return\"}}}",
+      "name": "nacha.payment_return",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Record an ACH return or bank rejection on a single payment in a NACHA batch (works while exported before settlement or after marked sent), reopening only that bill. Only a person with Pay permission may run it.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"batch_id\",\"reason\"],\"properties\":{\"batch_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"},\"confirmed_not_uploaded\":{\"type\":\"boolean\",\"description\":\"Required true when the batch file has been downloaded at least once\"}}}",
+      "name": "nacha.batch_cancel",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Cancel an exported NACHA batch while all its payments are still exported, reopening every included bill. If the file was downloaded at least once, commit requires confirmed_not_uploaded: true to avoid paying twice. Only a person with Pay permission may run it.",
+      "tier": "confirmed"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"proposal_id\"],\"properties\":{\"proposal_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
       "name": "vendor.accept_payee",
       "permission": "pay",
@@ -1342,6 +1398,78 @@
       "permission": "read",
       "person_only": false,
       "summary": "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. The margin does not cover a transaction that stays open longer than the margin: it can still be passed over, so do not rely on the feed alone; also re-read (po.get) the POs you still hold as unpaid, on a schedule. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\",\"maxLength\":2000},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20,\"description\":\"Event kinds or prefixes ending in .*; empty means every kind\"}}}",
+      "name": "webhook.create",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Register an address to be nudged when events happen (Admin, person only). The delivery lists event ids and kinds only, signed the way Mercury signs to Payvy; the secret is shown once in this result and sealed at rest. A new endpoint starts from the newest event, not the beginning of time. https only; private, loopback or link-local addresses are refused.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+      "name": "webhook.list",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Webhook endpoints with health and cursor (Admin, person only). Never a secret.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20},\"url\":{\"type\":\"string\",\"maxLength\":2000}}}",
+      "name": "webhook.update",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Change a webhook's kinds or address (Admin, person only). A changed address is re-validated like a new one. Changing nothing is an error.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.pause",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Pause a webhook's deliveries (Admin, person only).",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.resume",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Resume a paused or failing webhook (Admin, person only). It continues from the event it had acknowledged: nothing was lost.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.rotate_secret",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Rotate a webhook's signing secret (Admin, person only). The new secret is shown once; the previous one keeps signing alongside it for 24 hours.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.delete",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Delete a webhook endpoint (Admin, person only). Deliveries stop; the row and its history stay.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "webhook.test",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Send one test delivery to a webhook now and report its outcome (Admin, person only). Preview sends nothing.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"endpoint_id\"],\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}",
+      "name": "webhook.deliveries",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Recent delivery attempts for a webhook (Admin, person only): times, event ranges, results. Never a response body.",
       "tier": "read"
     },
     {

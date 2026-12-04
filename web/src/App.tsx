@@ -33,6 +33,7 @@ const FirstRun = lazy(() => import('./pages/FirstRun').then((m) => ({ default: m
 const BillingSettings = lazy(() => import('./pages/BillingSettings').then((m) => ({ default: m.BillingSettings })));
 const AutoPaySettings = lazy(() => import('./pages/AutoPaySettings').then((m) => ({ default: m.AutoPaySettings })));
 const NotificationSettings = lazy(() => import('./pages/NotificationSettings').then(m => ({ default: m.NotificationSettings })));
+const Webhooks = lazy(() => import('./pages/Webhooks').then(m => ({ default: m.Webhooks })));
 const ApprovalSettings = lazy(() => import('./pages/ApprovalSettings').then((m) => ({ default: m.ApprovalSettings })));
 const VendorPage = lazy(() => import('./pages/Vendor').then((m) => ({ default: m.VendorPage })));
 const PurchaseOrderSettings = lazy(() => import('./pages/PurchaseOrderSettings').then((m) => ({ default: m.PurchaseOrderSettings })));
@@ -42,6 +43,8 @@ const LedgerSettings = lazy(() => import('./pages/LedgerSettings').then((m) => (
 const Requests = lazy(() => import('./pages/Requests').then((m) => ({ default: m.Requests })));
 const RequestPage = lazy(() => import('./pages/Request').then((m) => ({ default: m.RequestPage })));
 const PurchaseOrders = lazy(() => import('./pages/PurchaseOrders').then((m) => ({ default: m.PurchaseOrders })));
+const NachaBatches = lazy(() => import('./pages/NachaBatches').then((m) => ({ default: m.NachaBatches })));
+const NachaBatchDetail = lazy(() => import('./pages/NachaBatches').then((m) => ({ default: m.NachaBatchDetail })));
 const DocumentReview = lazy(() =>
   import('./pages/DocumentReview').then((m) => ({ default: m.DocumentReview })),
 );
@@ -117,6 +120,22 @@ export function App() {
           <Route path="/start" element={<Suspense fallback={<Spinner label="Loading" />}><FirstRun /></Suspense>} />
           <Route path="/bills" element={<Bills />} />
           <Route
+            path="/nacha-batches"
+            element={
+              <Suspense fallback={<Spinner label="Loading" />}>
+                <NachaBatches />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/nacha-batches/:id"
+            element={
+              <Suspense fallback={<Spinner label="Loading" />}>
+                <NachaBatchDetail />
+              </Suspense>
+            }
+          />
+          <Route
             path="/bills/:id"
             element={
               <Suspense fallback={<Spinner label="Loading" />}>
@@ -189,6 +208,7 @@ export function App() {
           <Route path="/settings/company" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="org.update"><CompanySettings /></Access></Suspense>} />
           <Route path="/settings/auto-pay" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="auto_pay.raise_limit"><AutoPaySettings /></Access></Suspense>} />
           <Route path="/settings/notifications" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="notification.configure"><NotificationSettings /></Access></Suspense>} />
+          <Route path="/settings/webhooks" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="webhook.list"><Webhooks /></Access></Suspense>} />
           <Route path="/settings/purchase-orders" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="po.configure"><PurchaseOrderSettings /></Access></Suspense>} />
           <Route path="/settings/agents" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="agent_key.create"><AgentSettings /></Access></Suspense>} />
           <Route path="/connect/authorize" element={<Suspense fallback={<Spinner label="Loading" />}><ConnectAuthorize /></Suspense>} />

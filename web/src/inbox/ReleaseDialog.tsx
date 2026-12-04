@@ -13,6 +13,7 @@ import { money } from '../money';
 import { useCan } from '../permissions';
 import { useSession } from '../session';
 import { RemittanceChoice } from '../notifications/RemittanceChoice';
+import { NachaBatchDialog } from '../nacha/NachaBatchDialog';
 import { METHOD, type Bill } from './types';
 
 export interface Plan {
@@ -83,6 +84,7 @@ type State =
   | { kind: 'needs_payee'; message: string }
   | { kind: 'card_conflict'; message: string }
   | { kind: 'ramp_setup' }
+  | { kind: 'nacha_batch' }
   | { kind: 'no_payments' }
   | { kind: 'error'; message: string };
 
@@ -101,6 +103,7 @@ export function ReleaseDialog({
 }) {
   const [payElsewhere, setPayElsewhere] = useState(false);
   const [sendRemittance, setSendRemittance] = useState(true);
+  const [nachaOpen, setNachaOpen] = useState(false);
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [error, setError] = useState<string | null>(null);
 
@@ -130,6 +133,8 @@ export function ReleaseDialog({
           setState({ kind: 'no_payments' });
         } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('Ramp payments are not enabled')) {
           setState({ kind: 'ramp_setup' });
+        } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('NACHA connections pay by batch export')) {
+          setState({ kind: 'nacha_batch' });
         } else if (e instanceof ApiError && e.code === 'conflict' && message.includes("scoped to this bill's purchase orders")) {
           setState({ kind: 'card_conflict', message });
         } else if (e instanceof ApiError && e.code === 'conflict' && message.includes('payee')) {
@@ -166,6 +171,19 @@ export function ReleaseDialog({
     }
   }
 
+  if (nachaOpen) {
+    return (
+      <NachaBatchDialog
+        billIds={[bill.id]}
+        vendorIds={[bill.vendor_id]}
+        onClose={onClose}
+        onExported={(_batchId, filename) => {
+          onReleased(`Exported and downloaded ${filename}`);
+        }}
+      />
+    );
+  }
+
   return (
     <Dialog isOpen onOpenChange={(open) => !open && onClose()} width={480} purpose="form">
       <DialogHeader
@@ -176,6 +194,20 @@ export function ReleaseDialog({
       <VStack gap={4} padding={4}>
         {state.kind === 'loading' && <Spinner label="Checking what will be sent" />}
         {state.kind === 'error' && <Banner status="error" title={state.message} />}
+        {state.kind === 'nacha_batch' && (
+          <VStack gap={3}>
+            <Banner
+              status="info"
+              title="NACHA connections pay by batch export"
+              description="Export this bill into a NACHA .ach file for your bank portal, select multiple bills on All bills to batch them together, or pay it another way."
+            />
+            <HStack gap={2} hAlign="end" wrap="wrap">
+              <Button label="Cancel" variant="ghost" onClick={onClose} />
+              <Button label="Pay it another way" variant="secondary" onClick={() => setPayElsewhere(true)} />
+              <Button label="Export NACHA batch…" variant="primary" onClick={() => setNachaOpen(true)} />
+            </HStack>
+          </VStack>
+        )}
         {(state.kind === 'needs_payee' || state.kind === 'ramp_setup') && (
           <VStack gap={3}>
             <Banner

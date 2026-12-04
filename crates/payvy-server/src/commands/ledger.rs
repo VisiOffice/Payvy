@@ -725,15 +725,9 @@ fn visibooks_at(
     built.map_err(|e| CommandError::Invalid(e.to_string()))
 }
 
+/// One rule for every address the server may call out to.
 fn refused_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.segments()[0] & 0xffc0 == 0xfe80
-                || v6.segments()[0] & 0xfe00 == 0xfc00
-        }
-    }
+    payvy_domain::webhooks::refused_ip(ip)
 }
 
 /// The server calls this origin on every post, so it must not point at
@@ -757,7 +751,7 @@ async fn check_origin(origin: &str) -> Result<(), CommandError> {
         };
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if ip.is_loopback() {
+        if payvy_domain::webhooks::loopback_ip(ip) {
             return if cfg!(debug_assertions) {
                 Ok(())
             } else {
@@ -778,7 +772,9 @@ async fn check_origin(origin: &str) -> Result<(), CommandError> {
     if let Ok(addresses) = tokio::net::lookup_host((host, port)).await {
         for address in addresses {
             let ip = address.ip();
-            if refused_ip(ip) || (ip.is_loopback() && !cfg!(debug_assertions)) {
+            if refused_ip(ip)
+                || (payvy_domain::webhooks::loopback_ip(ip) && !cfg!(debug_assertions))
+            {
                 return Err(CommandError::Invalid(format!(
                     "the origin host {host} resolves to a private or loopback address; refusing to call it"
                 )));

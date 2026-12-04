@@ -2,6 +2,7 @@
 // single-use token per bill, one commit per bill, exactly as from a
 // bill's own page. No batch command exists; this is N single calls.
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { useNavigate } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
@@ -14,6 +15,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
+import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ApiError, preview, run } from '../api/client';
 import { date, money } from '../money';
@@ -22,6 +24,7 @@ import { billStatus } from '../status';
 import { BillingLink, describeRelease, NO_PAYMENTS_TITLE, planRefusedPayments, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
 import { SELECTION_CAP, statusOf, type Listed } from './BillsTable';
 import { RemittanceToggle } from '../notifications/RemittanceChoice';
+import { NachaBatchDialog } from '../nacha/NachaBatchDialog';
 
 type ISODate = NonNullable<ComponentProps<typeof DateInput>['value']>;
 
@@ -57,11 +60,24 @@ function blockSummary(blocks: (string | null)[]): string | null {
 
 export function BulkBar({ bills, onClear, onDone }: { bills: Listed[]; onClear: () => void; onDone: () => void }) {
   const can = useCan();
-  const [open, setOpen] = useState<'release' | 'mark_paid' | null>(null);
+  const navigate = useNavigate();
+  const toast = useToast();
+  const [open, setOpen] = useState<'release' | 'mark_paid' | 'nacha_batch' | null>(null);
+  const [isNacha, setIsNacha] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    run<{ connection?: { provider?: string } | null }>('bank.get', {})
+      .then((r) => { if (live) setIsNacha(r.result.connection?.provider === 'nacha'); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
+
   const total = bills.reduce((sum, l) => sum + l.payable_cents, 0);
   const releaseWhy = blockSummary(bills.map(releaseBlock));
   const markWhy = blockSummary(bills.map(markPaidBlock));
   const canRelease = can('bill.release');
+  const canNacha = isNacha && can('nacha.batch_create');
   const canMarkPaid = can('bill.mark_paid');
   if (!bills.length) return null;
   return (
@@ -69,16 +85,32 @@ export function BulkBar({ bills, onClear, onDone }: { bills: Listed[]; onClear: 
       <HStack gap={3} vAlign="center" wrap="wrap">
         <Text weight="semibold">{bills.length} selected · {money(total)}</Text>
         {bills.length >= SELECTION_CAP && <Text type="supporting">That is the most you can pick at once (50).</Text>}
+        {canNacha && (
+          <Button label="Export NACHA batch…" variant="primary" size="sm" isDisabled={!!releaseWhy} onClick={() => setOpen('nacha_batch')} />
+        )}
         {canRelease && (
-          <Button label="Release…" variant="primary" size="sm" isDisabled={!!releaseWhy} onClick={() => setOpen('release')} />
+          <Button label="Release…" variant={canNacha ? 'secondary' : 'primary'} size="sm" isDisabled={!!releaseWhy} onClick={() => setOpen('release')} />
         )}
         {canMarkPaid && (
           <Button label="Mark paid…" variant="secondary" size="sm" isDisabled={!!markWhy} onClick={() => setOpen('mark_paid')} />
         )}
         <Button label="Clear selection" variant="ghost" size="sm" onClick={onClear} />
       </HStack>
-      {canRelease && releaseWhy && <Text type="supporting">Can't release: {releaseWhy}.</Text>}
+      {(canRelease || canNacha) && releaseWhy && <Text type="supporting">Can't release: {releaseWhy}.</Text>}
       {canMarkPaid && markWhy && <Text type="supporting">Can't mark paid: {markWhy}.</Text>}
+      {open === 'nacha_batch' && (
+        <NachaBatchDialog
+          billIds={bills.map((b) => b.bill.id)}
+          vendorIds={bills.map((b) => b.bill.vendor_id)}
+          onClose={() => setOpen(null)}
+          onExported={(batchId, filename) => {
+            toast({ body: `Exported and downloaded ${filename}` });
+            setOpen(null);
+            onDone();
+            navigate(`/nacha-batches/${batchId}`);
+          }}
+        />
+      )}
       {open === 'release' && (
         <BulkReleaseDialog bills={bills} onClose={() => setOpen(null)} onDone={() => { setOpen(null); onDone(); }} />
       )}

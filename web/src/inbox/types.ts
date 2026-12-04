@@ -70,6 +70,8 @@ export interface Inbox {
   workflow_proposals: WorkflowProposal[];
   request_workflow_proposals: import('../requests/ProposalSummary').RequestProposalItem[];
   funding_withdrawn?: { bill_id: string; vendor_id: string; vendor_name: string; invoice_number: string; amount_cents: number; released_at: string | null; reason: string | null; unfunded_pos: { po_id: string; po_number: string }[] }[];
+  /** Exported NACHA batches still unsettled more than 5 days past their effective date. */
+  stale_nacha_batches?: import('../pages/NachaBatches').NachaBatchSummary[];
   /** Requests on a step you review, or approved and waiting for you to complete. */
   requests?: import('../requests/model').RequestSummary[];
   /** Your own requests, sent back to you for changes. */

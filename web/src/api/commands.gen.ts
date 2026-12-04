@@ -378,6 +378,64 @@ export interface NachaRecipientCreateInput {
   sec_code?: "CCD" | "PPD";
 }
 
+export interface NachaBatchCreateInput {
+  /**
+   * @minItems 1
+   * @maxItems 500
+   */
+  bill_ids: [string, ...string[]];
+  /**
+   * US Federal Reserve business day (YYYY-MM-DD); defaults to the next business day
+   */
+  effective_date?: string;
+  /**
+   * Whether to email remittance advice when the batch is later marked paid (default true)
+   */
+  send_remittance?: boolean;
+}
+
+export interface NachaBatchDownloadInput {
+  batch_id: string;
+}
+
+export interface NachaBatchListInput {
+  limit?: number;
+  status?: "exported" | "paid" | "partially_returned" | "all_returned" | "cancelled";
+}
+
+export interface NachaBatchGetInput {
+  batch_id: string;
+}
+
+export interface NachaBatchMarkPaidInput {
+  batch_id: string;
+  /**
+   * Settlement date (YYYY-MM-DD); defaults to today
+   */
+  settled_on?: string;
+}
+
+export interface NachaPaymentReturnInput {
+  payment_id: string;
+  /**
+   * NACHA return or rejection code, e.g. R01, R03, R04
+   */
+  return_code: string;
+  /**
+   * Explanation of the return
+   */
+  reason: string;
+}
+
+export interface NachaBatchCancelInput {
+  batch_id: string;
+  reason: string;
+  /**
+   * Required true when the batch file has been downloaded at least once
+   */
+  confirmed_not_uploaded?: boolean;
+}
+
 export interface VendorAcceptPayeeInput {
   proposal_id: string;
   reason?: string;
@@ -1897,6 +1955,316 @@ export interface EventListInput {
   limit?: number;
 }
 
+export interface WebhookCreateInput {
+  url: string;
+  /**
+   * Event kinds or prefixes ending in .*; empty means every kind
+   *
+   * @maxItems 20
+   */
+  kinds?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+}
+
+export interface WebhookListInput {}
+
+export interface WebhookUpdateInput {
+  endpoint_id: string;
+  /**
+   * @maxItems 20
+   */
+  kinds?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  url?: string;
+}
+
+export interface WebhookPauseInput {
+  endpoint_id: string;
+}
+
+export interface WebhookResumeInput {
+  endpoint_id: string;
+}
+
+export interface WebhookRotateSecretInput {
+  endpoint_id: string;
+}
+
+export interface WebhookDeleteInput {
+  endpoint_id: string;
+}
+
+export interface WebhookTestInput {
+  endpoint_id: string;
+}
+
+export interface WebhookDeliveriesInput {
+  endpoint_id: string;
+  limit?: number;
+}
+
 export interface UsageSummaryInput {
   /**
    * UTC month as YYYY-MM; defaults to the current UTC month
@@ -2343,6 +2711,13 @@ export interface CommandInputs {
   "vendor.propose_payee": VendorProposePayeeInput;
   "vendor.create_recipient": VendorCreateRecipientInput;
   "nacha.recipient_create": NachaRecipientCreateInput;
+  "nacha.batch_create": NachaBatchCreateInput;
+  "nacha.batch_download": NachaBatchDownloadInput;
+  "nacha.batch_list": NachaBatchListInput;
+  "nacha.batch_get": NachaBatchGetInput;
+  "nacha.batch_mark_paid": NachaBatchMarkPaidInput;
+  "nacha.payment_return": NachaPaymentReturnInput;
+  "nacha.batch_cancel": NachaBatchCancelInput;
   "vendor.accept_payee": VendorAcceptPayeeInput;
   "vendor.decline_payee": VendorDeclinePayeeInput;
   "workflow.get": WorkflowGetInput;
@@ -2478,6 +2853,15 @@ export interface CommandInputs {
   "ledger.post_payment": LedgerPostPaymentInput;
   "ledger.void": LedgerVoidInput;
   "event.list": EventListInput;
+  "webhook.create": WebhookCreateInput;
+  "webhook.list": WebhookListInput;
+  "webhook.update": WebhookUpdateInput;
+  "webhook.pause": WebhookPauseInput;
+  "webhook.resume": WebhookResumeInput;
+  "webhook.rotate_secret": WebhookRotateSecretInput;
+  "webhook.delete": WebhookDeleteInput;
+  "webhook.test": WebhookTestInput;
+  "webhook.deliveries": WebhookDeliveriesInput;
   "usage.summary": UsageSummaryInput;
   "request_workflow.list": RequestWorkflowListInput;
   "request_workflow.get": RequestWorkflowGetInput;
@@ -2538,6 +2922,13 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to: a recipient already set up in the connected bank (see bank.recipients) and a method. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
   "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a recipient in the connected Mercury account from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Preview shows the last four and sends nothing. The numbers go to Mercury and are never stored. Prefer vendor.invite_payee, which keeps the numbers out of Payvy entirely. An unclear answer is never retried: check Mercury's recipients first." },
   "nacha.recipient_create": { tier: "confirmed", personOnly: true, summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log." },
+  "nacha.batch_create": { tier: "confirmed", personOnly: true, summary: "Export 1 to 500 approved bills into a standard 94-character NACHA .ach file for upload to your bank's commercial portal. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY and a live NACHA connection. Preview validates every bill via the shared release checks and flags first-time or recently accepted vendor bank details without writing a batch or consuming a daily File ID Modifier." },
+  "nacha.batch_download": { tier: "routine", personOnly: true, summary: "Issue a single-use, 60-second download ticket for an exported NACHA .ach file and record the download event. Only a person with Pay permission may run it. Redeem the ticket via POST /api/nacha-batches/download with JSON body {\"ticket\": \"...\"}." },
+  "nacha.batch_list": { tier: "read", personOnly: false, summary: "List exported NACHA batches with their derived status, download count, totals, and whether the encrypted .ach file is still available for download (purged 14 days after close)." },
+  "nacha.batch_get": { tier: "read", personOnly: false, summary: "Show one exported NACHA batch with its derived status, download history, SHA-256 hash, and included bill payments (never raw account numbers or file bytes)." },
+  "nacha.batch_mark_paid": { tier: "confirmed", personOnly: true, summary: "Record bank settlement for the remaining exported payments in a NACHA batch, marking those bills paid and queuing remittance advice for opted-in vendors. Refused if the .ach file has never been downloaded. Only a person with Pay permission may run it." },
+  "nacha.payment_return": { tier: "confirmed", personOnly: true, summary: "Record an ACH return or bank rejection on a single payment in a NACHA batch (works while exported before settlement or after marked sent), reopening only that bill. Only a person with Pay permission may run it." },
+  "nacha.batch_cancel": { tier: "confirmed", personOnly: true, summary: "Cancel an exported NACHA batch while all its payments are still exported, reopening every included bill. If the file was downloaded at least once, commit requires confirmed_not_uploaded: true to avoid paying twice. Only a person with Pay permission may run it." },
   "vendor.accept_payee": { tier: "routine", personOnly: true, summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens." },
   "vendor.decline_payee": { tier: "routine", personOnly: true, summary: "Decline a payee proposal." },
   "workflow.get": { tier: "read", personOnly: false, summary: "The workflow a vendor's bills follow (or, without vendor_id, the organization default): its steps, a Mermaid chart, where it comes from, and open proposals." },
@@ -2673,6 +3064,15 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "ledger.post_payment": { tier: "routine", personOnly: false, summary: "Record one sent payment in the ledger, applied to its posted bill and drawn on the mapped ledger bank account. Payvy has already paid through the customer's bank. Preview sends nothing." },
   "ledger.void": { tier: "confirmed", personOnly: true, summary: "Void the ledger's copy of a bill. Every posted payment is voided first, oldest first, including one the bank later returned. If a payment void is refused the bill stays posted. This cannot be undone, so it asks for confirmation. Only a person with admin may do this. Preview sends nothing." },
   "event.list": { tier: "read", personOnly: false, summary: "The audit log, newest first: every change, who made it and when. Filter to one bill, vendor or proposal with entity_id, and to event kinds with kinds (1-20). With after_id, read forward instead: events with a higher id, oldest first, plus next_after_id to pass next time; events younger than a few seconds are held back so the cursor never runs ahead of commits still in flight. The margin does not cover a transaction that stays open longer than the margin: it can still be passed over, so do not rely on the feed alone; also re-read (po.get) the POs you still hold as unpaid, on a schedule. Following bill.paid or bill.payment_returned gives a bill id: bill.get names its PO allocations, and po.get by external key is the truth about payment." },
+  "webhook.create": { tier: "confirmed", personOnly: true, summary: "Register an address to be nudged when events happen (Admin, person only). The delivery lists event ids and kinds only, signed the way Mercury signs to Payvy; the secret is shown once in this result and sealed at rest. A new endpoint starts from the newest event, not the beginning of time. https only; private, loopback or link-local addresses are refused." },
+  "webhook.list": { tier: "read", personOnly: true, summary: "Webhook endpoints with health and cursor (Admin, person only). Never a secret." },
+  "webhook.update": { tier: "confirmed", personOnly: true, summary: "Change a webhook's kinds or address (Admin, person only). A changed address is re-validated like a new one. Changing nothing is an error." },
+  "webhook.pause": { tier: "routine", personOnly: true, summary: "Pause a webhook's deliveries (Admin, person only)." },
+  "webhook.resume": { tier: "routine", personOnly: true, summary: "Resume a paused or failing webhook (Admin, person only). It continues from the event it had acknowledged: nothing was lost." },
+  "webhook.rotate_secret": { tier: "confirmed", personOnly: true, summary: "Rotate a webhook's signing secret (Admin, person only). The new secret is shown once; the previous one keeps signing alongside it for 24 hours." },
+  "webhook.delete": { tier: "confirmed", personOnly: true, summary: "Delete a webhook endpoint (Admin, person only). Deliveries stop; the row and its history stay." },
+  "webhook.test": { tier: "routine", personOnly: true, summary: "Send one test delivery to a webhook now and report its outcome (Admin, person only). Preview sends nothing." },
+  "webhook.deliveries": { tier: "read", personOnly: true, summary: "Recent delivery attempts for a webhook (Admin, person only): times, event ranges, results. Never a response body." },
   "usage.summary": { tier: "read", personOnly: false, summary: "Monthly AI extraction usage and estimated cost for this organization in UTC." },
   "request_workflow.list": { tier: "read", personOnly: false, summary: "List request workflows (intake forms with approval steps): active ones, and for an Admin archived ones too. Open proposals are included for Admin people and company-wide agents, never for VendorOwner-only callers." },
   "request_workflow.get": { tier: "read", personOnly: false, summary: "Read a request workflow's current definition; an Admin also gets its version history. Optionally the starter New Vendor template." },
