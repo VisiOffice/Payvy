@@ -16,10 +16,12 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
+import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import { Page } from '../Page';
 import { useSession } from '../session';
+import { ReasonDialog } from '../inbox/ReasonDialog';
 import { PayeeInvites, type PayeeInvite } from './PayeeInvites';
 import { RampPayee } from './RampPayee';
 import { VendorDialog } from './VendorDialog';
@@ -62,6 +64,10 @@ interface VendorDetail {
     destination: string;
     status: string;
     proposed_by: string;
+    origin: string;
+    can_accept?: boolean;
+    sole_approver?: boolean;
+    accept_refusal?: string;
     decided_by: string | null;
     created_at: string;
   }[];
@@ -92,6 +98,8 @@ function CompanyVendorPage() {
   const [location, setLocation] = useState('');
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [decliningPayee, setDecliningPayee] = useState<VendorDetail['payees'][number] | null>(null);
+  const toast = useToast();
 
   const loadVendor = useCallback(async () => {
     const r = await run<VendorDetail>('vendor.get', { vendor_id: id });
@@ -325,14 +333,53 @@ function CompanyVendorPage() {
                     <RampPayee key={`ramp:${vendor.id}`} vendorId={vendor.id} vendorName={vendor.name} onChanged={loadVendor} />
                     <PayeeInvites key={vendor.id} vendor={vendor} invites={detail.payee_invites} payees={detail.payees} onChanged={loadVendor} />
                     {proposed.map((p) => (
-                      <HStack key={p.id} gap={2} vAlign="center" wrap="wrap">
-                        <Badge variant="warning" label={p.is_current_connection ? 'Change proposed' : 'Previous connection'} />
-                        <Text>
-                          {p.recipient_name} · {METHOD[p.method] ?? p.method} · {p.destination}, by {p.proposed_by} on{' '}
-                          {date(p.created_at)}.
-                        </Text>
-                        <Link href="/">Review in Waiting on you</Link>
-                      </HStack>
+                      <VStack key={p.id} gap={2}>
+                        <HStack gap={2} vAlign="center" wrap="wrap">
+                          <Badge variant="warning" label={p.is_current_connection ? 'Change proposed' : 'Previous connection'} />
+                          <Text>
+                            {p.recipient_name} · {METHOD[p.method] ?? p.method} · {p.destination}, by{' '}
+                            {people?.find((x) => x.value === p.origin)?.label ?? p.origin} on {date(p.created_at)}.
+                          </Text>
+                        </HStack>
+                        {p.can_accept && p.sole_approver && (
+                          <Banner
+                            status="warning"
+                            title="You proposed this payee and nobody else in the company can accept it. Confirm the details with the vendor by phone before accepting."
+                          />
+                        )}
+                        {!p.can_accept && p.accept_refusal && (
+                          <Text type="supporting">{p.accept_refusal}</Text>
+                        )}
+                        <HStack gap={2} vAlign="center" wrap="wrap">
+                          {p.can_accept && (
+                            <Button
+                              label="Accept"
+                              variant="primary"
+                              size="sm"
+                              isDisabled={!p.is_current_connection}
+                              clickAction={async () => {
+                                try {
+                                  await run('vendor.accept_payee', { proposal_id: p.id });
+                                  toast({ body: `${vendor.name} will be paid to ${p.recipient_name} ${p.destination}` });
+                                  await loadVendor();
+                                } catch (e) {
+                                  toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+                                  throw e;
+                                }
+                              }}
+                            />
+                          )}
+                          <Allowed command="vendor.decline_payee">
+                            <Button
+                              label="Decline"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setDecliningPayee(p)}
+                            />
+                          </Allowed>
+                          <Link href="/">Review in Waiting on you</Link>
+                        </HStack>
+                      </VStack>
                     ))}
                   </VStack>
                 </Card>
@@ -398,6 +445,30 @@ function CompanyVendorPage() {
             </div>}
           </section>
         </div>
+      )}
+
+      {decliningPayee && (
+        <ReasonDialog
+          title={`Decline the change for ${vendor.name}?`}
+          subtitle="Bills keep being paid where they are now."
+          actionLabel="Decline"
+          isRequired={false}
+          onClose={() => setDecliningPayee(null)}
+          onSubmit={async (reason) => {
+            try {
+              await run('vendor.decline_payee', {
+                proposal_id: decliningPayee.id,
+                ...(reason ? { reason } : {}),
+              });
+              toast({ body: 'Declined' });
+              setDecliningPayee(null);
+              await loadVendor();
+            } catch (e) {
+              toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+              throw e;
+            }
+          }}
+        />
       )}
 
       {editing && (

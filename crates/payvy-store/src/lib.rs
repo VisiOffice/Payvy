@@ -2603,14 +2603,24 @@ pub struct Payee {
     pub status: String,
     pub reason: Option<String>,
     pub proposed_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub originated_by: Option<String>,
     pub decided_by: Option<String>,
     pub decided_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
+impl Payee {
+    /// The actor this proposal came from: the inviter for completed
+    /// invitations, otherwise the caller who proposed it.
+    pub fn origin(&self) -> &str {
+        self.originated_by.as_deref().unwrap_or(&self.proposed_by)
+    }
+}
+
 macro_rules! payee_cols {
     () => {
-        "id, vendor_id, connection_id, recipient_id, recipient_name, instrument_id, instrument_fingerprint, method, destination, status, reason, proposed_by, decided_by, decided_at, created_at"
+        "id, vendor_id, connection_id, recipient_id, recipient_name, instrument_id, instrument_fingerprint, method, destination, status, reason, proposed_by, originated_by, decided_by, decided_at, created_at"
     };
 }
 
@@ -2628,6 +2638,7 @@ fn payee(r: &PgRow) -> Payee {
         status: r.get("status"),
         reason: r.get("reason"),
         proposed_by: r.get("proposed_by"),
+        originated_by: r.get("originated_by"),
         decided_by: r.get("decided_by"),
         decided_at: r.get("decided_at"),
         created_at: r.get("created_at"),
@@ -2643,6 +2654,7 @@ pub struct NewPayee<'a> {
     pub destination: &'a str,
     pub reason: Option<&'a str>,
     pub proposed_by: &'a str,
+    pub originated_by: Option<&'a str>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -2653,8 +2665,8 @@ pub async fn insert_payee_proposal(
 ) -> anyhow::Result<Payee> {
     let row = sqlx::query(concat!(
         "INSERT INTO vendor_payees (id, org_id, vendor_id, connection_id, recipient_id, recipient_name, method,
-                                    destination, status, reason, proposed_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9, $10, $11) RETURNING ",
+                                    destination, status, reason, proposed_by, originated_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed', $9, $10, $11, $12) RETURNING ",
         payee_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -2667,6 +2679,7 @@ pub async fn insert_payee_proposal(
     .bind(new.destination)
     .bind(new.reason)
     .bind(new.proposed_by)
+    .bind(new.originated_by)
     .bind(new.created_at)
     .fetch_one(&mut **tx)
     .await?;

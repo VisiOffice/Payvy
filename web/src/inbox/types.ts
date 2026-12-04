@@ -36,6 +36,10 @@ export interface Payee {
   destination: string;
   reason: string | null;
   proposed_by: string;
+  origin: string;
+  can_accept?: boolean;
+  sole_approver?: boolean;
+  accept_refusal?: string;
   created_at: string;
 }
 

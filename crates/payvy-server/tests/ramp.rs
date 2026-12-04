@@ -788,6 +788,7 @@ async fn activation_cleans_up_mercury_webhook_and_polling_retains_old_payments()
                 destination: "…6789",
                 reason: None,
                 proposed_by: "robert",
+                originated_by: None,
                 created_at: now,
             },
         )

@@ -35,6 +35,21 @@ pub async fn lock_roles(tx: &mut Tx, org: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 pub async fn sign_in_admins(tx: &mut Tx, org: Uuid) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar("SELECT p.actor FROM people p JOIN actor_roles r ON r.org_id = p.org_id AND r.actor = p.actor WHERE p.org_id = $1 AND p.removed_at IS NULL AND 'admin' = ANY(r.roles)")
-        .bind(org).fetch_all(&mut **tx).await?)
+    people_with_roles(tx, org, &["admin"]).await
+}
+
+/// People of `org` who can sign in and hold at least one of `roles`.
+pub async fn people_with_roles(
+    tx: &mut Tx,
+    org: Uuid,
+    roles: &[&str],
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.actor FROM people p JOIN actor_roles r ON r.org_id = p.org_id AND r.actor = p.actor
+         WHERE p.org_id = $1 AND p.removed_at IS NULL AND r.roles && $2::text[] ORDER BY p.actor",
+    )
+    .bind(org)
+    .bind(roles)
+    .fetch_all(&mut **tx)
+    .await?)
 }

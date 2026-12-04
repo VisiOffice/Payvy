@@ -85,7 +85,8 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Payvy never moves money; the customer's bank does** (`payvy-pay`, `commands/bank.rs`,
   `commands/payments.rs`). Store the bank's recipient id and the last four digits, never an
   account or routing number. Bank tokens are sealed with `PAYVY_SECRETS_KEY` (`secrets.rs`) and
-  never appear in a result or event. Payees are proposed by anyone and accepted only by a person.
+  never appear in a result or event. Payees are proposed by anyone and accepted only by a person,
+  and not by the person it came from when someone else can.
   Every attempt has a deterministic idempotency key; an unclear answer (`BankError::Unclear`)
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the
   bank's answer marks a released bill paid (`payments::apply`). New banks implement the same
