@@ -35,7 +35,7 @@ export interface CardPlan {
 
 /** One line saying what releasing this bill will do, from its preview. */
 export function describeRelease(plan: Plan | null, outsidePlan: OutsidePlan | null, cardPlan: CardPlan | null): string {
-  if (plan) return `${money(plan.amount_cents)} to ${plan.to} · ${METHOD[plan.method] ?? plan.method} · ${plan.destination}`;
+  if (plan) return `To ${plan.to} · ${METHOD[plan.method] ?? plan.method} · ${plan.destination}`;
   if (outsidePlan) return `Paid outside Payvy per declaration on ${outsidePlan.po_number}; releasing sends no payment and marks it paid`;
   if (cardPlan) return `${cardPlan.card} charges the card on file`;
   return "Payvy won't send this payment. Pay it however you normally do, then mark it paid.";

@@ -44,7 +44,8 @@ test('three bills release together through the fake bank', async ({ page }) => {
     await page.getByRole('button', { name: 'Release…' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByText(/Fake Bank Recipient/).first()).toBeVisible();
-    await expect(dialog.getByText(/\$600\.00 will be sent through the bank to 1 payee/)).toBeVisible();
+    await expect(dialog.getByText('$600.00', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('1 payment to 1 payee')).toBeVisible();
     // Separate payments: this spec is about several bills released on
     // their own; one payment for the total is bank-together.spec.ts.
     await dialog.getByRole('combobox', { name: /Payment for Multi Release Vendor/ }).click();
