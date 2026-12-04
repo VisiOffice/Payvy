@@ -24,7 +24,7 @@ interface Total {
 }
 interface Result {
   bills: Listed[];
-  tabs: Record<TabId, Total>;
+  tabs?: Record<TabId, Total>;
   total: Total;
   next_cursor: string | null;
   truncated: boolean;
@@ -118,11 +118,13 @@ function AllBills() {
         setSelected(new Set());
         setData(null);
       }
-      run<Result>('bill.list', { ...view.input, cursor })
+      run<Result>('bill.list', { ...view.input, cursor, counts: !cursor })
         .then(({ result }) => {
           if (generation.current !== id) return;
           setData((prev) => ({
             ...result, view,
+            tabs: cursor ? prev?.tabs : result.tabs,
+            truncated: result.truncated || Boolean(cursor && prev?.truncated),
             bills: cursor && prev?.view === view ? [...prev.bills, ...result.bills] : result.bills,
           }));
         })
@@ -184,7 +186,7 @@ function AllBills() {
               aria-keyshortcuts={t.key.toUpperCase()}
               icon={
                 <span className="payvy-bill-tab-end">
-                  <span className="payvy-bill-count">{data?.tabs[t.id].count.toLocaleString() ?? '…'}</span>
+                  <span className="payvy-bill-count">{data?.tabs?.[t.id].count.toLocaleString() ?? '…'}</span>
                   <Kbd keys={t.key} aria-hidden />
                 </span>
               }

@@ -50,10 +50,7 @@ async fn evaluate_with_outside(
     } else {
         (false, None, None)
     };
-    let needs_po_funding = workflow.steps.iter().any(
-        |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
-    ) && !signals.iter().any(|s| s.key == "customer_funded");
-    let customer_funded = if needs_po_funding {
+    let customer_funded = if needs_po_funding(workflow, signals) {
         super::purchase_orders::bill_customer_funded(cx, bill.id)
             .await?
             .mark
@@ -78,6 +75,12 @@ async fn evaluate_with_outside(
             now: cx.now,
         },
     ))
+}
+
+fn needs_po_funding(workflow: &Workflow, signals: &[Signal]) -> bool {
+    workflow.steps.iter().any(
+        |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
+    ) && !signals.iter().any(|s| s.key == "customer_funded")
 }
 
 fn automatic_step_can_apply(wf: &Workflow, bill: &Bill) -> bool {
@@ -127,14 +130,12 @@ struct Duties {
 
 async fn duties(cx: &mut Cx<'_>, bill_ids: &[Uuid]) -> Result<Duties, CommandError> {
     let rules = store::approval_rules(&mut cx.tx).await?;
-    let mut people = Vec::new();
-    for p in store::people(&mut cx.tx, cx.org).await? {
-        if payvy_domain::permissions::Permission::Approve
-            .allows(&store::actor_roles(&mut cx.tx, cx.org, &p.actor).await?)
-        {
-            people.push(p.actor);
-        }
-    }
+    let roles: Vec<_> = payvy_domain::permissions::Permission::Approve
+        .granting_roles()
+        .into_iter()
+        .map(|role| role.as_str())
+        .collect();
+    let people = store::eligible_people(&mut cx.tx, cx.org, &roles, true).await?;
     let uploaders = store::bill_uploaders(&mut cx.tx, bill_ids).await?;
     Ok(Duties {
         rules: Rules {
@@ -755,6 +756,7 @@ fn can_release(cx: &Cx<'_>, status: &Status) -> bool {
 async fn list_rows(
     cx: &mut Cx<'_>,
     entries: &[store::bill_list::Entry],
+    evaluated: &mut HashMap<Uuid, Progress>,
 ) -> Result<Vec<Value>, CommandError> {
     let bills: Vec<_> = entries.iter().map(|entry| &entry.bill).collect();
     let wf_ids: Vec<Uuid> = bills.iter().filter_map(|b| b.workflow_id).collect();
@@ -767,7 +769,11 @@ async fn list_rows(
         .filter(|b| b.state == State::Open)
         .map(|b| b.id)
         .collect();
+    cx.bill_inputs =
+        Some(store::purchase_orders::bill_inputs::BillInputs::load(&mut cx.tx, &bills, &[]).await?);
     let (approvals, signals) = store::facts(&mut cx.tx, &open_ids).await?;
+    let approvals = list::group_by_bill(approvals);
+    let signals = list::group_by_bill(signals);
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
     let d = duties(cx, &open_ids).await?;
     let all_ids: Vec<Uuid> = bills.iter().map(|b| b.id).collect();
@@ -794,6 +800,13 @@ async fn list_rows(
         .into_iter()
         .map(|(id, status, bank, card)| (id, (status, bank, card)))
         .collect();
+    let live: std::collections::HashSet<_> =
+        store::bill_list::payment_statuses(&mut cx.tx, &open_ids)
+            .await?
+            .into_iter()
+            .filter(|(_, status)| super::payments::is_live(status))
+            .map(|(id, _)| id)
+            .collect();
     let mut out = Vec::new();
     for entry in entries {
         let bill = &entry.bill;
@@ -804,27 +817,22 @@ async fn list_rows(
                 .workflow_id
                 .and_then(|id| workflows.get(&id))
                 .unwrap_or(&builtin);
-            let a: Vec<Approval> = approvals
-                .iter()
-                .filter(|(b, _)| *b == bill.id)
-                .map(|(_, a)| a.clone())
-                .collect();
-            let s: Vec<Signal> = signals
-                .iter()
-                .filter(|(b, _)| *b == bill.id)
-                .map(|(_, s)| s.clone())
-                .collect();
-            let p = evaluate_with_outside(
-                cx,
-                bill,
-                wf,
-                &a,
-                &s,
-                limits.for_vendor(bill.vendor_id),
-                super::purchase_orders::outside_payment_reason_from(&outside_state),
-            )
-            .await?;
-            approval = turn(cx, &d, bill, wf, &p, &a);
+            let a = approvals.get(&bill.id).map_or(&[][..], Vec::as_slice);
+            let p = if let Some(p) = evaluated.remove(&bill.id) {
+                p
+            } else {
+                evaluate_with_outside(
+                    cx,
+                    bill,
+                    wf,
+                    a,
+                    signals.get(&bill.id).map_or(&[][..], Vec::as_slice),
+                    limits.for_vendor(bill.vendor_id),
+                    super::purchase_orders::outside_payment_reason_from(&outside_state),
+                )
+                .await?
+            };
+            approval = turn(cx, &d, bill, wf, &p, a);
             Some(p)
         } else {
             None
@@ -850,9 +858,10 @@ async fn list_rows(
         let (received_count, pending_amount) = arrivals
             .get(&bill.id)
             .map_or((1, None), |(count, pending)| (*count, *pending));
-        let outside_payment =
-            super::purchase_orders::bill_outside_payment_summary_from(cx, bill, &outside_state)
-                .await?;
+        let outside_payment = super::purchase_orders::bill_outside_payment_summary_from(
+            &outside_state,
+            live.contains(&bill.id),
+        );
         let row_payable = entry.payable;
         let row_disputed = bill.amount_cents - row_payable;
         let mut item = json!({ "bill": bill, "progress": progress.map(|p| p.status),
@@ -906,11 +915,18 @@ async fn pending_revision(
 /// it records a payment that already happened.)
 /// (disputed cents still withheld, what Payvy pays) for a bill, from
 /// its disputes. One helper; every payer and matcher uses it.
+pub(super) async fn withheld(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<i64, CommandError> {
+    match &cx.bill_inputs {
+        Some(f) => Ok(f.disputed.get(&bill_id).map_or(0, |d| d.withheld)),
+        None => Ok(store::counting_disputed_cents(&mut cx.tx, bill_id).await?),
+    }
+}
+
 pub(super) async fn payable(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<(payvy_domain::Cents, payvy_domain::Cents), CommandError> {
-    let disputed = store::counting_disputed_cents(&mut cx.tx, bill.id).await?;
+    let disputed = withheld(cx, bill.id).await?;
     Ok((
         disputed,
         payvy_domain::bills::payable_cents(bill.amount_cents, disputed),
@@ -924,13 +940,22 @@ pub(super) async fn dispute_reason(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<Option<String>, CommandError> {
-    let Some(d) = store::counting_for_bill(&mut cx.tx, bill.id).await? else {
+    let dispute = match &cx.bill_inputs {
+        Some(f) => f
+            .disputed
+            .get(&bill.id)
+            .map(|d| (d.latest_cents, d.reason.clone())),
+        None => store::counting_for_bill(&mut cx.tx, bill.id)
+            .await?
+            .map(|d| (d.disputed_cents, d.reason)),
+    };
+    let Some((amount, reason)) = dispute else {
         return Ok(None);
     };
     Ok(Some(format!(
         "{} of this bill is disputed: {}",
-        workflow::dollars(d.disputed_cents),
-        d.reason
+        workflow::dollars(amount),
+        reason
     )))
 }
 

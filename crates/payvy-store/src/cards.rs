@@ -595,3 +595,13 @@ pub async fn dismiss_charge(
     .await?;
     Ok(())
 }
+
+pub async fn live_cards_for_vendors(
+    tx: &mut Tx,
+    vendors: &[Uuid],
+) -> anyhow::Result<Vec<VendorCard>> {
+    let rows = sqlx::query(concat!("SELECT ",card_cols!()," FROM vendor_cards WHERE vendor_id=ANY($1) AND status='active'
+        AND connection_id IN (SELECT id FROM bank_connections WHERE retired_at IS NULL AND mode <> 'read_only') ORDER BY linked_at,id"))
+        .bind(vendors).fetch_all(&mut **tx).await?;
+    Ok(rows.iter().map(card).collect())
+}

@@ -93,6 +93,8 @@ test('bulk Mark paid shows the payable amount through confirmation', async ({ pa
     await personCommand(page, 'bill.release', { bill_id: id, pay_elsewhere: true }, true);
   }
   await page.goto('/bills');
+  // Released bills have left Open for In payment.
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'In payment' }).click();
   await page.getByLabel('Search bills').fill(company);
   for (const invoice of ['BD-1', 'BD-2']) {
     await page.getByRole('checkbox', { name: new RegExp('invoice ' + invoice + '$') }).check();

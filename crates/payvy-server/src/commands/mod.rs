@@ -241,6 +241,7 @@ pub async fn run(
         clock: &state.clock,
         events: Vec::new(),
         extraction_claim: None,
+        bill_inputs: None,
         preview,
         storage: state.storage.as_deref(),
         inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
@@ -548,6 +549,8 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
 pub(crate) struct Cx<'a> {
     /// A committed extraction lease to clean up if the command/commit fails.
     extraction_claim: Option<(Uuid, Uuid)>,
+    // Raw rows prefetched only during a bill list read. Writes read the transaction directly.
+    bill_inputs: Option<store::purchase_orders::bill_inputs::BillInputs>,
     pub tx: Tx,
     pub roles: Vec<payvy_domain::permissions::Role>,
     pub store: &'a store::Store,

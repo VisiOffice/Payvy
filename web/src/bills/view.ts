@@ -53,7 +53,7 @@ export function readView(params: URLSearchParams) {
   const vendors = [...new Set(params.getAll('vendor').filter((v) => uuid.test(v)))];
   const fine = tab.id === 'open' || tab.id === 'all';
   const allowedStatuses = Object.keys(statuses).filter(
-    (s) => tab.id === 'all' || !['paid', 'rejected', 'void'].includes(s),
+    (s) => tab.id === 'all' || !['released', 'paid', 'rejected', 'void'].includes(s),
   );
   const status = params.get('status');
   const narrow = fine && known(status, statuses) && allowedStatuses.includes(status) ? status : undefined;
@@ -76,7 +76,7 @@ export function readView(params: URLSearchParams) {
   const input: BillListInput = {
     sort,
     limit: 100,
-    counts: true,
+    tab: tab.id === 'open' ? 'open' : tab.id === 'released' ? 'in_payment' : undefined,
     q,
     vendor_ids: vendors.length ? vendors : undefined,
     min_cents: min,
@@ -89,7 +89,7 @@ export function readView(params: URLSearchParams) {
       ? [narrow]
       : tab.id === 'ready_to_pay'
         ? ['awaiting_release', 'ready_to_pay']
-        : tab.id === 'released' || tab.id === 'awaiting_approval'
+        : tab.id === 'awaiting_approval'
           ? [tab.id]
           : undefined,
   };

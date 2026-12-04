@@ -100,7 +100,7 @@ async fn filters_totals_roles_and_legacy_inputs() {
         let response = list(&db, input).await;
         for (tab, scope) in [
             ("all", json!({})),
-            ("open", json!({"states":["open"]})),
+            ("open", json!({"tab":"open"})),
             ("paid", json!({"states":["paid"]})),
             (
                 "ready_to_pay",
@@ -241,6 +241,288 @@ async fn status_ceiling_leaves_state_totals_exact() {
     assert_eq!(r["tabs"]["open"]["count"], 5001);
     assert_eq!(r["tabs"]["all"]["count"], 5001);
     db.drop().await;
+}
+
+#[tokio::test]
+async fn primary_tabs_partition_even_past_the_workflow_ceiling() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let v = vendor(&db.state, &person("reviewer"), "Overflow").await;
+    seed(&db, &v, 5003).await;
+    let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    sqlx::raw_sql(r#"INSERT INTO workflows (id,org_id,vendor_id,definition,status,proposed_by)
+        SELECT gen_random_uuid(),org_id,vendor_id,
+        '{"steps":[{"id":"review","type":"approve"},{"id":"pay","type":"pay","release":"manual"}]}','active','fixture'
+        FROM bills LIMIT 1;
+        UPDATE bills SET released_at=received_at;
+        UPDATE bills SET workflow_id=(SELECT id FROM workflows),received_at=timestamptz '2020-01-01'
+        WHERE invoice_number IN ('List 1','List 2');
+        INSERT INTO approvals(id,org_id,bill_id,step_id,actor)
+        SELECT gen_random_uuid(),org_id,id,'review','approver' FROM bills WHERE invoice_number='List 2'"#)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let open = list(&db, json!({"tab":"open","counts":true})).await;
+    assert_eq!(open["truncated"], true);
+    assert_eq!(open["bills"][0]["bill"]["invoice_number"], "List 1");
+    assert_eq!(open["total"], json!({"count":1,"total_cents":101}));
+    let paying = list(&db, json!({"tab":"in_payment","limit":1})).await;
+    assert_eq!(paying["total"]["count"], 5002);
+    assert_eq!(open["tabs"]["released"], paying["total"]);
+    for field in ["count", "total_cents"] {
+        assert_eq!(
+            open["tabs"]["all"][field].as_i64().unwrap(),
+            open["total"][field].as_i64().unwrap() + paying["total"][field].as_i64().unwrap()
+        );
+    }
+    db.drop().await;
+}
+
+async fn volume_fixture(db: &TestDb, count: i32) -> String {
+    let v = vendor(&db.state, &person("reviewer"), "Volume").await;
+    seed(db, &v, count).await;
+    let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    sqlx::raw_sql(include_str!("fixtures/bill_list_volume.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    v
+}
+
+#[tokio::test]
+async fn released_rows_partition_payables_under_filters() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let v = volume_fixture(&db, 75).await;
+    let other = vendor(&db.state, &person("reviewer"), "Other").await;
+    bill(&db.state, &person("reviewer"), &other, "Other", 400).await;
+    let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    sqlx::raw_sql(r#"UPDATE payments SET status='awaiting_bank_approval' WHERE bill_id=(SELECT id FROM bills WHERE invoice_number='List 1');
+        INSERT INTO events(org_id,actor,entity_id,kind,payload)
+        SELECT org_id,'reviewer',id,'bill.released','{"card":true}' FROM bills WHERE invoice_number='List 57';
+        INSERT INTO po_outside_payments(id,org_id,po_id,vendor_id,amount_cents,method,paid_on,note,invoice_number,declared_by,declared_at,status)
+        SELECT gen_random_uuid(),b.org_id,a.po_id,b.vendor_id,b.amount_cents,'check',b.invoice_date,'Posted check',b.invoice_number,'reviewer',now(),'declared'
+        FROM bills b JOIN po_allocations a ON a.bill_id=b.id WHERE b.invoice_number='List 15';
+        UPDATE bills SET state='paid',paid_on=invoice_date WHERE invoice_number='List 9';
+        UPDATE bills SET state='void' WHERE invoice_number='List 3';
+        UPDATE bills SET state='rejected' WHERE invoice_number='List 5';
+        UPDATE bills SET released_at=received_at WHERE invoice_number='List 2';"#)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let all = list(&db, json!({"state":"open"})).await;
+    let open = list(&db, json!({"tab":"open","counts":true})).await;
+    let paying = list(&db, json!({"tab":"in_payment"})).await;
+    fn row<'a>(r: &'a Value, n: &str) -> Option<&'a Value> {
+        r["bills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["bill"]["invoice_number"] == n)
+    }
+    for name in ["List 1", "List 43", "List 29", "List 57", "List 15"] {
+        assert!(row(&all, name).is_some());
+        assert!(row(&open, name).is_none());
+        assert_eq!(
+            row(&paying, name).unwrap()["progress"]["status"],
+            "released"
+        );
+    }
+    assert_eq!(
+        row(&paying, "List 1").unwrap()["payment_status"],
+        "awaiting_bank_approval"
+    );
+    assert_eq!(
+        row(&paying, "List 43").unwrap()["payment_status"],
+        "pending"
+    );
+    assert!(row(&paying, "List 29").unwrap()["payment_status"].is_null());
+    assert_eq!(row(&paying, "List 57").unwrap()["released_to_card"], true);
+    assert_eq!(
+        row(&paying, "List 15").unwrap()["outside_payment"]["state"],
+        "awaiting_confirmation"
+    );
+    // A release timestamp alone does not override an earlier workflow step.
+    assert_eq!(
+        row(&open, "List 2").unwrap()["progress"]["status"],
+        "awaiting_approval"
+    );
+    assert_eq!(paying["total"], open["tabs"]["released"]);
+    assert_eq!(open["total"], open["tabs"]["open"]);
+    for filter in [
+        json!({}),
+        json!({"vendor_ids":[v]}),
+        json!({"date_field":"invoice","date_to":"2026-11-01"}),
+        json!({"min_cents":101,"max_cents":115}),
+        json!({"vendor_ids":[v],"min_cents":101,"date_to":"2026-11-01"}),
+    ] {
+        let mut input = filter.clone();
+        input["counts"] = json!(true);
+        let totals = list(&db, input).await;
+        let mut closed = filter;
+        closed["states"] = json!(["rejected", "void"]);
+        let closed = list(&db, closed).await;
+        for field in ["count", "total_cents"] {
+            let sum = |tab: &str| totals["tabs"][tab][field].as_i64().unwrap();
+            assert_eq!(
+                sum("open")
+                    + sum("released")
+                    + sum("paid")
+                    + closed["total"][field].as_i64().unwrap(),
+                sum("all")
+            );
+        }
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn open_keyset_skips_a_bill_released_between_pages() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let v = vendor(&db.state, &person("reviewer"), "Keyset").await;
+    seed(&db, &v, 27).await;
+    let input = json!({"tab":"open","sort":"amount_desc"});
+    let rows = list(&db, input.clone()).await;
+    let mut expected: Vec<_> = rows["bills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["bill"]["id"].clone())
+        .collect();
+    let mut page = input;
+    page["limit"] = json!(7);
+    let mut seen = Vec::new();
+    loop {
+        let rows = list(&db, page.clone()).await;
+        seen.extend(
+            rows["bills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["bill"]["id"].clone()),
+        );
+        if page.get("cursor").is_none() {
+            let release = expected.remove(12);
+            confirm(
+                &db.state,
+                &person("reviewer"),
+                "bill.release",
+                json!({"bill_id":release}),
+            )
+            .await
+            .unwrap();
+        }
+        if rows["next_cursor"].is_null() {
+            break;
+        }
+        page["cursor"] = rows["next_cursor"].clone();
+    }
+    assert_eq!(seen, expected);
+    db.drop().await;
+}
+
+#[derive(Default, Clone)]
+struct SqlTrace {
+    statement: String,
+    rows: u64,
+}
+impl tracing::field::Visit for SqlTrace {
+    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+        if f.name() == "db.statement" {
+            self.statement = v.to_owned();
+        }
+    }
+    fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+        if f.name() == "rows_returned" {
+            self.rows = v;
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+/// Count SQLx's completed statement events only while polling this command.
+async fn measured_list(db: &TestDb, input: Value) -> (Value, Vec<SqlTrace>) {
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+    // Each Tokio test here has a current-thread runtime. A process-wide subscriber
+    // keeps SQLx callsites enabled even while another test initializes its pool.
+    thread_local! { static ACTIVE: std::cell::RefCell<Option<Vec<SqlTrace>>> = const { std::cell::RefCell::new(None) }; }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    struct Statements;
+    impl<S: tracing::Subscriber> Layer<S> for Statements {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target() == "sqlx::query" {
+                ACTIVE.with_borrow_mut(|active| {
+                    if let Some(logs) = active {
+                        let mut trace = SqlTrace::default();
+                        event.record(&mut trace);
+                        logs.push(trace);
+                    }
+                });
+            }
+        }
+    }
+    INIT.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Statements))
+            .unwrap()
+    });
+    ACTIVE.set(Some(Vec::new()));
+    let start = std::time::Instant::now();
+    let result = list(db, input).await;
+    let logs = ACTIVE.take().unwrap();
+    eprintln!(
+        "bill.list total={} rows={} statements={} elapsed={:?}",
+        result["total"]["count"],
+        result["bills"].as_array().unwrap().len(),
+        logs.len(),
+        start.elapsed()
+    );
+    (result, logs)
+}
+
+#[tokio::test]
+async fn measured_volume() {
+    let mut baseline = None;
+    for count in [10, 500, 3000] {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        volume_fixture(&db, count).await;
+        let input = json!({"states":["open"],"counts":true,"sort":"due_asc","limit":10});
+        let (_, sql) = measured_list(&db, input.clone()).await;
+        assert_eq!(*baseline.get_or_insert(sql.len()), sql.len());
+        assert!(sql.len() < 65, "unexpected round trips: {}", sql.len());
+        let arrivals: Vec<_> = sql
+            .iter()
+            .filter(|q| q.statement.contains("AS received_count"))
+            .map(|q| q.rows)
+            .collect();
+        assert_eq!(arrivals, [10], "only hydrate the ten returned rows");
+        if count == 3000 {
+            let mut whole_page = input;
+            whole_page["limit"] = json!(100);
+            let (_, sql) = measured_list(&db, whole_page).await;
+            assert_eq!(Some(sql.len()), baseline);
+            for state in [json!(["paid"]), Value::Null] {
+                let (rows, sql) =
+                    measured_list(&db, json!({"states":state,"counts":false,"limit":2})).await;
+                assert!(rows.get("tabs").is_none());
+                let pages: Vec<_> = sql
+                    .iter()
+                    .filter(|q| q.statement.contains("AS cursor_value"))
+                    .collect();
+                assert_eq!(
+                    pages.len(),
+                    1,
+                    "a state page must not scan workflow candidates"
+                );
+                assert!(pages[0].rows <= 3);
+            }
+        }
+        db.drop().await;
+    }
 }
 
 #[tokio::test]

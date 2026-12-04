@@ -76,6 +76,9 @@ pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Va
 
 /// The vendor's active cards at the live paying connection.
 async fn live_cards(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Vec<VendorCard>, CommandError> {
+    if let Some(f) = &cx.bill_inputs {
+        return Ok(f.cards.get(&vendor_id).cloned().unwrap_or_default());
+    }
     let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
         return Ok(Vec::new());
     };
@@ -102,7 +105,7 @@ pub(super) async fn resolve_bill(
     if live.is_empty() {
         return Ok(Resolved::None);
     }
-    let allocs = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let allocs = super::purchase_orders::bill_allocations(cx, bill.id).await?;
     let bill_pos: Vec<Uuid> = {
         let mut seen = Vec::new();
         for a in &allocs {
@@ -116,7 +119,10 @@ pub(super) async fn resolve_bill(
     for k in &live {
         scoped.push(ScopedCard {
             general: k.general,
-            po_ids: cards::card_po_ids(&mut cx.tx, k.id).await?,
+            po_ids: match &cx.bill_inputs {
+                Some(f) => f.card_pos.get(&k.id).cloned().unwrap_or_default(),
+                None => cards::card_po_ids(&mut cx.tx, k.id).await?,
+            },
         });
     }
     Ok(match resolve(&scoped, &bill_pos) {
@@ -136,10 +142,10 @@ pub(super) async fn card_conflict(
 ) -> Result<Option<String>, CommandError> {
     match resolve_bill(cx, bill).await? {
         Resolved::Ambiguous(cards) => {
-            let allocs = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await?;
+            let allocs = super::purchase_orders::bill_allocations(cx, bill.id).await?;
             let mut numbers = Vec::new();
             for a in &allocs {
-                if let Some(po) = store::purchase_orders::get_po(&mut cx.tx, a.po_id).await?
+                if let Some(po) = super::purchase_orders::bill_po(cx, a.po_id).await?
                     && !numbers.contains(&po.po_number)
                 {
                     numbers.push(po.po_number);

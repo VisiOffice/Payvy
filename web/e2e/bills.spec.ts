@@ -187,7 +187,7 @@ test('server views keep their counts, filters and selection across pages', async
     expect(res.ok(), await res.text()).toBeTruthy();
   }
   try {
-    for (let i = 0; i < 103; i++) {
+    for (let i = 0; i < 104; i++) {
       const id = await bill({
         vendor_id: north,
         invoice_number: `NL-${1000 + i}`,
@@ -234,21 +234,38 @@ test('server views keep their counts, filters and selection across pages', async
     await page.getByLabel('Find vendor').fill(name);
     await page.getByRole('checkbox', { name, exact: true }).check();
     await page.getByRole('button', { name: 'Apply filters' }).click();
-    await expect(page.locator('.payvy-list-caption')).toHaveText('102 bills · $10,252.53');
-    await expect(tab('Open')).toContainText('102');
+    await expect(page.locator('.payvy-list-caption')).toHaveText('103 bills · $10,353.56');
+    await expect(tab('Open')).toContainText('103');
     await expect(tab('Paid')).toContainText('1');
     await expect(page.locator('tbody tr')).toHaveCount(100);
-    const boxes = page.locator('tbody').getByRole('checkbox');
-    await boxes.nth(0).check();
-    await boxes.nth(1).check();
+    await expect(tab('In payment')).toContainText('0');
+    const selectable = page.locator('tbody tr').filter({ hasNotText: 'NL-1001' });
+    const invoice = await selectable.first().getByRole('link', { name: /^NL-/ }).innerText();
+    await selectable.first().getByRole('checkbox').check();
+    const second = selectable.nth(1).getByRole('checkbox');
+    await second.check();
+    const more = page.waitForResponse(
+      (res) => res.url().endsWith('/commands/bill.list') && Boolean(res.request().postDataJSON()?.input.cursor),
+    );
     await page.getByRole('button', { name: 'Load more' }).click();
-    await expect(page.locator('tbody tr')).toHaveCount(102);
+    const response = await more;
+    expect(response.request().postDataJSON().input.counts).toBe(false);
+    expect((await response.json()).result.tabs).toBeUndefined();
+    await expect(page.locator('tbody tr')).toHaveCount(103);
+    await expect(tab('Open')).toContainText('103');
     await expect(page.getByText(/^2 selected/)).toBeVisible();
+    await second.uncheck();
     await page.getByRole('button', { name: 'Release…' }).click();
     const release = page.getByRole('dialog');
-    await release.getByRole('button', { name: 'Release 2 bills' }).click();
-    await expect(release.getByText('Released', { exact: true })).toHaveCount(2);
+    await release.getByRole('button', { name: 'Release 1 bill', exact: true }).click();
+    await expect(release.getByText('Released', { exact: true })).toHaveCount(1);
     await release.getByRole('button', { name: 'Done' }).click();
+    await expect(tab('Open')).toContainText('102');
+    await expect(tab('In payment')).toContainText('1');
+    await expect(page.getByRole('link', { name: invoice, exact: true })).toHaveCount(0);
+    await tab('In payment').click();
+    await expect(page.getByRole('link', { name: invoice, exact: true })).toBeVisible();
+    await tab('Open').click();
     await page.getByRole('combobox', { name: 'Sort bills' }).click();
     await page.getByRole('option', { name: 'Newest received' }).click();
     await expect(page.getByRole('link', { name: 'NL-1001', exact: true })).toHaveCount(0);

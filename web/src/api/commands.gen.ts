@@ -614,6 +614,10 @@ export interface BillCreateInput {
 }
 
 export interface BillListInput {
+  /**
+   * Partition open bills by their derived release status. Omit to list by state alone.
+   */
+  tab?: "open" | "in_payment";
   state?: "open" | "rejected" | "void" | "paid";
   status?: "awaiting_approval" | "held" | "waiting_for" | "awaiting_release" | "ready_to_pay" | "released";
   vendor_id?: string;
