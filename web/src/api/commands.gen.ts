@@ -896,6 +896,34 @@ export interface PoDeclarePaidInput {
   invoice_number?: string;
 }
 
+export interface PoDeclareFundedInput {
+  po_id?: string;
+  external_source?: string;
+  external_id?: string;
+  /**
+   * The caller's stable id for this customer payment
+   */
+  event_key: string;
+  status: "full" | "partial";
+  received_cents: number;
+  due_cents?: number | null;
+  funded_on: string;
+  method?: "card" | "check" | "ach" | "wire" | "cash" | "other" | null;
+  /**
+   * At most 64 chars. Never a card number, account number, or routing number.
+   */
+  reference?: string;
+  note?: string;
+}
+
+export interface PoWithdrawFundedInput {
+  po_id?: string;
+  external_source?: string;
+  external_id?: string;
+  event_key: string;
+  reason: string;
+}
+
 export interface PoConfirmPaidInput {
   declaration_id: string;
   /**
@@ -2248,6 +2276,8 @@ export interface CommandInputs {
   "po.policy_get": PoPolicyGetInput;
   "po.policy_set": PoPolicySetInput;
   "po.declare_paid": PoDeclarePaidInput;
+  "po.declare_funded": PoDeclareFundedInput;
+  "po.withdraw_funded": PoWithdrawFundedInput;
   "po.confirm_paid": PoConfirmPaidInput;
   "po.withdraw_paid": PoWithdrawPaidInput;
   "po.match_preview": PoMatchPreviewInput;
@@ -2439,6 +2469,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.policy_get": { tier: "read", personOnly: false, summary: "A vendor's PO policies in force (the enumerated registry): over_period (flag_only or require_full_cover), quantity_matching (flag_only or enforce), paid_outside (person_confirms or accept_from_source), period_rule (invoice_date or nearest_start), and the version. Version 0 is the defaults: flag; do not silently match; person confirms outside payments." },
   "po.policy_set": { tier: "routine", personOnly: false, summary: "Set a vendor's PO policies: a new immutable version supersedes the old; bills already created keep the version they pinned. Asking for what is already in force is refused. Person-only for every policy except one: an AGENT may set period_rule, and only period_rule (naming any other policy refuses the whole call), and must give a reason." },
   "po.declare_paid": { tier: "routine", personOnly: false, summary: "Record that a purchase order (or one of its invoices) was paid outside Payvy (card by phone, check, cash, etc.). A person passes po_id; the agent key on the standing authorization passes external_source and external_id for its own source and vendors; any other agent is refused. Allowed on an active or suspended PO. An exact repeat is refused with po_already_declared:. Blocks automatic payment of matching bills right away; the bill is marked paid once the declaration is effective and a person releases it. Never put a card number, account number or routing number in reference (at most 64 characters: check number, auth code, or bank trace only)." },
+  "po.declare_funded": { tier: "routine", personOnly: false, summary: "Record that the customer has paid for what a purchase order covers, in full or in part. A person with Prepare passes po_id; the agent key on the standing authorization passes external_source and external_id for its own source and vendors; any other agent is refused. Allowed on any PO that isn't canceled. event_key is the caller's own stable id for the customer payment: a new key inserts, the same key with different details updates (full can correct to partial, which un-funds like a withdrawal), an exact repeat is refused with po_funding_unchanged:, and a withdrawn key is never revived. received_cents/due_cents are the customer's amounts and are never compared with PO or bill amounts. A bill counts as funded when every PO it is matched to is funded, or it carries a customer_funded signal. Never put a card number, account number or routing number in reference (at most 64 characters)." },
+  "po.withdraw_funded": { tier: "routine", personOnly: false, summary: "Withdraw customer funding recorded on a purchase order (the customer's payment was refunded or returned), with a reason. A person with Prepare passes po_id; the agent key on the standing authorization passes external_source and external_id for its own source — on purpose, unlike po.withdraw_paid: the sending system learns of a refund, and withdrawing can only stop a payment. Withdrawing an unknown or already withdrawn event_key is an error; rows are never deleted." },
   "po.confirm_paid": { tier: "routine", personOnly: true, summary: "Confirm a paid-outside declaration on a purchase order (person only, Pay permission). Refused for the person who declared it. Once confirmed, a paired bill that is already released is marked paid at once." },
   "po.withdraw_paid": { tier: "routine", personOnly: true, summary: "Withdraw a paid-outside declaration on a purchase order (person only, Pay permission), with a reason. Allowed only while no bill has been marked paid by it." },
   "po.match_preview": { tier: "read", personOnly: false, summary: "Which of a bill's vendor's active POs it could go against: available amounts, a proposed allocation and any exception (no PO, over available). Writes and reserves nothing." },

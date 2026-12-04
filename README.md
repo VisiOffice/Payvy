@@ -55,7 +55,7 @@ international payments are planned through Wise and Airwallex.
 |---|---|
 | `approve` | Named people (or anyone) sign off; one of them or all of them. Can apply only above an amount. |
 | `hold` | Wait a number of days after the previous step. |
-| `wait_for` | Wait for something outside Payvy, e.g. `customer_funded` once your customer has paid for the job. |
+| `wait_for` | Wait for something outside Payvy, e.g. `customer_funded` once your customer has paid for the job — recorded on the bill, or on the purchase orders it is matched to. |
 | `pay` | Pay automatically, or wait for a person to release it. |
 
 Agents can propose workflows; a person accepts them. A bill keeps the workflow it arrived under,

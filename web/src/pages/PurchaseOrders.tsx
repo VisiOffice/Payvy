@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ComponentProps } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
 import { DateInput } from '@astryxdesign/core/DateInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
@@ -72,6 +73,29 @@ export interface PurchaseOrder extends Record<string, unknown> {
   lines: { description: string; amount_cents: number }[];
   allocations: { id: string; bill_id: string | null; amount_cents: number; state: string; kind: string }[];
   outside_payments: OutsidePayment[];
+  funding: {
+    funded: boolean;
+    state: 'funded' | 'partial' | 'none';
+    live_keys: string[];
+    rows: FundingRow[];
+  };
+}
+
+export interface FundingRow {
+  id: string;
+  event_key: string;
+  status: 'full' | 'partial';
+  received_cents: number;
+  due_cents: number | null;
+  funded_on: string;
+  method: string | null;
+  reference: string | null;
+  note: string | null;
+  recorded_by: string;
+  recorded_at: string;
+  withdrawn_by: string | null;
+  withdrawn_at: string | null;
+  withdrawn_reason: string | null;
 }
 
 const OUTSIDE_STATUS_BADGE: Record<OutsidePayment['status'], { label: string; variant: 'info' | 'success' | 'neutral' }> = {
@@ -105,6 +129,7 @@ const columns: TableColumn<PurchaseOrder>[] = [
     renderCell: (r) => (
       <HStack gap={2} vAlign="center">
         <Badge label={STATUS_BADGE[r.status].label} variant={STATUS_BADGE[r.status].variant} />
+        {r.funding.funded && <Badge label="Funded" variant="success" />}
         <Text type="supporting">{r.amounts.progress.replaceAll('_', ' ')}</Text>
       </HStack>
     ),
@@ -150,6 +175,8 @@ function PurchaseOrderList() {
   const [ending, setEnding] = useState<'po.close' | 'po.cancel' | 'po.suspend' | null>(null);
   const [declaring, setDeclaring] = useState(false);
   const [withdrawing, setWithdrawing] = useState<OutsidePayment | null>(null);
+  const [fundingOpen, setFundingOpen] = useState(false);
+  const [withdrawingFunding, setWithdrawingFunding] = useState<FundingRow | null>(null);
   const [revise, setRevise] = useState('');
   const toast = useToast();
 
@@ -371,6 +398,92 @@ function PurchaseOrderList() {
         </VStack>
       )}
 
+      {selected && (
+        <Card>
+          <VStack gap={3}>
+            <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+              <Text weight="semibold">Customer funding</Text>
+              <HStack gap={2} vAlign="center">
+                <Badge
+                  label={selected.funding.state === 'funded' ? 'Funded' : selected.funding.state === 'partial' ? 'Part funded' : 'Not funded'}
+                  variant={selected.funding.state === 'funded' ? 'success' : selected.funding.state === 'partial' ? 'warning' : 'neutral'}
+                />
+                {selected.status !== 'canceled' && can('po.declare_funded') && (
+                  <Button label="Record customer payment…" variant="secondary" size="sm" onClick={() => setFundingOpen(true)} />
+                )}
+              </HStack>
+            </HStack>
+            <Text type="supporting">
+              The customer has paid for what this PO covers, recorded by the system that sent it or a person. Amounts are the customer's; they aren't compared with this PO. A report, not verified payment.
+            </Text>
+            {selected.funding.rows.length === 0 ? (
+              <Text type="supporting">No customer funding recorded on this PO.</Text>
+            ) : (
+              <VStack gap={2}>
+                {selected.funding.rows.map((r) => (
+                  <VStack key={r.id} gap={1} padding={3}>
+                    <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
+                      <HStack gap={2} vAlign="center" wrap="wrap">
+                        <Text weight="semibold" hasTabularNumbers>{money(r.received_cents)}</Text>
+                        {r.due_cents != null && <Text type="supporting">of {money(r.due_cents)} due</Text>}
+                        <Text>{r.funded_on}</Text>
+                        <Badge
+                          label={r.withdrawn_at ? 'Withdrawn' : r.status === 'full' ? 'Paid in full' : 'Part paid'}
+                          variant={r.withdrawn_at ? 'neutral' : r.status === 'full' ? 'success' : 'info'}
+                        />
+                      </HStack>
+                      {!r.withdrawn_at && can('po.withdraw_funded') && (
+                        <Button label="Withdraw…" variant="ghost" size="sm" onClick={() => setWithdrawingFunding(r)} />
+                      )}
+                    </HStack>
+                    <Text type="supporting">
+                      {r.event_key}
+                      {r.method ? ` · ${r.method}` : ''}
+                      {r.reference ? ` · ref ${r.reference}` : ''}
+                      {` · recorded by ${r.recorded_by}`}
+                      {r.withdrawn_by ? ` · withdrawn by ${r.withdrawn_by} (${r.withdrawn_reason ?? ''})` : ''}
+                    </Text>
+                    {r.note && <Text>{r.note}</Text>}
+                  </VStack>
+                ))}
+              </VStack>
+            )}
+          </VStack>
+        </Card>
+      )}
+
+      {fundingOpen && selected && (
+        <RecordFundingDialog
+          po={selected}
+          onClose={() => setFundingOpen(false)}
+          onSaved={(po) => {
+            setFundingOpen(false);
+            setSelected(po);
+            toast({ body: `Recorded customer payment on ${po.po_number}` });
+            load();
+          }}
+        />
+      )}
+      {withdrawingFunding && selected && (
+        <ReasonDialog
+          title={`Withdraw customer payment ${withdrawingFunding.event_key} on ${selected.po_number}`}
+          subtitle="Bills waiting on this funding go back to waiting. A payment already sent is not reversed."
+          actionLabel="Withdraw"
+          isRequired
+          onClose={() => setWithdrawingFunding(null)}
+          onSubmit={async (reason) => {
+            const r = await run<{ purchase_order: PurchaseOrder }>('po.withdraw_funded', {
+              po_id: selected.id,
+              event_key: withdrawingFunding.event_key,
+              reason,
+            });
+            setSelected(r.result.purchase_order);
+            setWithdrawingFunding(null);
+            toast({ body: 'Customer funding withdrawn' });
+            load();
+          }}
+        />
+      )}
       {creating && (
         <CreatePoDialog
           onClose={() => setCreating(false)}
@@ -600,6 +713,117 @@ function DeclarePaidDialog({
             onClick={save}
             isDisabled={busy || cents === null || !paidOn.trim() || !note.trim()}
           />
+          <Button label="Cancel" variant="ghost" onClick={onClose} isDisabled={busy} />
+        </HStack>
+      </VStack>
+    </Dialog>
+  );
+}
+
+function RecordFundingDialog({
+  po,
+  onClose,
+  onSaved,
+}: {
+  po: PurchaseOrder;
+  onClose: () => void;
+  onSaved: (po: PurchaseOrder) => void;
+}) {
+  const today = new Date().toISOString().slice(0, 10) as ISODate;
+  const [eventKey, setEventKey] = useState('');
+  const [status, setStatus] = useState<'full' | 'partial'>('full');
+  const [received, setReceived] = useState('');
+  const [due, setDue] = useState('');
+  const [fundedOn, setFundedOn] = useState<string>(today);
+  const [method, setMethod] = useState('');
+  const [reference, setReference] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const receivedCents = received.trim() === '' ? null : toCents(received);
+  const dueCents = due.trim() === '' ? null : toCents(due);
+
+  async function save() {
+    if (!eventKey.trim() || receivedCents === null || !fundedOn.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await run<{ purchase_order: PurchaseOrder }>('po.declare_funded', {
+        po_id: po.id,
+        event_key: eventKey.trim(),
+        status,
+        received_cents: receivedCents,
+        ...(dueCents !== null ? { due_cents: dueCents } : {}),
+        funded_on: fundedOn.trim(),
+        ...(method ? { method } : {}),
+        ...(reference.trim() ? { reference: reference.trim() } : {}),
+        ...(note.trim() ? { note: note.trim() } : {}),
+      });
+      onSaved(r.result.purchase_order);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog isOpen onOpenChange={(o) => !o && !busy && onClose()} width={480} purpose="form">
+      <DialogHeader
+        title="Record customer payment"
+        subtitle={`${po.po_number} · ${po.vendor_name}`}
+        onOpenChange={(o) => !o && !busy && onClose()}
+      />
+      <VStack gap={4} padding={4}>
+        <Text type="supporting">
+          The customer has paid for what this PO covers. The amounts are the customer's and aren't compared with this PO. A report, not verified payment.
+        </Text>
+        <TextInput label="Payment id (event key)" value={eventKey} onChange={setEventKey} placeholder="The paying system's id for this payment" isRequired isDisabled={busy} />
+        <Selector
+          label="Paid in full?"
+          value={status}
+          onChange={(v) => setStatus(v as 'full' | 'partial')}
+          options={[
+            { value: 'full', label: 'Paid in full' },
+            { value: 'partial', label: 'Part paid' },
+          ]}
+        />
+        <TextInput label="Received ($)" value={received} onChange={setReceived} isRequired isDisabled={busy} />
+        <TextInput label="Due ($) (optional)" value={due} onChange={setDue} isDisabled={busy} />
+        <DateInput
+          label="Funded on"
+          format="date"
+          value={/^\d{4}-\d{2}-\d{2}$/.test(fundedOn) ? (fundedOn as ISODate) : undefined}
+          max={today}
+          onChange={(v) => setFundedOn(v ?? '')}
+          isRequired
+          isDisabled={busy}
+        />
+        <Selector
+          label="Method (optional)"
+          value={method}
+          onChange={setMethod}
+          options={[
+            { value: '', label: 'Not recorded' },
+            { value: 'card', label: 'Card' },
+            { value: 'check', label: 'Check' },
+            { value: 'ach', label: 'ACH' },
+            { value: 'wire', label: 'Wire' },
+            { value: 'cash', label: 'Cash' },
+            { value: 'other', label: 'Other' },
+          ]}
+        />
+        <TextInput
+          label="Reference (optional)"
+          value={reference}
+          onChange={setReference}
+          placeholder="Check number, auth code, or bank trace (max 64 chars; never a card or account number)"
+          isDisabled={busy}
+        />
+        <TextInput label="Note (optional)" value={note} onChange={setNote} isDisabled={busy} />
+        {error && <Banner status="error" title="Couldn't record it" description={error} />}
+        <HStack gap={2}>
+          <Button label="Record payment" variant="primary" onClick={save} isDisabled={busy || !eventKey.trim() || receivedCents === null || !fundedOn.trim()} />
           <Button label="Cancel" variant="ghost" onClick={onClose} isDisabled={busy} />
         </HStack>
       </VStack>

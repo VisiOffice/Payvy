@@ -10,6 +10,10 @@ async function command(page: Page, name: string, input: object) {
   return (await r.json()).result;
 }
 
+async function settingsEnabled(page: Page): Promise<boolean> {
+  return (await command(page, 'po.settings', {}) as { enabled: boolean }).enabled;
+}
+
 test('a person suspends and reactivates a PO, and sets the over-period policy', async ({ page }) => {
   await page.goto('/settings/purchase-orders');
   const toggle = page.getByRole('switch', { name: 'Use purchase orders', exact: true });
@@ -51,6 +55,9 @@ test('a person suspends and reactivates a PO, and sets the over-period policy', 
   await page.goto('/settings/purchase-orders');
   if (await toggle.isChecked()) await toggle.click();
   await expect(toggle).not.toBeChecked();
+  // The switch shows its new state before the save lands; wait for the
+  // server to agree, so the next spec doesn't read a stale "on".
+  await expect.poll(() => settingsEnabled(page)).toBe(false);
 });
 
 test('quantities show ordered, billed and remaining on the bill', async ({ page }) => {
@@ -115,5 +122,8 @@ test('quantities show ordered, billed and remaining on the bill', async ({ page 
     await page.goto('/settings/purchase-orders');
     if (await toggle.isChecked()) await toggle.click();
     await expect(toggle).not.toBeChecked();
+  // The switch shows its new state before the save lands; wait for the
+  // server to agree, so the next spec doesn't read a stale "on".
+  await expect.poll(() => settingsEnabled(page)).toBe(false);
   }
 });

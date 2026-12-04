@@ -1006,6 +1006,22 @@ pub async fn list_bills(
     rows.iter().map(bill).collect()
 }
 
+/// Bills a person has released that are not paid yet (state stays open
+/// until payment settles): the ones a funding-withdrawal notice can
+/// concern.
+pub async fn released_unpaid_bills(tx: &mut Tx) -> anyhow::Result<Vec<Bill>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        bill_cols!(),
+        " FROM bills b JOIN vendors v ON v.id = b.vendor_id
+         WHERE b.state = 'open' AND b.released_at IS NOT NULL
+         ORDER BY b.released_at, b.id"
+    ))
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(bill).collect()
+}
+
 /// Open bills of one vendor dated strictly before `before_date` (excluding
 /// `exclude_bill_id` when checking from an existing bill), oldest first.
 pub async fn open_vendor_bills_before(

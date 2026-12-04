@@ -188,7 +188,7 @@ export function VendorPoSettings({
               value={data.require_funding}
               isDisabled={busy || !canSet}
               changeAction={(v: boolean) => void save({ require_funding: v })}
-              description="Payment waits for a customer_funded signal on the bill. The signal is a report, not verified payment."
+              description="Payment waits until the customer has paid: recorded on the purchase orders the bill is matched to, or as a customer_funded signal on the bill. A report, not verified payment."
             />
             <Text weight="semibold">How far a bill may run over a PO</Text>
             <HStack gap={2} wrap="wrap" vAlign="end">

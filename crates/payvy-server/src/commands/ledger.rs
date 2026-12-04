@@ -1297,6 +1297,9 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
     let approvals: Vec<_> = approvals.into_iter().map(|(_, a)| a).collect();
     let signals: Vec<_> = signals.into_iter().map(|(_, s)| s).collect();
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
+    let customer_funded = super::purchase_orders::bill_customer_funded(cx, bill.id)
+        .await?
+        .mark;
     let progress = workflow::evaluate(
         &wf,
         &Facts {
@@ -1310,6 +1313,7 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
             declared_paid_outside: None,
             card_conflict: None,
             disputed: None,
+            customer_funded,
             auto_pay_limit: limits.for_vendor(bill.vendor_id),
             now: cx.now,
         },
