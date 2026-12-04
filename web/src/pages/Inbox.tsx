@@ -25,6 +25,7 @@ import { date, dueLabel, money } from '../money';
 import { describeStep, type Names } from '../workflow';
 import { loadPeople } from '../workflows/Builder';
 import { waitingOnOthers } from '../approval';
+import { dollars, type RequestSummary } from '../requests/model';
 
 type Open =
   | { kind: 'release'; bill: Bill }
@@ -105,7 +106,7 @@ export function Inbox() {
         <div className="payvy-overview">
           <div><span className="payvy-stat-label">Needs approval</span><strong>{data.bills.filter(b => b.action === 'approve').length}<span>{data.bills.filter(b => b.action === 'approve').length === 1 ? 'bill' : 'bills'}</span></strong></div>
           <div><span className="payvy-stat-label">Ready to pay</span><strong>{money(data.bills.filter(b => b.action === 'release').reduce((s, b) => s + b.bill.amount_cents, 0))}</strong></div>
-          <div><span className="payvy-stat-label">Changes to review</span><strong>{data.payee_changes.length + data.workflow_proposals.length}<span>{data.payee_changes.length + data.workflow_proposals.length === 1 ? 'proposal' : 'proposals'}</span></strong></div>
+          <div><span className="payvy-stat-label">Changes to review</span><strong>{changes(data)}<span>{changes(data) === 1 ? 'item' : 'items'}</span></strong></div>
         </div>
         <div className="payvy-viewbar">
           <SegmentedControl label="Queue view" size="sm" value={view} onChange={setView}>
@@ -130,7 +131,7 @@ export function Inbox() {
       {queue('approve')}
       {queue('release')}
       {data && data.count > 0 && ((view === 'approve' || view === 'release') && !data.bills.some(b => b.action === view)
-        || view === 'changes' && !data.payee_changes.length && !data.workflow_proposals.length) &&
+        || view === 'changes' && !changes(data)) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
 
       {data && (view === 'all' || view === 'changes') && data.payee_changes.length > 0 && (
@@ -177,6 +178,13 @@ export function Inbox() {
               onDecline={() => setOpen({ kind: 'decline_workflow', proposal: w })}
             />
           ))}
+        </VStack>
+      )}
+
+      {data && (view === 'all' || view === 'changes') && ((data.requests?.length ?? 0) + (data.requests_sent_back?.length ?? 0)) > 0 && (
+        <VStack gap={3}>
+          <Heading level={2}>Requests</Heading>
+          {[...(data.requests_sent_back ?? []), ...(data.requests ?? [])].map(r => <RequestCard key={r.id} r={r} names={names} />)}
         </VStack>
       )}
 
@@ -402,5 +410,32 @@ function Steps({ title, steps }: { title: string; steps: string[] }) {
         ))}
       </ol>
     </VStack>
+  );
+}
+
+/** Proposals and requests waiting on this person. */
+function changes(d: InboxData) {
+  return d.payee_changes.length + d.workflow_proposals.length + (d.requests?.length ?? 0) + (d.requests_sent_back?.length ?? 0);
+}
+
+function RequestCard({ r, names }: { r: RequestSummary; names: Names }) {
+  const what = r.action === 'revise' ? 'Sent back to you'
+    : r.action === 'complete' ? 'Approved — ready to complete'
+    : `${r.active_step_label ?? r.active_step} — your review`;
+  return (
+    <Card>
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        <VStack gap={1}>
+          <Link href={`/requests/${r.id}`}>{r.vendor_name || 'Untitled request'} · {r.workflow.name}</Link>
+          <Text type="supporting">
+            {what} · requested by {names(r.requested_by)}
+            {r.expected_amount_cents != null ? ` · ${dollars(r.expected_amount_cents)}` : ''}
+            {r.action === 'revise' && r.sent_back_note ? ` · “${r.sent_back_note}”` : ''}
+          </Text>
+        </VStack>
+        <span style={{ flex: 1 }} />
+        <Button label={r.action === 'revise' ? 'Revise' : r.action === 'complete' ? 'Complete' : 'Review'} variant="secondary" size="sm" href={`/requests/${r.id}`} />
+      </HStack>
+    </Card>
   );
 }

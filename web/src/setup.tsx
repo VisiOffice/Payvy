@@ -81,8 +81,16 @@ export function SetupProvider({ children }: { children: ReactNode }) {
   /** When everything was last read. */
   const fresh = useRef(0);
 
+  // A Vendor owner alone has nothing to set up and can't read what setup checks.
+  const company = me.commands?.includes('bill.list') ?? false;
   const load = useCallback(async (withBilling: boolean) => {
     const current = ++request.current;
+    if (!company) {
+      setFailed(false);
+      setLocal({ bill: true, bank: { account_name: '' }, people: 2 });
+      if (withBilling) setBilling(null);
+      return;
+    }
     const [l, b] = await Promise.all([
       readLocal().catch(() => null),
       withBilling && hasBilling ? run<Billing>('billing.get', {}).then((r) => r.result, () => null) : undefined,
@@ -92,7 +100,7 @@ export function SetupProvider({ children }: { children: ReactNode }) {
     setFailed(!l);
     if (l) setLocal(l);
     if (b !== undefined) setBilling(b);
-  }, [hasBilling]);
+  }, [hasBilling, company]);
 
   // A new company (after a switch) starts from nothing.
   useEffect(() => {

@@ -39,6 +39,8 @@ const PurchaseOrderSettings = lazy(() => import('./pages/PurchaseOrderSettings')
 const AgentSettings = lazy(() => import('./pages/AgentSettings').then((m) => ({ default: m.AgentSettings })));
 const ConnectAuthorize = lazy(() => import('./pages/ConnectAuthorize').then((m) => ({ default: m.ConnectAuthorize })));
 const LedgerSettings = lazy(() => import('./pages/LedgerSettings').then((m) => ({ default: m.LedgerSettings })));
+const Requests = lazy(() => import('./pages/Requests').then((m) => ({ default: m.Requests })));
+const RequestPage = lazy(() => import('./pages/Request').then((m) => ({ default: m.RequestPage })));
 const PurchaseOrders = lazy(() => import('./pages/PurchaseOrders').then((m) => ({ default: m.PurchaseOrders })));
 const DocumentReview = lazy(() =>
   import('./pages/DocumentReview').then((m) => ({ default: m.DocumentReview })),
@@ -135,7 +137,9 @@ export function App() {
           <Route path="/documents" element={<Navigate to="/inbox" replace />} />
           <Route path="/documents/:id" element={<MovedDocument />} />
           {/* Workflows moved into settings; older links still open them. */}
-          <Route path="/workflows" element={<Navigate to="/settings/workflows" replace />} />
+          <Route path="/workflows" element={<MovedWorkflows />} />
+          <Route path="/requests" element={<Suspense fallback={<Spinner label="Loading" />}><Requests /></Suspense>} />
+          <Route path="/requests/:id" element={<Suspense fallback={<Spinner label="Loading" />}><RequestPage key={location.pathname} /></Suspense>} />
           <Route path="/settings" element={<Navigate to="/settings/preferences" replace />} />
           <Route path="/settings/preferences" element={<Suspense fallback={<Spinner label="Loading" />}><Preferences /></Suspense>} />
           <Route
@@ -205,6 +209,12 @@ export function App() {
   );
 }
 
+/** /workflows → /settings/workflows, keeping ?tab=requests. */
+function MovedWorkflows() {
+  const { search } = useLocation();
+  return <Navigate to={`/settings/workflows${search}`} replace />;
+}
+
 /** A vendor's workflow used to have its own page; it lives on the vendor's page now. */
 function OldWorkflowLink() {
   const { key } = useParams();
@@ -233,7 +243,7 @@ function Home() {
     if (!setup.loaded) return waiting;
     if (!setup.billing?.trial?.running) return <Navigate to="/settings/billing" replace />;
   }
-  if (!arrived || skipped(me.organization.id)) return <Inbox />;
+  if (!arrived || skipped(me.organization.id) || !can('bill.list')) return <Inbox />;
   if (!setup.loaded) return waiting;
   if (setup.failed || setup.done) return <Inbox />;
   const canDoSome =

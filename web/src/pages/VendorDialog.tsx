@@ -5,6 +5,7 @@ import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
@@ -15,6 +16,7 @@ export interface VendorFields {
   name: string;
   email: string | null;
   terms_days: number | null;
+  owner_actor?: string | null;
 }
 
 /** Without `vendor` it adds one; with it, it edits that vendor. */
@@ -27,8 +29,14 @@ export function VendorDialog({ vendor, onClose, onSaved }: {
   const [name, setName] = useState(vendor?.name ?? '');
   const [email, setEmail] = useState(vendor?.email ?? '');
   const [terms, setTerms] = useState(vendor?.terms_days == null ? '' : String(vendor.terms_days));
+  const [owner, setOwner] = useState(vendor?.owner_actor ?? '');
+  const [people, setPeople] = useState<{ actor: string; name: string }[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (vendor) run<{ people: { actor: string; name: string }[] }>('request.people', {}).then((r) => setPeople(r.result.people), () => {});
+  }, [vendor]);
 
   useEffect(() => {
     run<{ vendors: { id: string; name: string }[] }>('vendor.list', {})
@@ -47,7 +55,10 @@ export function VendorDialog({ vendor, onClose, onSaved }: {
     try {
       const fields = { name: name.trim(), email: email.trim() || null, terms_days: termsDays };
       const r = vendor
-        ? await run<VendorFields>('vendor.update', { vendor_id: vendor.id, ...fields })
+        ? await run<VendorFields>('vendor.update', {
+            vendor_id: vendor.id, ...fields,
+            ...((vendor.owner_actor ?? '') !== owner ? { owner_actor: owner || null } : {}),
+          })
         : await run<VendorFields>('vendor.create', {
             name: fields.name,
             ...(fields.email ? { email: fields.email } : {}),
@@ -81,6 +92,11 @@ export function VendorDialog({ vendor, onClose, onSaved }: {
           placeholder="e.g. 30 for net 30"
           isDisabled={busy}
         />
+        {vendor && people.length > 0 && (
+          <Selector label="Owner" value={owner} onChange={setOwner} isDisabled={busy}
+            description="Who owns the relationship. A Vendor owner sees only the vendors they own."
+            options={[{ value: '', label: 'Nobody' }, ...people.map((p) => ({ value: p.actor, label: p.name }))]} />
+        )}
         {!termsOk && <Banner status="warning" title="Payment terms are 0 to 365 days" />}
         {same && (
           <Banner

@@ -1086,6 +1086,12 @@ const SHARED_DOMAINS: &[&str] = &[
     "comcast.net",
 ];
 
+/// An email's domain, unless it is a shared mailbox provider (gmail.com and
+/// the like), which says nothing about who the sender works for.
+pub fn business_domain(email: &str) -> Option<String> {
+    domain(email)
+}
+
 fn domain(email: &str) -> Option<String> {
     let d = email
         .rsplit_once('@')?
