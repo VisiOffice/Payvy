@@ -40,11 +40,26 @@ async fn evaluate_with_outside(
 ) -> Result<Progress, CommandError> {
     // A bill payable only by override waits for a person even at an
     // automatic pay step, so it is never ready_to_pay.
-    let payable_by_override = super::purchase_orders::payable_by_override(cx, bill).await?;
-    let card_conflict = super::cards::card_conflict(cx, bill).await?;
-    let disputed = dispute_reason(cx, bill).await?;
-    let funded = super::purchase_orders::bill_customer_funded(cx, bill.id).await?;
-    let customer_funded = funded.mark.clone();
+    let needs_bank_facts = automatic_step_can_apply(workflow, bill);
+    let (payable_by_override, card_conflict, disputed) = if needs_bank_facts {
+        (
+            super::purchase_orders::payable_by_override(cx, bill).await?,
+            super::cards::card_conflict(cx, bill).await?,
+            dispute_reason(cx, bill).await?,
+        )
+    } else {
+        (false, None, None)
+    };
+    let needs_po_funding = workflow.steps.iter().any(
+        |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
+    ) && !signals.iter().any(|s| s.key == "customer_funded");
+    let customer_funded = if needs_po_funding {
+        super::purchase_orders::bill_customer_funded(cx, bill.id)
+            .await?
+            .mark
+    } else {
+        None
+    };
     Ok(workflow::evaluate(
         workflow,
         &Facts {
@@ -65,6 +80,18 @@ async fn evaluate_with_outside(
     ))
 }
 
+fn automatic_step_can_apply(wf: &Workflow, bill: &Bill) -> bool {
+    bill.released_at.is_none()
+        && !bill.release_by_person
+        && matches!(
+            wf.steps.last().map(|s| &s.kind),
+            Some(workflow::StepKind::Pay {
+                release: workflow::Release::Auto,
+                ..
+            })
+        )
+}
+
 async fn evaluate(
     cx: &mut Cx<'_>,
     bill: &Bill,
@@ -73,8 +100,11 @@ async fn evaluate(
     signals: &[Signal],
     auto_pay_limit: AutoPayLimit,
 ) -> Result<Progress, CommandError> {
-    let declared_paid_outside =
-        super::purchase_orders::bill_outside_payment_reason(cx, bill).await?;
+    let declared_paid_outside = if automatic_step_can_apply(workflow, bill) {
+        super::purchase_orders::bill_outside_payment_reason(cx, bill).await?
+    } else {
+        None
+    };
     evaluate_with_outside(
         cx,
         bill,
@@ -261,6 +291,13 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     };
     let outside_payment =
         super::purchase_orders::bill_outside_payment_view_from(&outside_state, &payments);
+    let release_context = if bill.state == State::Open && bill.released_at.is_some() {
+        store::bill_list::release_context(&mut cx.tx, &[bill.id])
+            .await?
+            .pop()
+    } else {
+        None
+    };
     let card_charge = store::cards::charge_for_bill(&mut cx.tx, bill.id).await?;
     let card_on_file = match super::cards::resolve_bill(cx, &bill).await? {
         super::cards::Resolved::One(k) => {
@@ -312,6 +349,9 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "carried_balance": carried_balance,
         "payments": payments,
         "group": payment_group,
+        "payment_status": release_context.as_ref().and_then(|r|r.1.as_ref()),
+        "payment_bank": release_context.as_ref().and_then(|r|r.2.as_ref()),
+        "released_to_card": release_context.is_some_and(|r|r.3),
         "outside_payment": outside_payment,
         "card_charge": card_charge,
         "card_on_file": card_on_file,
@@ -691,22 +731,8 @@ async fn stack_arrival(
 
 // ── Read ────────────────────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct List {
-    state: Option<State>,
-    status: Option<String>,
-    vendor_id: Option<Uuid>,
-    /// Compared by invoice key, as duplicate detection does.
-    invoice_number: Option<String>,
-    #[serde(default)]
-    mine: bool,
-    limit: Option<usize>,
-    /// With mine: also bills waiting on you that the approval rules keep
-    /// you from approving (the inbox shows them as waiting on others).
-    #[serde(skip)]
-    pub(super) include_blocked: bool,
-}
+mod list;
+pub use list::{List, list};
 
 /// Whether a step is waiting on this person: named, or open to anyone.
 fn waits_on(status: &Status, who: &str) -> bool {
@@ -725,27 +751,11 @@ fn can_release(cx: &Cx<'_>, status: &Status) -> bool {
         && waits_on(status, &cx.actor.name)
 }
 
-pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
-    let limit = input.limit.unwrap_or(100).clamp(1, 500);
-    let derived_filter = input.status.is_some() || input.mine;
-    let state = if derived_filter {
-        Some(State::Open)
-    } else {
-        input.state
-    };
-    if derived_filter && input.state.is_some_and(|s| s != State::Open) {
-        return Err(CommandError::Invalid(
-            "status and mine only apply to open bills".into(),
-        ));
-    }
-    // Status is derived, so filtering by it reads open bills and evaluates
-    // them. Fine at small-business volumes; revisit with an index on a
-    // cached status if a customer has many thousands open.
-    let fetch = if derived_filter { 5_000 } else { limit as i64 };
-    let key = input.invoice_number.as_deref().map(rules::invoice_key);
-    let bills =
-        store::list_bills(&mut cx.tx, state, input.vendor_id, key.as_deref(), fetch).await?;
-
+async fn list_rows(
+    cx: &mut Cx<'_>,
+    entries: &[store::bill_list::Entry],
+) -> Result<Vec<Value>, CommandError> {
+    let bills: Vec<_> = entries.iter().map(|entry| &entry.bill).collect();
     let wf_ids: Vec<Uuid> = bills.iter().filter_map(|b| b.workflow_id).collect();
     let workflows: HashMap<Uuid, Workflow> = store::workflows_by_id(&mut cx.tx, &wf_ids)
         .await?
@@ -778,18 +788,14 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             .await?
             .into_iter()
             .collect();
-    let disputed_map = store::disputed_for_bills(
-        &mut cx.tx,
-        &all_ids,
-        &bills
-            .iter()
-            .map(|b| (b.id, b.amount_cents))
-            .collect::<Vec<_>>(),
-    )
-    .await?;
-
+    let contexts: HashMap<_, _> = store::bill_list::release_context(&mut cx.tx, &open_ids)
+        .await?
+        .into_iter()
+        .map(|(id, status, bank, card)| (id, (status, bank, card)))
+        .collect();
     let mut out = Vec::new();
-    for bill in &bills {
+    for entry in entries {
+        let bill = &entry.bill;
         let mut approval = None;
         let outside_state = super::purchase_orders::bill_outside_payment(cx, bill).await?;
         let progress = if bill.state == State::Open {
@@ -836,40 +842,6 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             }
             _ => false,
         };
-        if let Some(want) = &input.status
-            && progress.as_ref().map(status_name) != Some(want.as_str())
-        {
-            continue;
-        }
-        if input.mine
-            && !progress
-                .as_ref()
-                .is_some_and(|p| waits_on(&p.status, &cx.actor.name))
-        {
-            continue;
-        }
-        if input.mine
-            && progress.as_ref().is_some_and(|p| {
-                matches!(p.status, Status::AwaitingRelease { .. }) && !can_release(cx, &p.status)
-            })
-        {
-            continue;
-        }
-        if input.mine
-            && !cx.can("bill.approve")
-            && progress
-                .as_ref()
-                .is_some_and(|p| matches!(p.status, Status::AwaitingApproval { .. }))
-        {
-            continue;
-        }
-        if input.mine && !input.include_blocked && approval.as_ref().is_some_and(|t| !t.can_approve)
-        {
-            continue;
-        }
-        if input.mine && !input.include_blocked && release_blocked {
-            continue;
-        }
         let releaseable = !release_blocked
             && progress
                 .as_ref()
@@ -880,10 +852,8 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         let outside_payment =
             super::purchase_orders::bill_outside_payment_summary_from(cx, bill, &outside_state)
                 .await?;
-        let (row_disputed, row_payable) = disputed_map
-            .get(&bill.id)
-            .copied()
-            .unwrap_or((0, bill.amount_cents));
+        let row_payable = entry.payable;
+        let row_disputed = bill.amount_cents - row_payable;
         let mut item = json!({ "bill": bill, "progress": progress.map(|p| p.status),
             "disputed_cents": row_disputed, "payable_cents": row_payable,
             "can_release": releaseable, "overridden_by": overridden_by,
@@ -895,12 +865,13 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         if let Some(t) = approval {
             item["approval"] = json!(t);
         }
+        let context = contexts.get(&bill.id);
+        item["payment_status"] = json!(context.and_then(|c| c.0.as_ref()));
+        item["payment_bank"] = json!(context.and_then(|c| c.1.as_ref()));
+        item["released_to_card"] = json!(context.is_some_and(|c| c.2));
         out.push(item);
-        if out.len() == limit {
-            break;
-        }
     }
-    Ok(json!({ "bills": out }))
+    Ok(out)
 }
 
 #[derive(Deserialize)]

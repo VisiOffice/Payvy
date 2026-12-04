@@ -625,6 +625,17 @@ async fn a_direct_release_pays_and_the_bank_says_when_it_went() {
     assert!(fake.posts().is_empty());
 
     let out = release(&db, &b).await;
+    let listed = commit(
+        &db.state,
+        &person("robert"),
+        "bill.list",
+        json!({"statuses":["released"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["result"]["bills"][0]["payment_status"], "pending");
+    assert_eq!(listed["result"]["bills"][0]["payment_bank"], "mercury");
+
     let payment = out["payments"][0].clone();
     assert_eq!(payment["status"], "pending");
     assert_eq!(payment["transaction_id"], "txn-1");
@@ -706,6 +717,20 @@ async fn in_request_mode_the_payment_waits_for_approval_in_mercury() {
     let b = bill(&db, &v).await;
 
     let out = release(&db, &b).await;
+    let listed = commit(
+        &db.state,
+        &person("robert"),
+        "bill.list",
+        json!({"statuses":["released"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed["result"]["bills"][0]["payment_status"],
+        "awaiting_bank_approval"
+    );
+    assert_eq!(listed["result"]["bills"][0]["payment_bank"], "mercury");
+
     assert_eq!(out["payments"][0]["status"], "awaiting_bank_approval");
     assert_eq!(out["payments"][0]["request_id"], "req-1");
     assert_eq!(check(&db).await, 0);
@@ -768,6 +793,17 @@ async fn a_lost_answer_is_resolved_with_the_same_key() {
     // Mercury made the payment, but the answer never arrived.
     fake.fail_next(502, "bad gateway", true);
     let out = release(&db, &b).await;
+    let listed = commit(
+        &db.state,
+        &person("robert"),
+        "bill.list",
+        json!({"statuses":["released"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["result"]["bills"][0]["payment_status"], "submitting");
+    assert_eq!(listed["result"]["bills"][0]["payment_bank"], "mercury");
+
     assert_eq!(out["payments"][0]["status"], "submitting");
 
     // Asking again with the same key finds it instead of paying twice.

@@ -5,7 +5,7 @@ import { Table, pixel, proportional, useTableSelection, type TableColumn } from 
 import { Text } from '@astryxdesign/core/Text';
 import { DueText } from '../Due';
 import { date, money } from '../money';
-import { billStatus } from '../status';
+import { billStatus, type ReleaseContext } from '../status';
 
 interface BillRow extends Record<string, unknown> {
   id: string;
@@ -21,15 +21,18 @@ interface BillRow extends Record<string, unknown> {
   disputed: boolean;
   poSuggested: boolean;
   outsideState: string | null;
+  paidDate: string;
+  badge: ReturnType<typeof billStatus>;
 }
 
-export interface Listed {
+export interface Listed extends ReleaseContext {
   bill: {
     id: string;
     vendor_id: string;
     vendor_name: string;
     invoice_number: string;
     invoice_date?: string;
+    paid_on?: string | null;
     due_date: string | null;
     amount_cents: number;
     state: string;
@@ -119,9 +122,9 @@ const COLUMNS: TableColumn<BillRow>[] = [
   {
     key: 'status',
     header: 'Status',
-    width: pixel(170),
+    width: pixel(235),
     renderCell: (row) => {
-      const s = billStatus(row.status);
+      const s = row.badge;
       return <Badge label={s.label} variant={s.variant} />;
     },
   },
@@ -142,6 +145,8 @@ export function rows(bills: Listed[]): BillRow[] {
     dueIso: l.bill.due_date,
     amount: money(l.payable_cents && l.disputed_cents ? l.payable_cents : l.bill.amount_cents),
     status: statusOf(l),
+    badge: billStatus(statusOf(l), l),
+    paidDate: date(l.bill.paid_on),
     sent: l.received_count && l.received_count > 1 ? `Sent ${l.received_count}×` : null,
     revised: l.pending_revision_amount_cents != null,
     disputed: !!l.disputed_cents,
@@ -155,13 +160,14 @@ export const SELECTION_CAP = 50;
 
 /** Without `showVendor` (on a vendor's own page) the invoice number links to the bill.
  * Selection is opt-in: pass `selectedIds` and `onSelectedIdsChange`. */
-export function BillsTable({ bills, showVendor = true, selectedIds, onSelectedIdsChange }: {
+export function BillsTable({ bills, showVendor = true, paidDate = false, selectedIds, onSelectedIdsChange }: {
   bills: Listed[];
   showVendor?: boolean;
+  paidDate?: boolean;
   selectedIds?: ReadonlySet<string>;
   onSelectedIdsChange?: (next: Set<string>) => void;
 }) {
-  const columns = showVendor ? COLUMNS : COLUMNS.filter((c) => c.key !== 'vendor');
+  const columns = COLUMNS.filter(c => showVendor || c.key !== 'vendor').map(c => paidDate && c.key === 'due' ? {...c, key:'paidDate', header:'Paid', renderCell:(row:BillRow)=>row.paidDate} : c);
   const selectable = selectedIds !== undefined && onSelectedIdsChange !== undefined;
   const selection = useTableSelection<BillRow>({
     getIsItemSelected: (row) => selectedIds?.has(row.id) ?? false,

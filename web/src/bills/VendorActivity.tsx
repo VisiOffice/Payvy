@@ -74,7 +74,7 @@ function how(p: VendorPayment): string {
 }
 
 function billRow(l: Listed): Row {
-  const status = billStatus(statusOf(l));
+  const status = billStatus(statusOf(l), l);
   const when = l.bill.invoice_date ?? l.bill.due_date ?? '';
   const amount = money(l.bill.amount_cents);
   return {

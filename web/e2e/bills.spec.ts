@@ -48,7 +48,7 @@ test('an invoice is checked, becomes a bill, and is released', async ({ page }) 
   await expect(dialog.getByText('Release $1,420.00 to Desert Plumbing & Drain')).toBeVisible();
   await dialog.getByRole('button', { name: /^Release/ }).click();
   await expect(toast(page, "Released. Mark it paid once you've paid it.")).toBeVisible();
-  await expect(page.getByText('Released', { exact: true })).toBeVisible();
+  await expect(page.getByText('To be marked paid', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Pay…' })).toHaveCount(0);
 
   // The document is filed with the bill.
@@ -168,4 +168,145 @@ test('a statement is set aside as not a bill', async ({ page }) => {
   await page.getByRole('radio', { name: 'Not bills' }).click();
   await expect(page.getByRole('link', { name: 'acme-supply-statement.pdf' })).toBeVisible();
   await expect(page.getByText('Monthly statement, not an invoice')).toBeVisible();
+});
+
+test('server views keep their counts, filters and selection across pages', async ({ page }, info) => {
+  test.setTimeout(150_000);
+  const name = 'Northline Supply';
+  const north = await vendor(name);
+  const created: string[] = [];
+  async function personAction(command: string, input: object) {
+    const send = (mode: string, confirm_token?: string) =>
+      page.request.post('/api/commands/' + command, {
+        headers: { 'x-payvy-client': 'web' },
+        data: { mode, input, confirm_token },
+      });
+    const preview = await send('preview');
+    expect(preview.ok(), await preview.text()).toBeTruthy();
+    const res = await send('commit', (await preview.json()).confirm_token);
+    expect(res.ok(), await res.text()).toBeTruthy();
+  }
+  try {
+    for (let i = 0; i < 103; i++) {
+      const id = await bill({
+        vendor_id: north,
+        invoice_number: `NL-${1000 + i}`,
+        invoice_date: '2026-11-01',
+        amount_cents: 10000 + i,
+      });
+      created.push(id);
+    }
+    await personAction('bill.release', { bill_id: created[0], pay_elsewhere: true });
+    await personAction('bill.mark_paid', { bill_id: created[0], paid_on: '2026-11-14', method: 'check' });
+    const service = await vendor('Brightwater Services');
+    const proposal = await agent<{ proposal_id: string }>('workflow.propose', {
+      vendor_id: service,
+      reason: 'Review service invoices',
+      workflow: {
+        steps: [
+          { id: 'review', type: 'approve', approvers: [] },
+          { id: 'pay', type: 'pay', release: 'manual' },
+        ],
+      },
+    });
+    await personAction('workflow.accept', { proposal_id: proposal.proposal_id });
+    created.push(
+      await bill({
+        vendor_id: service,
+        invoice_number: 'BW-3482',
+        invoice_date: '2026-11-03',
+        amount_cents: 129500,
+      }),
+    );
+    await page.goto('/bills');
+    const tab = (label: string) => page.getByRole('tab', { name: new RegExp('^' + label + '(?:\\s|$)') });
+    await expect(tab('Open')).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('button', { name: 'Vendor', exact: true }).click();
+    await page.getByLabel('Find vendor').fill(name);
+    await page.getByRole('checkbox', { name, exact: true }).check();
+    await page.getByRole('button', { name: 'Apply filters' }).click();
+    await expect(page.locator('.payvy-list-caption')).toHaveText('102 bills · $10,252.53');
+    await expect(tab('Open')).toContainText('102');
+    await expect(tab('Paid')).toContainText('1');
+    await expect(page.locator('tbody tr')).toHaveCount(100);
+    const boxes = page.locator('tbody').getByRole('checkbox');
+    await boxes.nth(0).check();
+    await boxes.nth(1).check();
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect(page.locator('tbody tr')).toHaveCount(102);
+    await expect(page.getByText(/^2 selected/)).toBeVisible();
+    await page.getByRole('button', { name: 'Release…' }).click();
+    const release = page.getByRole('dialog');
+    await release.getByRole('button', { name: 'Release 2 bills' }).click();
+    await expect(release.getByText('Released', { exact: true })).toHaveCount(2);
+    await release.getByRole('button', { name: 'Done' }).click();
+    await page.getByRole('combobox', { name: 'Sort bills' }).click();
+    await page.getByRole('option', { name: 'Newest received' }).click();
+    await expect(page.getByRole('link', { name: 'NL-1001', exact: true })).toHaveCount(0);
+    await page.getByLabel('Search bills').fill('NL-1001');
+    await expect(page.getByRole('link', { name: 'NL-1001', exact: true })).toBeVisible();
+    const bookmark = page.url();
+    await page.reload();
+    await expect(page.getByLabel('Search bills')).toHaveValue('NL-1001');
+    await expect(page.getByRole('combobox', { name: 'Sort bills' })).toContainText('Newest received');
+    await tab('Paid').click();
+    await expect(page.getByRole('heading', { name: 'No matching bills' })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(bookmark);
+    await expect(page.getByRole('link', { name: 'NL-1001', exact: true })).toBeVisible();
+    await page.getByLabel('Search bills').fill('');
+    await expect(page.locator('tbody tr')).toHaveCount(100);
+    await tab('Paid').click();
+    await expect(page.getByRole('columnheader', { name: 'Paid', exact: true })).toBeVisible();
+    await expect(page.locator('tbody')).toContainText('Nov 14, 2026');
+    await expect(page.locator('tbody')).toContainText('NL-1000');
+    await page
+      .locator('.payvy-bill-chips')
+      .getByRole('button', { name: /Remove/ })
+      .click();
+    await expect(page).not.toHaveURL(/vendor=/);
+    for (const theme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme: theme });
+      for (const label of ['Open', 'Needs approval', 'Ready to pay', 'In payment', 'Paid', 'All']) {
+        await tab(label).click();
+        await expect(tab(label)).toHaveAttribute('aria-selected', 'true');
+        await expect(
+          page.getByRole('tabpanel', { name: label, exact: true }).locator('.payvy-list-caption'),
+        ).toBeVisible();
+        await page.screenshot({
+          path: info.outputPath(`bills-${label.replaceAll(' ', '-').toLowerCase()}-${theme}.png`),
+          animations: 'disabled',
+        });
+      }
+    }
+    await page.goto('/bills?vendor=' + north + '&min=100');
+    await expect(page.locator('.payvy-bill-chips')).toContainText(name);
+    for (const theme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.screenshot({ path: info.outputPath(`bills-chips-${theme}.png`), animations: 'disabled' });
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const theme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme: theme });
+      await expect(page.getByRole('button', { name: 'Filters', exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.screenshot({ path: info.outputPath(`bills-phone-${theme}.png`), animations: 'disabled' });
+    }
+    await page.getByRole('button', { name: 'Filters', exact: true }).click();
+    await expect(page.getByLabel('Minimum payable amount')).toBeVisible();
+  } finally {
+    // Keep this high-volume fixture out of later tests' shared approval inbox.
+    for (const id of created.slice(1)) {
+      const input = { bill_id: id, reason: 'List paging fixture complete' };
+      const res = await page.request.post('/api/commands/bill.void', {
+        headers: { 'x-payvy-client': 'web' },
+        data: { mode: 'preview', input },
+      });
+      if (res.ok())
+        await page.request.post('/api/commands/bill.void', {
+          headers: { 'x-payvy-client': 'web' },
+          data: { mode: 'commit', input, confirm_token: (await res.json()).confirm_token },
+        });
+    }
+  }
 });
