@@ -114,18 +114,25 @@ async fn load(cx: &mut Cx<'_>, id: Uuid, lock: bool) -> Result<Loaded, CommandEr
 
 async fn can_see(cx: &mut Cx<'_>, l: &Loaded) -> Result<bool, CommandError> {
     let who = me(cx).to_owned();
-    if l.is_party(&who) || is_admin(cx) {
+    if l.is_party(&who) {
         return Ok(true);
     }
     if l.lifecycle == Lifecycle::Draft {
-        // A draft is its author's until submitted. Agents prepare drafts
-        // for people, so an agent sees the drafts agents started.
+        // A draft is its author's and owner's until submitted, Admins
+        // included. Agents prepare drafts for people, so an agent sees the
+        // drafts it started.
         return Ok(cx.actor.kind == ActorKind::Agent && l.req.requested_by == who);
     }
     if company_wide(cx) {
         return Ok(true);
     }
-    if l.def.steps.iter().any(|s| s.approvers.contains(&who)) {
+    // Named on a step that applies to this request. A step skipped by its
+    // amount or condition doesn't open the request to whoever it names.
+    if l.def
+        .steps
+        .iter()
+        .any(|s| s.approvers.contains(&who) && s.skip_reason(&l.core, &l.answers).is_none())
+    {
         return Ok(true);
     }
     Ok(st::approvals(&mut cx.tx, l.req.id)
@@ -161,9 +168,54 @@ async fn open_pool(cx: &mut Cx<'_>) -> Result<Vec<String>, CommandError> {
     Ok(st::people_with_roles(&mut cx.tx, &["admin", "payment_releaser"]).await?)
 }
 
-/// The company has one person: they review their own requests.
-async fn solo(cx: &mut Cx<'_>) -> Result<bool, CommandError> {
-    Ok(st::people_names(&mut cx.tx).await?.len() <= 1)
+/// Why `cx` may not complete this request now, or None if they may: a
+/// person who can pay, on a submitted request with every step approved and
+/// what completion needs. Whoever asked for or owns it completes it only
+/// when nobody else in the company can (an Admin alone with Vendor owners).
+async fn completion_refusal(
+    cx: &mut Cx<'_>,
+    l: &Loaded,
+    progress: &rq::Progress,
+    docs: &[st::VendorDocument],
+) -> Result<Option<String>, CommandError> {
+    if l.lifecycle != Lifecycle::Submitted {
+        return Ok(Some(format!(
+            "this request is {}, not waiting to be completed",
+            l.lifecycle.as_str()
+        )));
+    }
+    if !progress.approved {
+        let label = progress
+            .active_step
+            .as_ref()
+            .and_then(|id| l.def.step(id))
+            .map_or("a step", |s| s.label.as_str());
+        return Ok(Some(format!("this request is still waiting on {label}")));
+    }
+    if let Some(why) = not_a_completer(cx, l).await? {
+        return Ok(Some(why));
+    }
+    Ok(rq::completion_problem(&l.def, l.outcome, &attached(docs)).map(str::to_owned))
+}
+
+/// Why `cx` isn't someone who completes this request, whatever its state:
+/// a person who can pay, and not whoever asked for or owns it unless
+/// nobody else in the company can (an Admin alone with Vendor owners).
+async fn not_a_completer(cx: &mut Cx<'_>, l: &Loaded) -> Result<Option<String>, CommandError> {
+    if !is_person(cx) || !Permission::Pay.allows(&cx.roles) {
+        return Ok(Some(
+            "an Admin or Payment releaser completes a request".into(),
+        ));
+    }
+    if l.is_party(me(cx)) {
+        let requesters = l.requesters();
+        if open_pool(cx).await?.iter().any(|p| !requesters.contains(p)) {
+            return Ok(Some(
+                "you asked for or own this request, so someone else completes it".into(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 async fn turn_for(
@@ -175,7 +227,6 @@ async fn turn_for(
         return Ok(None);
     }
     let pool = open_pool(cx).await?;
-    let solo_admin = solo(cx).await?;
     let requesters = l.requesters();
     let who = me(cx).to_owned();
     let person = is_person(cx);
@@ -187,7 +238,6 @@ async fn turn_for(
             approvals,
             requesters: &requesters,
             open_pool: &pool,
-            solo_admin,
         },
         &who,
         person,
@@ -351,10 +401,15 @@ async fn view(cx: &mut Cx<'_>, l: &Loaded) -> Result<Value, CommandError> {
     };
     let who = me(cx).to_owned();
     let can_edit = l.lifecycle.editable() && l.is_party(&who);
-    let can_complete = completion == Some(None)
-        && is_person(cx)
-        && Permission::Pay.allows(&cx.roles)
-        && (!l.is_party(&who) || solo(cx).await?);
+    let can_complete =
+        completion == Some(None) && completion_refusal(cx, l, &progress, &docs).await?.is_none();
+    // Whether "have the owner approve its bills" can work: only for
+    // someone who completes it, about an owner who can approve bills.
+    let owner_can_approve_bills = can_complete
+        && Permission::Approve
+            .allows(&store::actor_roles(&mut cx.tx, cx.org, &l.req.owner_actor).await?);
+    let can_send_back = review_refusal(cx, l, turn.as_ref(), false).await?.is_none();
+    let can_decline = review_refusal(cx, l, turn.as_ref(), true).await?.is_none();
     Ok(json!({
         "request": l.req,
         "workflow": workflow_view(&l.workflow),
@@ -369,6 +424,9 @@ async fn view(cx: &mut Cx<'_>, l: &Loaded) -> Result<Value, CommandError> {
         "can_edit": can_edit,
         "can_withdraw": !l.lifecycle.closed() && l.is_party(&who),
         "can_complete": can_complete,
+        "can_send_back": can_send_back,
+        "owner_can_approve_bills": owner_can_approve_bills,
+        "can_decline": can_decline,
         "completion_blocked": completion.flatten(),
     }))
 }
@@ -752,16 +810,15 @@ pub struct Upload {
 }
 
 pub async fn upload_document(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandError> {
-    let l = load(cx, input.request_id, true).await?;
+    // Checked without a lock, then again under it after the object is
+    // stored: no row lock is held across object storage.
+    let l = load(cx, input.request_id, false).await?;
     editable(cx, &l)?;
     let field_id = text(input.field_id);
     if let Some(id) = &field_id {
         match l.def.field(id).map(|f| &f.kind) {
             Some(rq::FieldKind::File { doc_kind }) => {
-                let fits = *doc_kind == input.kind
-                    || (doc_kind.is_tax_form() && input.kind.is_tax_form())
-                    || input.kind == DocKind::Other;
-                if !fits {
+                if !input.kind.fits(*doc_kind) {
                     return Err(CommandError::Invalid(format!(
                         "{id} takes a {} document",
                         doc_kind.as_str()
@@ -792,6 +849,8 @@ pub async fn upload_document(cx: &mut Cx<'_>, input: Upload) -> Result<Value, Co
     if !cx.preview {
         storage.put(&key, bytes, kind.content_type()).await?;
     }
+    let l = load(cx, l.req.id, true).await?;
+    editable(cx, &l)?;
     let doc = st::insert_vendor_document(
         &mut cx.tx,
         cx.org,
@@ -1051,7 +1110,39 @@ pub struct SendBack {
     note: String,
 }
 
-/// May `who` send back or decline this request now?
+/// Why `cx` may not send back (or, with `admin_too`, decline) this
+/// submitted request now, or None if they may. On a step, its reviewers
+/// may; an Admin may also decline at any step. With every step approved,
+/// whoever may complete it may still send it back or decline it.
+async fn review_refusal(
+    cx: &mut Cx<'_>,
+    l: &Loaded,
+    turn: Option<&rq::Turn>,
+    admin_too: bool,
+) -> Result<Option<String>, CommandError> {
+    if l.lifecycle != Lifecycle::Submitted {
+        return Ok(Some(format!(
+            "this request is {}, not waiting for review",
+            l.lifecycle.as_str()
+        )));
+    }
+    if admin_too && is_admin(cx) && !l.is_party(me(cx)) {
+        return Ok(None);
+    }
+    Ok(match turn {
+        Some(t) if t.may_review() => None,
+        Some(t) => Some(
+            t.message
+                .clone()
+                .unwrap_or_else(|| "you aren't reviewing this request".into()),
+        ),
+        // Every step approved: whoever completes it may still send it back
+        // (to get a missing W-9, say) or decline it.
+        None => not_a_completer(cx, l).await?,
+    })
+}
+
+/// Refuses unless `cx` may send back (or decline) this request now.
 async fn reviewing(cx: &mut Cx<'_>, l: &Loaded, admin_too: bool) -> Result<(), CommandError> {
     if l.lifecycle != Lifecycle::Submitted {
         return Err(CommandError::Conflict(format!(
@@ -1062,19 +1153,10 @@ async fn reviewing(cx: &mut Cx<'_>, l: &Loaded, admin_too: bool) -> Result<(), C
     let all = st::approvals(&mut cx.tx, l.req.id).await?;
     let approvals = current_approvals(&all, l.req.revision);
     let turn = turn_for(cx, l, &approvals).await?;
-    let ok = match &turn {
-        Some(t) => t.may_review(),
-        // Every step approved, waiting to be completed: whoever may
-        // complete it may still send it back or decline it.
-        None => is_person(cx) && Permission::Pay.allows(&cx.roles) && !l.is_party(me(cx)),
-    };
-    if ok || (admin_too && is_admin(cx) && !l.is_party(me(cx))) {
-        return Ok(());
+    match review_refusal(cx, l, turn.as_ref(), admin_too).await? {
+        None => Ok(()),
+        Some(why) => Err(CommandError::Forbidden(why)),
     }
-    Err(CommandError::Forbidden(
-        turn.and_then(|t| t.message)
-            .unwrap_or_else(|| "you aren't reviewing this request".into()),
-    ))
 }
 
 pub async fn send_back(cx: &mut Cx<'_>, input: SendBack) -> Result<Value, CommandError> {
@@ -1134,17 +1216,6 @@ pub async fn complete(cx: &mut Cx<'_>, input: Value) -> Result<Value, CommandErr
     }
     let adjust: Adjust = parse(&rest)?;
     let l = load(cx, request_id, true).await?;
-    if l.lifecycle != Lifecycle::Submitted {
-        return Err(CommandError::Conflict(format!(
-            "this request is {}, not waiting to be completed",
-            l.lifecycle.as_str()
-        )));
-    }
-    if l.is_party(me(cx)) && !solo(cx).await? {
-        return Err(CommandError::Forbidden(
-            "you asked for or own this request, so someone else completes it".into(),
-        ));
-    }
     let all = st::approvals(&mut cx.tx, l.req.id).await?;
     let progress = rq::evaluate(
         &l.def,
@@ -1152,19 +1223,12 @@ pub async fn complete(cx: &mut Cx<'_>, input: Value) -> Result<Value, CommandErr
         &l.answers,
         &current_approvals(&all, l.req.revision),
     );
-    if !progress.approved {
-        let label = progress
-            .active_step
-            .as_ref()
-            .and_then(|id| l.def.step(id))
-            .map_or("a step", |s| s.label.as_str());
-        return Err(CommandError::Conflict(format!(
-            "this request is still waiting on {label}"
-        )));
-    }
     let docs = st::request_documents(&mut cx.tx, l.req.id).await?;
-    if let Some(why) = rq::completion_problem(&l.def, l.outcome, &attached(&docs)) {
-        return Err(CommandError::Conflict(why.into()));
+    if let Some(why) = not_a_completer(cx, &l).await? {
+        return Err(CommandError::Forbidden(why));
+    }
+    if let Some(why) = completion_refusal(cx, &l, &progress, &docs).await? {
+        return Err(CommandError::Conflict(why));
     }
     let vendor_id = run_outcome(cx, &l, adjust).await?;
     let l = load(cx, l.req.id, false).await?;
@@ -1308,10 +1372,19 @@ pub(crate) async fn waiting_on_me(
             Err(e) => return Err(e),
         };
         let s = summary(cx, &l).await?;
-        let waiting_to_complete = s["approved"] == true
-            && is_person(cx)
-            && Permission::Pay.allows(&cx.roles)
-            && !l.is_party(&who);
+        let waiting_to_complete = s["approved"] == true && {
+            let all = st::approvals(&mut cx.tx, l.req.id).await?;
+            let progress = rq::evaluate(
+                &l.def,
+                &l.core,
+                &l.answers,
+                &current_approvals(&all, l.req.revision),
+            );
+            let docs = st::request_documents(&mut cx.tx, l.req.id).await?;
+            completion_refusal(cx, &l, &progress, &docs)
+                .await?
+                .is_none()
+        };
         if s["can_act"] == true || waiting_to_complete {
             let mut s = s;
             s["action"] = json!(if waiting_to_complete {

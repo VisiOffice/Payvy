@@ -335,12 +335,12 @@ pub async fn requests_for(tx: &mut Tx, actor: &str, limit: i64) -> anyhow::Resul
     Ok(rows.iter().map(request).collect())
 }
 
-/// Every request in the company, except other people's drafts.
+/// Every request in the company, except drafts `actor` neither started nor owns.
 pub async fn all_requests(tx: &mut Tx, actor: &str, limit: i64) -> anyhow::Result<Vec<Request>> {
     let rows = sqlx::query(concat!(
         "SELECT ",
         request_cols!(),
-        " FROM requests r WHERE r.lifecycle <> 'draft' OR r.requested_by = $1
+        " FROM requests r WHERE r.lifecycle <> 'draft' OR r.requested_by = $1 OR r.owner_actor = $1
          ORDER BY r.updated_at DESC LIMIT $2"
     ))
     .bind(actor)
@@ -362,12 +362,13 @@ pub async fn submitted_requests(tx: &mut Tx) -> anyhow::Result<Vec<Request>> {
     Ok(rows.iter().map(request).collect())
 }
 
-/// Requests sent back to `actor` for changes.
+/// Requests sent back to `actor`, who asked for or owns them, for changes.
 pub async fn sent_back_to(tx: &mut Tx, actor: &str) -> anyhow::Result<Vec<Request>> {
     let rows = sqlx::query(concat!(
         "SELECT ",
         request_cols!(),
-        " FROM requests r WHERE r.lifecycle = 'sent_back' AND r.requested_by = $1 ORDER BY r.updated_at"
+        " FROM requests r WHERE r.lifecycle = 'sent_back' AND (r.requested_by = $1 OR r.owner_actor = $1)
+         ORDER BY r.updated_at"
     ))
     .bind(actor)
     .fetch_all(&mut **tx)

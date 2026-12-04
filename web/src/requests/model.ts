@@ -102,6 +102,9 @@ export interface RequestView {
   duplicates: { vendor_id: string; name: string; email: string | null; owner_actor: string | null; matched: string[] }[];
   can_edit: boolean;
   can_withdraw: boolean;
+  can_send_back: boolean;
+  can_decline: boolean;
+  owner_can_approve_bills: boolean;
   can_complete: boolean;
   completion_blocked: string | null;
   next?: { vendor_id: string; invite_payee: { email: string | null; method: string | null; say: string } };
@@ -201,6 +204,8 @@ export function problems(def: Definition, outcome: Outcome): string[] {
   const out: string[] = [];
   if (!def.steps.length) out.push('Add at least one approval step.');
   if (def.complete?.require_w9 && outcome !== 'new_vendor') out.push('Requiring a W-9 applies to new-vendor workflows only.');
+  if (def.complete?.require_w9 && !(def.sections ?? []).some(sec => sec.fields.some(f => f.type === 'file' && (f.doc_kind === 'w9' || f.doc_kind === 'w8'))))
+    out.push('Requiring a W-9 needs a file field for a W-9 or W-8, so the requester can attach one.');
   const ids = new Set<string>();
   const known = new Map<string, FieldType | 'core'>(CORE_REFS.map(r => [r, 'core']));
   const check = (owner: string, p?: Predicate) => {

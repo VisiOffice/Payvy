@@ -22,6 +22,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import { useCan } from '../permissions';
+import { useDraft } from './draft';
 import {
   CORE_FIELD_LABELS, DOC_KINDS, OUTCOMES, describe, fieldsOf, problems, slug,
   type ApprovalStep, type Definition, type FieldType, type FormField, type FormSection, type Op, type Outcome,
@@ -151,7 +152,12 @@ function Editor({ draft, people, onCancel, onSaved }: { draft: Draft; people: Pe
           description="Shown when someone picks a request type." />
         <Selector label="When approved" value={d.outcome} isDisabled={!!d.family_id}
           description={d.family_id ? "A workflow's outcome can't change; start a new workflow for a different one." : undefined}
-          onChange={v => setD(x => ({ ...x, outcome: v as Outcome }))}
+          onChange={v => setD(x => ({
+            ...x, outcome: v as Outcome,
+            // Only a new vendor needs a W-9 before it's created.
+            definition: v === 'new_vendor' ? x.definition
+              : { ...x.definition, complete: { ...x.definition.complete, require_w9: false } },
+          }))}
           options={OUTCOMES.map(o => ({ value: o.value, label: `${o.label} — ${o.description}` }))} />
         <CheckboxInput label="Require the expected amount" value={!!def.require_amount} onChange={v => setDef({ require_amount: v })} />
         <SegmentedControl label="Final step" value={def.complete?.mode ?? 'manual'} onChange={v => setDef({ complete: { ...def.complete, mode: v as 'auto' | 'manual' } })}>
@@ -243,15 +249,16 @@ function FieldEditor({ field: f, earlier, onChange, onMove, onRemove }: {
           <Button label="Remove" variant="ghost" size="sm" onClick={onRemove} />
         </HStack>
         <Text type="supporting">Id: {f.id}</Text>
-        {f.type === 'single_select' && <TextInput label="Options" description="Separated by commas."
-          value={f.options.join(', ')} onChange={v => set({ options: v.split(',').map(o => o.trim()).filter(Boolean) } as Partial<FormField>)} />}
+        {f.type === 'single_select' && <DraftText label="Options" description="Separated by commas."
+          value={f.options} format={list} parse={unlist} onChange={options => set({ options } as Partial<FormField>)} />}
         {f.type === 'file' && <Selector label="Document kind" value={f.doc_kind} options={DOC_KINDS}
           onChange={v => set({ doc_kind: v } as Partial<FormField>)} />}
         {f.type === 'notice' && <>
           <TextArea label="Notice text" value={f.text} onChange={text => set({ text } as Partial<FormField>)} />
-          <TextInput label="Link (optional)" description="Label | https://…" isOptional
-            value={(f.links ?? []).map(l => `${l.label} | ${l.url}`).join('')}
-            onChange={v => { const [label, url] = v.split('|').map(s => s.trim()); set({ links: url ? [{ label: label || url, url }] : [] } as Partial<FormField>); }} />
+          <DraftText label="Link (optional)" description="Label | https://…" isOptional
+            value={f.links ?? []} format={links => links.map(l => `${l.label} | ${l.url}`).join('')}
+            parse={v => { const [label = '', url = ''] = v.split('|').map(s => s.trim()); return url ? [{ label: label || url, url }] : []; }}
+            onChange={links => set({ links } as Partial<FormField>)} />
         </>}
         {f.type !== 'notice' && <TextInput label="Help text" isOptional value={f.help ?? ''} onChange={help => set({ help: help || undefined })} />}
         <Condition label="Show only when" value={f.show_when} fields={earlier} onChange={show_when => set({ show_when })} />
@@ -282,13 +289,29 @@ function StepEditor({ step: s, people, fields, onChange, onMove, onRemove }: {
           <SegmentedControlItem value="any" label="Any one of them" />
           <SegmentedControlItem value="all" label="All of them" />
         </SegmentedControl>}
-        <TextInput label="Only from (expected amount)" isOptional width={220} placeholder="10,000.00"
-          value={s.min_amount_cents != null ? (s.min_amount_cents / 100).toFixed(2) : ''}
-          onChange={v => { const n = Number(v.replace(/[$,\s]/g, '')); set({ min_amount_cents: v.trim() && Number.isFinite(n) && n >= 0 ? Math.round(n * 100) : undefined }); }} />
+        <DraftText label="Only from (expected amount)" isOptional width={220} placeholder="10,000.00"
+          value={s.min_amount_cents} format={c => (c == null ? '' : (c / 100).toFixed(2))} parse={toCents}
+          onChange={min_amount_cents => set({ min_amount_cents })} />
         <Condition label="Only when" value={s.when} fields={fields} onChange={when => set({ when })} />
       </VStack>
     </div>
   );
+}
+
+const list = (v: string[]) => v.join(', ');
+const unlist = (t: string) => t.split(',').map(o => o.trim()).filter(Boolean);
+const toCents = (t: string) => {
+  const n = Number(t.replace(/[$,\s]/g, ''));
+  return t.trim() && Number.isFinite(n) && n >= 0 ? Math.round(n * 100) : undefined;
+};
+
+/** A text input standing for a parsed value; see useDraft. */
+function DraftText<T>({ value, format, parse, onChange, ...props }: {
+  value: T; format: (v: T) => string; parse: (t: string) => T; onChange: (v: T) => void;
+  label: string; description?: string; isOptional?: boolean; isLabelHidden?: boolean; width?: number; placeholder?: string;
+}) {
+  const [text, type] = useDraft(value, format, parse);
+  return <TextInput {...props} value={text} onChange={t => onChange(type(t))} />;
 }
 
 /** A condition on a built-in field or an earlier custom field. */
@@ -299,30 +322,47 @@ function Condition({ label, value, fields, onChange }: {
     ...['expected_amount_cents', 'spend_kind', 'preferred_method', 'terms_days'].map(k => ({ value: k, label: CORE_FIELD_LABELS[k]! })),
     ...fields.filter(f => f.type !== 'file' && f.type !== 'notice').map(f => ({ value: f.id, label: f.label || f.id })),
   ];
-  const target = fields.find(f => f.id === value?.field);
-  const numeric = value && (['expected_amount_cents', 'terms_days'].includes(value.field) || target?.type === 'money' || target?.type === 'number');
-  const shown = (v: unknown) => (Array.isArray(v) ? v.join(', ') : v === undefined ? ''
-    : value?.field === 'expected_amount_cents' || target?.type === 'money' ? String(Number(v) / 100) : String(v));
-  const parse = (text: string, op: Op): unknown => {
-    if (op === 'in') return text.split(',').map(t => t.trim()).filter(Boolean);
-    if (target?.type === 'yes_no') return /^(y|yes|true)$/i.test(text.trim());
-    if (numeric) { const n = Number(text.replace(/[$,\s]/g, '')); return value?.field === 'expected_amount_cents' || target?.type === 'money' ? Math.round(n * 100) : n; }
-    return text;
-  };
+  const typeOf = (field: string) => fields.find(f => f.id === field)?.type;
+  const isNumeric = (field: string) => ['expected_amount_cents', 'terms_days'].includes(field) || ['money', 'number'].includes(typeOf(field) ?? '');
+  const isMoney = (field: string) => field === 'expected_amount_cents' || typeOf(field) === 'money';
+  // A new target starts over: "is", with a value its type can hold.
+  const start = (field: string): Predicate => ({ field, op: 'eq', value: typeOf(field) === 'yes_no' ? true : '' });
+
   if (!value) return <div><Button label={`${label}…`} variant="ghost" size="sm" isDisabled={!options.length}
-    onClick={() => onChange({ field: options[0]!.value, op: 'eq', value: '' })} /></div>;
+    onClick={() => onChange(start(options[0]!.value))} /></div>;
+  const numeric = isNumeric(value.field);
+  const yesNo = typeOf(value.field) === 'yes_no';
+  const one = (v: unknown) => (Array.isArray(v) ? v[0] : v);
   return (
     <HStack gap={2} vAlign="end" wrap="wrap">
-      <Selector label={label} value={value.field} options={options} width={220} onChange={field => onChange({ ...value, field })} />
+      <Selector label={label} value={value.field} options={options} width={220}
+        onChange={field => field !== value.field && onChange(start(field))} />
       <Selector label="Is" isLabelHidden value={value.op} width={140}
-        options={OPS.filter(o => numeric || (o.value !== 'gte' && o.value !== 'lt'))}
-        onChange={op => onChange({ ...value, op: op as Op, value: parse(shown(value.value), op as Op) })} />
-      {target?.type === 'yes_no'
-        ? <Selector label="Value" isLabelHidden value={value.value === true ? 'yes' : 'no'} width={100}
+        options={OPS.filter(o => (numeric || (o.value !== 'gte' && o.value !== 'lt')) && !(yesNo && o.value === 'in'))}
+        onChange={op => onChange({
+          ...value, op: op as Op,
+          value: op === 'in' ? (Array.isArray(value.value) ? value.value : value.value === '' ? [] : [value.value])
+            : one(value.value) ?? '',
+        })} />
+      {yesNo
+        ? <Selector label="Value" isLabelHidden value={value.value === true ? 'yes' : value.value === false ? 'no' : ''} width={100}
             options={[{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }]} onChange={v => onChange({ ...value, value: v === 'yes' })} />
-        : <TextInput label="Value" isLabelHidden value={shown(value.value)} width={200}
+        : <DraftText key={`${value.field}:${value.op === 'in'}`} label="Value" isLabelHidden width={200}
             placeholder={value.op === 'in' ? 'a, b, c' : numeric ? '10,000' : ''}
-            onChange={t => onChange({ ...value, value: parse(t, value.op) })} />}
+            value={value.value}
+            format={v => {
+              const show = (x: unknown) => (x === '' || x == null ? '' : isMoney(value.field) ? String(Number(x) / 100) : String(x));
+              return Array.isArray(v) ? v.map(show).join(', ') : show(v);
+            }}
+            parse={t => {
+              const each = (x: string): unknown => {
+                if (!numeric) return x;
+                const n = Number(x.replace(/[$,\s]/g, ''));
+                return x.trim() === '' || !Number.isFinite(n) ? '' : isMoney(value.field) ? Math.round(n * 100) : n;
+              };
+              return value.op === 'in' ? unlist(t).map(each) : each(t);
+            }}
+            onChange={v => onChange({ ...value, value: v })} />}
       <Button label="Remove condition" variant="ghost" size="sm" onClick={() => onChange(undefined)} />
     </HStack>
   );

@@ -726,3 +726,241 @@ async fn another_company_never_sees_a_request() {
     assert!(matches!(e, CommandError::NotFound(_)), "{e}");
     db.drop().await;
 }
+
+#[tokio::test]
+async fn a_reviewer_named_on_a_skipped_step_doesnt_see_the_request() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    let wf = save(&db, None, "new_vendor", new_vendor_def(false)).await;
+    // Not confidential: ivan's security step doesn't apply.
+    let mut c = core("Quiet", 50_000);
+    c["vendor_name"] = json!("Quiet");
+    let r = run(
+        &db,
+        "olive",
+        "request.create",
+        json!({"workflow_id": wf["id"], "core": c, "answers": {"confidential": false}}),
+    )
+    .await
+    .unwrap();
+    let id = r["request"]["id"].as_str().unwrap().to_owned();
+    run(&db, "olive", "request.submit", json!({"request_id": id}))
+        .await
+        .unwrap();
+    let e = run(&db, "ivan", "request.get", json!({"request_id": id}))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, CommandError::NotFound(_)), "{e}");
+    let listed = run(&db, "ivan", "request.list", json!({})).await.unwrap();
+    assert_eq!(listed["requests"].as_array().unwrap().len(), 0);
+
+    // Confidential: his step applies and he sees it.
+    let r = run(
+        &db,
+        "otto",
+        "request.create",
+        json!({"workflow_id": wf["id"], "core": core("Loud", 50_000), "answers": {"confidential": true}}),
+    )
+    .await
+    .unwrap();
+    let loud = r["request"]["id"].as_str().unwrap().to_owned();
+    run(&db, "otto", "request.submit", json!({"request_id": loud}))
+        .await
+        .unwrap();
+    let listed = run(&db, "ivan", "request.list", json!({})).await.unwrap();
+    let ids: Vec<&str> = listed["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [loud.as_str()]);
+}
+
+#[tokio::test]
+async fn an_admin_alone_with_vendor_owners_finishes_their_own_request() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    add(&db, "frank", json!(["admin"])).await;
+    add(&db, "olive", json!(["vendor_owner"])).await;
+    let wf = save(
+        &db,
+        None,
+        "new_vendor",
+        json!({"steps": [{"id": "finance", "label": "Finance"}]}),
+    )
+    .await;
+    let r = run(
+        &db,
+        "frank",
+        "request.create",
+        json!({"workflow_id": wf["id"], "core": core("Solo", 10_000)}),
+    )
+    .await
+    .unwrap();
+    let id = r["request"]["id"].as_str().unwrap().to_owned();
+    run(&db, "frank", "request.submit", json!({"request_id": id}))
+        .await
+        .unwrap();
+    let r = run(
+        &db,
+        "frank",
+        "request.approve",
+        json!({"request_id": id, "step_id": "finance"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["can_complete"], true);
+    let r = run(&db, "frank", "request.complete", json!({"request_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(r["request"]["lifecycle"], "completed");
+
+    // With a Payment releaser in the company, frank can't do either.
+    add(&db, "pat", json!(["payment_releaser"])).await;
+    let r = run(
+        &db,
+        "frank",
+        "request.create",
+        json!({"workflow_id": wf["id"], "core": core("Pair", 10_000)}),
+    )
+    .await
+    .unwrap();
+    let id = r["request"]["id"].as_str().unwrap().to_owned();
+    run(&db, "frank", "request.submit", json!({"request_id": id}))
+        .await
+        .unwrap();
+    let e = run(
+        &db,
+        "frank",
+        "request.approve",
+        json!({"request_id": id, "step_id": "finance"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, CommandError::Forbidden(_)), "{e}");
+}
+
+#[tokio::test]
+async fn an_owner_finds_a_request_drafted_for_them_and_others_drafts_stay_private() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    add(&db, "alice", json!(["ap_clerk"])).await;
+    let wf = save(&db, None, "new_vendor", new_vendor_def(false)).await;
+    let mut c = core("Drafted", 50_000);
+    c["owner_actor"] = json!("alice");
+    let r = commit(
+        &db.state,
+        &agent("claude"),
+        "request.create",
+        json!({"workflow_id": wf["id"], "core": c, "answers": {"confidential": false}}),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    let id = r["request"]["id"].as_str().unwrap().to_owned();
+
+    // alice reads the whole company and finds the draft made for her; the
+    // Admin doesn't see someone else's draft at all.
+    let all = run(&db, "alice", "request.list", json!({})).await.unwrap();
+    assert!(
+        all["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == id.as_str())
+    );
+    let e = run(&db, "frank", "request.get", json!({"request_id": id}))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, CommandError::NotFound(_)), "{e}");
+
+    // Sent back, it waits on her.
+    run(&db, "alice", "request.submit", json!({"request_id": id}))
+        .await
+        .unwrap();
+    run(
+        &db,
+        "pat",
+        "request.send_back",
+        json!({"request_id": id, "note": "Which team?"}),
+    )
+    .await
+    .unwrap();
+    let inbox = run(&db, "alice", "inbox.get", json!({})).await.unwrap();
+    let sent_back = inbox["requests_sent_back"].as_array().unwrap();
+    assert_eq!(sent_back.len(), 1);
+    assert_eq!(sent_back[0]["id"], id.as_str());
+}
+
+#[tokio::test]
+async fn finance_can_send_back_an_approved_request_missing_its_w9() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    company(&db).await;
+    let wf = save(&db, None, "new_vendor", new_vendor_def(true)).await;
+    let r = run(
+        &db,
+        "olive",
+        "request.create",
+        json!({"workflow_id": wf["id"], "core": core("Taxed", 50_000), "answers": {"confidential": false}}),
+    )
+    .await
+    .unwrap();
+    let id = r["request"]["id"].as_str().unwrap().to_owned();
+    // A W-9 field takes a W-9 or W-8, never "other".
+    let e = run(
+        &db,
+        "olive",
+        "request.upload_document",
+        json!({"request_id": id, "filename": "w9.pdf", "content_base64": pdf("x"), "kind": "other", "field_id": "w9"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, CommandError::Invalid(_)), "{e}");
+    run(
+        &db,
+        "olive",
+        "request.upload_document",
+        json!({"request_id": id, "filename": "w9.pdf", "content_base64": pdf("x"), "kind": "w9", "field_id": "w9"}),
+    )
+    .await
+    .unwrap();
+    run(&db, "olive", "request.submit", json!({"request_id": id}))
+        .await
+        .unwrap();
+    let r = run(
+        &db,
+        "pat",
+        "request.approve",
+        json!({"request_id": id, "step_id": "finance"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["progress"]["approved"], true);
+    // Every step approved: the completer may still send it back or decline,
+    // and a Vendor owner may not.
+    let r = run(&db, "frank", "request.get", json!({"request_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(r["can_send_back"], true);
+    assert_eq!(r["can_decline"], true);
+    let r = run(&db, "olive", "request.get", json!({"request_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(r["can_send_back"], false);
+    run(
+        &db,
+        "frank",
+        "request.send_back",
+        json!({"request_id": id, "note": "Signed copy, please"}),
+    )
+    .await
+    .unwrap();
+}

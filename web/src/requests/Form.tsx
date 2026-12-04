@@ -17,6 +17,7 @@ import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ACCEPT, base64, chosen } from '../documents/upload';
+import { useDraft } from './draft';
 import {
   PAYMENT_METHODS, docKindLabel, type Answers, type Core, type Definition, type FormField, type Outcome,
   type PersonName, type VendorDocument,
@@ -52,10 +53,10 @@ function MoneyInput({ label, value, onChange, isRequired, isDisabled, status }: 
   label: string; value: number | undefined; onChange: (c: number | undefined) => void;
   isRequired?: boolean; isDisabled?: boolean; status?: string;
 }) {
-  const [text, setText] = useState(cents(value));
+  const [text, type] = useDraft(value, cents, toCents);
   return <TextInput label={label} value={text} isRequired={isRequired} isOptional={!isRequired} isDisabled={isDisabled}
     placeholder="0.00" width={220} status={status ? { type: 'error', message: status } : undefined}
-    onChange={t => { setText(t); onChange(toCents(t)); }} />;
+    onChange={t => onChange(type(t))} />;
 }
 
 export function RequestForm(p: FormProps) {

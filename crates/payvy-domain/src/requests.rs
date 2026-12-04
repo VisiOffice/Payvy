@@ -247,6 +247,14 @@ impl DocKind {
     pub fn is_tax_form(self) -> bool {
         matches!(self, Self::W9 | Self::W8)
     }
+    /// Whether a document of `self` may be filed under a file field asking
+    /// for `field`: the same kind, either tax form for a tax-form field, or
+    /// `other` anywhere but a tax-form field (which must hold a tax form).
+    pub fn fits(self, field: DocKind) -> bool {
+        self == field
+            || (field.is_tax_form() && self.is_tax_form())
+            || (self == Self::Other && !field.is_tax_form())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +453,8 @@ pub enum DefError {
     SamePersonTwice(String),
     #[error("require_w9 applies to new-vendor workflows only")]
     W9OnlyForNewVendors,
+    #[error("require_w9 needs a file field for a W-9 or W-8, so the requester can attach one")]
+    W9NeedsAField,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -482,12 +492,21 @@ impl RequestWorkflowDef {
         self.steps.iter().find(|s| s.id == id)
     }
 
+    /// The first file field asking for a W-9 or W-8.
+    pub fn tax_form_field(&self) -> Option<&FormField> {
+        self.fields()
+            .find(|f| matches!(&f.kind, FieldKind::File { doc_kind } if doc_kind.is_tax_form()))
+    }
+
     pub fn validate(&self, outcome: Outcome) -> Result<(), DefError> {
         if self.steps.is_empty() {
             return Err(DefError::NoSteps);
         }
         if self.complete.require_w9 && outcome != Outcome::NewVendor {
             return Err(DefError::W9OnlyForNewVendors);
+        }
+        if self.complete.require_w9 && self.tax_form_field().is_none() {
+            return Err(DefError::W9NeedsAField);
         }
         // What a condition may refer to: core fields, then each field once
         // it has been seen. Referring only backwards rules out cycles.
@@ -882,6 +901,13 @@ pub fn check_submission(
             ));
         }
     }
+    // Completion will need it: ask now, not after every step is approved.
+    if completion_problem(def, outcome, attached).is_some()
+        && let Some(f) = def.tax_form_field()
+        && !out.iter().any(|p| p.field == f.id)
+    {
+        out.push(problem(&f.id, "attach the vendor's W-9 or W-8"));
+    }
     out
 }
 
@@ -1079,9 +1105,6 @@ pub struct Context<'a> {
     /// Who may act on a step that names nobody: the company's Admins and
     /// Payment releasers.
     pub open_pool: &'a [String],
-    /// The company has a single person: they may review what they asked
-    /// for, or nothing would ever finish.
-    pub solo_admin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1135,14 +1158,29 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn excluded(&self, step_id: &str) -> HashSet<&'a str> {
+    /// On a step that names nobody, whoever asked for the request may
+    /// review it only when nobody else in the open pool still could (an
+    /// Admin alone with Vendor owners, say), or nothing would ever finish.
+    /// A step that names people never falls back to the requester.
+    fn self_review(&self, step: &ApprovalStep) -> bool {
+        step.approvers.is_empty()
+            && !self.open_pool.iter().any(|p| {
+                !self.requesters.contains(p)
+                    && !self
+                        .approvals
+                        .iter()
+                        .any(|a| a.actor == *p && a.step_id != step.id)
+            })
+    }
+
+    fn excluded(&self, step: &ApprovalStep) -> HashSet<&'a str> {
         let mut out: HashSet<&str> = self
             .approvals
             .iter()
-            .filter(|a| a.step_id != step_id)
+            .filter(|a| a.step_id != step.id)
             .map(|a| a.actor.as_str())
             .collect();
-        if !self.solo_admin {
+        if !self.self_review(step) {
             out.extend(self.requesters.iter().map(String::as_str));
         }
         out
@@ -1156,7 +1194,7 @@ pub fn turn(cx: &Context, who: &str, is_person: bool) -> Option<Turn> {
     let step_id = progress.active_step?;
     let index = cx.def.steps.iter().position(|s| s.id == step_id)?;
     let step = &cx.def.steps[index];
-    let excluded = cx.excluded(&step_id);
+    let excluded = cx.excluded(step);
     let pool: Vec<&str> = match step.require {
         Require::All if !step.approvers.is_empty() => {
             progress.waiting_on.iter().map(String::as_str).collect()
@@ -1189,7 +1227,7 @@ pub fn turn(cx: &Context, who: &str, is_person: bool) -> Option<Turn> {
                 }
             });
         }
-        if !cx.solo_admin && cx.requesters.iter().any(|r| r == who) {
+        if !cx.self_review(step) && cx.requesters.iter().any(|r| r == who) {
             return Some(Refusal::Requested);
         }
         // Would approving here leave a later step with nobody? Only refuse
@@ -1734,7 +1772,6 @@ mod tests {
         approvals: Vec<RequestApproval>,
         requesters: Vec<String>,
         pool: Vec<String>,
-        solo_admin: bool,
     }
 
     impl Req {
@@ -1746,7 +1783,6 @@ mod tests {
                 approvals: vec![],
                 requesters: vec!["rita".into()],
                 pool: vec!["ann".into(), "fran".into(), "rita".into()],
-                solo_admin: false,
             }
         }
         fn turn(&self, who: &str) -> Option<Turn> {
@@ -1758,7 +1794,6 @@ mod tests {
                     approvals: &self.approvals,
                     requesters: &self.requesters,
                     open_pool: &self.pool,
-                    solo_admin: self.solo_admin,
                 },
                 who,
                 true,
@@ -1773,9 +1808,31 @@ mod tests {
         assert_eq!(t.refusal, Some(Refusal::Requested));
         assert_eq!(t.others, ["ann", "fran"]);
         assert!(r.turn("ann").unwrap().can_act);
-        r.solo_admin = true;
+        // The only Admin, with Vendor owners who aren't in the open pool.
         r.pool = vec!["rita".into()];
         assert!(r.turn("rita").unwrap().can_act);
+    }
+
+    #[test]
+    fn the_requester_reviews_an_open_step_only_when_nobody_else_still_can() {
+        let mut r = Req::new(def(json!({"steps": [
+            {"id": "a", "label": "A"},
+            {"id": "b", "label": "B"}
+        ]})));
+        r.pool = vec!["ann".into(), "rita".into()];
+        assert_eq!(r.turn("rita").unwrap().refusal, Some(Refusal::Requested));
+        // Ann approved A, so she can't approve B: Rita is all that's left.
+        r.approvals.push(approval("a", "ann", 1));
+        assert!(r.turn("rita").unwrap().can_act);
+    }
+
+    #[test]
+    fn a_named_step_never_falls_back_to_the_requester() {
+        let mut r = Req::new(def(json!({"steps": [
+            {"id": "it", "label": "IT", "approvers": ["rita"]}
+        ]})));
+        r.pool = vec!["rita".into()];
+        assert_eq!(r.turn("rita").unwrap().refusal, Some(Refusal::Requested));
     }
 
     #[test]
@@ -1839,13 +1896,59 @@ mod tests {
                 approvals: &[],
                 requesters: &r.requesters,
                 open_pool: &r.pool,
-                solo_admin: false,
             },
             "claude",
             false,
         )
         .unwrap();
         assert_eq!(t.refusal, Some(Refusal::NotAPerson));
+    }
+
+    #[test]
+    fn require_w9_needs_a_tax_form_field_and_is_checked_at_submission() {
+        let d = |field: Value| {
+            serde_json::from_value::<RequestWorkflowDef>(json!({
+                "sections": [{"id": "docs", "title": "Docs", "fields": [field]}],
+                "steps": [{"id": "fin", "label": "Finance"}],
+                "complete": {"require_w9": true}
+            }))
+            .unwrap()
+        };
+        let contract =
+            d(json!({"id": "c", "label": "Contract", "type": "file", "doc_kind": "contract"}));
+        assert_eq!(
+            contract.validate(Outcome::NewVendor),
+            Err(DefError::W9NeedsAField)
+        );
+        // An optional W-9 field: submission still asks for it.
+        let w9 = d(json!({"id": "w9", "label": "W-9", "type": "file", "doc_kind": "w9"}));
+        assert_eq!(w9.validate(Outcome::NewVendor), Ok(()));
+        let ready = core(
+            json!({"vendor_name": "A", "email": "a@a.com", "purpose": "x", "spend_kind": "one_time"}),
+        );
+        let problems = check_submission(&w9, Outcome::NewVendor, &ready, &Answers::new(), &[]);
+        assert_eq!(
+            problems
+                .iter()
+                .map(|p| p.field.as_str())
+                .collect::<Vec<_>>(),
+            ["w9"]
+        );
+        let filed = [Attached {
+            field_id: Some("w9".into()),
+            kind: DocKind::W8,
+        }];
+        assert!(
+            check_submission(&w9, Outcome::NewVendor, &ready, &Answers::new(), &filed).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_tax_form_field_takes_only_tax_forms() {
+        assert!(DocKind::W8.fits(DocKind::W9));
+        assert!(!DocKind::Other.fits(DocKind::W9));
+        assert!(DocKind::Other.fits(DocKind::Contract));
+        assert!(!DocKind::Contract.fits(DocKind::Coi));
     }
 
     #[test]

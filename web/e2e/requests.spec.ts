@@ -12,9 +12,9 @@ async function command(page: Page, name: string, input: object) {
   expect(r.ok(), await r.text()).toBe(true);
   return (await r.json()).result;
 }
-async function select(page: Page, label: string | RegExp, option: string) {
+async function select(page: Page, label: string | RegExp, option: string | RegExp) {
   await page.getByRole('combobox', { name: label }).click();
-  await page.getByRole('option', { name: option, exact: true }).click();
+  await page.getByRole('option', typeof option === 'string' ? { name: option, exact: true } : { name: option }).click();
 }
 
 test('a vendor owner requests a new vendor, an admin approves and creates it', async ({ page, browser }, info) => {
@@ -90,4 +90,34 @@ test('a vendor owner requests a new vendor, an admin approves and creates it', a
   } finally {
     await ctx.close();
   }
+});
+
+test('the request workflow builder keeps what a person types', async ({ page }) => {
+  await page.goto('/settings/workflows?tab=requests');
+  await page.getByRole('button', { name: 'Blank workflow' }).click();
+
+  // A choice's options: the comma that starts the next option stays.
+  await page.getByRole('button', { name: 'Add section' }).click();
+  await page.getByRole('button', { name: 'Add field' }).click();
+  await select(page, 'Type', 'Choice');
+  const optionsBox = page.getByRole('textbox', { name: /^Options/ });
+  await optionsBox.fill('');
+  await optionsBox.pressSequentially('Design, ');
+  await expect(optionsBox).toHaveValue('Design, ');
+  await optionsBox.pressSequentially('Legal');
+  await expect(optionsBox).toHaveValue('Design, Legal');
+
+  // A step's amount isn't reformatted while it's typed.
+  const amount = page.getByRole('textbox', { name: /^Only from/ });
+  await amount.pressSequentially('12.5');
+  await expect(amount).toHaveValue('12.5');
+
+  // Asking for a W-9 on a new vendor, then switching to an existing one,
+  // doesn't leave a requirement that can no longer be unticked.
+  await select(page, 'When approved', /^New vendor/);
+  await page.getByText('Require a W-9 or W-8 before the vendor is created').click();
+  await expect(page.getByText(/needs a file field for a W-9 or W-8/)).toBeVisible();
+  await select(page, 'When approved', /^Existing vendor/);
+  await expect(page.getByText('Require a W-9 or W-8 before the vendor is created')).toHaveCount(0);
+  await expect(page.getByText(/Requiring a W-9/)).toHaveCount(0);
 });

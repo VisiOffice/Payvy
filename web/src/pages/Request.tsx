@@ -177,32 +177,28 @@ export function RequestPage() {
           {r.lifecycle === 'declined' && <Banner status="error" title={`Declined by ${name(r.decided_by ?? '')}`} description={r.decline_reason ?? ''} />}
           {r.lifecycle === 'completed' && r.vendor_id && <Banner status="success"
             title={view.workflow.outcome === 'new_vendor' ? 'The vendor was created' : 'Filed with the vendor'}
-            description={<Link href={`/vendors/${r.vendor_id}${view.workflow.outcome === 'new_vendor' ? '?tab=payment&invite=1' : ''}`}>
-              {view.workflow.outcome === 'new_vendor' ? 'Open the vendor to send them a bank details invite' : 'Open the vendor'}</Link>} />}
+            description={view.workflow.outcome === 'new_vendor' && can('vendor.invite_payee')
+              ? <Link href={`/vendors/${r.vendor_id}?tab=payment&invite=1`}>Open the vendor to send them a bank details invite</Link>
+              : <Link href={`/vendors/${r.vendor_id}`}>Open the vendor</Link>} />}
           {view.duplicates.length > 0 && !r.vendor_id && <Banner status="warning" title="This may be a vendor you already have"
             description={<VStack gap={1}>{view.duplicates.map(d => <span key={d.vendor_id}>
               <Link href={`/vendors/${d.vendor_id}`}>{d.name}</Link> — same {d.matched.map(m => m.replace('_', ' ')).join(', ')}
             </span>)}</VStack>} />}
           {view.turn && !view.turn.can_act && view.turn.message && r.lifecycle === 'submitted' && !editable &&
-            <Banner status="info" title={people.reduce((m, p) => m.replace(new RegExp(`\\b${p.actor.replace(/[.]/g, '\\.')}\\b`, 'g'), p.name), view.turn.message)} />}
+            <Banner status="info" title={withNames(view.turn.message, people)} />}
 
-          {view.turn && r.lifecycle === 'submitted' && (view.turn.can_act || mayReview(view)) && (
+          {r.lifecycle === 'submitted' && (view.turn?.can_act || view.can_send_back || view.can_decline || view.progress.approved) && (
             <Card><HStack gap={2} wrap="wrap" vAlign="center">
-              <Text weight="semibold">{view.workflow.definition.steps.find(s => s.id === view.turn!.step_id)?.label}</Text>
+              <Text weight="semibold">{view.progress.approved ? 'Every step is approved.'
+                : view.workflow.definition.steps.find(s => s.id === view.turn?.step_id)?.label}</Text>
               <span style={{ flex: 1 }} />
-              {view.turn.can_act && <Button label="Approve" variant="primary" size="sm" isDisabled={busy}
+              {view.progress.approved && view.completion_blocked && <Text type="supporting">{view.completion_blocked}</Text>}
+              {view.turn?.can_act && <Button label="Approve" variant="primary" size="sm" isDisabled={busy}
                 clickAction={() => act(() => run<RequestView>('request.approve', { request_id: id, step_id: view.turn!.step_id }), 'Approved', take)} />}
-              <Button label="Send back" variant="secondary" size="sm" isDisabled={busy} onClick={() => setOpen('send_back')} />
-              <Button label="Decline" variant="destructive" size="sm" isDisabled={busy} onClick={() => setOpen('decline')} />
-            </HStack></Card>
-          )}
-          {r.lifecycle === 'submitted' && view.progress.approved && (
-            <Card><HStack gap={2} wrap="wrap" vAlign="center">
-              <Text weight="semibold">Every step is approved.</Text>
-              <span style={{ flex: 1 }} />
-              {view.completion_blocked && <Text type="supporting">{view.completion_blocked}</Text>}
               {view.can_complete && <Button label={view.workflow.outcome === 'new_vendor' ? 'Approve & create vendor' : 'Complete'}
                 variant="primary" size="sm" isDisabled={busy} onClick={() => setOpen('complete')} />}
+              {view.can_send_back && <Button label="Send back" variant="secondary" size="sm" isDisabled={busy} onClick={() => setOpen('send_back')} />}
+              {view.can_decline && <Button label="Decline" variant="destructive" size="sm" isDisabled={busy} onClick={() => setOpen('decline')} />}
             </HStack></Card>
           )}
 
@@ -258,9 +254,14 @@ function strip<T extends object>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '')) as T;
 }
 
-function mayReview(v: RequestView) {
-  const code = v.turn?.refusal?.code;
-  return !!v.turn && !['not_a_person', 'not_open', 'not_an_approver', 'requested'].includes(code ?? '');
+/** The server's messages name people by actor; show their names. One pass,
+ *  longest actor first, so one actor inside another's never half-matches. */
+function withNames(message: string, people: PersonName[]) {
+  if (!people.length) return message;
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const byActor = new Map(people.map(p => [p.actor, p.name]));
+  const actors = [...byActor.keys()].sort((a, b) => b.length - a.length).map(escape);
+  return message.replace(new RegExp(`(?<![\\w.+-])(${actors.join('|')})(?![\\w+-]|\\.\\w)`, 'g'), a => byActor.get(a) ?? a);
 }
 
 function CompleteDialog({ view, ownerName, canSetWorkflow, onClose, onDone }: {
@@ -295,7 +296,9 @@ function CompleteDialog({ view, ownerName, canSetWorkflow, onClose, onDone }: {
           <TextInput label="Vendor name" isRequired value={vendorName} onChange={setVendorName} />
           <TextInput label="Billing email" value={email} onChange={setEmail} />
           <NumberInput label="Payment terms (days)" isOptional value={terms} min={0} max={365} onChange={setTerms} />
-          {canSetWorkflow && <CheckboxInput label={`Have ${ownerName} approve bills from this vendor`} value={ownerApproves} onChange={setOwnerApproves} />}
+          {canSetWorkflow && <CheckboxInput label={`Have ${ownerName} approve bills from this vendor`} value={ownerApproves}
+            onChange={setOwnerApproves} isDisabled={!view.owner_can_approve_bills}
+            description={view.owner_can_approve_bills ? undefined : `${ownerName} can't approve bills: give them the Approver role first.`} />}
           <Text type="supporting">Next you'll be offered to send the vendor an invite to enter their own bank details.</Text>
         </> : <Text>The request's documents are filed with {view.vendor?.name}.</Text>}
         {error && <Banner status="error" title={error} />}
