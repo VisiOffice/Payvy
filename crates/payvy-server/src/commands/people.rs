@@ -226,6 +226,15 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
             .filter(|(b, _)| *b == bill.id)
             .map(|(_, s)| s.clone())
             .collect();
+        let po_period_ends = if wf
+            .steps
+            .iter()
+            .any(|s| matches!(s.kind, StepKind::WaitUntil { .. }))
+        {
+            super::purchase_orders::bill_po_period_ends(cx, bill.id).await?
+        } else {
+            Vec::new()
+        };
         let progress = workflow::evaluate(
             wf,
             &Facts {
@@ -242,6 +251,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 customer_funded: super::purchase_orders::bill_customer_funded(cx, bill.id)
                     .await?
                     .mark,
+                po_period_ends: &po_period_ends,
                 auto_pay_limit: limits.for_vendor(bill.vendor_id),
                 now: cx.now,
             },

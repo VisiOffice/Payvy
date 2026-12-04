@@ -118,6 +118,31 @@ export function StepEditor({
         </VStack>
       )}
 
+      {step.type === 'wait_until' && (
+        <VStack gap={3}>
+          <Text type="supporting">
+            Holds the bill until after the latest period end of its matched purchase orders (UTC date). Every matched
+            purchase order must have a period end.
+          </Text>
+          <NumberInput
+            label="Days after period ends"
+            description="Optional. Wait 0 to 60 extra days after the period ends."
+            value={step.days_after ?? 0}
+            min={0}
+            max={60}
+            step={1}
+            units="days"
+            onChange={(v) =>
+              set({
+                what: 'po_period_end',
+                days_after: v === null ? 0 : Number.isFinite(v) ? Math.round(v) : Number.NaN,
+              })
+            }
+            status={problem ? { type: 'error', message: problem } : undefined}
+          />
+        </VStack>
+      )}
+
       {isPay && (
         <VStack gap={3}>
           <Text type="supporting">Every workflow ends here. Payvy then tells your bank to pay the vendor.</Text>
