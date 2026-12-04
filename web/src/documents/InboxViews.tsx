@@ -183,7 +183,8 @@ export function InboxTable({ docs, undoSplit }: { docs: Row[]; undoSplit: (d: Ro
   const navigate = useNavigate();
   const [sort, setSort] = useState<[SortKey, 1 | -1]>(['received', 1]);
   const rows = useMemo(() => [...docs].sort((a, b) => SORTS[sort[0]](a, b) * sort[1]), [docs, sort]);
-  const [current] = useRowKeys(rows, { scope: '.payvy-inbox-table', onOpen: (d) => navigate(`/inbox/${d.id}`) });
+  const openDocument = (d: Row) => navigate(`/inbox/${d.id}`);
+  const [current] = useRowKeys(rows, { scope: '.payvy-inbox-table', onOpen: openDocument });
   return (
     <div className="payvy-inbox-scroll">
       <table className="payvy-inbox-table">
@@ -200,7 +201,17 @@ export function InboxTable({ docs, undoSplit }: { docs: Row[]; undoSplit: (d: Ro
             const r = d.reading;
             const due = dueLabel(r?.due_date);
             return (
-              <tr key={d.id} data-row={i} aria-current={i === current ? 'true' : undefined}>
+              <tr
+                key={d.id}
+                data-row={i}
+                aria-current={i === current ? 'true' : undefined}
+                onClick={event => {
+                  if (event.defaultPrevented || (event.target as Element).closest('a, button')) return;
+                  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                  if (window.getSelection()?.isCollapsed === false) return;
+                  openDocument(d);
+                }}
+              >
                 <td><VendorCell r={r} /><FileCell d={d} undoSplit={undoSplit} /></td>
                 <td>{r && r.invoice_count > 0 ? <><span className="payvy-inbox-count">{r.invoice_count === 1 ? '1 invoice' : `${r.invoice_count} invoices`}</span><span className="payvy-muted payvy-mono">{numbers(r)}</span></> : <span className="payvy-muted">—</span>}</td>
                 <td className="payvy-num">{r?.total_cents != null ? money(r.total_cents) : <span className="payvy-muted">—</span>}</td>

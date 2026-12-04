@@ -32,6 +32,14 @@ test('the inbox shows what was read, as a table or a board, switched with T and 
 
   await page.screenshot({ path: info.outputPath('inbox-table.png'), fullPage: true, animations: 'disabled' });
 
+  // Both the vendor text and the padding in a different cell open this document.
+  await row.getByText('Sonoran Pest Control').click();
+  await expect(page).toHaveURL(`/inbox/${doc}`);
+  await page.goBack();
+  await row.getByRole('cell').last().click({ position: { x: 3, y: 3 } });
+  await expect(page).toHaveURL(`/inbox/${doc}`);
+  await page.goBack();
+
   // Search finds it by invoice number, not only by filename.
   await page.getByLabel('Search documents').fill('sr-7781');
   await expect(row).toBeVisible();
