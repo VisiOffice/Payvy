@@ -560,7 +560,7 @@ fn street_part_key(part: &str) -> Option<String> {
     let words: Vec<String> = part
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
+        .map(|w| direction(&w.to_lowercase()))
         .filter(|w| !TYPES.contains(&w.as_str()))
         .collect();
     let number = words.first()?;
@@ -568,6 +568,24 @@ fn street_part_key(part: &str) -> Option<String> {
         return None;
     }
     Some(words.join(" "))
+}
+
+/// A compass word spelled out reads as its abbreviation, so "444 North Canon
+/// Drive" and "444 N CANON DR" agree. The same on both sides, so a street
+/// that really is named "N" still only matches itself.
+fn direction(word: &str) -> String {
+    match word {
+        "north" => "n",
+        "south" => "s",
+        "east" => "e",
+        "west" => "w",
+        "northeast" => "ne",
+        "northwest" => "nw",
+        "southeast" => "se",
+        "southwest" => "sw",
+        other => other,
+    }
+    .to_owned()
 }
 
 /// The one PO a bill goes against without a person choosing, or None.
@@ -1207,6 +1225,17 @@ mod tests {
             Some("8932 beverlywood")
         );
         assert_eq!(street_key("Acme LLC, Los Angeles, CA 90034"), None);
+        // A spelled-out compass word and its abbreviation agree.
+        assert_eq!(
+            street_key("444 North Canon Drive, Beverly Hills, CA, 90210"),
+            street_key("DANIEL Z, DANIEL, 444 N CANON DR, BEVERLY HILLS, CA 90210")
+        );
+        assert_eq!(
+            street_key("12 Southwest 5th Ave").as_deref(),
+            Some("12 sw 5th")
+        );
+        assert_ne!(street_key("444 N Canon Dr"), street_key("444 S Canon Dr"));
+        assert_ne!(street_key("444 N Canon Dr"), street_key("444 Canon Dr"));
         assert_ne!(
             street_key("8932 Beverlywood St"),
             street_key("8934 Beverlywood St")
