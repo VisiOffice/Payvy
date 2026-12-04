@@ -436,6 +436,7 @@ where
         "payment.refresh" => Box::pin(payments::refresh(cx, parse(input)?)),
         "payment.recheck" => Box::pin(payments::recheck(cx, parse(input)?)),
         "payment.list" => Box::pin(payments::list(cx, parse(input)?)),
+        "bank.card_holders" => Box::pin(cards::card_holders(cx, parse(input)?)),
         "bank.cards" => Box::pin(cards::list_cards(cx, parse(input)?)),
         "vendor.link_card" => Box::pin(cards::link(cx, parse(input)?)),
         "vendor.unlink_card" => Box::pin(cards::unlink(cx, parse(input)?)),

@@ -1560,6 +1560,8 @@ export interface PaymentRecheckInput {
   payment_id: string;
 }
 
+export interface BankCardHoldersInput {}
+
 export interface BankCardsInput {}
 
 export interface VendorLinkCardInput {
@@ -3127,6 +3129,7 @@ export interface CommandInputs {
   "payment.list": PaymentListInput;
   "payment.refresh": PaymentRefreshInput;
   "payment.recheck": PaymentRecheckInput;
+  "bank.card_holders": BankCardHoldersInput;
   "bank.cards": BankCardsInput;
   "vendor.link_card": VendorLinkCardInput;
   "vendor.unlink_card": VendorUnlinkCardInput;
@@ -3365,6 +3368,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "payment.list": { tier: "read", personOnly: false, summary: "Payments sent through the bank, newest first, or only those still waiting on the bank." },
   "payment.refresh": { tier: "routine", personOnly: false, summary: "Ask the bank where a payment stands now and record it: sent marks the bill paid; failed, cancelled or rejected sends the bill back for release; returned reopens a paid bill. Payvy does this on its own every minute or two." },
   "payment.recheck": { tier: "routine", personOnly: true, summary: "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it." },
+  "bank.card_holders": { tier: "read", personOnly: false, summary: "List the people on the connected Mercury account who can be chosen when issuing a virtual card." },
   "bank.cards": { tier: "read", personOnly: false, summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards." },
   "vendor.link_card": { tier: "routine", personOnly: true, summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time." },
   "vendor.unlink_card": { tier: "routine", personOnly: true, summary: "Stop treating a card as this vendor's card on file. Charges already seen stay; releasing its bills pays its payee again, if it has one." },

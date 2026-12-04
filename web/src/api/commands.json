@@ -1154,6 +1154,14 @@
     },
     {
       "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+      "name": "bank.card_holders",
+      "permission": "pay",
+      "person_only": false,
+      "summary": "List the people on the connected Mercury account who can be chosen when issuing a virtual card.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"properties\":{}}",
       "name": "bank.cards",
       "permission": "read",
       "person_only": false,

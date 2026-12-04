@@ -1209,6 +1209,14 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     // ── Cards on file ───────────────────────────────────────────────────────
     CommandSpec {
+        name: "bank.card_holders",
+        summary: "List the people on the connected Mercury account who can be chosen when issuing a virtual card.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","properties":{}}"#,
+    },
+    CommandSpec {
         name: "bank.cards",
         summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards.",
         tier: RiskTier::Read,

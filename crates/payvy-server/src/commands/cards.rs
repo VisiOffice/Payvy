@@ -226,6 +226,12 @@ pub(super) fn plan(k: &VendorCard, vendor: &str) -> Value {
 #[serde(deny_unknown_fields, default)]
 pub struct ListCards {}
 
+pub async fn card_holders(cx: &mut Cx<'_>, _input: ListCards) -> Result<Value, CommandError> {
+    let c = mercury_connection(cx).await?;
+    let holders = bank::mercury(cx, &c)?.list_card_holders().await?;
+    Ok(json!({ "holders": holders }))
+}
+
 /// The company's cards at the connected bank, and which vendor each is on
 /// file with.
 pub async fn list_cards(cx: &mut Cx<'_>, _input: ListCards) -> Result<Value, CommandError> {
