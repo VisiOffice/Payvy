@@ -10,6 +10,12 @@ People and agents with Prepare permission can use `site.create`, `site.update`, 
 
 A bill belongs to a site only when every live allocation points to a PO of that same site. The bill page links there. Site information adds context to the PO diagnosis. Matching still requires the invoice itself to identify a qualifying PO under its pinned matching policy.
 
+## From an invoice
+
+On an open bill, choose **Create site from this invoice** under Purchase orders (under Details if purchase orders are off). The same action appears when reviewing a filed invoice. It is offered when the service address has a usable street key, the vendor has no live site at that address, and none of the bill’s live allocations names a site.
+
+The form starts with the service address and payable amount. A reading’s explicitly identified location reference is offered only when its value is found in the stored invoice text. Enter a site name and choose a cadence if you want an expectation. Saving uses `site.create` and records its optional `source_bill_id` in the creation event. The result reports how many POs joined this site and which waiting bills matched.
+
 ## Expected invoices
 
 Supply an expectation at creation or update. Send `expectation: null` to clear it.

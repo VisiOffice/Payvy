@@ -2397,6 +2397,54 @@ pub async fn ensure_payable(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<(), C
     Ok(())
 }
 
+/// A reference can seed a new site only when this bill's own reading names it
+/// and the printed value is grounded in the document by the same rule as a hand tag.
+async fn invoice_site_offer(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+    payable: Cents,
+) -> Result<Option<Value>, CommandError> {
+    use payvy_domain::{
+        invoice_evidence::{SourcePage, quote_located},
+        purchase_orders::street_key,
+    };
+    let Some((address, key)) = bill
+        .service_address
+        .as_deref()
+        .and_then(|a| street_key(a).map(|key| (a, key)))
+    else {
+        return Ok(None);
+    };
+    if store::sites::live_address_exists(&mut cx.tx, bill.vendor_id, &key).await? {
+        return Ok(None);
+    }
+    let reference = super::extract::bill_reading(cx, bill)
+        .await?
+        .and_then(|(_, reading)| {
+            let value = reading
+                .draft
+                .as_ref()
+                .and_then(|d| d["vendor_reference"].as_str())
+                .or_else(|| {
+                    reading
+                        .answer
+                        .as_ref()
+                        .and_then(|a| a["vendor_reference"].as_str())
+                })?
+                .trim();
+            let analysis = reading.analysis?;
+            let pages: Vec<SourcePage> = if let Some(page) = analysis.get("vendor_reference_page") {
+                vec![serde_json::from_value(page.clone()).ok()?]
+            } else {
+                serde_json::from_value(analysis.get("source_pages")?.clone()).ok()?
+            };
+            quote_located(value, None, &pages).then(|| value.to_owned())
+        });
+    Ok(Some(
+        json!({"service_address":address,"vendor_reference":reference,"expected_cents":payable}),
+    ))
+}
+
 /// What bill.get shows beside the invoice, and what the web app renders.
 pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, CommandError> {
     let on = enabled(cx).await?;
@@ -2464,6 +2512,13 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     // flag_only policies show beside the bill without blocking it.
     let (policies, policy_version) = policies_for_bill(cx, bill).await?;
     let mut notices = Vec::new();
+    let payable = super::bills::payable(cx, bill).await?.1;
+    let offer =
+        if bill.state == payvy_domain::bills::State::Open && site_ids.iter().all(Option::is_none) {
+            invoice_site_offer(cx, bill, payable).await?
+        } else {
+            None
+        };
     let site_id = payvy_domain::sites::bill_site(site_ids);
     let site = match site_id {
         Some(id) => store::sites::get(&mut cx.tx, id)
@@ -2545,12 +2600,12 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     } else {
         None
     };
-    Ok(json!({
+    let mut view = json!({
         "enabled": on,
         "can_override": can_override,
         "overridden_by": holding.as_ref().map(|o| o.created_by.clone()),
         "covered_cents": covered,
-        "uncovered_cents": super::bills::payable(cx, bill).await?.1 - covered,
+        "uncovered_cents": payable - covered,
         "allocations": rows,
         "site":site,"diagnosis": diagnosis,
         "suggestion": open_suggestion,
@@ -2570,7 +2625,11 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
                     "paid_outside": policies.paid_outside.as_str(),
                     "matching": policies.matching.as_str(),
                     "version": policy_version },
-    }))
+    });
+    if let Some(offer) = offer {
+        view["site_offer"] = offer;
+    }
+    Ok(view)
 }
 
 #[derive(Deserialize)]

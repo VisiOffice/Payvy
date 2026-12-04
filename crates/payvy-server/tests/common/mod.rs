@@ -2,6 +2,8 @@
 //! and helpers that run commands through the real dispatcher.
 #![allow(dead_code)]
 
+pub mod reading;
+
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};

@@ -1,3 +1,4 @@
+import { InvoiceSiteAction, type SiteOffer } from '../sites/SiteEditor';
 import { LineReview, type ReviewDetail, type ReviewPayload, type ReviewRevision, type ReviewValidation, type SourceEvidence, type ReviewAnalysis } from '../documents/LineReview';
 import { CHECK } from '../documents/checks';
 import { Allowed, useCan } from '../permissions';
@@ -631,6 +632,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               description={<Link href={`/bills/${doc.bill_id}`}>Open the bill</Link>}
             />
           )}
+          {doc.status === 'filed' && doc.bill_id && can('site.create') && (
+            <FiledInvoiceSite key={doc.bill_id} billId={doc.bill_id} />
+          )}
           {doc.status === 'trashed' && (
             <Banner status="info" title="Set aside: not a bill" description={doc.trashed_reason ?? undefined} />
           )}
@@ -1093,3 +1097,35 @@ function Field({
   );
 }
 
+interface SiteOfferDetail {
+  bill: { vendor_id: string };
+  purchase_orders: { site_offer?: SiteOffer };
+}
+
+function FiledInvoiceSite({ billId }: { billId: string }) {
+  const [detail, setDetail] = useState<SiteOfferDetail>();
+  const [revision, setRevision] = useState(0);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let live = true;
+    run<SiteOfferDetail>('bill.get', { bill_id: billId }).then(
+      ({ result }) => { if (live) setDetail(result); },
+      (e: Error) => { if (live) setError(e.message); },
+    );
+    return () => { live = false; };
+  }, [billId, revision]);
+
+  if (error) return <Banner status="error" title={error} />;
+  if (!detail?.purchase_orders.site_offer) return null;
+  return (
+    <InvoiceSiteAction
+      billId={billId}
+      vendorId={detail.bill.vendor_id}
+      offer={detail.purchase_orders.site_offer}
+      refresh={() => {
+        setDetail(undefined);
+        setRevision(n => n + 1);
+      }}
+    />
+  );
+}

@@ -29,6 +29,10 @@ pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Site>> {
         .await?)
 }
 
+pub async fn live_address_exists(tx: &mut Tx, vendor: Uuid, street: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sites WHERE vendor_id=$1 AND street_key=$2 AND retired_at IS NULL)").bind(vendor).bind(street).fetch_one(&mut **tx).await?)
+}
+
 pub async fn list(tx: &mut Tx, vendor: Uuid) -> anyhow::Result<Vec<Site>> {
     Ok(sqlx::query_as(
         "SELECT * FROM sites WHERE vendor_id=$1 ORDER BY retired_at NULLS FIRST,lower(name),id",
