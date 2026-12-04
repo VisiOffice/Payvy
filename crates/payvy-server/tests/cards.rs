@@ -39,6 +39,41 @@ struct Fake(Arc<Mutex<Bank0>>);
 type Reply = (StatusCode, Json<Value>);
 
 impl Fake {
+    /// Authorize a new purchase against the actual limit Payvy set on this fake bank.
+    fn authorize(
+        &self,
+        id: &str,
+        card: &str,
+        cents: i64,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let mut b = self.0.lock().unwrap();
+        let configured = b.issued.iter().find(|c| c["id"] == card).unwrap();
+        assert_eq!(configured["spendLimit"]["interval"], "daily");
+        let limit = configured["spendLimit"]["amountCents"].as_i64().unwrap();
+        let mut used = 0;
+        for t in &b.transactions {
+            if t["cardId"] != card || !matches!(t["status"].as_str(), Some("pending" | "sent")) {
+                continue;
+            }
+            let time = t["createdAt"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap();
+            if time <= at && at - time < chrono::Duration::hours(24) {
+                used += (-100.0 * t["amount"].as_f64().unwrap()).round().max(0.0) as i64;
+            }
+        }
+        if cents > limit - used {
+            return false;
+        }
+        b.transactions
+            .push(json!({"id":id,"cardId":card,"amount":-(cents as f64)/100.0,
+            "kind":"creditCardTransaction","status":"sent","createdAt":at,"postedAt":at}));
+        true
+    }
+
     fn charge(&self, id: &str, card: &str, dollars: f64, status: &str, on: &str) {
         let mut b = self.0.lock().unwrap();
         b.transactions.retain(|t| t["id"] != id);
@@ -719,12 +754,14 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     let funded = release(&db, &waiting).await;
     assert_eq!(funded["card_plan"]["state"], "applied");
     assert_eq!(limit(), 10000);
-    bank.charge("stray", &card, -30.0, "sent", "2027-01-19");
+    assert!(bank.authorize("stray", &card, 3000, *db.clock.lock().unwrap()));
     sync(&db).await;
     assert_eq!(limit() - 3000, 7000);
+    assert!(!bank.authorize("inside", &card, 10000, *db.clock.lock().unwrap()));
     db.advance(1);
     sync(&db).await;
     assert_eq!(limit(), 7000);
+    assert!(!bank.authorize("outside", &card, 10000, *db.clock.lock().unwrap()));
     let charge = commit(
         &db.state,
         &admin,
@@ -1046,5 +1083,36 @@ async fn changing_funding_mode_confirms_removing_controls_and_lapse_allows_lower
         0
     );
     tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, _) = managed_vendor(&db, "manual").await;
+    let bill_id = bill(&db, &vendor, "ORIGINAL", 10000, "2027-01-19").await;
+    release(&db, &bill_id).await;
+    let card = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bank.charge("adjusted", &card, -100.0, "sent", "2027-01-19");
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &bill_id).await["bill"]["state"], "paid");
+    bank.charge("adjusted", &card, -30.0, "sent", "2027-01-19");
+    sync(&db).await;
+    let corrected = get_bill(&db, &bill_id).await;
+    assert_eq!(corrected["bill"]["state"], "open");
+    assert!(corrected["card_charge"].is_null());
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000
+    );
+    db.advance(1);
+    sync(&db).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        7000
+    );
     db.drop().await;
 }

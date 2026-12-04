@@ -140,7 +140,7 @@ Releasing a bill authorizes its payable amount on the resolved card. The release
 
 ### How much the vendor can spend
 
-When a card has waiting releases, Payvy sets its bank limit to **waiting payable amounts + paired charges inside the last 24 hours − unresolved unmatched charges that have aged out**, with a floor of zero. With no waiting releases the target is zero. The bank already deducts recent authorizations from the limit. Only charges paired to released bills receive an offset. A reversal removes the purchase from the calculation. A person can resolve a stray purchase by pairing it or dismissing it as a separate expense. A dismissed recent purchase still uses the bank’s rolling window until it expires.
+When a card has waiting releases, Payvy sets its bank limit to **waiting payable amounts + paired charges inside the last 24 hours − unresolved unmatched charges that have aged out**, with a floor of zero. With no waiting releases the target is zero. The bank already deducts recent authorizations from the limit. Only charges paired to released bills receive an offset. A reversal removes the purchase from the calculation. If the bank corrects a paired purchase to a different amount, its previous pairing is cleared and the revised debit is accounted for again. A person can resolve a stray purchase by pairing it or dismissing it as a separate expense. A dismissed recent purchase still uses the bank’s rolling window until it expires.
 
 | One $100 release | Daily limit | Available at the fake bank |
 | --- | ---: | ---: |

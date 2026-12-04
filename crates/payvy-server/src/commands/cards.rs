@@ -857,7 +857,12 @@ pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value
             cx.now,
         )
         .await?;
-        if before.as_deref() == Some(status.as_str()) {
+        let previous_status = before.as_ref().map(|(s, _)| s.as_str());
+        let amount_changed = k.funding == "per_bill"
+            && before
+                .as_ref()
+                .is_some_and(|(_, cents)| *cents != -t.amount_cents);
+        if previous_status == Some(status.as_str()) && !amount_changed {
             continue;
         }
         recorded += 1;
@@ -869,11 +874,32 @@ pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value
             k.vendor_id,
             json!({ "charge_id": id, "vendor_id": k.vendor_id, "card": format!("••{}", k.last_four),
                     "amount_cents": charge.amount_cents, "transaction_id": t.id,
-                    "from": before, "to": status.as_str(), "bill_id": charge.bill_id }),
+                    "from": previous_status, "to": status.as_str(), "bill_id": charge.bill_id }),
         )
         .await?;
         if status == ChargeStatus::Reversed {
-            reversed(cx, &charge).await?;
+            unpair(
+                cx,
+                &charge,
+                "the card charge was reversed or cancelled at the bank",
+            )
+            .await?;
+        } else if amount_changed {
+            if let Some(id) = charge.bill_id
+                && let Some(bill) = store::get_bill(&mut cx.tx, id).await?
+                && super::bills::payable(cx, &bill).await?.1 != charge.amount_cents
+            {
+                unpair(
+                    cx,
+                    &charge,
+                    "the bank corrected the charge to a different amount",
+                )
+                .await?;
+            }
+            if charge.dismissed_at.is_some() {
+                cards::funding::reopen_dismissal(&mut cx.tx, charge.id).await?;
+            }
+            cx.emit("card.charge_amount_changed",k.vendor_id,json!({"charge_id":charge.id,"previous_cents":before.map(|(_,c)|c),"amount_cents":charge.amount_cents})).await?;
         }
     }
     let mut matched = 0;
@@ -890,7 +916,11 @@ pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value
 
 /// A charge that paid a bill and then didn't go (cancelled, reversed):
 /// the bill is open again and waits for a person, like a returned ACH.
-async fn reversed(cx: &mut Cx<'_>, charge: &cards::CardCharge) -> Result<(), CommandError> {
+async fn unpair(
+    cx: &mut Cx<'_>,
+    charge: &cards::CardCharge,
+    reason: &str,
+) -> Result<(), CommandError> {
     let Some(bill_id) = charge.bill_id else {
         return Ok(());
     };
@@ -912,7 +942,7 @@ async fn reversed(cx: &mut Cx<'_>, charge: &cards::CardCharge) -> Result<(), Com
             "bill.payment_returned",
             bill.id,
             json!({ "bill_id": bill.id, "charge_id": charge.id, "via": "card",
-                    "failure": "the card charge was reversed or cancelled at the bank" }),
+                    "failure": reason }),
         )
         .await?;
     }

@@ -167,7 +167,7 @@ pub async fn overdue(
             WHERE vendor_card_id=k.id AND (bill_id=b.id OR purpose='mode_change') AND created_at>=b.released_at ORDER BY seq DESC LIMIT 1) f ON f.state='applied'
         WHERE b.org_id=$1 AND b.state='open' AND k.funding='per_bill' AND b.released_at IS NOT NULL
         AND NOT EXISTS(SELECT FROM card_charges c WHERE c.bill_id=b.id AND c.status<>'reversed')
-        AND f.created_at <= $2::timestamptz - o.card_wait_days * interval '1 day' ORDER BY f.created_at,b.id")
+        AND extract(epoch FROM $2::timestamptz-f.created_at) >= o.card_wait_days::bigint*86400 ORDER BY f.created_at,b.id")
         .bind(org).bind(now).fetch_all(&mut **tx).await?)
 }
 pub async fn reopen_funded(tx: &mut Tx, bill: Uuid) -> anyhow::Result<()> {
@@ -221,4 +221,10 @@ pub async fn needs_connection(tx: &mut Tx, connection: Uuid) -> anyhow::Result<b
           OR COALESCE((SELECT new_target FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='applied' ORDER BY seq DESC LIMIT 1),0)>0
           OR (SELECT state FROM card_fundings f WHERE f.vendor_card_id=k.id ORDER BY seq DESC LIMIT 1)='failed'))")
         .bind(connection).fetch_one(&mut **tx).await?)
+}
+
+pub async fn reopen_dismissal(tx: &mut Tx, id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("UPDATE card_charges SET dismissed_at=NULL,dismissed_by=NULL,dismissed_reason=NULL WHERE id=$1")
+        .bind(id).execute(&mut **tx).await?;
+    Ok(())
 }

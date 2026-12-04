@@ -386,22 +386,22 @@ pub struct SeenCharge<'a> {
 }
 
 /// Records a charge as the bank reports it now. Returns the charge and the
-/// status it had before (None when it is new). The vendor and card it was
+/// status and amount it had before (None when it is new). The vendor and card it was
 /// first seen under stay, even if the card is later moved.
 pub async fn record_charge(
     tx: &mut Tx,
     org_id: Uuid,
     seen: &SeenCharge<'_>,
     at: DateTime<Utc>,
-) -> anyhow::Result<(Uuid, Option<String>)> {
-    let before: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, status FROM card_charges WHERE connection_id = $1 AND transaction_id = $2 FOR UPDATE",
+) -> anyhow::Result<(Uuid, Option<(String, Cents)>)> {
+    let before: Option<(Uuid, String, Cents)> = sqlx::query_as(
+        "SELECT id, status, amount_cents FROM card_charges WHERE connection_id = $1 AND transaction_id = $2 FOR UPDATE",
     )
     .bind(seen.connection_id)
     .bind(seen.transaction_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((id, status)) = before {
+    if let Some((id, status, cents)) = before {
         sqlx::query(
             "UPDATE card_charges SET status = $2, amount_cents = $3, posted_at = $4,
                     link = COALESCE($5, link), counterparty = COALESCE($6, counterparty), updated_at = $7
@@ -416,7 +416,7 @@ pub async fn record_charge(
         .bind(at)
         .execute(&mut **tx)
         .await?;
-        return Ok((id, Some(status)));
+        return Ok((id, Some((status, cents))));
     }
     let id = Uuid::new_v4();
     sqlx::query(
