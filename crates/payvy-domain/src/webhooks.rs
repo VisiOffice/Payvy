@@ -9,15 +9,50 @@ use std::net::IpAddr;
 /// (including the cloud metadata range), or unspecified. Loopback is
 /// judged separately by the caller (debug builds allow it, for tests).
 /// The same rules the ledger's outbound origin check uses.
+///
+/// An IPv4 address written as IPv6 (`::ffff:10.0.0.1`, or behind the
+/// NAT64 prefix) is judged as the IPv4 address it reaches. Shared
+/// address space (100.64.0.0/10, which carrier NAT and private overlay
+/// networks use) and the other ranges that are not the public internet
+/// are refused too.
 pub fn refused_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && o[1] & 0xc0 == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && o[1] & 0xfe == 18)
+                || o[0] >= 240
+        }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // NAT64 (64:ff9b::/96): the last 32 bits are an IPv4 address.
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return v4.is_loopback() || refused_ip(IpAddr::V4(v4));
+            }
             v6.is_unspecified()
-                || v6.segments()[0] & 0xffc0 == 0xfe80
-                || v6.segments()[0] & 0xfe00 == 0xfc00
+                || v6.is_multicast()
+                || s[0] & 0xffc0 == 0xfe80
+                || s[0] & 0xfe00 == 0xfc00
         }
     }
+}
+
+/// Loopback, including an IPv4 loopback address written as IPv6.
+pub fn loopback_ip(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
 }
 
 /// The shape of a webhook URL that can be checked without resolving
@@ -148,6 +183,43 @@ mod tests {
             assert!(!refused_ip(s.parse().unwrap()), "{s}");
         }
         assert!(!refused_ip("127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_inside_address_in_another_spelling_is_still_refused() {
+        // IPv4 written as IPv6, NAT64, shared address space (carrier NAT
+        // and private overlay networks), and ranges that aren't the
+        // public internet.
+        for s in [
+            "::ffff:10.0.0.5",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a00:5",
+            "64:ff9b::7f00:1",
+            "100.64.0.1",
+            "100.95.75.126",
+            "100.127.255.254",
+            "198.18.0.1",
+            "192.0.0.8",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "0.1.2.3",
+            "ff02::1",
+        ] {
+            assert!(refused_ip(s.parse().unwrap()), "{s}");
+        }
+        // Either side of shared address space is public.
+        for s in [
+            "100.63.255.255",
+            "100.128.0.1",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert!(!refused_ip(s.parse().unwrap()), "{s}");
+        }
+        assert!(loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(loopback_ip("::1".parse().unwrap()));
+        assert!(!loopback_ip("8.8.8.8".parse().unwrap()));
     }
 
     #[test]

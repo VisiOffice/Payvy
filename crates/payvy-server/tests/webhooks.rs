@@ -524,3 +524,54 @@ async fn test_delivery_and_two_workers_one_delivery() {
     assert_eq!(recv.hits().len(), 2); // the test + exactly one event delivery
     db.drop().await;
 }
+
+/// An endpoint that asks for one kind is not stuck behind a long run of
+/// other kinds: the cursor steps past them, and the event it asked for
+/// is delivered.
+#[tokio::test]
+async fn a_long_run_of_other_kinds_does_not_strand_a_subscription() {
+    let Some((db, recv, base)) = setup().await else {
+        return;
+    };
+    let (id, _secret) = create(&db, &format!("{base}/hook"), json!(["vendor.updated"])).await;
+    let start = endpoint(&db, &id).await["delivered_through_id"]
+        .as_i64()
+        .unwrap();
+    let mut last_vendor = String::new();
+    for i in 0..600 {
+        let out = commit(
+            &db.state,
+            &person("robert"),
+            "vendor.create",
+            json!({ "name": format!("Other {i}") }),
+        )
+        .await
+        .unwrap();
+        last_vendor = out["result"]["id"].as_str().unwrap().to_owned();
+    }
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.update",
+        json!({ "vendor_id": last_vendor, "name": "Renamed" }),
+    )
+    .await
+    .unwrap();
+    for _ in 0..4 {
+        tick(&db).await;
+        advance_minutes(&db, 2);
+    }
+    let hits = recv.hits();
+    assert_eq!(hits.len(), 1, "hits: {}", hits.len());
+    let body: Value = serde_json::from_str(&hits[0].1).unwrap();
+    let events = body["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "vendor.updated");
+    assert!(
+        endpoint(&db, &id).await["delivered_through_id"]
+            .as_i64()
+            .unwrap()
+            >= start + 601
+    );
+    db.drop().await;
+}

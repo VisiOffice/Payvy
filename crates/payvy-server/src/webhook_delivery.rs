@@ -7,7 +7,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use payvy_domain::webhooks::{UrlShape, check_url_shape, refused_ip};
+use payvy_domain::webhooks::{UrlShape, check_url_shape, loopback_ip, refused_ip};
 
 /// What one attempt came back with: an HTTP status, or a fixed failure
 /// word (never a response body).
@@ -41,7 +41,7 @@ pub async fn resolve_checked(url: &str) -> Result<(UrlShape, SocketAddr), String
     }
     for addr in &addrs {
         let ip = addr.ip();
-        if refused_ip(ip) || (ip.is_loopback() && !cfg!(debug_assertions)) {
+        if refused_ip(ip) || (loopback_ip(ip) && !cfg!(debug_assertions)) {
             return Err("refused_address".into());
         }
     }

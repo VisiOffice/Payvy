@@ -78,9 +78,28 @@ async fn claim(state: &AppState, org: Uuid) -> anyhow::Result<Option<Prepared>> 
         .filter(|e| kind_matches(&endpoint.kinds, &e.kind))
         .collect();
     if matching.is_empty() {
-        // Nothing to say yet: check again shortly, don't spin.
-        store::webhooks::set_next_attempt(&mut tx, endpoint.id, now + ChronoDuration::seconds(60))
-            .await?;
+        match fetched.last() {
+            // Events happened, none of a kind this endpoint asked for:
+            // step past them, or a matching event further on would never
+            // be reached. A full page means more to look through now.
+            Some(last) => {
+                let next = if fetched.len() > PAGE {
+                    now
+                } else {
+                    now + ChronoDuration::seconds(60)
+                };
+                store::webhooks::skip_events(&mut tx, endpoint.id, last.id, next).await?;
+            }
+            // Nothing to say yet: check again shortly, don't spin.
+            None => {
+                store::webhooks::set_next_attempt(
+                    &mut tx,
+                    endpoint.id,
+                    now + ChronoDuration::seconds(60),
+                )
+                .await?;
+            }
+        }
         tx.commit().await?;
         return Ok(None);
     }

@@ -400,6 +400,26 @@ pub async fn record_success(
     Ok(endpoint(&row))
 }
 
+/// Move the cursor past events the endpoint doesn't subscribe to.
+/// Nothing was sent, so health is untouched.
+pub async fn skip_events(
+    tx: &mut Tx,
+    id: Uuid,
+    through: i64,
+    next_attempt_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE webhook_endpoints SET delivered_through_id = $2, next_attempt_at = $3 \
+         WHERE id = $1 AND delivered_through_id < $2",
+    )
+    .bind(id)
+    .bind(through)
+    .bind(next_attempt_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Record a failure: the cursor stays; backoff and the 24-hour failing
 /// rule use the streak's first failure, read from the deliveries.
 pub async fn record_failure(
