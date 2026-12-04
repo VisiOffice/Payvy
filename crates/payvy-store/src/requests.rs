@@ -770,3 +770,144 @@ pub async fn vendor_keys(tx: &mut Tx, owner: Option<&str>) -> anyhow::Result<Vec
         })
         .collect())
 }
+
+// ── Workflow proposals ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestWorkflowProposal {
+    pub id: Uuid,
+    pub family_id: Option<Uuid>,
+    pub status: String,
+    pub name: String,
+    pub description: String,
+    pub outcome: String,
+    pub definition: Value,
+    pub reason: Option<String>,
+    pub proposed_by: String,
+    pub proposed_at: DateTime<Utc>,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub decline_reason: Option<String>,
+    pub created_workflow_id: Option<Uuid>,
+}
+
+fn proposal(r: &PgRow) -> RequestWorkflowProposal {
+    RequestWorkflowProposal {
+        id: r.get("id"),
+        family_id: r.get("family_id"),
+        status: r.get("status"),
+        name: r.get("name"),
+        description: r.get("description"),
+        outcome: r.get("outcome"),
+        definition: r.get("definition"),
+        reason: r.get("reason"),
+        proposed_by: r.get("proposed_by"),
+        proposed_at: r.get("proposed_at"),
+        decided_by: r.get("decided_by"),
+        decided_at: r.get("decided_at"),
+        decline_reason: r.get("decline_reason"),
+        created_workflow_id: r.get("created_workflow_id"),
+    }
+}
+
+pub struct NewProposal<'a> {
+    pub family_id: Option<Uuid>,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub outcome: &'a str,
+    pub definition: &'a Value,
+    pub reason: Option<&'a str>,
+    pub proposed_by: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+pub async fn insert_proposal(
+    tx: &mut Tx,
+    org: Uuid,
+    p: NewProposal<'_>,
+) -> anyhow::Result<RequestWorkflowProposal> {
+    let row = sqlx::query(concat!(
+        "INSERT INTO request_workflow_proposals (id, org_id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at) ",
+        "VALUES ($1,$2,$3,'proposed',$4,$5,$6,$7,$8,$9,$10) RETURNING ",
+        "id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at, decided_by, decided_at, decline_reason, created_workflow_id"
+    ))
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .bind(p.family_id)
+    .bind(p.name)
+    .bind(p.description)
+    .bind(p.outcome)
+    .bind(p.definition)
+    .bind(p.reason)
+    .bind(p.proposed_by)
+    .bind(p.now)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(proposal(&row))
+}
+
+pub async fn lock_proposal(
+    tx: &mut Tx,
+    id: Uuid,
+) -> anyhow::Result<Option<RequestWorkflowProposal>> {
+    let row = sqlx::query("SELECT id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at, decided_by, decided_at, decline_reason, created_workflow_id FROM request_workflow_proposals WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.as_ref().map(proposal))
+}
+
+pub async fn get_proposal(
+    tx: &mut Tx,
+    id: Uuid,
+) -> anyhow::Result<Option<RequestWorkflowProposal>> {
+    let row = sqlx::query("SELECT id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at, decided_by, decided_at, decline_reason, created_workflow_id FROM request_workflow_proposals WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.as_ref().map(proposal))
+}
+
+/// Open proposals, newest first.
+pub async fn open_proposals(tx: &mut Tx) -> anyhow::Result<Vec<RequestWorkflowProposal>> {
+    let rows = sqlx::query("SELECT id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at, decided_by, decided_at, decline_reason, created_workflow_id FROM request_workflow_proposals WHERE status='proposed' ORDER BY proposed_at DESC, id DESC")
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(rows.iter().map(proposal).collect())
+}
+
+/// Open proposals for one workflow family, newest first.
+pub async fn proposals_for_family(
+    tx: &mut Tx,
+    family_id: Uuid,
+) -> anyhow::Result<Vec<RequestWorkflowProposal>> {
+    let rows = sqlx::query("SELECT id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at, decided_by, decided_at, decline_reason, created_workflow_id FROM request_workflow_proposals WHERE family_id=$1 AND status='proposed' ORDER BY proposed_at DESC, id DESC")
+        .bind(family_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(rows.iter().map(proposal).collect())
+}
+
+pub async fn decide_proposal(
+    tx: &mut Tx,
+    id: Uuid,
+    status: &str,
+    decided_by: &str,
+    now: DateTime<Utc>,
+    decline_reason: Option<&str>,
+    created_workflow_id: Option<Uuid>,
+) -> anyhow::Result<Option<RequestWorkflowProposal>> {
+    let row = sqlx::query(concat!(
+        "UPDATE request_workflow_proposals SET status=$2, decided_by=$3, decided_at=$4, decline_reason=$5, created_workflow_id=$6 WHERE id=$1 RETURNING ",
+        "id, family_id, status, name, description, outcome, definition, reason, proposed_by, proposed_at, decided_by, decided_at, decline_reason, created_workflow_id"
+    ))
+    .bind(id)
+    .bind(status)
+    .bind(decided_by)
+    .bind(now)
+    .bind(decline_reason)
+    .bind(created_workflow_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(proposal))
+}

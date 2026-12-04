@@ -11,6 +11,7 @@ use payvy_server::{
 };
 use payvy_store::DEFAULT_ORG;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 fn member(name: &str) -> Actor {
     Actor::person(DEFAULT_ORG, name)
@@ -963,4 +964,300 @@ async fn finance_can_send_back_an_approved_request_missing_its_w9() {
     )
     .await
     .unwrap();
+}
+
+// ── Workflow proposals ──────────────────────────────────────────────────────
+
+fn propose_input(family: Option<&str>, name: &str, def: Value) -> Value {
+    let mut input = json!({
+        "name": name, "outcome": "new_vendor", "definition": def,
+        "reason": "Ops wants one form for every vendor",
+    });
+    if let Some(f) = family {
+        input["family_id"] = json!(f);
+    }
+    input
+}
+
+#[tokio::test]
+async fn an_agent_proposes_and_an_admin_accepts_v1() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    let prepare = agent("ops");
+
+    let proposed = commit(
+        &db.state,
+        &prepare,
+        "request_workflow.propose",
+        propose_input(None, "New vendor", new_vendor_def(true)),
+    )
+    .await
+    .unwrap();
+    let proposal = &proposed["result"]["proposal"];
+    assert_eq!(proposal["status"], "proposed");
+    let pid = proposal["id"].as_str().unwrap().to_owned();
+    assert!(
+        proposed["result"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("request_workflow.accept")
+    );
+
+    // Nothing is active yet, and an agent can't accept, decline, save,
+    // or archive. (accept/decline/archive are person-only.)
+    let list = commit(&db.state, &prepare, "request_workflow.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["workflows"], json!([]));
+    assert_eq!(list["result"]["proposals"].as_array().unwrap().len(), 1);
+    for (name, input) in [
+        ("request_workflow.accept", json!({ "proposal_id": pid })),
+        ("request_workflow.decline", json!({ "proposal_id": pid })),
+        (
+            "request_workflow.save",
+            propose_input(None, "New vendor", new_vendor_def(true)),
+        ),
+        ("request_workflow.archive", json!({ "workflow_id": pid })),
+    ] {
+        let e = commit(&db.state, &prepare, name, input).await.unwrap_err();
+        assert!(matches!(e, CommandError::PersonOnly(_)), "{name}: {e}");
+    }
+
+    // A read-only agent can't propose; non-Admin people can't either.
+    let read_only = Actor::connection(
+        DEFAULT_ORG,
+        Uuid::new_v4(),
+        "reader",
+        vec!["read".to_string()],
+    );
+    let e = commit(
+        &db.state,
+        &read_only,
+        "request_workflow.propose",
+        propose_input(None, "New vendor", new_vendor_def(true)),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, CommandError::Forbidden(_)), "{e}");
+    for who in ["pat", "cora", "olive"] {
+        let e = run(
+            &db,
+            who,
+            "request_workflow.propose",
+            propose_input(None, "New vendor", new_vendor_def(true)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, CommandError::Forbidden(_)), "{who}: {e}");
+        let e = run(
+            &db,
+            who,
+            "request_workflow.accept",
+            json!({ "proposal_id": pid }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, CommandError::Forbidden(_)), "{who}: {e}");
+        let e = run(
+            &db,
+            who,
+            "request_workflow.decline",
+            json!({ "proposal_id": pid }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, CommandError::Forbidden(_)), "{who}: {e}");
+    }
+
+    // A Vendor owner sees no proposals anywhere.
+    let inbox = run(&db, "olive", "inbox.get", json!({})).await.unwrap();
+    assert_eq!(inbox["request_workflow_proposals"], json!([]));
+    let list = run(&db, "olive", "request_workflow.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["proposals"], json!([]));
+
+    // The Admin sees it in the inbox and accepts it: v1 becomes active.
+    let inbox = run(&db, "frank", "inbox.get", json!({})).await.unwrap();
+    assert_eq!(
+        inbox["request_workflow_proposals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(inbox["count"].as_i64().unwrap() >= 1);
+    let accepted = run(
+        &db,
+        "frank",
+        "request_workflow.accept",
+        json!({ "proposal_id": pid }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["workflow"]["version"], 1);
+    assert_eq!(accepted["workflow"]["status"], "active");
+    assert_eq!(accepted["proposal"]["status"], "accepted");
+    assert_eq!(
+        accepted["proposal"]["created_workflow_id"],
+        accepted["workflow"]["id"]
+    );
+    let list = commit(&db.state, &prepare, "request_workflow.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["workflows"][0]["name"], "New vendor");
+    assert_eq!(list["result"]["proposals"], json!([]));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_declined_update_burns_no_version_and_in_flight_requests_keep_v1() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    let wf = save(&db, None, "new_vendor", new_vendor_def(true)).await;
+    let family = wf["family_id"].as_str().unwrap().to_owned();
+
+    // A request in flight under v1.
+    let r = run(
+        &db,
+        "olive",
+        "request.create",
+        json!({ "workflow_id": wf["id"], "core": core("Inflight", 50_000) }),
+    )
+    .await
+    .unwrap();
+    let req_id = r["request"]["id"].as_str().unwrap().to_owned();
+
+    // An agent proposes an update; the Admin declines it.
+    let mut def2 = new_vendor_def(true);
+    def2["sections"][1]["title"] = json!("Data and security v2");
+    let upd = commit(
+        &db.state,
+        &agent("ops"),
+        "request_workflow.propose",
+        propose_input(Some(&family), "New vendor", def2.clone()),
+    )
+    .await
+    .unwrap();
+    let pid = upd["result"]["proposal"]["id"].as_str().unwrap().to_owned();
+    let inbox = run(&db, "frank", "inbox.get", json!({})).await.unwrap();
+    let card = &inbox["request_workflow_proposals"][0];
+    assert_eq!(card["current"]["name"], "New vendor");
+    assert_eq!(card["current"]["version"], 1);
+    run(
+        &db,
+        "frank",
+        "request_workflow.decline",
+        json!({ "proposal_id": pid, "reason": "Needs the legal step" }),
+    )
+    .await
+    .unwrap();
+
+    // v1 is still active; a later accepted proposal becomes v2, not v3.
+    let list = commit(&db.state, &agent("ops"), "request_workflow.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["workflows"][0]["version"], 1);
+    let upd2 = commit(
+        &db.state,
+        &agent("ops"),
+        "request_workflow.propose",
+        propose_input(Some(&family), "New vendor", def2),
+    )
+    .await
+    .unwrap();
+    let pid2 = upd2["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let accepted = run(
+        &db,
+        "frank",
+        "request_workflow.accept",
+        json!({ "proposal_id": pid2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["workflow"]["version"], 2);
+
+    // The in-flight request is still pinned to v1.
+    let got = run(&db, "olive", "request.get", json!({ "request_id": req_id }))
+        .await
+        .unwrap();
+    assert_eq!(got["request"]["workflow_id"], wf["id"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn accepting_revalidates_named_approvers() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    let proposed = commit(
+        &db.state,
+        &agent("ops"),
+        "request_workflow.propose",
+        propose_input(None, "New vendor", new_vendor_def(true)),
+    )
+    .await
+    .unwrap();
+    let pid = proposed["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // ivan (a named approver) leaves the company.
+    run(&db, "frank", "person.remove", json!({ "actor": "ivan" }))
+        .await
+        .unwrap();
+    let e = run(
+        &db,
+        "frank",
+        "request_workflow.accept",
+        json!({ "proposal_id": pid }),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("ivan"), "{e}");
+    // The proposal is still open afterwards.
+    let inbox = run(&db, "frank", "inbox.get", json!({})).await.unwrap();
+    assert_eq!(
+        inbox["request_workflow_proposals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn proposals_are_not_visible_across_companies() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    company(&db).await;
+    commit(
+        &db.state,
+        &agent("ops"),
+        "request_workflow.propose",
+        propose_input(None, "New vendor", new_vendor_def(true)),
+    )
+    .await
+    .unwrap();
+    let other = db.add_org().await;
+    let outsider = Actor::administrator(other, "outsider");
+    let inbox = commit(&db.state, &outsider, "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["result"]["request_workflow_proposals"], json!([]));
+    let list = commit(&db.state, &outsider, "request_workflow.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["proposals"], json!([]));
+    db.drop().await;
 }

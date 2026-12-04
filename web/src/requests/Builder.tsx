@@ -23,6 +23,8 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import { useCan } from '../permissions';
 import { useDraft } from './draft';
+import { ProposalSummary, ProposalHeadline, type RequestProposalItem } from './ProposalSummary';
+import { ReasonDialog } from '../inbox/ReasonDialog';
 import {
   CORE_FIELD_LABELS, DOC_KINDS, OUTCOMES, describe, fieldsOf, problems, slug,
   type ApprovalStep, type Definition, type FieldType, type FormField, type FormSection, type Op, type Outcome,
@@ -46,13 +48,16 @@ export function RequestWorkflows() {
   const can = useCan();
   const admin = can('request_workflow.save');
   const [rows, setRows] = useState<RequestWorkflow[] | null>(null);
+  const [proposals, setProposals] = useState<RequestProposalItem[]>([]);
+  const [declining, setDeclining] = useState<RequestProposalItem | null>(null);
+  const toast = useToast();
   const [people, setPeople] = useState<PersonName[]>([]);
   const [editing, setEditing] = useState<Draft | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    run<{ workflows: RequestWorkflow[] }>('request_workflow.list', { include_archived: admin })
-      .then(r => setRows(r.result.workflows), e => setError(e.message));
+    run<{ workflows: RequestWorkflow[]; proposals?: RequestProposalItem[] }>('request_workflow.list', { include_archived: admin })
+      .then(r => { setRows(r.result.workflows); setProposals(r.result.proposals ?? []); }, e => setError(e.message));
   }, [admin]);
   useEffect(load, [load]);
   useEffect(() => { run<{ people: PersonName[] }>('request.people', {}).then(r => setPeople(r.result.people), () => {}); }, []);
@@ -82,6 +87,53 @@ export function RequestWorkflows() {
       {error && <Banner status="error" title="Couldn't load request workflows" description={error} />}
       {!rows && !error && <Spinner label="Loading" />}
       {rows && rows.length === 0 && <Text type="supporting">No request workflows yet.</Text>}
+      {admin && proposals.length > 0 && (
+        <VStack gap={3}>
+          <Heading level={2}>Open proposals</Heading>
+          <Text type="supporting">
+            Proposed workflows wait here until an Admin accepts or declines them. Accepting activates exactly what was proposed.
+          </Text>
+          {proposals.map(item => (
+            <Card key={item.proposal.id}>
+              <VStack gap={3}>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Heading level={3}>{item.proposal.name}</Heading>
+                  <ProposalHeadline item={item} />
+                </HStack>
+                {item.proposal.description && <Text type="supporting">{item.proposal.description}</Text>}
+                <Text type="supporting">
+                  Proposed by {name(item.proposal.proposed_by)} on {item.proposal.proposed_at.slice(0, 10)}
+                  {item.proposal.reason ? `: ${item.proposal.reason}` : ''}
+                </Text>
+                <ProposalSummary definition={item.proposal.definition} name={name} />
+                <HStack gap={2} hAlign="end">
+                  <Button label="Decline" variant="ghost" onClick={() => setDeclining(item)} />
+                  <Button label="Accept" variant="primary" clickAction={async () => {
+                    await run('request_workflow.accept', { proposal_id: item.proposal.id });
+                    toast({ body: `${item.proposal.name} is now active` });
+                    load();
+                  }} />
+                </HStack>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
+      {declining && (
+        <ReasonDialog
+          title={`Decline \u201c${declining.proposal.name}\u201d?`}
+          subtitle="Nothing changes; the current request workflow stays as it is."
+          actionLabel="Decline"
+          isRequired={false}
+          onClose={() => setDeclining(null)}
+          onSubmit={async (reason) => {
+            await run('request_workflow.decline', { proposal_id: declining.proposal.id, ...(reason ? { reason } : {}) });
+            toast({ body: 'Declined' });
+            setDeclining(null);
+            load();
+          }}
+        />
+      )}
       {rows?.map(w => (
         <Card key={w.family_id}>
           <VStack gap={2}>

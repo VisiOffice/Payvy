@@ -20,6 +20,7 @@ import { run } from '../api/client';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill, type BillItem, type Inbox as InboxData, type PayeeChange, type WorkflowProposal } from '../inbox/types';
+import { ProposalSummary, ProposalHeadline, type RequestProposalItem } from '../requests/ProposalSummary';
 import { DueText } from '../Due';
 import { date, dueLabel, money } from '../money';
 import { describeStep, type Names } from '../workflow';
@@ -32,6 +33,7 @@ type Open =
   | { kind: 'reject'; bill: Bill }
   | { kind: 'decline_payee'; change: PayeeChange }
   | { kind: 'decline_workflow'; proposal: WorkflowProposal }
+  | { kind: 'decline_request_workflow'; item: RequestProposalItem }
   | null;
 
 export function Inbox() {
@@ -181,6 +183,26 @@ export function Inbox() {
         </VStack>
       )}
 
+      {data && (view === 'all' || view === 'changes') && (data.request_workflow_proposals?.length ?? 0) > 0 && (
+        <VStack gap={3}>
+          <Heading level={2}>Request workflow proposals</Heading>
+          {data.request_workflow_proposals.map((item) => (
+            <RequestProposalCard
+              key={item.proposal.id}
+              item={item}
+              names={names}
+              onAccept={() =>
+                act(
+                  () => run('request_workflow.accept', { proposal_id: item.proposal.id }),
+                  item.current ? `Bills and requests now follow the new version of ${item.proposal.name}` : `${item.proposal.name} is now an active request workflow`,
+                )
+              }
+              onDecline={() => setOpen({ kind: 'decline_request_workflow', item })}
+            />
+          ))}
+        </VStack>
+      )}
+
       {data && (view === 'all' || view === 'changes') && ((data.requests?.length ?? 0) + (data.requests_sent_back?.length ?? 0)) > 0 && (
         <VStack gap={3}>
           <Heading level={2}>Requests</Heading>
@@ -226,6 +248,25 @@ export function Inbox() {
               () =>
                 run('vendor.decline_payee', {
                   proposal_id: open.change.proposal.id,
+                  ...(reason ? { reason } : {}),
+                }),
+              'Declined',
+            )
+          }
+        />
+      )}
+      {open?.kind === 'decline_request_workflow' && (
+        <ReasonDialog
+          title={`Decline \u201c${open.item.proposal.name}\u201d?`}
+          subtitle="Nothing changes; the current request workflow stays as it is."
+          actionLabel="Decline"
+          isRequired={false}
+          onClose={() => setOpen(null)}
+          onSubmit={(reason) =>
+            act(
+              () =>
+                run('request_workflow.decline', {
+                  proposal_id: open.item.proposal.id,
                   ...(reason ? { reason } : {}),
                 }),
               'Declined',
@@ -355,6 +396,41 @@ function PayeeCard({
   );
 }
 
+function RequestProposalCard({
+  item,
+  names,
+  onAccept,
+  onDecline,
+}: {
+  item: RequestProposalItem;
+  names: Names;
+  onAccept: () => Promise<void>;
+  onDecline: () => void;
+}) {
+  const p = item.proposal;
+  return (
+    <Card>
+      <VStack gap={3}>
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Text weight="semibold">{p.name}</Text>
+          <ProposalHeadline item={item} />
+        </HStack>
+        {p.description && <Text type="supporting">{p.description}</Text>}
+        <Text type="supporting">
+          Proposed by {names(p.proposed_by)} on {date(p.proposed_at)}
+          {p.reason ? `: ${p.reason}` : ''}
+        </Text>
+        <ProposalSummary definition={p.definition} name={names} />
+        <HStack gap={2} hAlign="end">
+          <Button label="Open in settings" variant="ghost" href="/settings/workflows?tab=requests" />
+          <Button label="Decline" variant="ghost" onClick={onDecline} />
+          <Button label="Accept" variant="primary" clickAction={onAccept} />
+        </HStack>
+      </VStack>
+    </Card>
+  );
+}
+
 function WorkflowCard({
   proposal,
   names,
@@ -415,7 +491,7 @@ function Steps({ title, steps }: { title: string; steps: string[] }) {
 
 /** Proposals and requests waiting on this person. */
 function changes(d: InboxData) {
-  return d.payee_changes.length + d.workflow_proposals.length + (d.requests?.length ?? 0) + (d.requests_sent_back?.length ?? 0);
+  return d.payee_changes.length + d.workflow_proposals.length + (d.request_workflow_proposals?.length ?? 0) + (d.requests?.length ?? 0) + (d.requests_sent_back?.length ?? 0);
 }
 
 function RequestCard({ r, names }: { r: RequestSummary; names: Names }) {

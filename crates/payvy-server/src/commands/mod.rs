@@ -481,6 +481,9 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "request_workflow.list" => requests::list_workflows(cx, parse(input)?).await,
         "request_workflow.get" => requests::get_workflow(cx, parse(input)?).await,
         "request_workflow.save" => requests::save_workflow(cx, parse(input)?).await,
+        "request_workflow.propose" => requests::propose_workflow(cx, parse(input)?).await,
+        "request_workflow.accept" => requests::accept_workflow(cx, parse(input)?).await,
+        "request_workflow.decline" => requests::decline_workflow(cx, parse(input)?).await,
         "request_workflow.archive" => requests::archive_workflow(cx, parse(input)?).await,
         "request.people" => {
             let _: Empty = parse(input)?;

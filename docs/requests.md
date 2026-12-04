@@ -41,6 +41,22 @@ Saving makes a new immutable version and retires the active one. A request keeps
 it started under; archiving stops new requests and leaves those in flight alone. "Start from
 New Vendor template" loads `new_vendor_template()`.
 
+### Proposals
+
+An agent with prepare scope (or an Admin person) can draft a whole workflow with
+`request_workflow.propose` — the same name, outcome, and definition `request_workflow.save`
+takes, plus an optional reason. It runs all of save's checks (definition, named approvers,
+no-op against the active version) and stores the draft in `request_workflow_proposals`; nothing
+becomes active. Open proposals appear in Waiting on you and under an **Open proposals** section
+in Settings › Workflows › Request workflows, with the full proposed form, steps, and completion
+settings.
+
+An Admin accepts (`request_workflow.accept`, person-only) or declines
+(`request_workflow.decline`, person-only, with an optional reason). Acceptance re-validates the
+definition and named approvers, then creates the new version through the same transaction as
+`save`, so requests in flight keep their pinned version. Declining burns no version number.
+Proposals are never shown to VendorOwner-only callers.
+
 ## A request's life
 
 `draft` → `submitted` → (`sent_back` → `submitted` …) → `completed`, or `declined` or

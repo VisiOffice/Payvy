@@ -360,7 +360,7 @@ pub(crate) async fn visible_vendor(
 
 // ── Views ───────────────────────────────────────────────────────────────────
 
-fn workflow_view(w: &st::RequestWorkflow) -> Value {
+pub(crate) fn workflow_view(w: &st::RequestWorkflow) -> Value {
     json!({
         "id": w.id, "family_id": w.family_id, "version": w.version, "status": w.status,
         "name": w.name, "description": w.description, "outcome": w.outcome,
@@ -467,7 +467,26 @@ pub struct ListWorkflows {
 pub async fn list_workflows(cx: &mut Cx<'_>, input: ListWorkflows) -> Result<Value, CommandError> {
     let archived = input.include_archived && is_admin(cx);
     let rows = st::list_workflows(&mut cx.tx, archived).await?;
-    Ok(json!({ "workflows": rows.iter().map(workflow_view).collect::<Vec<_>>() }))
+    // Open proposals go only to callers who could propose or accept
+    // them (Admin people and company-wide agents), never to a
+    // VendorOwner-only caller.
+    let mut proposals = Vec::new();
+    if cx.can("request_workflow.accept") || cx.can("request_workflow.propose") {
+        for p in st::open_proposals(&mut cx.tx).await? {
+            let current = match p.family_id {
+                Some(family) => st::active_workflow(&mut cx.tx, family).await?,
+                None => None,
+            };
+            proposals.push(json!({
+                "proposal": proposal_view(&p),
+                "current": current.map(|w| workflow_view(&w)),
+            }));
+        }
+    }
+    Ok(
+        json!({ "workflows": rows.iter().map(workflow_view).collect::<Vec<_>>(),
+               "proposals": proposals }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -518,33 +537,40 @@ pub async fn get_workflow(cx: &mut Cx<'_>, input: GetWorkflow) -> Result<Value, 
     } else {
         vec![]
     };
-    Ok(json!({ "workflow": workflow_view(&w), "versions": versions }))
+    let proposals = if is_admin(cx) || cx.actor.kind == ActorKind::Agent {
+        st::proposals_for_family(&mut cx.tx, w.family_id)
+            .await?
+            .iter()
+            .map(proposal_view)
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+    Ok(json!({ "workflow": workflow_view(&w), "versions": versions, "proposals": proposals }))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SaveWorkflow {
-    family_id: Option<Uuid>,
-    name: String,
-    #[serde(default)]
-    description: String,
+/// The checks every way of making a workflow live (or proposing one)
+/// shares: the definition validates for its outcome, and every named
+/// step approver is a person in this company.
+async fn validate_workflow(
+    cx: &mut Cx<'_>,
+    raw_name: &str,
+    raw_description: &str,
     outcome: Outcome,
-    definition: Value,
-}
-
-pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value, CommandError> {
-    let name = text(Some(input.name))
+    definition: &Value,
+) -> Result<(String, String, RequestWorkflowDef, Value), CommandError> {
+    let name = text(Some(raw_name.to_owned()))
         .filter(|n| n.chars().count() <= 120)
         .ok_or_else(|| CommandError::Invalid("name is 1-120 characters".into()))?;
-    let description = input.description.trim().to_owned();
+    let description = raw_description.trim().to_owned();
     if description.chars().count() > 2000 {
         return Err(CommandError::Invalid(
             "description is at most 2,000 characters".into(),
         ));
     }
-    let def: RequestWorkflowDef = serde_json::from_value(input.definition)
+    let def: RequestWorkflowDef = serde_json::from_value(definition.clone())
         .map_err(|e| CommandError::Invalid(format!("definition: {e}")))?;
-    def.validate(input.outcome)
+    def.validate(outcome)
         .map_err(|e| CommandError::Invalid(e.to_string()))?;
     let people = st::people_names(&mut cx.tx).await?;
     let missing: Vec<&str> = def
@@ -559,8 +585,22 @@ pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value
         )));
     }
     let stored = serde_json::to_value(&def).map_err(anyhow::Error::from)?;
+    Ok((name, description, def, stored))
+}
 
-    let (family_id, version, before) = match input.family_id {
+/// Creates the next version of a family (or v1 of a new one), retiring
+/// the active version. The save transaction shared by
+/// `request_workflow.save` and accepting a proposal.
+#[allow(clippy::too_many_arguments)]
+async fn create_workflow_version(
+    cx: &mut Cx<'_>,
+    family_id: Option<Uuid>,
+    name: &str,
+    description: &str,
+    outcome: Outcome,
+    stored: &Value,
+) -> Result<st::RequestWorkflow, CommandError> {
+    let (family_id, version, before) = match family_id {
         None => (Uuid::new_v4(), 1, None),
         Some(family) => {
             st::lock_family(&mut cx.tx, family).await?;
@@ -570,7 +610,7 @@ pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value
             if latest.family_id != family {
                 return Err(CommandError::NotFound("request workflow"));
             }
-            if latest.outcome != input.outcome.as_str() {
+            if latest.outcome != outcome.as_str() {
                 return Err(CommandError::Conflict(format!(
                     "this workflow's outcome is {}; start a new workflow for a different outcome",
                     latest.outcome
@@ -579,7 +619,7 @@ pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value
             if latest.status == "active"
                 && latest.name == name
                 && latest.description == description
-                && latest.definition == stored
+                && latest.definition == *stored
             {
                 return Err(CommandError::Conflict(
                     "nothing changed: that is already the active version".into(),
@@ -595,10 +635,10 @@ pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value
         NewWorkflow {
             family_id,
             version,
-            name: &name,
-            description: &description,
-            outcome: input.outcome.as_str(),
-            definition: &stored,
+            name,
+            description,
+            outcome: outcome.as_str(),
+            definition: stored,
             created_by: &cx.actor.name,
             now: cx.now,
         },
@@ -611,7 +651,232 @@ pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value
                 "previous_version": before, "name": w.name, "outcome": w.outcome }),
     )
     .await?;
+    Ok(w)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveWorkflow {
+    family_id: Option<Uuid>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    outcome: Outcome,
+    definition: Value,
+}
+
+pub async fn save_workflow(cx: &mut Cx<'_>, input: SaveWorkflow) -> Result<Value, CommandError> {
+    let (name, description, _def, stored) = validate_workflow(
+        cx,
+        &input.name,
+        &input.description,
+        input.outcome,
+        &input.definition,
+    )
+    .await?;
+    let w = create_workflow_version(
+        cx,
+        input.family_id,
+        &name,
+        &description,
+        input.outcome,
+        &stored,
+    )
+    .await?;
     Ok(json!({ "workflow": workflow_view(&w) }))
+}
+
+pub(crate) fn proposal_view(p: &st::RequestWorkflowProposal) -> Value {
+    json!({
+        "id": p.id, "family_id": p.family_id, "status": p.status, "name": p.name,
+        "description": p.description, "outcome": p.outcome, "definition": p.definition,
+        "reason": p.reason, "proposed_by": p.proposed_by, "proposed_at": p.proposed_at,
+        "decided_by": p.decided_by, "decided_at": p.decided_at,
+        "decline_reason": p.decline_reason, "created_workflow_id": p.created_workflow_id,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeWorkflow {
+    family_id: Option<Uuid>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    outcome: Outcome,
+    definition: Value,
+    reason: Option<String>,
+}
+
+/// Draft a request workflow for an Admin to accept or decline. Agents
+/// with prepare scope and Admin people may propose; nothing becomes
+/// active until an Admin accepts with `request_workflow.accept`.
+pub async fn propose_workflow(
+    cx: &mut Cx<'_>,
+    input: ProposeWorkflow,
+) -> Result<Value, CommandError> {
+    let (name, description, _def, stored) = validate_workflow(
+        cx,
+        &input.name,
+        &input.description,
+        input.outcome,
+        &input.definition,
+    )
+    .await?;
+    if let Some(family) = input.family_id {
+        let latest = st::latest_workflow(&mut cx.tx, family)
+            .await?
+            .ok_or(CommandError::NotFound("request workflow"))?;
+        if latest.family_id != family {
+            return Err(CommandError::NotFound("request workflow"));
+        }
+        if latest.outcome != input.outcome.as_str() {
+            return Err(CommandError::Conflict(format!(
+                "this workflow's outcome is {}; start a new workflow for a different outcome",
+                latest.outcome
+            )));
+        }
+        if latest.status == "active"
+            && latest.name == name
+            && latest.description == description
+            && latest.definition == stored
+        {
+            return Err(CommandError::Conflict(
+                "nothing changed: that is already the active version".into(),
+            ));
+        }
+    }
+    let reason = text(input.reason);
+    let proposal = st::insert_proposal(
+        &mut cx.tx,
+        cx.org,
+        st::NewProposal {
+            family_id: input.family_id,
+            name: &name,
+            description: &description,
+            outcome: input.outcome.as_str(),
+            definition: &stored,
+            reason: reason.as_deref(),
+            proposed_by: &cx.actor.name,
+            now: cx.now,
+        },
+    )
+    .await?;
+    cx.emit(
+        "request_workflow.proposed",
+        proposal.id,
+        json!({ "proposal_id": proposal.id, "family_id": proposal.family_id,
+                "name": proposal.name, "outcome": proposal.outcome,
+                "proposed_by": proposal.proposed_by, "reason": proposal.reason }),
+    )
+    .await?;
+    Ok(json!({ "proposal": proposal_view(&proposal),
+        "next": "An Admin accepts it with request_workflow.accept, or declines it with request_workflow.decline." }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptWorkflow {
+    proposal_id: Uuid,
+}
+
+/// Accept a proposal: re-validate it (people may have been removed
+/// since it was proposed), then create the workflow version exactly as
+/// proposed and mark the proposal accepted. Admin, person-only.
+pub async fn accept_workflow(
+    cx: &mut Cx<'_>,
+    input: AcceptWorkflow,
+) -> Result<Value, CommandError> {
+    let proposal = st::lock_proposal(&mut cx.tx, input.proposal_id)
+        .await?
+        .ok_or(CommandError::NotFound("request workflow proposal"))?;
+    if proposal.status != "proposed" {
+        return Err(CommandError::Conflict(format!(
+            "this proposal has already been {}",
+            proposal.status
+        )));
+    }
+    let outcome = outcome_of(&proposal.outcome)?;
+    let (name, description, _def, stored) = validate_workflow(
+        cx,
+        &proposal.name,
+        &proposal.description,
+        outcome,
+        &proposal.definition,
+    )
+    .await?;
+    let w = create_workflow_version(
+        cx,
+        proposal.family_id,
+        &name,
+        &description,
+        outcome,
+        &stored,
+    )
+    .await?;
+    let decided = st::decide_proposal(
+        &mut cx.tx,
+        proposal.id,
+        "accepted",
+        &cx.actor.name,
+        cx.now,
+        None,
+        Some(w.id),
+    )
+    .await?
+    .ok_or(CommandError::NotFound("request workflow proposal"))?;
+    cx.emit(
+        "request_workflow.accepted",
+        proposal.id,
+        json!({ "proposal_id": proposal.id, "workflow_id": w.id,
+                "family_id": w.family_id, "version": w.version,
+                "decided_by": cx.actor.name }),
+    )
+    .await?;
+    Ok(json!({ "proposal": proposal_view(&decided), "workflow": workflow_view(&w) }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclineWorkflow {
+    proposal_id: Uuid,
+    reason: Option<String>,
+}
+
+/// Decline a proposal. Admin, person-only.
+pub async fn decline_workflow(
+    cx: &mut Cx<'_>,
+    input: DeclineWorkflow,
+) -> Result<Value, CommandError> {
+    let proposal = st::lock_proposal(&mut cx.tx, input.proposal_id)
+        .await?
+        .ok_or(CommandError::NotFound("request workflow proposal"))?;
+    if proposal.status != "proposed" {
+        return Err(CommandError::Conflict(format!(
+            "this proposal has already been {}",
+            proposal.status
+        )));
+    }
+    let reason = text(input.reason);
+    let decided = st::decide_proposal(
+        &mut cx.tx,
+        proposal.id,
+        "declined",
+        &cx.actor.name,
+        cx.now,
+        reason.as_deref(),
+        None,
+    )
+    .await?
+    .ok_or(CommandError::NotFound("request workflow proposal"))?;
+    cx.emit(
+        "request_workflow.declined",
+        proposal.id,
+        json!({ "proposal_id": proposal.id, "family_id": proposal.family_id,
+                "decided_by": cx.actor.name, "reason": reason }),
+    )
+    .await?;
+    Ok(json!({ "proposal": proposal_view(&decided) }))
 }
 
 #[derive(Deserialize)]

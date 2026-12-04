@@ -3,7 +3,7 @@
 // approves and creates it.
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { signedOut, state } from './api';
+import { agent, signedOut, state } from './api';
 import { BASE_URL, ROOT } from './env';
 import { linkAfter, logMark } from './mail';
 
@@ -120,4 +120,42 @@ test('the request workflow builder keeps what a person types', async ({ page }) 
   await select(page, 'When approved', /^Existing vendor/);
   await expect(page.getByText('Require a W-9 or W-8 before the vendor is created')).toHaveCount(0);
   await expect(page.getByText(/Requiring a W-9/)).toHaveCount(0);
+});
+
+test('an agent proposes a request workflow and an admin accepts it', async ({ page }, info) => {
+  test.setTimeout(90_000);
+  await agent('request_workflow.propose', {
+    name: 'Vendor intake (proposed)',
+    outcome: 'new_vendor',
+    reason: 'One form for every new vendor',
+    definition: {
+      sections: [{
+        id: 'docs', title: 'Documents',
+        fields: [{ id: 'w9', label: 'W-9', type: 'file', doc_kind: 'w9', required: true }],
+      }],
+      steps: [{ id: 'finance', label: 'Finance' }],
+      complete: { mode: 'manual', require_w9: true },
+    },
+  });
+
+  // Waiting on you shows the proposal; the Admin accepts it there.
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Request workflow proposals' })).toBeVisible();
+  await expect(page.getByText('Vendor intake (proposed)', { exact: true })).toBeVisible();
+  await expect(page.getByText('New request workflow', { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('request-proposal-inbox.png'), fullPage: true });
+
+  // Settings shows the same open proposal with the full form.
+  await page.goto('/settings/workflows?tab=requests');
+  await expect(page.getByRole('heading', { name: 'Open proposals' })).toBeVisible();
+  await expect(page.getByText('Documents', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Accept' }).click();
+  await expect(page.getByRole('heading', { name: 'Vendor intake (proposed)', level: 3 })).toBeVisible();
+  await expect(page.getByText('v1', { exact: true })).toBeVisible();
+
+  // It is selectable in New request.
+  await page.goto('/requests');
+  await page.getByRole('button', { name: 'New request' }).click();
+  await page.getByRole('dialog').getByText('Vendor intake (proposed)', { exact: true }).click();
+  await expect(page).toHaveURL(/\/requests\/[0-9a-f-]+$/);
 });

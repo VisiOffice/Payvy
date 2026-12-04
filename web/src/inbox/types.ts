@@ -64,6 +64,7 @@ export interface Inbox {
   bills: BillItem[];
   payee_changes: PayeeChange[];
   workflow_proposals: WorkflowProposal[];
+  request_workflow_proposals: import('../requests/ProposalSummary').RequestProposalItem[];
   /** Requests on a step you review, or approved and waiting for you to complete. */
   requests?: import('../requests/model').RequestSummary[];
   /** Your own requests, sent back to you for changes. */
