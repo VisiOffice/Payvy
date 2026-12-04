@@ -1,6 +1,9 @@
 // The default workflow, edited here, and the vendors that don't follow it.
 // A vendor's own workflow is edited on its page.
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { RequestWorkflows } from '../requests/Builder';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Link } from '@astryxdesign/core/Link';
@@ -25,6 +28,27 @@ const columns: TableColumn<VendorSummary>[] = [
 ];
 
 export function Workflows() {
+  const [params, setParams] = useSearchParams();
+  const tab = params.get('tab') === 'requests' ? 'requests' : 'bills';
+  return (
+    <Page
+      title="Workflows"
+      description={tab === 'bills'
+        ? "The path each bill takes before it's paid. Every vendor follows the default unless it has its own, which you set on the vendor's page. A bill keeps the workflow it arrived under."
+        : 'Intake forms for asking for a vendor, and the approvals each request goes through before the vendor is created.'}
+    >
+      <TabList value={tab} onChange={v => setParams(v === 'bills' ? {} : { tab: v }, { replace: true })} hasDivider role="tablist">
+        <Tab value="bills" label="Bill workflows" panelId="workflows-bills" />
+        <Tab value="requests" label="Request workflows" panelId="workflows-requests" />
+      </TabList>
+      <div role="tabpanel" id={tab === 'bills' ? 'workflows-bills' : 'workflows-requests'}>
+        {tab === 'bills' ? <BillWorkflows /> : <RequestWorkflows />}
+      </div>
+    </Page>
+  );
+}
+
+function BillWorkflows() {
   const [base, setBase] = useState<Current | null>(null);
   const [people, setPeople] = useState<PersonOption[] | null>(null);
   const [exceptions, setExceptions] = useState<VendorSummary[] | null>(null);
@@ -45,10 +69,7 @@ export function Workflows() {
   }, [loadBase]);
 
   return (
-    <Page
-      title="Workflows"
-      description="The path each bill takes before it's paid. Every vendor follows the default unless it has its own, which you set on the vendor's page. A bill keeps the workflow it arrived under."
-    >
+    <VStack gap={6}>
       {error && <Banner status="error" title="Couldn't load workflows" description={error} />}
       {!error && (!base || !people) && <Spinner label="Loading" />}
 
@@ -71,6 +92,6 @@ export function Workflows() {
           )}
         </VStack>
       )}
-    </Page>
+    </VStack>
   );
 }

@@ -36,11 +36,15 @@ import { date } from '../money';
 import { describeStep, type Current } from '../workflow';
 import { Builder, loadPeople } from '../workflows/Builder';
 import type { PersonOption } from '../workflows/StepEditor';
+import { DocumentLink } from '../requests/Form';
+import { LIFECYCLE, type RequestSummary, type VendorDocument } from '../requests/model';
 
 type VendorTab = 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
 interface VendorDetail {
-  vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never' };
+  vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
+  documents?: VendorDocument[];
+  requests?: RequestSummary[];
   accounts: { id: string; account_number: string; location: string | null }[];
   workflow: Current;
   auto_pay_limit: Parameters<typeof VendorAutoPayLimit>[0]['limit'];
@@ -63,7 +67,14 @@ interface VendorDetail {
   }[];
 }
 
+/** Company-wide roles see everything about a vendor; a Vendor owner alone
+ *  sees what's theirs to see of the vendors they own. */
 export function VendorPage() {
+  const can = useCan();
+  return can('bill.list') ? <CompanyVendorPage /> : <OwnedVendorPage />;
+}
+
+function CompanyVendorPage() {
   const can = useCan();
   const { me } = useSession();
   const { id = '' } = useParams();
@@ -184,6 +195,7 @@ export function VendorPage() {
       description={
         <>
           {vendor.email ? `${vendor.email} · ` : ''}
+          {vendor.owner_actor ? `Owner: ${people.find(p => p.value === vendor.owner_actor)?.label ?? vendor.owner_actor} · ` : ''}
           {vendor.terms_days == null
             ? 'No payment terms: a bill is due when its invoice says'
             : `Net ${vendor.terms_days}: a bill is due ${vendor.terms_days} days after its invoice date`}
@@ -280,6 +292,7 @@ export function VendorPage() {
                 </VStack>
               </Card>
             </VStack>
+            <VendorPaperwork documents={detail.documents ?? []} requests={detail.requests ?? []} />
           </VStack>
         </div>
       )}
@@ -287,6 +300,10 @@ export function VendorPage() {
       {tab === 'payment' && (
         <div role="tabpanel" id="vendor-payment">
           <VStack gap={6}>
+            {params.get('invite') === '1' && !active && (
+              <Banner status="info" title={`Ask ${vendor.name} for their bank details`}
+                description={`Send ${vendor.email ?? 'the vendor'} an invite below to enter their own bank details, or link a recipient you already have in your bank. Payvy never asks for account numbers in a request.`} />
+            )}
             <HStack gap={6} wrap="wrap" vAlign="start">
               <VStack gap={3} width={420} maxWidth="100%">
                 <Heading level={2}>Paid to</Heading>
@@ -393,6 +410,62 @@ export function VendorPage() {
           }}
         />
       )}
+    </Page>
+  );
+}
+
+/** Documents from onboarding and later requests, and the requests themselves. */
+function VendorPaperwork({ documents, requests }: { documents: VendorDocument[]; requests: RequestSummary[] }) {
+  if (!documents.length && !requests.length) return null;
+  return (
+    <HStack gap={6} wrap="wrap" vAlign="start">
+      {documents.length > 0 && <VStack gap={3} width={420} maxWidth="100%">
+        <Heading level={2}>Documents</Heading>
+        <Card><VStack gap={2}>{documents.map(d => <DocumentLink key={d.id} d={d} />)}</VStack></Card>
+      </VStack>}
+      {requests.length > 0 && <VStack gap={3} width={420} maxWidth="100%">
+        <Heading level={2}>Requests</Heading>
+        <Card><VStack gap={2}>{requests.map(r => <HStack key={r.id} gap={2} vAlign="center">
+          <Link href={`/requests/${r.id}`}>{r.workflow.name}</Link>
+          <Badge label={LIFECYCLE[r.lifecycle].label} variant={LIFECYCLE[r.lifecycle].variant} />
+          <Text type="supporting">{date(r.created_at)}</Text>
+        </HStack>)}</VStack></Card>
+      </VStack>}
+    </HStack>
+  );
+}
+
+interface OwnedDetail {
+  vendor: { id: string; name: string; email: string | null; terms_days: number | null; owner_actor: string | null; payment_setup: 'ready' | 'invite_pending' | 'not_set' };
+  documents: VendorDocument[];
+  requests: RequestSummary[];
+}
+
+/** What a Vendor owner sees of a vendor they own: who it is, whether it can
+ *  be paid, and its paperwork. No bills, banks or company figures. */
+function OwnedVendorPage() {
+  const { id = '' } = useParams();
+  const [detail, setDetail] = useState<OwnedDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    run<OwnedDetail>('vendor.get', { vendor_id: id }).then(r => setDetail(r.result), e => setError(e.message));
+  }, [id]);
+  if (error) return <Page title="Vendor"><Banner status="error" title="Couldn't load this vendor" description={error} /></Page>;
+  if (!detail) return <Page title=""><Spinner label="Loading" /></Page>;
+  const v = detail.vendor;
+  const setup = { ready: 'Ready to pay', invite_pending: 'Bank details invite sent', not_set: 'Not set up yet' }[v.payment_setup];
+  return (
+    <Page title={v.name}
+      above={<Breadcrumbs><BreadcrumbItem href="/vendors">Vendors</BreadcrumbItem><BreadcrumbItem isCurrent>{v.name}</BreadcrumbItem></Breadcrumbs>}
+      actions={<Button label="New request" variant="secondary" href="/requests" />}>
+      <VStack gap={6}>
+        <Card maxWidth={560}><MetadataList>
+          <MetadataListItem label="Billing email">{v.email ?? '—'}</MetadataListItem>
+          <MetadataListItem label="Terms">{v.terms_days == null ? '—' : `Net ${v.terms_days}`}</MetadataListItem>
+          <MetadataListItem label="Payment details">{setup}</MetadataListItem>
+        </MetadataList></Card>
+        <VendorPaperwork documents={detail.documents} requests={detail.requests} />
+      </VStack>
     </Page>
   );
 }

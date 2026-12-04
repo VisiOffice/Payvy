@@ -380,6 +380,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/commands/{name}", post(run_command))
         .route("/api/documents/{id}/file", get(document_file))
         .route("/api/documents/{id}/cover", get(document_cover))
+        .route("/api/vendor-documents/{id}/file", get(vendor_document_file))
         // A 25 MB document arrives as about 34 MB of base64 in JSON.
         .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
@@ -718,6 +719,77 @@ async fn run_command(
 /// so the storage bucket needs no CORS. Only PDFs and images are stored
 /// (`documents::check`); they're served inline with no sniffing, and a
 /// sandbox in case a browser renders one as a page.
+/// Bill documents are the company's business: a person needs a role with
+/// company-wide access (a Vendor owner alone doesn't have one). "Not found"
+/// rather than "forbidden", so ids can't be probed.
+async fn company_reader(tx: &mut payvy_store::Tx, actor: &Actor) -> Result<(), CommandError> {
+    if actor.kind == payvy_store::ActorKind::Person {
+        let roles = permissions::roles(tx, actor).await?;
+        if !payvy_domain::permissions::Permission::Read.allows(&roles) {
+            return Err(CommandError::NotFound("document"));
+        }
+    }
+    Ok(())
+}
+
+/// A file attached to a request or filed with a vendor. Whoever can read
+/// that request (`request.get`) or vendor (`vendor.get`) can open it; the
+/// commands decide, so the rule lives in one place.
+async fn vendor_document_file(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, CommandError> {
+    let storage = state
+        .storage
+        .as_deref()
+        .ok_or(CommandError::NotConfigured("document storage"))?;
+    let mut tx = state.store.begin(actor.org_id).await?;
+    let doc = payvy_store::requests::get_vendor_document(&mut tx, id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+    tx.rollback().await.map_err(anyhow::Error::from)?;
+    let readable = |name: &'static str, input: serde_json::Value| {
+        let state = &state;
+        let actor = &actor;
+        async move {
+            commands::run(
+                state,
+                actor,
+                name,
+                input,
+                commands::Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await
+            .is_ok()
+        }
+    };
+    let ok = match (doc.request_id, doc.vendor_id) {
+        (Some(r), _) if readable("request.get", serde_json::json!({ "request_id": r })).await => {
+            true
+        }
+        (_, Some(v)) => readable("vendor.get", serde_json::json!({ "vendor_id": v })).await,
+        _ => false,
+    };
+    if !ok {
+        return Err(CommandError::NotFound("document"));
+    }
+    let bytes = storage.get(&doc.storage_key).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, doc.content_type),
+            (header::CONTENT_DISPOSITION, "inline".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (header::CONTENT_SECURITY_POLICY, "sandbox".to_owned()),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn document_file(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -728,6 +800,7 @@ async fn document_file(
         .as_deref()
         .ok_or(CommandError::NotConfigured("document storage"))?;
     let mut tx = state.store.begin(actor.org_id).await?;
+    company_reader(&mut tx, &actor).await?;
     let doc = payvy_store::get_document(&mut tx, id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
@@ -764,6 +837,7 @@ async fn document_cover(
         .as_deref()
         .ok_or(CommandError::NotConfigured("document storage"))?;
     let mut tx = state.store.begin(actor.org_id).await?;
+    company_reader(&mut tx, &actor).await?;
     let doc = payvy_store::get_document(&mut tx, id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;

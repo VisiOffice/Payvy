@@ -13,6 +13,17 @@ use uuid::Uuid;
 use super::{CommandError, Cx, bills, parse};
 
 pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
+    let (requests, requests_sent_back) = super::requests::waiting_on_me(cx).await?;
+    let request_count = requests.len() + requests_sent_back.len();
+    // A Vendor owner alone sees only their requests: no bills, payees or
+    // workflows, which are the company's business.
+    if !super::requests::company_wide(cx) {
+        return Ok(json!({
+            "bills": [], "payee_changes": [], "workflow_proposals": [],
+            "requests": requests, "requests_sent_back": requests_sent_back,
+            "count": request_count,
+        }));
+    }
     let mut mine: bills::List = parse(&json!({ "mine": true, "limit": 500 }))?;
     mine.include_blocked = true;
     let listed = bills::list(cx, mine).await?;
@@ -86,6 +97,8 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         "bills": bills,
         "payee_changes": payees,
         "workflow_proposals": workflows,
-        "count": yours + payees.len() + workflows.len(),
+        "requests": requests,
+        "requests_sent_back": requests_sent_back,
+        "count": yours + payees.len() + workflows.len() + request_count,
     }))
 }

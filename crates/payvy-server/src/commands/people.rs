@@ -146,9 +146,9 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
 }
 
 fn validate_roles(mut roles: Vec<Role>) -> Result<Vec<Role>, CommandError> {
-    if roles.is_empty() || roles.len() > 4 {
+    if roles.is_empty() || roles.len() > 5 {
         return Err(CommandError::Invalid(
-            "choose at least one role (at most four)".into(),
+            "choose at least one role (at most five)".into(),
         ));
     }
     roles.sort();

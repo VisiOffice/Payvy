@@ -9,6 +9,10 @@ pub enum Role {
     ApClerk,
     Approver,
     PaymentReleaser,
+    /// Starts requests and sees only the vendors and requests that are theirs.
+    /// Alone it grants no company-wide read access, so IT, security or legal
+    /// reviewers can be named on a request step without seeing bills or banks.
+    VendorOwner,
 }
 impl Role {
     pub fn as_str(self) -> &'static str {
@@ -17,13 +21,21 @@ impl Role {
             Self::ApClerk => "ap_clerk",
             Self::Approver => "approver",
             Self::PaymentReleaser => "payment_releaser",
+            Self::VendorOwner => "vendor_owner",
         }
+    }
+    /// Whether the role reads company-wide (bills, documents, every vendor).
+    pub fn reads_company(self) -> bool {
+        !matches!(self, Self::VendorOwner)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
     Read,
+    /// Requests: start one, follow your own, review a step you're named on.
+    /// Every role has it; what a caller sees is scoped by the command.
+    Request,
     Prepare,
     Approve,
     Pay,
@@ -35,7 +47,8 @@ impl Permission {
             return true;
         }
         match self {
-            Self::Read => !roles.is_empty(),
+            Self::Read => roles.iter().any(|r| r.reads_company()),
+            Self::Request => !roles.is_empty(),
             Self::Prepare => roles.contains(&Role::ApClerk),
             Self::Approve => roles.contains(&Role::Approver),
             Self::Pay => roles.contains(&Role::PaymentReleaser),
@@ -45,6 +58,7 @@ impl Permission {
     pub fn label(self) -> &'static str {
         match self {
             Self::Read => "company access",
+            Self::Request => "any role",
             Self::Prepare => "AP clerk",
             Self::Approve => "Approver",
             Self::Pay => "Payment releaser",
@@ -65,6 +79,7 @@ mod tests {
         assert!(!Permission::Read.allows(&[]));
         for p in [
             Permission::Read,
+            Permission::Request,
             Permission::Prepare,
             Permission::Approve,
             Permission::Pay,
@@ -72,5 +87,34 @@ mod tests {
         ] {
             assert!(p.allows(&[Role::Admin]));
         }
+    }
+
+    #[test]
+    fn a_vendor_owner_alone_requests_but_never_reads_the_company() {
+        let owner = [Role::VendorOwner];
+        assert!(Permission::Request.allows(&owner));
+        for p in [
+            Permission::Read,
+            Permission::Prepare,
+            Permission::Approve,
+            Permission::Pay,
+            Permission::Admin,
+        ] {
+            assert!(!p.allows(&owner), "{p:?}");
+        }
+        for r in [
+            Role::Admin,
+            Role::ApClerk,
+            Role::Approver,
+            Role::PaymentReleaser,
+        ] {
+            assert!(Permission::Read.allows(&[r]), "{r:?}");
+            assert!(Permission::Request.allows(&[r]), "{r:?}");
+            assert!(
+                Permission::Read.allows(&[r, Role::VendorOwner]),
+                "{r:?} + owner"
+            );
+        }
+        assert!(!Permission::Request.allows(&[]));
     }
 }

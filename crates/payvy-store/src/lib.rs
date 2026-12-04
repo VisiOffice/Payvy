@@ -19,6 +19,7 @@ mod remittances;
 pub use remittances::*;
 mod operator;
 mod reader_keys;
+pub mod requests;
 mod roles;
 pub use notifications::*;
 pub use oauth::*;
@@ -382,6 +383,9 @@ pub struct Vendor {
     pub remittance_email: Option<String>,
     /// `follow` the company setting (default), `always`, or `never`.
     pub remittance_mode: String,
+    /// Who owns the relationship (request workflows). A Vendor owner sees
+    /// only the vendors they own.
+    pub owner_actor: Option<String>,
 }
 
 fn vendor(r: &PgRow) -> Vendor {
@@ -392,7 +396,37 @@ fn vendor(r: &PgRow) -> Vendor {
         terms_days: r.get("terms_days"),
         remittance_email: r.get("remittance_email"),
         remittance_mode: r.get("remittance_mode"),
+        owner_actor: r.get("owner_actor"),
     }
+}
+
+/// Sets or clears who owns a vendor. None when there is no such vendor.
+pub async fn set_vendor_owner(
+    tx: &mut Tx,
+    id: Uuid,
+    owner: Option<&str>,
+) -> anyhow::Result<Option<Vendor>> {
+    let row = sqlx::query(
+        "UPDATE vendors SET owner_actor = $2 WHERE id = $1
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor))
+}
+
+/// The vendors one person owns, by name.
+pub async fn vendors_owned_by(tx: &mut Tx, owner: &str) -> anyhow::Result<Vec<Vendor>> {
+    let rows = sqlx::query(
+        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor
+         FROM vendors WHERE owner_actor = $1 ORDER BY lower(name)",
+    )
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(vendor).collect())
 }
 
 pub async fn insert_vendor(
@@ -404,7 +438,7 @@ pub async fn insert_vendor(
 ) -> anyhow::Result<Vendor> {
     let row = sqlx::query(
         "INSERT INTO vendors (id, org_id, name, email, terms_days) VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
     )
     .bind(Uuid::new_v4())
     .bind(org_id)
@@ -417,7 +451,7 @@ pub async fn insert_vendor(
 }
 
 pub async fn get_vendor(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Vendor>> {
-    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode FROM vendors WHERE id = $1")
+    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor FROM vendors WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -435,7 +469,7 @@ pub async fn update_vendor(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET name = $2, email = $3, terms_days = $4 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
     )
     .bind(id)
     .bind(name)
@@ -453,7 +487,7 @@ pub async fn set_vendor_remittance_email(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET remittance_email = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
     )
     .bind(id)
     .bind(email)
@@ -469,7 +503,7 @@ pub async fn set_vendor_remittance_mode(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET remittance_mode = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
     )
     .bind(id)
     .bind(mode)
@@ -493,7 +527,7 @@ pub struct VendorSummary {
 
 pub async fn list_vendors(tx: &mut Tx) -> anyhow::Result<Vec<VendorSummary>> {
     let rows = sqlx::query(
-        "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode,
+        "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode, v.owner_actor,
                 count(b.id) AS open_bills, coalesce(sum(b.amount_cents), 0)::bigint AS open_cents,
                 EXISTS (SELECT 1 FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'active')
                     AS own_workflow,

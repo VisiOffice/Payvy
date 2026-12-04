@@ -80,14 +80,18 @@ pub struct Turn {
 }
 
 /// One approval a workflow needs, and who could give it.
-struct Slot<'a> {
-    step_id: &'a str,
-    candidates: Vec<&'a str>,
+pub(crate) struct Slot<'a> {
+    pub(crate) step_id: &'a str,
+    pub(crate) candidates: Vec<&'a str>,
 }
 
 /// The slots an approve step adds: one for "any of", one per person for
 /// "all of", none when any person may approve (there is always someone).
-fn slots_of<'a>(step_id: &'a str, approvers: &'a [String], require: Require) -> Vec<Slot<'a>> {
+pub(crate) fn slots_of<'a>(
+    step_id: &'a str,
+    approvers: &'a [String],
+    require: Require,
+) -> Vec<Slot<'a>> {
     if approvers.is_empty() {
         return vec![];
     }
@@ -108,7 +112,7 @@ fn slots_of<'a>(step_id: &'a str, approvers: &'a [String], require: Require) -> 
 
 /// Gives each slot a different person, in order, leaving out `excluded`.
 /// The step of the first slot that can't have one, if any.
-fn first_unfilled<'a>(slots: &[Slot<'a>], excluded: &HashSet<&str>) -> Option<&'a str> {
+pub(crate) fn first_unfilled<'a>(slots: &[Slot<'a>], excluded: &HashSet<&str>) -> Option<&'a str> {
     fn assign<'a>(
         i: usize,
         slots: &[Slot<'a>],
