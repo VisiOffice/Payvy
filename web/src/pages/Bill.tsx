@@ -690,9 +690,16 @@ export function BillPage() {
   );
 }
 
-/** A PO's period as printed dates: both ends, one end, or nothing. */
+/** A PO's period as printed dates: both ends (omitting a repeated year), one end, or nothing. */
 function periodText(start?: string | null, end?: string | null): string | null {
-  if (start && end) return start === end ? date(start) : `${date(start)} – ${date(end)}`;
+  if (start && end) {
+    if (start === end) return date(start);
+    if (start.length === 10 && end.length === 10 && start.slice(0, 4) === end.slice(0, 4)) {
+      const s = new Date(`${start}T00:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      return `${s} – ${date(end)}`;
+    }
+    return `${date(start)} – ${date(end)}`;
+  }
   if (start) return `from ${date(start)}`;
   if (end) return `until ${date(end)}`;
   return null;
@@ -735,6 +742,88 @@ function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>
 
 type EvidenceField = 'po_reference' | 'service_address' | 'vendor_reference';
 
+/** Keep long PO numbers on one line without hiding the distinguishing suffix. */
+function shortPoNumber(poNumber: string): string {
+  if (poNumber.length <= 26) return poNumber;
+  return `${poNumber.slice(0, 14)}…${poNumber.slice(-10)}`;
+}
+
+/** Street line only (before the first comma); full address stays in the title. */
+function streetOf(address?: string | null): string | null {
+  if (!address) return null;
+  const first = address.split(',')[0]?.trim();
+  return first || address.trim() || null;
+}
+
+function capitalize(s: string): string {
+  return s ? s[0]!.toUpperCase() + s.slice(1) : s;
+}
+
+function exceptionTitle(kind: string, overridden: boolean): string {
+  switch (kind) {
+    case 'no_po':
+      return overridden ? 'Permitted without a purchase order' : 'Needs a purchase order';
+    case 'uncovered':
+      return overridden ? 'Uncovered amount permitted' : "Bill isn't covered in full";
+    case 'over_available':
+      return overridden ? 'Excess over PO amount permitted' : 'Exceeds available PO amount';
+    case 'over_period':
+      return overridden ? 'Out-of-period invoice permitted' : 'Invoice date is outside the PO period';
+    case 'suspended_po':
+      return overridden ? 'Suspended PO permitted' : 'Matched purchase order is suspended';
+    case 'ineligible_po':
+      return overridden ? 'Inactive PO permitted' : 'Matched purchase order is no longer active';
+    case 'funding_not_verified':
+      return overridden ? 'Missing funding signal permitted' : "Customer funding isn't recorded yet";
+    case 'quantity_over':
+      return overridden ? 'Excess quantity permitted' : 'Billed quantity exceeds what was ordered';
+    case 'rate_mismatch':
+      return overridden ? 'Rate difference permitted' : "Unit rate doesn't match the purchase order";
+    default:
+      return overridden ? 'Purchase order exception permitted' : 'Purchase order exception blocks payment';
+  }
+}
+
+function exceptionDetail(e: { kind: string; excess_cents: number; detail: string }): string {
+  // The server's shortfall detail begins with raw cents; display it as currency.
+  if ((e.kind === 'uncovered' || e.kind === 'over_available') && /^\d+\s+of this bill/.test(e.detail)) {
+    return e.detail.replace(/^\d+/, money(e.excess_cents));
+  }
+  return capitalize(e.detail);
+}
+
+function noticeTitle(kind: string, poNumber?: string | null): string {
+  switch (kind) {
+    case 'over_period':
+      return poNumber ? `Outside PO ${shortPoNumber(poNumber)}'s period` : 'Outside PO period';
+    case 'quantity_over':
+      return poNumber ? `Quantity exceeds PO ${shortPoNumber(poNumber)}` : 'Billed quantity exceeds order';
+    case 'rate_mismatch':
+      return poNumber ? `Unit rate differs from PO ${shortPoNumber(poNumber)}` : 'Unit rate differs from PO';
+    case 'unmatched_line':
+      return poNumber ? `Line didn't match PO ${shortPoNumber(poNumber)}` : "Invoice line didn't match a PO line";
+    case 'ambiguous_line':
+      return poNumber ? `Line matches several lines on PO ${shortPoNumber(poNumber)}` : 'Invoice line matches more than one PO line';
+    default:
+      return poNumber ? `Note on PO ${shortPoNumber(poNumber)}` : 'Purchase order note';
+  }
+}
+
+function allocationStateBadge(state: string): { label: string; variant: 'info' | 'success' | 'neutral' } {
+  switch (state) {
+    case 'reserved':
+      return { label: 'Reserved', variant: 'info' };
+    case 'accepted':
+      return { label: 'Accepted', variant: 'success' };
+    case 'consumed':
+      return { label: 'Consumed', variant: 'success' };
+    case 'released':
+      return { label: 'Released', variant: 'neutral' };
+    default:
+      return { label: capitalize(state), variant: 'neutral' };
+  }
+}
+
 /** PO matching beside the invoice: identify, reserve, accept, override.
  * Matching prepares the bill; it never approves or pays it. */
 function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, onChange }: {
@@ -747,6 +836,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
 }) {
   const [preview, setPreview] = useState<PoPreview | null>(null);
   const [amounts, setAmounts] = useState<Record<string, string>>({});
+  const [customAmounts, setCustomAmounts] = useState<Set<string>>(() => new Set());
+  const [showAllCandidates, setShowAllCandidates] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const [excess, setExcess] = useState('');
   const [reason, setReason] = useState('');
   const [reverseId, setReverseId] = useState<string | null>(null);
@@ -782,15 +874,21 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
           if (c.proposed_cents > 0) next[c.po_id] = dollars(c.proposed_cents);
         }
         setAmounts(next);
+        setCustomAmounts(new Set());
       })
       .catch(() => setPreview(null));
   }, [billId]);
   useEffect(loadPreview, [loadPreview]);
+
   // The override form permits the first exception still standing.
   const firstUnpermitted = po.exceptions.find((e) => !e.overridden);
   useEffect(() => {
-    if (firstUnpermitted) setExcess(dollars(firstUnpermitted.excess_cents));
-  }, [firstUnpermitted?.excess_cents]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (firstUnpermitted) {
+      setExcess(dollars(firstUnpermitted.excess_cents));
+    } else {
+      setShowOverride(false);
+    }
+  }, [firstUnpermitted?.kind, firstUnpermitted?.excess_cents]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function retryMatch() {
     setRetrying(true);
@@ -886,6 +984,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       await run('po.override', input, p.confirm_token);
       toast({ body: 'Exception permitted for this bill' });
       setReason('');
+      setShowOverride(false);
       onChange();
     } catch (e) {
       toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
@@ -932,11 +1031,42 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
   const allCandidates = preview?.candidates ?? [];
   // Once the bill is covered, or a PO has nothing left, there is nothing to
   // reserve against it: only POs with room are offered.
-  const candidates = po.uncovered_cents > 0 ? allCandidates.filter((c) => c.available_cents > 0) : [];
-  const poDetail = (id: string) => {
-    const c = allCandidates.find((x) => x.po_id === id);
-    return c ? [c.service_address, periodText(c.period_start, c.period_end)].filter(Boolean).join(' · ') : '';
-  };
+  const sortedCandidates = useMemo(() => {
+    if (po.uncovered_cents <= 0) return [];
+    const available = allCandidates
+      .filter((c) => c.available_cents > 0)
+      .map((c, idx) => ({ c, idx }));
+    available.sort((a, b) => {
+      if (a.c.over_period !== b.c.over_period) return a.c.over_period ? 1 : -1;
+      const aStart = a.c.period_start ?? '';
+      const bStart = b.c.period_start ?? '';
+      if (aStart !== bStart) {
+        if (!aStart) return 1;
+        if (!bStart) return -1;
+        return aStart.localeCompare(bStart);
+      }
+      return a.idx - b.idx;
+    });
+    return available.map((x) => x.c);
+  }, [allCandidates, po.uncovered_cents]);
+
+  const sharedAddress = useMemo(() => {
+    if (sortedCandidates.length < 2) return null;
+    const first = sortedCandidates[0]?.service_address?.trim();
+    if (!first) return null;
+    const norm = first.toLowerCase();
+    return sortedCandidates.every((c) => c.service_address?.trim().toLowerCase() === norm) ? first : null;
+  }, [sortedCandidates]);
+
+  const visibleCandidates = useMemo(() => {
+    if (sortedCandidates.length <= 5 || showAllCandidates) return sortedCandidates;
+    const fitting = sortedCandidates.filter((c) => !c.over_period);
+    return fitting.length > 0 ? fitting : sortedCandidates.slice(0, 5);
+  }, [sortedCandidates, showAllCandidates]);
+  const hiddenCandidatesCount = sortedCandidates.length - visibleCandidates.length;
+
+  const candidateById = (id: string) => allCandidates.find((x) => x.po_id === id);
+
   const primaryQuoteOf = (s: PoSuggestion | null | undefined) => {
     const locs = s?.evidence?.locations ?? [];
     return locs.find((l) => l.grounded && (l.status === 'verified' || l.status === 'unverified'))
@@ -960,9 +1090,10 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         return r ? r.replaceAll('_', ' ') : 'Needs a person to confirm.';
     }
   };
+
   // Every filled amount at once, when there is more than one and together
   // they fit what the bill still has uncovered.
-  const filled = candidates
+  const filled = sortedCandidates
     .map((c) => ({ po_id: c.po_id, amount_cents: toCents(amounts[c.po_id] ?? '') }))
     .filter((x): x is { po_id: string; amount_cents: number } => x.amount_cents !== null && x.amount_cents > 0);
   const filledTotal = filled.reduce((sum, x) => sum + x.amount_cents, 0);
@@ -974,95 +1105,156 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
   const openQuote = primaryQuoteOf(openSuggestion);
   const appliedQuote = primaryQuoteOf(po.applied_suggestion);
   const otherCandidates = openSuggestion
-    ? candidates.filter((c) => c.po_id !== openSuggestion.po_id)
+    ? sortedCandidates.filter((c) => c.po_id !== openSuggestion.po_id)
     : [];
 
+  // Deduplicate banners so each distinct problem appears at most once.
+  const uniqueExceptions = useMemo(() => {
+    const seen = new Set<string>();
+    const out: typeof po.exceptions = [];
+    for (const e of po.exceptions) {
+      if (seen.has(e.kind)) continue;
+      seen.add(e.kind);
+      out.push(e);
+    }
+    return out;
+  }, [po.exceptions]);
+  const exceptionKinds = new Set(uniqueExceptions.map((e) => e.kind));
+
+  const uniqueNotices = useMemo(() => {
+    const seen = new Set<string>();
+    const out: typeof po.notices = [];
+    for (const n of po.notices) {
+      if (exceptionKinds.has(n.kind)) continue;
+      const key = `${n.kind}:${n.po_number ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(n);
+    }
+    return out;
+  }, [po.notices, exceptionKinds]);
+  const noticeKeys = new Set(uniqueNotices.map((n) => `${n.kind}:${n.po_number ?? ''}`));
+
+  const extraQuantityFindings = useMemo(() => {
+    if (po.policy.quantity_matching !== 'enforce') return [];
+    const seen = new Set<string>();
+    return po.quantity_findings.filter((f) => {
+      if (po.exception && (f.kind === 'quantity_over' || f.kind === 'rate_mismatch')) return false;
+      const key = `${f.kind}:${f.po_number}`;
+      if (noticeKeys.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [po.policy.quantity_matching, po.quantity_findings, po.exception, noticeKeys]);
+
+  const multiPoQuantities = new Set(po.quantity_lines.map((q) => q.po_number)).size > 1;
+  const firstUnpermittedKind = firstUnpermitted?.kind ?? null;
+
+  const coverageState: { label: string; variant: 'success' | 'warning' | 'neutral'; figures: string } =
+    po.uncovered_cents <= 0 && po.covered_cents > 0
+      ? { label: 'Covered in full', variant: 'success', figures: money(po.covered_cents) }
+      : po.covered_cents > 0 && po.uncovered_cents > 0
+        ? { label: 'Partly covered', variant: 'warning', figures: `${money(po.covered_cents)} covered · ${money(po.uncovered_cents)} uncovered` }
+        : po.uncovered_cents > 0
+          ? { label: 'Not matched', variant: po.exception && !po.overridden ? 'warning' : 'neutral', figures: `${money(po.uncovered_cents)} uncovered` }
+          : { label: 'Nothing to cover', variant: 'neutral', figures: money(0) };
+
   return (
-    <VStack gap={2}>
-      <Text>
-        Covered {money(po.covered_cents)} · Uncovered {money(po.uncovered_cents)}
-      </Text>
-      {po.applied_suggestion && (
-        <Banner
-          status="info"
-          title={`Matched automatically to PO ${po.applied_suggestion.po_number ?? ''}`}
-          description={
-            appliedQuote
-              ? `Reserved automatically because the invoice prints '${appliedQuote.quote}' (page ${appliedQuote.page}).`
-              : 'Reserved automatically from a verified quote on the invoice.'
-          }
-        />
-      )}
-      {openSuggestion && (
-        <section aria-label="PO match suggestion">
-          <Card>
-            <VStack gap={2}>
-              <HStack gap={2} vAlign="center" wrap="wrap">
-                <Text weight="semibold">
-                  Suggested: PO {openSuggestion.po_number}
-                  {openQuote ? `, because the invoice prints '${openQuote.quote}'` : ''}
-                </Text>
+    <VStack gap={4}>
+      {/* 1. Is this bill covered? */}
+      <section className="payvy-po-section" aria-label="Coverage">
+        <div className="payvy-po-status">
+          <span className="payvy-po-status-main">
+            <Badge label={coverageState.label} variant={coverageState.variant} />
+          </span>
+          <span className="payvy-po-status-figures">{coverageState.figures}</span>
+        </div>
+
+        {po.applied_suggestion && (
+          <Banner
+            status="info"
+            title={`Matched automatically to PO ${shortPoNumber(po.applied_suggestion.po_number ?? '')}`}
+            description={
+              appliedQuote
+                ? `Reserved automatically because the invoice prints '${appliedQuote.quote}' (page ${appliedQuote.page}).`
+                : 'Reserved automatically from a verified quote on the invoice.'
+            }
+          />
+        )}
+
+        {openSuggestion && (
+          <section aria-label="PO match suggestion">
+            <Card>
+              <VStack gap={2}>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Text weight="semibold">
+                    Suggested: PO {openSuggestion.po_number}
+                    {openQuote ? `, because the invoice prints '${openQuote.quote}'` : ''}
+                  </Text>
+                  {!openSuggestion.verified && (
+                    <Badge label="Unverified" variant="warning" />
+                  )}
+                </HStack>
                 {!openSuggestion.verified && (
-                  <Badge label="Unverified" variant="warning" />
+                  <Text type="supporting">{unverifiedReasonText(openSuggestion.reason)}</Text>
                 )}
-              </HStack>
-              {!openSuggestion.verified && (
-                <Text type="supporting">{unverifiedReasonText(openSuggestion.reason)}</Text>
-              )}
-              <HStack gap={2} wrap="wrap">
-                <Allowed command="po.suggestion_accept">
-                  <Button
-                    label="Accept"
-                    variant="primary"
-                    size="sm"
-                    isDisabled={suggestionBusy}
-                    clickAction={() => void acceptSuggestion(openSuggestion.id)}
-                  />
-                </Allowed>
-                <Allowed command="po.suggestion_reject">
-                  {otherCandidates.length > 0 && (
+                <HStack gap={2} wrap="wrap">
+                  <Allowed command="po.suggestion_accept">
                     <Button
-                      label="Choose another…"
-                      variant="secondary"
+                      label="Accept"
+                      variant="primary"
                       size="sm"
                       isDisabled={suggestionBusy}
-                      onClick={() => setChoosingOther((v) => !v)}
+                      clickAction={() => void acceptSuggestion(openSuggestion.id)}
                     />
-                  )}
-                  <Button
-                    label="None of these"
-                    variant="ghost"
-                    size="sm"
-                    isDisabled={suggestionBusy}
-                    clickAction={() => void rejectSuggestion(openSuggestion.id)}
-                  />
-                </Allowed>
-              </HStack>
-              {choosingOther && otherCandidates.length > 0 && (
-                <VStack gap={1}>
-                  <Text type="supporting">Pick another active PO for this vendor:</Text>
-                  {otherCandidates.map((c) => (
-                    <HStack key={c.po_id} gap={2} hAlign="between" vAlign="center" wrap="wrap">
-                      <Text>
-                        {c.po_number} · {money(c.available_cents)} available
-                      </Text>
+                  </Allowed>
+                  <Allowed command="po.suggestion_reject">
+                    {otherCandidates.length > 0 && (
                       <Button
-                        label={`Choose ${c.po_number}`}
+                        label="Choose another…"
                         variant="secondary"
                         size="sm"
                         isDisabled={suggestionBusy}
-                        clickAction={() => void rejectSuggestion(openSuggestion.id, c.po_id)}
+                        onClick={() => setChoosingOther((v) => !v)}
                       />
-                    </HStack>
-                  ))}
-                </VStack>
-              )}
-            </VStack>
-          </Card>
-        </section>
-      )}
-      {po.diagnosis && po.diagnosis.outcome === 'not_matched' && (
-        <VStack gap={2}>
+                    )}
+                    <Button
+                      label="None of these"
+                      variant="ghost"
+                      size="sm"
+                      isDisabled={suggestionBusy}
+                      clickAction={() => void rejectSuggestion(openSuggestion.id)}
+                    />
+                  </Allowed>
+                </HStack>
+                {choosingOther && otherCandidates.length > 0 && (
+                  <div className="payvy-po-list">
+                    {otherCandidates.map((c) => (
+                      <div key={c.po_id} className="payvy-po-row">
+                        <div className="payvy-po-row-top">
+                          <span className="payvy-po-row-primary" title={c.po_number}>{shortPoNumber(c.po_number)}</span>
+                          <span className="payvy-po-row-amount">{money(c.available_cents)}<span>left</span></span>
+                        </div>
+                        <div className="payvy-po-row-actions">
+                          <span />
+                          <Button
+                            label={`Choose ${c.po_number}`}
+                            variant="secondary"
+                            size="sm"
+                            isDisabled={suggestionBusy}
+                            clickAction={() => void rejectSuggestion(openSuggestion.id, c.po_id)}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </VStack>
+            </Card>
+          </section>
+        )}
+
+        {po.diagnosis && po.diagnosis.outcome === 'not_matched' && (
           <Banner
             status="info"
             title="Not matched automatically"
@@ -1071,92 +1263,129 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
                 ? `${diagnosisMessage(po.diagnosis)} ${po.matching_note}`
                 : diagnosisMessage(po.diagnosis)
             }
+            endContent={
+              <Allowed command="po.match_retry">
+                <Button label="Try again" variant="secondary" size="sm" isDisabled={retrying} clickAction={retryMatch} />
+              </Allowed>
+            }
           />
-          <HStack gap={2}>
-            <Allowed command="po.match_retry">
-              <Button label="Try again" variant="secondary" size="sm" isDisabled={retrying} clickAction={retryMatch} />
-            </Allowed>
-          </HStack>
-        </VStack>
-      )}
-      {po.exceptions.map((e, i) =>
-        e.overridden ? (
+        )}
+
+        {uniqueExceptions.map((e) => {
+          const isFirstUnpermitted = !e.overridden && e.kind === firstUnpermittedKind;
+          const cannotPermitNote = isFirstUnpermitted && !po.can_override
+            ? " An admin who didn't prepare this bill can permit this exception."
+            : '';
+          if (e.overridden) {
+            return (
+              <Banner
+                key={e.kind}
+                status="info"
+                title={exceptionTitle(e.kind, true)}
+                description={`${exceptionDetail(e)}${e.overridden_by ? ` Permitted by ${e.overridden_by}, who can't release this bill.` : ''}`}
+              />
+            );
+          }
+          return (
+            <Banner
+              key={e.kind}
+              status="warning"
+              title={exceptionTitle(e.kind, false)}
+              description={`${exceptionDetail(e)}${cannotPermitNote}`}
+              endContent={
+                isFirstUnpermitted && po.can_override ? (
+                  <Button
+                    label={showOverride ? 'Cancel' : 'Permit excess'}
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setShowOverride((v) => !v)}
+                  />
+                ) : undefined
+              }
+              collapsible={false}
+            >
+              {isFirstUnpermitted && po.can_override && showOverride ? (
+                <VStack gap={2}>
+                  <TextInput label="Permit excess ($)" value={excess} onChange={setExcess} />
+                  <TextInput label="Reason (required)" value={reason} onChange={setReason} />
+                  <HStack gap={2}>
+                    <Button label="Permit this exception" variant="primary" size="sm" onClick={override} isDisabled={!reason.trim()} />
+                  </HStack>
+                  <Text type="supporting">
+                    Permitting is bound to this bill, its POs and this excess. It does not add PO capacity.
+                  </Text>
+                </VStack>
+              ) : undefined}
+            </Banner>
+          );
+        })}
+
+        {uniqueNotices.map((n, i) => (
           <Banner
-            key={i}
+            key={`${n.kind}-${n.po_number ?? i}`}
             status="info"
-            title={`Permitted: ${e.kind.replaceAll('_', ' ')}`}
-            description={`${e.detail}${e.overridden_by ? ` Permitted by ${e.overridden_by}, who can't release this bill.` : ''}`}
-          />
-        ) : (
-          <Banner
-            key={i}
-            status="warning"
-            title={`Can't be paid yet: ${e.kind.replaceAll('_', ' ')}`}
-            description={e.detail}
-          />
-        ),
-      )}
-      {po.overridden && po.exceptions.length <= 1 && <HStack gap={2} vAlign="center" wrap="wrap">
-        <Badge label="Exception permitted by override" variant="warning" />
-        {po.overridden_by && <Text type="supporting">Permitted by {po.overridden_by}, who can't release this bill.</Text>}
-      </HStack>}
-      {po.notices.map((n, i) => (
-        <Banner key={i} status="info" title={`Flagged: ${n.kind.replaceAll('_', ' ')}`} description={n.detail} />
-      ))}
-      {po.policy.quantity_matching === 'enforce' &&
-        po.quantity_findings
-          // Blocking findings already show in the exception banner above.
-          .filter((f) => !(po.exception && (f.kind === 'quantity_over' || f.kind === 'rate_mismatch')))
-          .map((f, i) => (
-          <Banner
-            key={i}
-            status={f.kind === 'quantity_over' || f.kind === 'rate_mismatch' ? 'warning' : 'info'}
-            title={`${f.kind.replaceAll('_', ' ')} · ${f.po_number}`}
-            description={f.detail}
+            title={noticeTitle(n.kind, n.po_number)}
+            description={capitalize(n.detail)}
           />
         ))}
-      {po.quantity_lines.length > 0 && (
-        <VStack gap={1}>
-          <Text weight="semibold">Quantities</Text>
-          {po.quantity_lines.map((q, i) => (
-            <HStack key={i} hAlign="between" gap={3}>
-              <Text>
-                {q.description} <Text type="supporting">· {q.po_number}</Text>
-              </Text>
-              <Text hasTabularNumbers>
-                {q.billed} of {q.ordered}
-                {q.unit ? ` ${q.unit}` : ''} billed · {q.remaining} left
-                {q.unit_price_cents != null ? ` · at ${money(q.unit_price_cents)}` : ''}
-              </Text>
-            </HStack>
-          ))}
-        </VStack>
+
+        {extraQuantityFindings.map((f, i) => (
+          <Banner
+            key={`${f.kind}-${f.po_number}-${i}`}
+            status={f.kind === 'quantity_over' || f.kind === 'rate_mismatch' ? 'warning' : 'info'}
+            title={noticeTitle(f.kind, f.po_number)}
+            description={capitalize(f.detail)}
+          />
+        ))}
+      </section>
+
+      {/* 2. What it is matched to (allocations) */}
+      {po.allocations.length > 0 && (
+        <section className="payvy-po-section" aria-label="Matched purchase orders">
+          <div className="payvy-po-section-head">
+            <h3>Matched</h3>
+          </div>
+          <div className="payvy-po-list">
+            {po.allocations.map((a) => {
+              const info = candidateById(a.po_id);
+              const period = info ? periodText(info.period_start, info.period_end) : null;
+              const street = info ? streetOf(info.service_address) : null;
+              const badge = allocationStateBadge(a.state);
+              const poLabel = a.po_number ?? 'PO';
+              return (
+                <div key={a.allocation_id} className="payvy-po-row">
+                  <div className="payvy-po-row-top">
+                    <span className="payvy-po-row-primary" title={poLabel}>{shortPoNumber(poLabel)}</span>
+                    <span className="payvy-po-row-amount">{money(a.amount_cents)}</span>
+                  </div>
+                  <div className="payvy-po-row-sub">
+                    <Badge label={badge.label} variant={badge.variant} />
+                    {period && <span>{period}</span>}
+                    {period && street && <span aria-hidden="true">·</span>}
+                    {street && <span title={info?.service_address ?? undefined}>{street}</span>}
+                  </div>
+                  <div className="payvy-po-row-actions">
+                    <HStack gap={2}>
+                      {a.state === 'reserved' && <Button label="Accept" variant="secondary" size="sm" clickAction={() => accept(a.allocation_id)} />}
+                      <Button label="Reverse…" variant="ghost" size="sm" onClick={() => setReverseId(a.allocation_id)} />
+                    </HStack>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
-      {po.allocations.map((a) => (
-        <HStack key={a.allocation_id} hAlign="between" gap={2} vAlign="center" wrap="wrap">
-          <div style={{ flex: '1 1 160px', minWidth: 0 }}>
-            <VStack gap={0}>
-              <Text>
-                {a.po_number ?? 'PO'} · {money(a.amount_cents)} · {a.state}
-              </Text>
-              {poDetail(a.po_id) && <Text type="supporting">{poDetail(a.po_id)}</Text>}
-            </VStack>
-          </div>
-          <div style={{ flex: '0 0 auto' }}>
-            <HStack gap={2}>
-              {a.state === 'reserved' && <Button label="Accept" variant="ghost" clickAction={() => accept(a.allocation_id)} />}
-              <Button label="Reverse…" variant="ghost" onClick={() => setReverseId(a.allocation_id)} />
-            </HStack>
-          </div>
-        </HStack>
-      ))}
+
       {taggingPo && (
         <Card>
           <VStack gap={3}>
-            <Text weight="semibold">What on the invoice ties it to {taggingPo.po_number}?</Text>
-            <Text type="supporting">
-              Optional. Focus a field and click text on the invoice to copy it, or skip — the reservation is already applied.
-            </Text>
+            <VStack gap={1}>
+              <Text weight="semibold">What on the invoice ties it to {taggingPo.po_number}?</Text>
+              <Text type="supporting">
+                Optional. Focus a field and click text on the invoice to copy it, or skip — the reservation is already applied.
+              </Text>
+            </VStack>
             <div onFocusCapture={() => setActiveField('po_reference')}>
               <TextInput
                 label="PO number printed on invoice"
@@ -1194,57 +1423,153 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
           </VStack>
         </Card>
       )}
-      {candidates.map((c) => (
-        <HStack key={c.po_id} gap={2} vAlign="center" wrap="wrap">
-          <div style={{ flex: '1 1 100px', minWidth: 0 }}>
-            <VStack gap={0}>
-              <Text weight="semibold">{c.po_number}</Text>
-              <Text type="supporting">
-                {[c.service_address, periodText(c.period_start, c.period_end), c.vendor_reference, `${money(c.available_cents)} available`].filter(Boolean).join(' · ')}
-              </Text>
-              {(c.over_period || c.quantity_findings.length > 0) && (
-                <Text type="supporting">
-                  {[c.over_period ? 'Outside its period' : null,
-                    c.quantity_findings.length ? `${c.quantity_findings.length} quantity finding${c.quantity_findings.length === 1 ? '' : 's'}` : null,
-                  ].filter(Boolean).join(' · ')}
-                </Text>
-              )}
-            </VStack>
+
+      {po.quantity_lines.length > 0 && (
+        <section className="payvy-po-section" aria-label="Quantities">
+          <div className="payvy-po-section-head">
+            <h3>Quantities</h3>
           </div>
-          <div style={{ flex: '0 0 6.5rem' }}>
-            <TextInput
-              label={`Amount for ${c.po_number}`}
-              isLabelHidden
-              value={amounts[c.po_id] ?? ''}
-              onChange={(v: string) => setAmounts((m) => ({ ...m, [c.po_id]: v }))}
-            />
+          <div className="payvy-table">
+            <table className="payvy-po-qty-table">
+              <thead>
+                <tr>
+                  <th>Description</th>
+                  <th className="payvy-num">Billed</th>
+                  <th className="payvy-num">Left</th>
+                  <th className="payvy-num">Rate</th>
+                </tr>
+              </thead>
+              <tbody>
+                {po.quantity_lines.map((q, i) => (
+                  <tr key={i}>
+                    <td>
+                      {q.description}
+                      {multiPoQuantities && <span className="payvy-po-qty-sub">{shortPoNumber(q.po_number)}</span>}
+                    </td>
+                    <td className="payvy-num">
+                      {q.billed} of {q.ordered}
+                      {q.unit ? ` ${q.unit}` : ''}
+                    </td>
+                    <td className="payvy-num">{q.remaining}</td>
+                    <td className="payvy-num">{q.unit_price_cents != null ? money(q.unit_price_cents) : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-          <div style={{ flex: '0 0 auto' }}>
-            <Button label="Reserve" aria-label={`Reserve against ${c.po_number}`} variant="secondary" onClick={() => apply(c.po_id, c.po_number)} />
-          </div>
-        </HStack>
-      ))}
-      {reserveAll && (
-        <HStack hAlign="end">
-          <Button label={`Reserve all · ${money(reserveAll.total)}`} variant="primary" clickAction={applyAll} />
-        </HStack>
+        </section>
       )}
-      {candidates.length === 0 && po.allocations.length === 0 && !po.exception && (
+
+      {/* 3. What it could be matched to (candidates) */}
+      {sortedCandidates.length > 0 && (
+        <section className="payvy-po-section" aria-label="Available purchase orders">
+          <div className="payvy-po-section-head">
+            <h3>Available purchase orders</h3>
+            {sortedCandidates.length > 1 && <span className="payvy-po-status-figures">{sortedCandidates.length}</span>}
+          </div>
+          {sharedAddress && (
+            <div className="payvy-po-shared-addr" title={sharedAddress}>
+              {streetOf(sharedAddress)}
+            </div>
+          )}
+          <div className="payvy-po-list">
+            {visibleCandidates.map((c) => {
+              const period = periodText(c.period_start, c.period_end);
+              const street = !sharedAddress ? streetOf(c.service_address) : null;
+              const canCoverWhole = c.available_cents >= po.uncovered_cents;
+              const editingAmount = customAmounts.has(c.po_id) || !canCoverWhole;
+              const reserveCents = toCents(amounts[c.po_id] ?? '') ?? Math.min(c.available_cents, po.uncovered_cents);
+              return (
+                <div key={c.po_id} className="payvy-po-row">
+                  <div className="payvy-po-row-top">
+                    <span className="payvy-po-row-primary" title={period ? undefined : c.po_number}>
+                      {period ?? shortPoNumber(c.po_number)}
+                    </span>
+                    <span className="payvy-po-row-amount">
+                      {money(c.available_cents)}<span>left</span>
+                    </span>
+                  </div>
+                  <div className="payvy-po-row-sub">
+                    {period && (
+                      <span className="payvy-po-number" title={c.po_number}>
+                        {shortPoNumber(c.po_number)}
+                      </span>
+                    )}
+                    {period && (
+                      c.over_period
+                        ? <Badge label="Outside its period" variant="warning" />
+                        : <Badge label="In period" variant="success" />
+                    )}
+                    {c.quantity_findings.length > 0 && (
+                      <Badge
+                        label={`${c.quantity_findings.length} quantity ${c.quantity_findings.length === 1 ? 'finding' : 'findings'}`}
+                        variant="warning"
+                      />
+                    )}
+                    {street && <span title={c.service_address ?? undefined}>{street}</span>}
+                    {c.vendor_reference && <span>Ref {c.vendor_reference}</span>}
+                  </div>
+                  <div className="payvy-po-row-actions">
+                    {editingAmount ? (
+                      <div className="payvy-po-amount-edit">
+                        <TextInput
+                          label={`Amount for ${c.po_number}`}
+                          isLabelHidden
+                          value={amounts[c.po_id] ?? ''}
+                          onChange={(v: string) => setAmounts((m) => ({ ...m, [c.po_id]: v }))}
+                        />
+                        <Button
+                          label="Reserve"
+                          aria-label={`Reserve against ${c.po_number}`}
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => apply(c.po_id, c.po_number)}
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <Button
+                          label={`Reserve ${money(reserveCents)}`}
+                          aria-label={`Reserve against ${c.po_number}`}
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => apply(c.po_id, c.po_number)}
+                        />
+                        <Button
+                          label="Change amount"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setCustomAmounts((s) => new Set(s).add(c.po_id))}
+                        />
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {hiddenCandidatesCount > 0 && (
+            <div>
+              <Button
+                label={`Show ${hiddenCandidatesCount} more`}
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowAllCandidates(true)}
+              />
+            </div>
+          )}
+          {reserveAll && (
+            <HStack hAlign="end">
+              <Button label={`Reserve all · ${money(reserveAll.total)}`} variant="primary" size="sm" clickAction={applyAll} />
+            </HStack>
+          )}
+        </section>
+      )}
+
+      {sortedCandidates.length === 0 && po.allocations.length === 0 && !po.exception && (
         <Text type="supporting">No active purchase order for this vendor.</Text>
       )}
-      {po.exception && !po.overridden && !po.can_override && (
-        <Text type="supporting">An admin who didn't prepare this bill can permit the exception.</Text>
-      )}
-      {po.exception && !po.overridden && po.can_override && (
-        <VStack gap={2}>
-          <TextInput label="Permit excess ($)" value={excess} onChange={setExcess} />
-          <TextInput label="Reason (required)" value={reason} onChange={setReason} />
-          <Button label="Permit this exception" variant="secondary" onClick={override} isDisabled={!reason.trim()} />
-          <Text type="supporting">
-            Permitting is bound to this bill, its POs and this excess. It does not add PO capacity.
-          </Text>
-        </VStack>
-      )}
+
       {reverseId && (
         <ReasonDialog
           title="Reverse this allocation"

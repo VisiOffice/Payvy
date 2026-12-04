@@ -84,8 +84,10 @@ test('quantities show ordered, billed and remaining on the bill', async ({ page 
 
     await page.goto(`/bills/${b.bill.id}`);
     await page.getByRole('tab', { name: /^Purchase orders/ }).click();
-    await expect(page.getByText('Quantities')).toBeVisible();
-    await expect(page.getByText(/2 of 3 load billed · 1 left/)).toBeVisible();
+    const qty = page.getByRole('region', { name: 'Quantities' });
+    await expect(qty).toBeVisible();
+    await expect(qty).toContainText('2 of 3 load');
+    await expect(qty.locator('tbody tr').first().locator('td').nth(2)).toHaveText('1');
 
     // Under an enforcing policy the finding itself renders on the bill.
     await command(page, 'po.policy_set', { vendor_id: v, quantity_matching: 'enforce' });
@@ -105,8 +107,10 @@ test('quantities show ordered, billed and remaining on the bill', async ({ page 
     await page.goto(`/bills/${over.bill.id}`);
     await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     // The blocking finding shows once, as the payment gate's banner.
-    await expect(page.getByText(/Can't be paid yet: quantity over/)).toBeVisible();
-    await expect(page.getByText(/4 of 3 load billed · 0 left/)).toBeVisible();
+    await expect(page.getByText('Billed quantity exceeds what was ordered')).toBeVisible();
+    const qty2 = page.getByRole('region', { name: 'Quantities' });
+    await expect(qty2).toContainText('4 of 3 load');
+    await expect(qty2.locator('tbody tr').first().locator('td').nth(2)).toHaveText('0');
   } finally {
     await page.goto('/settings/purchase-orders');
     if (await toggle.isChecked()) await toggle.click();
