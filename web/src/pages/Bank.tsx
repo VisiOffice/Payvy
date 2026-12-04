@@ -252,6 +252,11 @@ function PayingBank({
             <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
               <Connected c={c} />
               <HStack gap={2}>
+                {c.provider === 'nacha' && (
+                  <Allowed command="nacha.batch_list">
+                    <Button label="View NACHA batches" variant="secondary" href="/nacha-batches" />
+                  </Allowed>
+                )}
                 {c.provider === 'mercury' && (
                   <Allowed command="bank.replace_token">
                     <Button label="Replace token…" variant="ghost" onClick={() => setTokenForm(true)} />

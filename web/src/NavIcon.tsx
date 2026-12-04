@@ -8,6 +8,7 @@ const paths = {
   requests: <><path d="M6 3h9l3 3v15H6Z" /><path d="M9 10h6M9 14h4" /><circle cx="17" cy="17" r="3.5" /><path d="M17 15.5v3M15.5 17h3" /></>,
   start: <><circle cx="12" cy="12" r="9" /><path d="m8 12.5 3 3 5-6" /></>,
   workflows: <><rect x="3" y="3" width="6" height="6" rx="1.5" /><rect x="15" y="15" width="6" height="6" rx="1.5" /><path d="M9 6h6a3 3 0 0 1 3 3v6M6 9v9h9" /></>,
+  batches: <><path d="M4 7h16M4 12h16M4 17h10" /><path d="m17 15 3 3-3 3" /></>,
 };
 export function NavIcon({ name }: { name: keyof typeof paths }) {
   return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;

@@ -24,9 +24,40 @@ instead of Mercury:
    immutable `nacha_recipients` row (a Postgres trigger rejects `UPDATE` and `DELETE`), and
    proposed as the vendor's payee (`Checking ••4821` / `Savings ••4821`) for two-person
    acceptance. Raw account numbers never appear in results, events, errors, or logs.
+4. Select 1 to 500 approved bills and export a batch (`nacha.batch_create`, person-only, confirmed).
+   Preview runs the same shared release checks as `bill.release` / `bill.release_together`,
+   computes each bill's payable amount after disputes, and flags any vendor receiving its first
+   payment to those bank details or whose payee was accepted within the last 7 days — without
+   writing a batch or consuming a daily File ID Modifier (`A`–`Z`, `0`–`9`, max 36 per day).
+   Commit generates a 94-character-per-record NACHA `.ach` file (blocked to multiples of 10),
+   seals the file under `PAYVY_NACHA_KEY`, creates one `payments` row per bill in `exported`
+   status, and releases the bills.
+5. Download the `.ach` file via `nacha.batch_download` (person-only, routine), which verifies the
+   file's SHA-256 hash, increments `download_count`, records `nacha.batch_downloaded`, and issues
+   a single-use 60-second ticket. Redeem the ticket with `POST /api/nacha-batches/download`
+   (`{"ticket": "..."}` in the JSON body, never in the URL, with session cookie + `x-payvy-client`
+   or person API key; re-checks `actor_roles` for `Permission::Pay` and writes zero business
+   events).
+6. Upload the `.ach` file to your commercial bank portal. Once it settles, confirm settlement with
+   `nacha.batch_mark_paid` (refused if `download_count == 0`). Remaining `exported` payments move
+   to `sent`, bills are marked `paid`, and remittance advice is queued for opted-in vendors.
+7. If the bank rejects or returns an individual entry — either before settlement (`exported`) or
+   after (`sent`) — record it with `nacha.payment_return`, which marks only that payment
+   `returned` and reopens only that bill. To cancel an entire batch while all entries are still
+   `exported`, use `nacha.batch_cancel`; if the file was downloaded at least once, commit requires
+   `confirmed_not_uploaded: true` to prevent double payment.
+8. Batch status (`exported`, `paid`, `partially_returned`, `all_returned`, `cancelled`) is always
+   derived from the member payments and cancellation state, never stored as a separate column.
+   Exported batches still unsettled more than 5 days past their `effective_date` appear in
+   **Waiting on you** (`inbox.get`). Fourteen days after a batch closes (settled, cancelled, or
+   all entries returned), the background worker clears `file_sealed` while keeping the SHA-256
+   hash, totals, and audit history forever.
 
-Single-bill `bill.release` without `pay_elsewhere: true` and automatic payments (`bill.auto_pay`)
-never run on a NACHA connection.
+Single-bill `bill.release` without `pay_elsewhere: true`, `bill.release_together`, and automatic
+payments (`bill.auto_pay`) never run on a NACHA connection. NACHA payments are never polled by the
+payment worker, `payment.refresh`, `payment.recheck`, or Mercury webhooks — neither while
+`exported` nor after marked `sent`. Download, mark paid, return, and cancel remain available even
+if a hosted plan lapses (only creating a new batch requires an active payments plan).
 
 ## Setup
 

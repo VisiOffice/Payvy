@@ -51,6 +51,7 @@ const PAYMENT_STATUS: Record<string, { label: string; variant: Variant }> = {
   submitting: { label: 'Sending', variant: 'info' },
   awaiting_bank_approval: { label: 'Awaiting approval in the bank', variant: 'warning' },
   pending: { label: 'Pending', variant: 'info' },
+  exported: { label: 'Exported (NACHA)', variant: 'warning' },
   sent: { label: 'Sent', variant: 'success' },
   failed: { label: 'Failed', variant: 'error' },
   cancelled: { label: 'Cancelled', variant: 'error' },

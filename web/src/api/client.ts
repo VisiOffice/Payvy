@@ -114,3 +114,47 @@ export function preview<R = unknown, N extends CommandName = CommandName>(
 ): Promise<Previewed<R>> {
   return request('POST', `/api/commands/${name}`, { input, mode: 'preview' });
 }
+
+/** Issues a single-use download ticket via `nacha.batch_download`, redeems it
+ *  over POST (keeping the ticket out of URLs/logs), and triggers a browser
+ *  download of the `.ach` file. */
+export async function downloadNachaBatch(batchId: string): Promise<{
+  filename: string;
+  download_count: number;
+  sha256: string;
+}> {
+  const issued = await run<{
+    ticket: string;
+    filename: string;
+    download_count: number;
+    sha256: string;
+  }>('nacha.batch_download', { batch_id: batchId });
+  const { ticket, filename, download_count, sha256 } = issued.result;
+  const res = await fetch('/api/nacha-batches/download', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { ...CLIENT, 'content-type': 'application/json' },
+    body: JSON.stringify({ ticket }),
+  });
+  if (!res.ok) {
+    if (res.status === 403) window.dispatchEvent(new Event('payvy:access-changed'));
+    const text = await res.text();
+    let e: { code?: string; message?: string } = {};
+    try {
+      e = (text ? JSON.parse(text)?.error : null) ?? {};
+    } catch {
+      // non-JSON error body
+    }
+    throw new ApiError(res.status, e.code ?? 'error', e.message ?? res.statusText);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { filename, download_count, sha256 };
+}

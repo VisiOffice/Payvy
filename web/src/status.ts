@@ -27,6 +27,7 @@ export function billStatus(s: string, context?: ReleaseContext): { label: string
       return { label: 'Waiting for approval at ' + (bank ? bank[0]!.toUpperCase() + bank.slice(1) : 'the bank'), variant: 'warning' };
     }
     if (context.payment_status === 'submitting' || context.payment_status === 'pending') return { label: 'Payment on its way', variant: 'info' };
+    if (context.payment_status === 'exported') return { label: 'Exported (NACHA)', variant: 'warning' };
     if (!context.released_to_card && !context.outside_payment && 'payment_status' in context) return { label: 'To be marked paid', variant: 'neutral' };
   }
   return STATUS[s] ?? { label: sentence(s), variant: 'neutral' };

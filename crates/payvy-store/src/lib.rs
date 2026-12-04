@@ -2486,6 +2486,7 @@ pub async fn payments_for_transaction(
 ) -> anyhow::Result<Vec<Uuid>> {
     let rows = sqlx::query(
         "SELECT id FROM payments WHERE connection_id = $1
+           AND nacha_batch_id IS NULL
            AND (transaction_id = $2
                 OR (transaction_id IS NULL
                     AND status IN ('submitting', 'awaiting_bank_approval', 'pending')))
@@ -2809,11 +2810,13 @@ pub struct PaymentRow {
     /// The payment group this row is one bill's share of, when several
     /// bills were paid as one bank payment.
     pub group_id: Option<Uuid>,
+    /// The NACHA export batch this row belongs to, when paid by batch file.
+    pub nacha_batch_id: Option<Uuid>,
 }
 
 macro_rules! payment_cols {
     () => {
-        "id, bill_id, connection_id, payee_id, amount_cents, method, idempotency_key, status, request_id, transaction_id, failure, link, created_at, created_by, updated_at, checked_at, group_id"
+        "id, bill_id, connection_id, payee_id, amount_cents, method, idempotency_key, status, request_id, transaction_id, failure, link, created_at, created_by, updated_at, checked_at, group_id, nacha_batch_id"
     };
 }
 
@@ -2836,6 +2839,7 @@ fn payment(r: &PgRow) -> PaymentRow {
         updated_at: r.get("updated_at"),
         checked_at: r.get("checked_at"),
         group_id: r.get("group_id"),
+        nacha_batch_id: r.get("nacha_batch_id"),
     }
 }
 
@@ -2893,6 +2897,64 @@ pub async fn assign_payment_group(
     .fetch_one(&mut **tx)
     .await?;
     Ok(payment(&row))
+}
+
+/// Inserts a NACHA batch payment in `'exported'` status linked to `batch_id`.
+pub async fn insert_nacha_payment(
+    tx: &mut Tx,
+    org_id: Uuid,
+    new: &NewPayment<'_>,
+    batch_id: Uuid,
+) -> anyhow::Result<PaymentRow> {
+    let row = sqlx::query(concat!(
+        "INSERT INTO payments (id, org_id, bill_id, connection_id, payee_id, amount_cents, method,
+                               idempotency_key, status, created_at, created_by, updated_at, checked_at, nacha_batch_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'exported', $9, $10, $9, $9, $11) RETURNING ",
+        payment_cols!()
+    ))
+    .bind(new.id)
+    .bind(org_id)
+    .bind(new.bill_id)
+    .bind(new.connection_id)
+    .bind(new.payee_id)
+    .bind(new.amount_cents)
+    .bind(new.method)
+    .bind(new.idempotency_key)
+    .bind(new.created_at)
+    .bind(new.created_by)
+    .bind(batch_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(payment(&row))
+}
+
+/// Payments belonging to a NACHA batch, in creation order.
+pub async fn nacha_batch_payments(tx: &mut Tx, batch_id: Uuid) -> anyhow::Result<Vec<PaymentRow>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        payment_cols!(),
+        " FROM payments WHERE nacha_batch_id = $1 ORDER BY seq ASC"
+    ))
+    .bind(batch_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(payment).collect())
+}
+
+/// Locks all payment rows belonging to a NACHA batch in deterministic order.
+pub async fn nacha_batch_payments_for_update(
+    tx: &mut Tx,
+    batch_id: Uuid,
+) -> anyhow::Result<Vec<PaymentRow>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        payment_cols!(),
+        " FROM payments WHERE nacha_batch_id = $1 ORDER BY id ASC FOR UPDATE"
+    ))
+    .bind(batch_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(payment).collect())
 }
 
 /// Locks the payment for the rest of the transaction.
@@ -3205,7 +3267,7 @@ pub async fn list_payments(
     let rows = sqlx::query(concat!(
         "SELECT ",
         payment_cols!(),
-        " FROM payments WHERE NOT $1 OR status IN ('submitting', 'awaiting_bank_approval', 'pending')
+        " FROM payments WHERE NOT $1 OR status IN ('submitting', 'awaiting_bank_approval', 'pending', 'exported')
           ORDER BY seq DESC LIMIT $2"
     ))
     .bind(open_only)
@@ -3298,9 +3360,12 @@ pub async fn payments_to_check(
     let rows = sqlx::query(
         // One row per bank payment: a group's members share one answer,
         // so the bank is asked once for the group, not once per bill.
+        // NACHA batch payments have no bank API and are never polled — neither
+        // while exported nor during the 14-day returned-ACH watch after sent.
         "SELECT id FROM (
              SELECT DISTINCT ON (coalesce(group_id, id)) id, checked_at FROM payments
-             WHERE checked_at < $1 - $2
+             WHERE nacha_batch_id IS NULL
+               AND checked_at < $1 - $2
                AND (status IN ('submitting', 'awaiting_bank_approval', 'pending')
                     OR (status = 'sent' AND updated_at > $1 - $3))
              ORDER BY coalesce(group_id, id), checked_at, id

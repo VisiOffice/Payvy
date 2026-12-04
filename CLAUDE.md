@@ -86,11 +86,17 @@ Conventions follow Visirent (`~/Code/visirent`).
   `commands/payments.rs`, `commands/nacha.rs`). For **Mercury**, store only the bank's recipient
   id and last four digits — never an account or routing number. Bank tokens are sealed with
   `PAYVY_SECRETS_KEY` (`secrets.rs`) and never appear in a result or event. The sole storage
-  exception is **NACHA file export** (`nacha_originators`, `nacha_recipients`): vendor bank
-  account numbers and originator IDs are encrypted via `BankVault` under a dedicated
-  `PAYVY_NACHA_KEY` (distinct from `PAYVY_SECRETS_KEY`), recipient rows are immutable in Postgres
-  (`BEFORE UPDATE OR DELETE` trigger), and raw numbers never appear in any result, event, error,
-  or log. Payees are proposed by anyone and accepted only by a person,
+  exception is **NACHA file export** (`nacha_originators`, `nacha_recipients`, `nacha_batches`,
+  `nacha_download_tickets`): vendor bank account numbers, originator IDs, and exported `.ach`
+  files are encrypted via `BankVault` under a dedicated `PAYVY_NACHA_KEY` (distinct from
+  `PAYVY_SECRETS_KEY`), recipient rows are immutable in Postgres (`BEFORE UPDATE OR DELETE`
+  trigger), sealed `.ach` files are purged 14 days after a batch closes while retaining SHA-256
+  and totals, batch status is derived (`BatchStatus::derive`, never stored), downloads go through
+  `nacha.batch_download` (single-use 60s ticket) + `POST /api/nacha-batches/download` (JSON body,
+  fresh `actor_roles` check, zero business events), NACHA payments (`nacha_batch_id IS NOT NULL`)
+  are never polled by `payment_worker`, `payment.refresh`, `payment.recheck`, or Mercury webhooks,
+  and raw numbers or file bytes never appear in any result, event, error, or log. Payees are
+  proposed by anyone and accepted only by a person,
   and not by the person it came from when someone else can.
   Every attempt has a deterministic idempotency key; an unclear answer (`BankError::Unclear`)
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the

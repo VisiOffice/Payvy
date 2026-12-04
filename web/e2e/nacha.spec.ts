@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
 import { agent, signedOut, state, vendor } from './api';
 import { BASE_URL } from './env';
@@ -9,13 +10,14 @@ async function personCommand(page: Page, command: string, input: object) {
     data: { mode: 'commit', input },
   });
   expect(res.ok(), await res.text()).toBeTruthy();
+  return (await res.json()) as { result: Record<string, unknown> };
 }
 
-test('connect NACHA file export, add encrypted vendor ACH details, and accept with a second person', async ({
+test('NACHA end-to-end: connect, two-person payee, export batch with first-payment flag, download .ach, cancel guard, mark paid', async ({
   page,
   browser,
 }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(90_000);
   const v = await vendor('NACHA Commercial Vendor');
   await personCommand(page, 'person.add', {
     email: 'nacha-releaser@example.com',
@@ -85,6 +87,75 @@ test('connect NACHA file export, add encrypted vendor ACH details, and accept wi
     expect(detail.payees[0]!.status).toBe('active');
     expect(detail.payees[0]!.destination).toBe('Checking ••4321');
     expect(detail.payees[0]!.decided_by).toBe('nora-releaser');
+
+    // 4. Create a bill ready for release on this vendor and export a NACHA batch from All bills.
+    const wfProp = await agent<{ proposal_id: string }>('workflow.propose', {
+      vendor_id: v,
+      workflow: { steps: [{ id: 'pay', type: 'pay' }] },
+      reason: 'NACHA e2e test',
+    });
+    await personCommand(page, 'workflow.accept', { proposal_id: wfProp.proposal_id });
+    const createdBill = await agent<{ bill: { id: string } }>('bill.create', {
+      vendor_id: v,
+      invoice_number: 'NACHA-E2E-100',
+      invoice_date: '2026-12-01',
+      amount_cents: 45_000,
+    });
+
+    await page.goto('/bills');
+    const billRow = page.getByRole('row').filter({ hasText: 'NACHA-E2E-100' });
+    await expect(billRow).toBeVisible();
+    await billRow.getByRole('checkbox').click();
+    await page.getByRole('button', { name: 'Export NACHA batch…' }).click();
+
+    const exportDialog = page.getByRole('dialog');
+    await expect(exportDialog.getByText('First payment', { exact: true })).toBeVisible();
+    await expect(exportDialog.getByText('New bank details', { exact: true })).toBeVisible();
+    await expect(exportDialog.getByText(/Checking ••4321/)).toBeVisible();
+    expect(await exportDialog.innerText()).not.toContain('000987654321');
+
+    // Export commits the batch, issues a single-use ticket, POSTs /api/nacha-batches/download, and saves .ach.
+    const downloadPromise = page.waitForEvent('download');
+    await exportDialog.getByRole('button', { name: 'Export & download .ach' }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/^payvy-ach-\d{8}-[A-Z0-9]\.ach$/);
+    const achPath = await download.path();
+    expect(achPath).toBeTruthy();
+    const achBody = readFileSync(achPath!, 'utf8');
+    const achLines = achBody.split(/\r?\n/).filter((l) => l.length > 0);
+    expect(achLines.length % 10).toBe(0);
+    for (const line of achLines) {
+      expect(line.length).toBe(94);
+    }
+    expect(achBody).toContain('NACHA VENDOR LLC');
+
+    // Lands on the NACHA batch detail page with Downloaded 1× and Exported status.
+    await expect(page).toHaveURL(/\/nacha-batches\//);
+    await expect(page.getByText(/Downloaded 1×/)).toBeVisible();
+    await expect(page.getByText('Exported', { exact: true }).first()).toBeVisible();
+
+    // 5. Cancel dialog warns about prior download and requires explicit upload confirmation checkbox.
+    await page.getByRole('button', { name: 'Cancel batch…' }).click();
+    const cancelDialog = page.getByRole('dialog');
+    await expect(cancelDialog.getByText(/This file was downloaded 1 time/)).toBeVisible();
+    await expect(
+      cancelDialog.getByRole('checkbox', { name: 'I confirm this file was not uploaded to the bank' }),
+    ).toBeVisible();
+    await cancelDialog.getByRole('button', { name: 'Keep batch' }).click();
+    await expect(cancelDialog).toHaveCount(0);
+
+    // 6. Mark batch paid settles the batch and marks the bill paid.
+    await page.getByRole('button', { name: 'Mark batch paid…' }).click();
+    const paidDialog = page.getByRole('dialog');
+    await expect(paidDialog.getByText(/Records bank settlement only/)).toBeVisible();
+    await paidDialog.getByRole('button', { name: 'Confirm batch paid' }).click();
+    await expect(paidDialog).toHaveCount(0);
+
+    await expect(page.getByText('Paid', { exact: true }).first()).toBeVisible();
+    const afterBill = await agent<{ bill: { state: string } }>('bill.get', {
+      bill_id: createdBill.bill.id,
+    });
+    expect(afterBill.bill.state).toBe('paid');
   } finally {
     await ctx.close();
     await personCommand(page, 'person.remove', { actor: 'nora-releaser' }).catch(() => undefined);
