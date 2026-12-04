@@ -65,18 +65,29 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
 
     let paying = store::live_paying_connection(&mut cx.tx).await?;
     let mut payees = Vec::new();
-    for p in if cx.can("vendor.accept_payee") {
+    let open_payees = if cx.can("vendor.accept_payee") {
         store::open_payee_proposals(&mut cx.tx).await?
     } else {
         vec![]
-    } {
+    };
+    let accepters = if open_payees.is_empty() {
+        vec![]
+    } else {
+        super::bank::payee_accepters(cx).await?
+    };
+    for p in open_payees {
         let vendor_name = name_of(&mut cx.tx, p.vendor_id).await?;
         let current = store::active_payee(&mut cx.tx, p.vendor_id).await?;
-        payees.push(json!({ "proposal": p, "vendor_name": vendor_name, "current": current,
-            "is_current_connection":paying.as_ref().is_some_and(|c| c.id == p.connection_id),
-            "current_is_current_connection":current.as_ref().is_some_and(|p| paying.as_ref().is_some_and(|c| c.id == p.connection_id)),
+        let proposal = super::bank::payee_view(cx, &p, &accepters);
+        payees.push(json!({ "proposal": proposal, "vendor_name": vendor_name, "current": current,
+            "is_current_connection": paying.as_ref().is_some_and(|c| c.id == p.connection_id),
+            "current_is_current_connection": current.as_ref().is_some_and(|p| paying.as_ref().is_some_and(|c| c.id == p.connection_id)),
         }));
     }
+    let actionable_payees = payees
+        .iter()
+        .filter(|p| p["proposal"]["can_accept"] == true)
+        .count();
 
     let mut workflows = Vec::new();
     for w in if cx.can("workflow.accept") {
@@ -142,7 +153,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         "funding_withdrawn": funding_withdrawn,
         "requests": requests,
         "requests_sent_back": requests_sent_back,
-        "count": yours + payees.len() + workflows.len()
+        "count": yours + actionable_payees + workflows.len()
             + request_workflow_proposals.len() + funding_withdrawn.len() + request_count,
     }))
 }

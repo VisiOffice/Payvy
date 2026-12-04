@@ -193,6 +193,11 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
                 "the recipient has not supplied details for the invited payment method".into(),
             )
         })?;
+        let origin = if invite.created_by.trim().is_empty() {
+            cx.actor.name.as_str()
+        } else {
+            invite.created_by.as_str()
+        };
         let proposal = store::insert_payee_proposal(
             &mut cx.tx,
             cx.org,
@@ -205,6 +210,7 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
                 destination,
                 reason: Some("Vendor completed a Mercury invitation"),
                 proposed_by: &cx.actor.name,
+                originated_by: Some(origin),
                 created_at: cx.now,
             },
         )
@@ -212,7 +218,7 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
         invite.proposal_id = Some(proposal.id);
         cx.emit("vendor.payee_proposed", invite.vendor_id, json!({ "vendor_id": invite.vendor_id,
             "proposal_id": proposal.id, "recipient_name": proposal.recipient_name, "method": proposal.method,
-            "destination": proposal.destination, "invite_id": invite.id })).await?;
+            "destination": proposal.destination, "origin": proposal.origin(), "invite_id": invite.id })).await?;
     } else if !changed {
         return Err(CommandError::Conflict(
             "the vendor has not responded yet; the invitation is unchanged".into(),

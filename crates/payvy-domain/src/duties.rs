@@ -368,6 +368,93 @@ pub fn dispute_release_refusal(opened_by: Option<&str>, who: &str) -> Option<&'s
         .then_some("You opened this bill's dispute, so someone else must release it.")
 }
 
+/// Why a caller cannot accept a payee proposal right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayeeAcceptRefusal {
+    NotAPerson,
+    MissingRole,
+    ProposedByCaller,
+}
+
+impl PayeeAcceptRefusal {
+    /// Plain error message when `vendor.accept_payee` is refused.
+    pub fn refusal_message(self) -> &'static str {
+        match self {
+            Self::NotAPerson => "Only a person can accept a payee.",
+            Self::MissingRole => "You need the Payment releaser or Admin role to accept a payee.",
+            Self::ProposedByCaller => "You proposed this payee; someone else accepts it.",
+        }
+    }
+
+    /// Plain status text returned on reads when `can_accept` is false.
+    pub fn read_message(self) -> &'static str {
+        match self {
+            Self::NotAPerson => "Only a person can accept a payee.",
+            Self::MissingRole => "You need the Payment releaser or Admin role to accept a payee.",
+            Self::ProposedByCaller => {
+                "Waiting for someone else to accept. You proposed this payee."
+            }
+        }
+    }
+}
+
+/// Result of checking whether a caller may accept a payee proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayeeAccept {
+    pub can_accept: bool,
+    pub sole_approver: bool,
+    pub refusal: Option<PayeeAcceptRefusal>,
+}
+
+/// Two-person rule for accepting payees, always on: whoever a payee proposal
+/// came from (`origin`) cannot accept it when another sign-in person in the
+/// company currently holds the permission to accept (`other_accepters_exist`).
+/// When nobody else can, the origin may accept as `sole_approver`.
+///
+/// Agents never accept. A proposal from an agent can be accepted by any person
+/// with the permission (`caller != origin`, so `sole_approver` is false).
+pub fn payee_accept(
+    origin: &str,
+    caller: &str,
+    is_person: bool,
+    has_permission: bool,
+    other_accepters_exist: bool,
+) -> PayeeAccept {
+    if !is_person {
+        return PayeeAccept {
+            can_accept: false,
+            sole_approver: false,
+            refusal: Some(PayeeAcceptRefusal::NotAPerson),
+        };
+    }
+    if !has_permission {
+        return PayeeAccept {
+            can_accept: false,
+            sole_approver: false,
+            refusal: Some(PayeeAcceptRefusal::MissingRole),
+        };
+    }
+    if caller == origin {
+        if other_accepters_exist {
+            return PayeeAccept {
+                can_accept: false,
+                sole_approver: false,
+                refusal: Some(PayeeAcceptRefusal::ProposedByCaller),
+            };
+        }
+        return PayeeAccept {
+            can_accept: true,
+            sole_approver: true,
+            refusal: None,
+        };
+    }
+    PayeeAccept {
+        can_accept: true,
+        sole_approver: false,
+        refusal: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +719,43 @@ mod tests {
         assert!(release_refusal(Some("olga"), "olga").is_some());
         assert!(release_refusal(Some("olga"), "rita").is_none());
         assert!(release_refusal(None, "olga").is_none());
+    }
+
+    #[test]
+    fn payee_origin_cannot_accept_when_someone_else_can() {
+        let refused = payee_accept("ann", "ann", true, true, true);
+        assert!(!refused.can_accept);
+        assert!(!refused.sole_approver);
+        assert_eq!(refused.refusal, Some(PayeeAcceptRefusal::ProposedByCaller));
+
+        // Another person with permission can accept, not as sole approver.
+        let other = payee_accept("ann", "bob", true, true, true);
+        assert!(other.can_accept);
+        assert!(!other.sole_approver);
+        assert_eq!(other.refusal, None);
+
+        // When nobody else can accept, the origin accepts as sole approver.
+        let sole = payee_accept("ann", "ann", true, true, false);
+        assert!(sole.can_accept);
+        assert!(sole.sole_approver);
+        assert_eq!(sole.refusal, None);
+
+        // A proposal from an agent can be accepted by any permitted person.
+        let from_agent = payee_accept("claude-ap", "ann", true, true, false);
+        assert!(from_agent.can_accept);
+        assert!(!from_agent.sole_approver);
+        assert_eq!(from_agent.refusal, None);
+
+        // Agents never accept, even if another person proposed or nobody else exists.
+        let agent_caller = payee_accept("ann", "claude-ap", false, false, false);
+        assert!(!agent_caller.can_accept);
+        assert!(!agent_caller.sole_approver);
+        assert_eq!(agent_caller.refusal, Some(PayeeAcceptRefusal::NotAPerson));
+
+        // A person without the required role cannot accept.
+        let clerk = payee_accept("ann", "carol", true, false, true);
+        assert!(!clerk.can_accept);
+        assert!(!clerk.sole_approver);
+        assert_eq!(clerk.refusal, Some(PayeeAcceptRefusal::MissingRole));
     }
 }

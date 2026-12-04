@@ -133,7 +133,7 @@ export function Inbox() {
       {queue('approve')}
       {queue('release')}
       {data && data.count > 0 && ((view === 'approve' || view === 'release') && !data.bills.some(b => b.action === view)
-        || view === 'changes' && !changes(data)) &&
+        || view === 'changes' && !changes(data) && data.payee_changes.length === 0) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
 
       {data && (view === 'all' || view === 'changes') && data.payee_changes.length > 0 && (
@@ -142,15 +142,18 @@ export function Inbox() {
             <Heading level={2}>Where vendors are paid</Heading>
             <Text type="supporting">{data.payee_changes.length} proposed change{data.payee_changes.length === 1 ? '' : 's'}</Text>
           </HStack>
-          <Banner
-            status="warning"
-            title="Check each change with the vendor before accepting it"
-            description="Call them at a number you already have, not one from the email that asked for the change. Changed bank details are how most AP fraud happens."
-          />
+          {data.payee_changes.some((c) => c.proposal.can_accept !== false) && (
+            <Banner
+              status="warning"
+              title="Check each change with the vendor before accepting it"
+              description="Call them at a number you already have, not one from the email that asked for the change. Changed bank details are how most AP fraud happens."
+            />
+          )}
           {data.payee_changes.map((c) => (
             <PayeeCard
               key={c.proposal.id}
               change={c}
+              names={names}
               onAccept={() =>
                 act(
                   () => run('vendor.accept_payee', { proposal_id: c.proposal.id }),
@@ -385,15 +388,18 @@ function billColumns(
 
 function PayeeCard({
   change,
+  names,
   onAccept,
   onDecline,
 }: {
   change: PayeeChange;
+  names: Names;
   onAccept: () => Promise<void>;
   onDecline: () => void;
 }) {
   const p = change.proposal;
   const cur = change.current;
+  const canAccept = p.can_accept !== false;
   return (
     <Card>
       <VStack gap={3}>
@@ -406,14 +412,21 @@ function PayeeCard({
             {cur ? `${cur.recipient_name} · ${METHOD[cur.method] ?? cur.method} · ${cur.destination}${change.current_is_current_connection ? '' : ' (previous connection)'}` : 'Not set'}
           </MetadataListItem>
           <MetadataListItem label="Proposed by">
-            {p.proposed_by} on {date(p.created_at)}
+            {names(p.origin)} on {date(p.created_at)}
           </MetadataListItem>
           {p.reason && <MetadataListItem label="Why">{p.reason}</MetadataListItem>}
         </MetadataList>
         {!change.is_current_connection && <Banner status="warning" title="This proposal is for a previous bank connection" description="Decline it and propose a payee on the vendor page for the current connection." />}
+        {canAccept && p.sole_approver && (
+          <Banner
+            status="warning"
+            title="You proposed this payee and nobody else in the company can accept it. Confirm the details with the vendor by phone before accepting."
+          />
+        )}
+        {!canAccept && p.accept_refusal && <Text type="supporting">{p.accept_refusal}</Text>}
         <HStack gap={2} hAlign="end">
           <Button label="Decline" variant="ghost" onClick={onDecline} />
-          <Button label="Accept" variant="primary" isDisabled={!change.is_current_connection} clickAction={onAccept} />
+          {canAccept && <Button label="Accept" variant="primary" isDisabled={!change.is_current_connection} clickAction={onAccept} />}
         </HStack>
       </VStack>
     </Card>
@@ -515,7 +528,14 @@ function Steps({ title, steps }: { title: string; steps: string[] }) {
 
 /** Proposals and requests waiting on this person. */
 function changes(d: InboxData) {
-  return d.payee_changes.length + d.workflow_proposals.length + (d.request_workflow_proposals?.length ?? 0) + (d.funding_withdrawn?.length ?? 0) + (d.requests?.length ?? 0) + (d.requests_sent_back?.length ?? 0);
+  return (
+    d.payee_changes.filter((c) => c.proposal.can_accept !== false).length +
+    d.workflow_proposals.length +
+    (d.request_workflow_proposals?.length ?? 0) +
+    (d.funding_withdrawn?.length ?? 0) +
+    (d.requests?.length ?? 0) +
+    (d.requests_sent_back?.length ?? 0)
+  );
 }
 
 function RequestCard({ r, names }: { r: RequestSummary; names: Names }) {

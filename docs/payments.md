@@ -69,9 +69,19 @@ vendor.propose_payee { "vendor_id": "…", "recipient_id": "…", "method": "ach
 vendor.accept_payee  { "proposal_id": "…" }
 ```
 
-Anyone, agents included, can propose a payee. **Only a person can accept one**, and the event log
-records the payee it replaced. Changing where a vendor is paid is the classic AP fraud, so it
-always gets a human look. Methods: `ach`, `check`, `domestic_wire`, `real_time_payment`.
+Anyone, agents included, can propose a payee. **Only a person can accept one, and not the person
+the proposal came from when someone else in the company can accept it.** The rule covers every way
+a payee gets proposed: picking a recipient from the bank (`vendor.propose_payee`), typing bank
+details (`vendor.create_recipient`), and vendor invitations (`vendor.invite_payee`, where the
+origin is the person who sent the invitation rather than the worker that noticed its completion).
+Whether another person can accept is checked from current roles at acceptance time. When nobody
+else in the company holds the Payment releaser or Admin role, the proposer may accept their own
+proposal after confirming the details with the vendor by phone; the acceptance and event record
+`sole_approver: true`. A proposal from an agent can be accepted by any person with the role, and
+declining is open to anyone who can decline (including the proposer). The event log records the
+payee it replaced. Changing where a vendor is paid is the classic AP fraud, so it always gets a
+second pair of eyes whenever one exists. Methods: `ach`, `check`, `domestic_wire`,
+`real_time_payment`.
 
 ## Inviting a vendor to supply payment details
 

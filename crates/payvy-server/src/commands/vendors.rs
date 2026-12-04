@@ -116,6 +116,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let accounts = store::vendor_accounts(&mut cx.tx, v.id).await?;
     let workflow = workflows::current(cx, Some(v.id)).await?;
     let payees = store::vendor_payees(&mut cx.tx, v.id).await?;
+    let accepters = super::bank::payee_accepters(cx).await?;
     let current_bank = store::live_paying_connection(&mut cx.tx).await?;
     let payees: Vec<Value> = payees
         .into_iter()
@@ -123,7 +124,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
             let is_current = current_bank
                 .as_ref()
                 .is_some_and(|c| c.id == p.connection_id);
-            let mut value = json!(p);
+            let mut value = super::bank::payee_view(cx, &p, &accepters);
             value["is_current_connection"] = json!(is_current);
             value
         })

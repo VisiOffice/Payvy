@@ -647,6 +647,54 @@ pub async fn recipients(cx: &mut Cx<'_>, input: Recipients) -> Result<Value, Com
 
 // ── Payees ──────────────────────────────────────────────────────────────────
 
+/// Sign-in people in this company whose current roles carry the permission
+/// `vendor.accept_payee` requires.
+pub(crate) async fn payee_accepters(cx: &mut Cx<'_>) -> Result<Vec<String>, CommandError> {
+    let perm = payvy_domain::commands::find("vendor.accept_payee")
+        .expect("vendor.accept_payee is registered")
+        .permission;
+    let roles: Vec<&'static str> = perm
+        .granting_roles()
+        .into_iter()
+        .map(payvy_domain::permissions::Role::as_str)
+        .collect();
+    Ok(store::people_with_roles(&mut cx.tx, cx.org, &roles).await?)
+}
+
+/// Evaluates whether the caller in `cx` may accept `p`, given the company's
+/// current `accepters`.
+pub(crate) fn check_payee_accept(
+    cx: &Cx<'_>,
+    p: &store::Payee,
+    accepters: &[String],
+) -> payvy_domain::duties::PayeeAccept {
+    let origin = p.origin();
+    let other_accepters_exist = accepters.iter().any(|a| a != origin);
+    payvy_domain::duties::payee_accept(
+        origin,
+        &cx.actor.name,
+        cx.actor.kind == payvy_store::ActorKind::Person,
+        cx.can("vendor.accept_payee"),
+        other_accepters_exist,
+    )
+}
+
+/// Serializes a payee for read/write responses, adding `origin`, and for open
+/// proposals adding `can_accept`, `sole_approver` and (when false) `accept_refusal`.
+pub(crate) fn payee_view(cx: &Cx<'_>, p: &store::Payee, accepters: &[String]) -> Value {
+    let mut value = json!(p);
+    value["origin"] = json!(p.origin());
+    if p.status == "proposed" {
+        let check = check_payee_accept(cx, p, accepters);
+        value["can_accept"] = json!(check.can_accept);
+        value["sole_approver"] = json!(check.sole_approver);
+        if let Some(refusal) = check.refusal {
+            value["accept_refusal"] = json!(refusal.read_message());
+        }
+    }
+    value
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposePayee {
@@ -698,19 +746,22 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
                 destination: details["destination"].as_str().unwrap(),
                 reason: text(input.reason).as_deref(),
                 proposed_by: &cx.actor.name,
+                originated_by: None,
                 created_at: cx.now,
             },
         )
         .await?;
         let p = store::ramp::set_instrument(&mut cx.tx, p.id, instrument, fingerprint).await?;
+        let accepters = payee_accepters(cx).await?;
+        let view = payee_view(cx, &p, &accepters);
         cx.emit(
             "vendor.payee_proposed",
             vendor.id,
-            json!({"vendor_id":vendor.id,"proposal_id":p.id,"provider":"ramp","details":details}),
+            json!({"vendor_id":vendor.id,"proposal_id":p.id,"provider":"ramp","origin":p.origin(),"details":details}),
         )
         .await?;
         return Ok(
-            json!({"proposal":p,"next":"A person verifies the destination and accepts it with vendor.accept_payee. Ramp payments remain disabled."}),
+            json!({"proposal":view,"next":"A person verifies the destination and accepts it with vendor.accept_payee. Ramp payments remain disabled."}),
         );
     }
     if input.instrument_id.is_some()
@@ -760,18 +811,21 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
             destination,
             reason: text(input.reason).as_deref(),
             proposed_by: &cx.actor.name,
+            originated_by: None,
             created_at: cx.now,
         },
     )
     .await?;
+    let accepters = payee_accepters(cx).await?;
+    let view = payee_view(cx, &p, &accepters);
     cx.emit(
         "vendor.payee_proposed",
         vendor.id,
         json!({ "vendor_id": vendor.id, "proposal_id": p.id, "recipient_name": p.recipient_name,
-                "method": p.method, "destination": p.destination }),
+                "method": p.method, "destination": p.destination, "origin": p.origin() }),
     )
     .await?;
-    Ok(json!({ "proposal": p, "next": "a person accepts it with vendor.accept_payee" }))
+    Ok(json!({ "proposal": view, "next": "a person accepts it with vendor.accept_payee" }))
 }
 
 #[derive(Deserialize)]
@@ -929,10 +983,13 @@ pub async fn create_recipient(
             destination: &destination,
             reason: Some(&format!("Details entered in Payvy by {}", cx.actor.name)),
             proposed_by: &cx.actor.name,
+            originated_by: None,
             created_at: cx.now,
         },
     )
     .await?;
+    let accepters = payee_accepters(cx).await?;
+    let view = payee_view(cx, &p, &accepters);
     cx.emit(
         "vendor.recipient_created",
         vendor.id,
@@ -944,10 +1001,10 @@ pub async fn create_recipient(
         "vendor.payee_proposed",
         vendor.id,
         json!({ "vendor_id": vendor.id, "proposal_id": p.id, "recipient_name": p.recipient_name,
-                "method": p.method, "destination": p.destination }),
+                "method": p.method, "destination": p.destination, "origin": p.origin() }),
     )
     .await?;
-    Ok(json!({ "proposal": p, "recipient_id": made.id,
+    Ok(json!({ "proposal": view, "recipient_id": made.id,
                "next": "a person accepts it with vendor.accept_payee, after checking the details with the vendor by phone" }))
 }
 
@@ -973,7 +1030,14 @@ pub async fn decide_payee(
             p.status
         )));
     }
+    let accepters = payee_accepters(cx).await?;
+    let mut sole_approver = false;
     if accept {
+        let check = check_payee_accept(cx, &p, &accepters);
+        if let Some(refusal) = check.refusal {
+            return Err(CommandError::Forbidden(refusal.refusal_message().into()));
+        }
+        sole_approver = check.sole_approver;
         let live = store::live_paying_connection(&mut cx.tx).await?;
         if live.as_ref().map(|c| c.id) != Some(p.connection_id) {
             return Err(CommandError::Conflict(
@@ -1007,14 +1071,22 @@ pub async fn decide_payee(
     } else {
         "vendor.payee_declined"
     };
-    cx.emit(
-        kind,
-        p.vendor_id,
-        json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
-                "method": p.method, "destination": p.destination,
-                "replaced": if accept { previous.map(|x| json!({ "recipient_name": x.recipient_name, "method": x.method, "destination": x.destination })) } else { None },
-                "reason": text(input.reason) }),
-    )
-    .await?;
-    Ok(json!({ "payees": store::vendor_payees(&mut cx.tx, p.vendor_id).await? }))
+    let mut event = json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
+            "method": p.method, "destination": p.destination, "origin": p.origin(),
+            "replaced": if accept { previous.map(|x| json!({ "recipient_name": x.recipient_name, "method": x.method, "destination": x.destination })) } else { None },
+            "reason": text(input.reason) });
+    if accept {
+        event["sole_approver"] = json!(sole_approver);
+    }
+    cx.emit(kind, p.vendor_id, event).await?;
+    let payees: Vec<Value> = store::vendor_payees(&mut cx.tx, p.vendor_id)
+        .await?
+        .into_iter()
+        .map(|row| payee_view(cx, &row, &accepters))
+        .collect();
+    if accept {
+        Ok(json!({ "payees": payees, "sole_approver": sole_approver }))
+    } else {
+        Ok(json!({ "payees": payees }))
+    }
 }
