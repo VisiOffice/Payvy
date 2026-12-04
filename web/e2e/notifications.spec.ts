@@ -57,7 +57,7 @@ test('opt in, deliver an actionable notice, sign in to its bill, and read delive
     const signInMark = logMark(log);
     await reader.getByLabel('Work email').fill(PERSON.email);
     await reader.getByRole('button', { name: 'Email me a link' }).click();
-    await reader.goto(await linkAfter(log, signInMark));
+    await reader.goto(await linkAfter(log, signInMark, 10_000, 'robert@example.com'));
     await expect(reader).toHaveURL(`${BASE_URL}/bills/${id}`);
     await expect(reader.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
     await reader.getByRole('tab', { name: 'Activity', exact: true }).click();

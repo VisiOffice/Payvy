@@ -275,7 +275,7 @@ test('a person without the Pay permission sees no bulk actions', async ({ page, 
     await clerk.goto('/sign-in');
     await clerk.getByLabel('Work email').fill('multi-clerk@example.com');
     await clerk.getByRole('button', { name: 'Email me a link' }).click();
-    await clerk.goto(await linkAfter(state().serverLog, mark));
+    await clerk.goto(await linkAfter(state().serverLog, mark, 10_000, 'multi-clerk@example.com'));
     await expect(clerk.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
     await clerk.goto('/bills');
     await clerk.getByLabel('Search bills').fill(name);

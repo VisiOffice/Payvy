@@ -122,7 +122,8 @@ impl Mailer {
                 tracing::warn!(
                     to = %mail.to,
                     subject = %mail.subject,
-                    "no mail sender configured; this message was not sent:\n{}",
+                    "no mail sender configured; this message was not sent to {}:\n{}",
+                    mail.to,
                     mail.text
                 );
                 if let Some(html) = &mail.html {

@@ -6,6 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, test, type Page } from '@playwright/test';
 import { agent, bill, vendor } from './api';
+import { API_URL } from './env';
 
 async function personCommand<T = unknown>(page: Page, command: string, input: object): Promise<T> {
   const res = await page.request.post(`/api/commands/${command}`, {
@@ -61,7 +62,13 @@ test('an admin adds a webhook and a signed delivery names the bill events', asyn
       data: { mode: 'commit', input: { bill_id: billId }, confirm_token: token },
     });
 
-    await expect.poll(() => hits.length, { timeout: 60_000 }).toBeGreaterThan(0);
+    // Drive the worker deterministically (debug builds only) instead
+    // of waiting for its next pass under load. Events are held back a
+    // few seconds by the feed's margin, so tick until one lands.
+    await expect.poll(async () => {
+      await fetch(`${API_URL}/debug/tick-webhooks`, { method: 'POST' });
+      return hits.length;
+    }, { timeout: 30_000, intervals: [500, 1_000, 2_000] }).toBeGreaterThan(0);
     const hit = hits[hits.length - 1]!;
     const delivered = JSON.parse(hit.body) as { events: { kind: string }[] };
     expect(delivered.events.map((e) => e.kind)).toContain('bill.released');
