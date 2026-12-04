@@ -440,6 +440,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["signal"],"properties":{"bill_id":{"type":"string","format":"uuid"},"external_ref":{"type":"string"},"signal":{"type":"string","description":"a-z 0-9 _, e.g. customer_funded"},"note":{"type":"string"}}}"#,
     },
     CommandSpec {
+        name: "bill.release_together",
+        summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["bill_ids"],"properties":{"bill_ids":{"type":"array","items":{"type":"string","format":"uuid"},"minItems":2,"maxItems":50},"send_remittance":{"type":"boolean","description":"Set false to not email a remittance for this payment"}}}"#,
+    },
+    CommandSpec {
         name: "bill.release",
         summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent. Preview first; commit with the returned token.",
         tier: RiskTier::Confirmed,

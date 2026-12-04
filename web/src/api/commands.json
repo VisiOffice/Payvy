@@ -393,6 +393,14 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_ids\"],\"properties\":{\"bill_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"minItems\":2,\"maxItems\":50},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Set false to not email a remittance for this payment\"}}}",
+      "name": "bill.release_together",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group.",
+      "tier": "confirmed"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"pay_elsewhere\":{\"type\":\"boolean\",\"description\":\"Release without paying through the connected bank; record the payment later with bill.mark_paid\"},\"send_remittance\":{\"type\":\"boolean\",\"description\":\"Set false to not email a remittance for this payment\"}}}",
       "name": "bill.release",
       "permission": "pay",
