@@ -535,7 +535,10 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
         })?;
         let recipient = store::nacha::get_recipient(&mut cx.tx, recipient_uuid)
             .await?
-            .filter(|r| r.connection_id == c.id)
+            // The stored details must be this connection's and this
+            // vendor's: a payee row is never trusted to point at another
+            // vendor's account.
+            .filter(|r| r.connection_id == c.id && r.vendor_id == bill.vendor_id)
             .ok_or_else(|| {
                 CommandError::Conflict(format!(
                     "bill {} ({}): NACHA recipient details for {} are missing",
@@ -1021,7 +1024,17 @@ pub async fn batch_mark_paid(cx: &mut Cx<'_>, input: BatchMarkPaid) -> Result<Va
         ));
     }
     let already_returned = payments.iter().filter(|p| p.status == "returned").count();
-    let settled_on = input.settled_on.unwrap_or_else(|| us_eastern(cx.now).0);
+    let today_et = us_eastern(cx.now).0;
+    let settled_on = input.settled_on.unwrap_or(today_et);
+    // A bank can't have settled a file before it existed or after today.
+    // One day's grace, so a person whose own date is already tomorrow
+    // (east of US Eastern time) isn't refused for typing their today.
+    if settled_on > today_et + Duration::days(1) || settled_on < batch.creation_date {
+        return Err(CommandError::Invalid(format!(
+            "settled_on must be between {} (when the file was created) and today",
+            batch.creation_date
+        )));
+    }
     let settled_cents: Cents = exported.iter().map(|p| p.amount_cents).sum();
 
     if cx.preview {

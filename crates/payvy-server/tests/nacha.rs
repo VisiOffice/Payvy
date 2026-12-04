@@ -1065,11 +1065,22 @@ async fn nacha_batch_lifecycle_preview_download_ticket_security_and_mark_paid() 
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // Mark batch paid succeeds after download.
+    // A settlement date in the future is refused.
+    let err = run(
+        &db.state,
+        &ann,
+        "nacha.batch_mark_paid",
+        json!({ "batch_id": batch_id, "settled_on": "2099-01-01" }),
+        Mode::Preview,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
     let paid = confirm(
         &db.state,
         &ann,
         "nacha.batch_mark_paid",
-        json!({ "batch_id": batch_id, "settled_on": "2026-12-03" }),
+        json!({ "batch_id": batch_id, "settled_on": "2026-12-02" }),
     )
     .await
     .unwrap();
