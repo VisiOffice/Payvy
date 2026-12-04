@@ -280,7 +280,7 @@ fn savings_offset_and_hash_wraparound_and_exact_block_pass_independent_parser() 
         Entry {
             beneficiary_name: "First Person".into(),
             routing_number: "011000015".into(),
-            account_number: "abc-10001".into(),
+            account_number: "ABC-10001".into(),
             account_type: AccountType::Checking,
             sec_code: SecCode::Ppd,
             amount_cents: 1_000,

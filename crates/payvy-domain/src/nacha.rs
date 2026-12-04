@@ -7,8 +7,9 @@
 //!
 //! Validation rules:
 //! - Routing numbers: exact 9 ASCII digits (never stripped) passing ABA Mod-10.
-//! - Account numbers: exact 4–17 chars matching `^[A-Za-z0-9-]+$` (never stripped
-//!   or silently altered; error messages never echo raw account numbers).
+//! - Account numbers: exact 4–17 chars matching `^[A-Z0-9-]+$` (never stripped
+//!   or silently altered, so lowercase is rejected rather than uppercased into
+//!   the file; error messages never echo raw account numbers).
 //! - Person-entered names (`beneficiary_name`, `company_name`, `bank_name`,
 //!   `entry_description`): non-ASCII or control characters are rejected at entry.
 //! - Auto-pulled invoice references (`invoice_ref`): non-ASCII/control characters
@@ -195,7 +196,7 @@ pub enum NachaError {
     #[error("routing number must be 9 digits passing the ABA check digit")]
     InvalidRoutingNumber,
     #[error(
-        "account number must be 4 to 17 letters, digits, or hyphens with no spaces or other characters"
+        "account number must be 4 to 17 capital letters, digits, or hyphens with no spaces or other characters"
     )]
     InvalidAccountNumber,
     #[error("{field} must be 1 to {max_len} printable ASCII characters")]
@@ -211,6 +212,8 @@ pub enum NachaError {
         effective_date: NaiveDate,
         today: NaiveDate,
     },
+    #[error("effective date {effective_date} is not a Federal Reserve business day")]
+    EffectiveDateNotBusinessDay { effective_date: NaiveDate },
     #[error("a NACHA batch needs at least one bill")]
     NoEntries,
     #[error("a NACHA batch can contain at most {max} bills (got {count})")]
@@ -240,13 +243,17 @@ pub fn validate_routing(s: &str) -> Result<&str, NachaError> {
     Ok(s)
 }
 
-/// Validates a bank account number strictly (4–17 ASCII alphanumeric or `-`,
-/// at least one alphanumeric). Rejects spaces or invalid characters outright;
-/// never trims or silently strips characters.
+/// Validates a bank account number strictly (4–17 ASCII capital letters,
+/// digits or `-`, at least one letter or digit). Rejects spaces, lowercase
+/// and other characters outright: a NACHA file carries capitals only, and
+/// what is stored must be exactly what the file says, so nothing is trimmed,
+/// stripped or uppercased on the way.
 pub fn validate_account(s: &str) -> Result<&str, NachaError> {
     let b = s.as_bytes();
     if !(4..=17).contains(&b.len())
-        || !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'-')
         || !b.iter().any(u8::is_ascii_alphanumeric)
     {
         return Err(NachaError::InvalidAccountNumber);
@@ -455,7 +462,8 @@ pub fn next_fed_business_day(from: NaiveDate) -> NaiveDate {
 }
 
 /// Rejects an effective date earlier than `today` (US Eastern date supplied by
-/// the caller). Same-day ACH (`effective_date == today`) is permitted.
+/// the caller) or one the Federal Reserve Banks don't settle on (a weekend or
+/// a holiday). Same-day ACH (`effective_date == today`) is permitted.
 pub fn validate_effective_date(
     effective_date: NaiveDate,
     today: NaiveDate,
@@ -465,6 +473,9 @@ pub fn validate_effective_date(
             effective_date,
             today,
         });
+    }
+    if !is_fed_business_day(effective_date) {
+        return Err(NachaError::EffectiveDateNotBusinessDay { effective_date });
     }
     Ok(effective_date)
 }
@@ -656,7 +667,11 @@ pub fn generate(req: &FileRequest) -> Result<GeneratedFile, NachaError> {
         for entry in group {
             trace_seq += 1;
             let individual_id = clean_invoice_ref(&entry.invoice_ref, 15);
-            let addenda_flag = if orig.include_addenda { '1' } else { '0' };
+            // An addenda record with nothing in it is refused by some banks:
+            // an entry with no usable reference carries none.
+            let ref_text = clean_invoice_ref(&entry.invoice_ref, 76);
+            let has_addenda = orig.include_addenda && !ref_text.is_empty();
+            let addenda_flag = if has_addenda { '1' } else { '0' };
             let r_dfi8 = &entry.routing_number[..8];
             let r_check = &entry.routing_number[8..9];
             let beneficiary = entry.beneficiary_name.trim();
@@ -681,13 +696,8 @@ pub fn generate(req: &FileRequest) -> Result<GeneratedFile, NachaError> {
                 .filter(|&t| t <= MAX_TOTAL_AMOUNT_CENTS)
                 .ok_or(NachaError::TotalAmountOverflow)?;
 
-            if orig.include_addenda {
-                let ref_text = clean_invoice_ref(&entry.invoice_ref, 76);
-                let payment_info = if ref_text.is_empty() {
-                    String::new()
-                } else {
-                    format!("INV {ref_text}")
-                };
+            if has_addenda {
+                let payment_info = format!("INV {ref_text}");
                 // Record 7: Addenda (Type 05)
                 push_record(
                     &mut lines,
@@ -852,6 +862,52 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn lowercase_accounts_weekend_dates_and_empty_addenda() {
+        // Lowercase is refused, never uppercased into the file.
+        assert_eq!(
+            validate_account("abc-12345"),
+            Err(NachaError::InvalidAccountNumber)
+        );
+        // 2026-12-05 is a Saturday, 2026-12-25 Christmas, 2026-12-07 a Monday.
+        assert_eq!(
+            validate_effective_date(d(2026, 12, 5), d(2026, 12, 4)),
+            Err(NachaError::EffectiveDateNotBusinessDay {
+                effective_date: d(2026, 12, 5)
+            })
+        );
+        assert!(validate_effective_date(d(2026, 12, 25), d(2026, 12, 4)).is_err());
+        assert_eq!(
+            validate_effective_date(d(2026, 12, 7), d(2026, 12, 4)),
+            Ok(d(2026, 12, 7))
+        );
+        // With addenda on, an entry whose reference cleans to nothing carries
+        // no addenda record and says so in its indicator.
+        let mut originator = sample_originator();
+        originator.include_addenda = true;
+        let mut blank = sample_entry("Vendor B", "121000248", "5678", 2_000, SecCode::Ccd);
+        blank.invoice_ref = "\u{2014}".into();
+        let file = generate(&FileRequest {
+            originator,
+            entries: vec![
+                sample_entry("Vendor A", "021000021", "1234", 1_000, SecCode::Ccd),
+                blank,
+            ],
+            creation_date: d(2026, 12, 4),
+            creation_time: t(9, 30),
+            file_id_modifier: 'A',
+            effective_date: d(2026, 12, 7),
+            today: d(2026, 12, 4),
+        })
+        .unwrap();
+        let lines: Vec<&str> = file.contents.lines().collect();
+        let entries: Vec<&&str> = lines.iter().filter(|l| l.starts_with('6')).collect();
+        assert_eq!(entries[0].as_bytes()[78], b'1');
+        assert_eq!(entries[1].as_bytes()[78], b'0');
+        assert_eq!(lines.iter().filter(|l| l.starts_with('7')).count(), 1);
+        assert_eq!(file.entry_addenda_count, 3);
     }
 
     #[test]
