@@ -186,7 +186,7 @@ pub async fn release_context(
     ids: &[Uuid],
 ) -> anyhow::Result<Vec<(Uuid, Option<String>, Option<String>, bool)>> {
     Ok(sqlx::query_as("SELECT b.id,p.status,c.provider,coalesce(e.payload->>'card' IS NOT NULL,false)
-        FROM bills b LEFT JOIN payments p ON p.bill_id=b.id AND p.status IN ('submitting','awaiting_bank_approval','pending')
+        FROM bills b LEFT JOIN payments p ON p.bill_id=b.id AND p.status IN ('submitting','awaiting_bank_approval','pending','exported')
         LEFT JOIN bank_connections c ON c.id=p.connection_id
         LEFT JOIN LATERAL (SELECT payload FROM events WHERE entity_id=b.id AND kind IN ('bill.released','bill.auto_released') ORDER BY id DESC LIMIT 1) e ON true
         WHERE b.id=ANY($1) AND b.state='open' AND b.released_at IS NOT NULL")

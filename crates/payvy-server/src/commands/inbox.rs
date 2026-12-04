@@ -22,6 +22,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "bills": [], "payee_changes": [], "workflow_proposals": [],
             "request_workflow_proposals": [],
             "funding_withdrawn": [],
+            "stale_nacha_batches": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
         }));
@@ -145,15 +146,32 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
     }
 
+    // Exported NACHA batches whose effective date passed more than 5 days ago
+    // and still have unsettled payments: nudge payment releasers to mark paid
+    // or cancel them.
+    let mut stale_nacha_batches = Vec::new();
+    if cx.can("nacha.batch_mark_paid") {
+        let today_et = super::nacha::us_eastern(cx.now).0;
+        let cutoff = today_et - chrono::Duration::days(5);
+        for batch in store::nacha::stale_batches(&mut cx.tx, cutoff).await? {
+            stale_nacha_batches.push(super::nacha::batch_summary(
+                &batch,
+                payvy_domain::nacha::BatchStatus::Exported,
+            ));
+        }
+    }
+
     Ok(json!({
         "bills": bills,
         "payee_changes": payees,
         "workflow_proposals": workflows,
         "request_workflow_proposals": request_workflow_proposals,
         "funding_withdrawn": funding_withdrawn,
+        "stale_nacha_batches": stale_nacha_batches,
         "requests": requests,
         "requests_sent_back": requests_sent_back,
         "count": yours + actionable_payees + workflows.len()
-            + request_workflow_proposals.len() + funding_withdrawn.len() + request_count,
+            + request_workflow_proposals.len() + funding_withdrawn.len()
+            + stale_nacha_batches.len() + request_count,
     }))
 }

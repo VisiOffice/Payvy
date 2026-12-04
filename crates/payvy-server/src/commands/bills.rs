@@ -190,7 +190,7 @@ fn turn(
 }
 
 /// A locked open bill and where it stands.
-async fn open_bill(
+pub(super) async fn open_bill(
     cx: &mut Cx<'_>,
     bill_id: Uuid,
 ) -> Result<(Bill, Workflow, Progress), CommandError> {
@@ -1459,9 +1459,10 @@ pub struct Release {
 }
 
 /// The pay-step check `bill.release` runs: the bill is waiting for a
-/// release, by this person. Shared with `bill.release_together`, so a
-/// rule added here applies to both without anyone remembering.
-fn check_pay_step(cx: &Cx<'_>, progress: &Progress) -> Result<(), CommandError> {
+/// release, by this person. Shared with `bill.release_together` and
+/// `nacha.batch_create`, so a rule added here applies to all three without
+/// anyone remembering.
+pub(super) fn check_pay_step(cx: &Cx<'_>, progress: &Progress) -> Result<(), CommandError> {
     match &progress.status {
         Status::AwaitingRelease { by, .. } if !by.is_empty() && !by.contains(&cx.actor.name) => {
             Err(CommandError::Forbidden(format!(
@@ -1483,8 +1484,8 @@ fn check_pay_step(cx: &Cx<'_>, progress: &Progress) -> Result<(), CommandError> 
 /// The rest of what `bill.release` checks before money is considered:
 /// no pending revision, PO exceptions permitted or absent, and the
 /// separation-of-duties rules for overrides and disputes. Shared with
-/// `bill.release_together`.
-async fn check_release_duties(cx: &mut Cx<'_>, bill: &Bill) -> Result<(), CommandError> {
+/// `bill.release_together` and `nacha.batch_create`.
+pub(super) async fn check_release_duties(cx: &mut Cx<'_>, bill: &Bill) -> Result<(), CommandError> {
     ensure_no_pending_revision(cx, bill).await?;
     super::purchase_orders::ensure_payable(cx, bill).await?;
     super::purchase_orders::ensure_not_overrider(cx, bill).await?;
@@ -1683,13 +1684,61 @@ pub struct ReleaseTogether {
 }
 
 /// Names the bill a refusal is about, keeping the refusal's kind.
-fn named_refusal(bill: &Bill, e: CommandError) -> CommandError {
+pub(super) fn named_refusal(bill: &Bill, e: CommandError) -> CommandError {
     let name = format!("bill {} ({})", bill.invoice_number, bill.id);
     match e {
         CommandError::Conflict(m) => CommandError::Conflict(format!("{name}: {m}")),
         CommandError::Forbidden(m) => CommandError::Forbidden(format!("{name}: {m}")),
         other => other,
     }
+}
+
+/// Checks shared by multi-bill bank payments (`bill.release_together` and
+/// `nacha.batch_create`): release duties, no card on file, no paired or
+/// ambiguous outside-payment declaration, customer funding satisfied, and
+/// no live payment already in flight.
+pub(super) async fn check_multi_bill_bank_release(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+) -> Result<(), CommandError> {
+    check_release_duties(cx, bill)
+        .await
+        .map_err(|e| named_refusal(bill, e))?;
+    match super::cards::resolve_bill(cx, bill).await? {
+        super::cards::Resolved::None => {}
+        _ => {
+            return Err(CommandError::Conflict(format!(
+                "bill {} ({}) resolves to a card on file; release it on its own",
+                bill.invoice_number, bill.id
+            )));
+        }
+    }
+    match super::purchase_orders::bill_outside_payment(cx, bill).await? {
+        super::purchase_orders::BillOutsidePayment::Paired { po_number, .. } => {
+            return Err(CommandError::Conflict(format!(
+                "bill {} ({}) is paired with an outside-payment declaration on PO {po_number}; release it on its own",
+                bill.invoice_number, bill.id
+            )));
+        }
+        super::purchase_orders::BillOutsidePayment::Ambiguous { po_number, .. } => {
+            return Err(CommandError::Conflict(format!(
+                "bill {} ({}) may be covered by an outside-payment declaration on PO {po_number}; release it on its own",
+                bill.invoice_number, bill.id
+            )));
+        }
+        _ => {}
+    }
+    if let Some(reason) = super::purchase_orders::funding_block_reason(cx, bill).await? {
+        return Err(named_refusal(bill, CommandError::Conflict(reason)));
+    }
+    let earlier = store::bill_payments(&mut cx.tx, bill.id).await?;
+    if let Some(live) = earlier.iter().find(|p| payments::is_live(&p.status)) {
+        return Err(CommandError::Conflict(format!(
+            "payment {} for bill {} ({}) is already {}",
+            live.id, bill.invoice_number, bill.id, live.status
+        )));
+    }
+    Ok(())
 }
 
 /// Release several bills to one vendor as ONE bank payment for the sum
@@ -1736,40 +1785,7 @@ pub async fn release_together(
     }
     let mut target: Option<(store::BankConnection, Payee)> = None;
     for bill in &bills {
-        check_release_duties(cx, bill)
-            .await
-            .map_err(|e| named_refusal(bill, e))?;
-        match super::cards::resolve_bill(cx, bill).await? {
-            super::cards::Resolved::None => {}
-            _ => {
-                return Err(CommandError::Conflict(format!(
-                    "bill {} ({}) resolves to a card on file; release it on its own",
-                    bill.invoice_number, bill.id
-                )));
-            }
-        }
-        match super::purchase_orders::bill_outside_payment(cx, bill).await? {
-            super::purchase_orders::BillOutsidePayment::Paired { po_number, .. } => {
-                return Err(CommandError::Conflict(format!(
-                    "bill {} ({}) is paired with an outside-payment declaration on PO {po_number}; release it on its own",
-                    bill.invoice_number, bill.id
-                )));
-            }
-            super::purchase_orders::BillOutsidePayment::Ambiguous { po_number, .. } => {
-                return Err(CommandError::Conflict(format!(
-                    "bill {} ({}) may be covered by an outside-payment declaration on PO {po_number}; release it on its own",
-                    bill.invoice_number, bill.id
-                )));
-            }
-            _ => {}
-        }
-        let earlier = store::bill_payments(&mut cx.tx, bill.id).await?;
-        if let Some(live) = earlier.iter().find(|p| payments::is_live(&p.status)) {
-            return Err(CommandError::Conflict(format!(
-                "payment {} for bill {} ({}) is already {}",
-                live.id, bill.invoice_number, bill.id, live.status
-            )));
-        }
+        check_multi_bill_bank_release(cx, bill).await?;
         let this = bank_target(cx, bill)
             .await
             .map_err(|e| named_refusal(bill, e))?;
@@ -2096,10 +2112,17 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     Ok(out)
 }
 
-/// Refuses while the bank is still working on a payment for this bill.
+/// Refuses while the bank is still working on a payment for this bill, or
+/// while it sits in an exported NACHA batch awaiting bank settlement.
 async fn no_open_payment(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<(), CommandError> {
     let payments = store::bill_payments(&mut cx.tx, bill_id).await?;
     if let Some(p) = payments.iter().find(|p| payments::is_open(&p.status)) {
+        if p.status == "exported" {
+            return Err(CommandError::Conflict(format!(
+                "payment {} for this bill is in an exported NACHA batch; mark the batch paid or cancel the batch first",
+                p.id
+            )));
+        }
         return Err(CommandError::Conflict(format!(
             "payment {} for this bill is {} at the bank; wait for it, or cancel it in the bank",
             p.id, p.status

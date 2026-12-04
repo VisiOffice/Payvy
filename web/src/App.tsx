@@ -42,6 +42,8 @@ const LedgerSettings = lazy(() => import('./pages/LedgerSettings').then((m) => (
 const Requests = lazy(() => import('./pages/Requests').then((m) => ({ default: m.Requests })));
 const RequestPage = lazy(() => import('./pages/Request').then((m) => ({ default: m.RequestPage })));
 const PurchaseOrders = lazy(() => import('./pages/PurchaseOrders').then((m) => ({ default: m.PurchaseOrders })));
+const NachaBatches = lazy(() => import('./pages/NachaBatches').then((m) => ({ default: m.NachaBatches })));
+const NachaBatchDetail = lazy(() => import('./pages/NachaBatches').then((m) => ({ default: m.NachaBatchDetail })));
 const DocumentReview = lazy(() =>
   import('./pages/DocumentReview').then((m) => ({ default: m.DocumentReview })),
 );
@@ -116,6 +118,22 @@ export function App() {
           <Route path="/" element={<Home />} />
           <Route path="/start" element={<Suspense fallback={<Spinner label="Loading" />}><FirstRun /></Suspense>} />
           <Route path="/bills" element={<Bills />} />
+          <Route
+            path="/nacha-batches"
+            element={
+              <Suspense fallback={<Spinner label="Loading" />}>
+                <NachaBatches />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/nacha-batches/:id"
+            element={
+              <Suspense fallback={<Spinner label="Loading" />}>
+                <NachaBatchDetail />
+              </Suspense>
+            }
+          />
           <Route
             path="/bills/:id"
             element={

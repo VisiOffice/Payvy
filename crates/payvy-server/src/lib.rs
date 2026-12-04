@@ -390,6 +390,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/documents/{id}/file", get(document_file))
         .route("/api/documents/{id}/cover", get(document_cover))
         .route("/api/vendor-documents/{id}/file", get(vendor_document_file))
+        .route("/api/nacha-batches/download", post(nacha_batch_download))
         // A 25 MB document arrives as about 34 MB of base64 in JSON.
         .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
@@ -870,6 +871,113 @@ async fn document_cover(
             (header::CACHE_CONTROL, "private, max-age=86400".to_owned()),
         ],
         body,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NachaDownloadBody {
+    ticket: String,
+}
+
+/// Redeems a single-use, 60-second download ticket issued by
+/// `nacha.batch_download` and streams the decrypted `.ach` file.
+///
+/// The ticket arrives in the JSON POST body (never in the URL or query string).
+/// Requires a person caller whose current Postgres `actor_roles` grant
+/// `Permission::Pay`, consumes the ticket atomically for `(org_id, actor)`,
+/// verifies SHA-256 integrity, and writes zero business events.
+async fn nacha_batch_download(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(body): Json<NachaDownloadBody>,
+) -> Result<Response, CommandError> {
+    if actor.kind != ActorKind::Person {
+        return Err(CommandError::PersonOnly("nacha.batch_download"));
+    }
+    let vault = state
+        .nacha_vault
+        .as_deref()
+        .ok_or(CommandError::NotConfigured(
+            "NACHA batch export requires PAYVY_NACHA_KEY to be configured on this server",
+        ))?;
+    let ticket = body.ticket.trim();
+    if ticket.is_empty() {
+        return Err(CommandError::Forbidden(
+            "download ticket is invalid, expired, or already used".into(),
+        ));
+    }
+    let now = (state.clock)();
+    let token_hash = hash_key(ticket);
+
+    let mut tx = state.store.begin(actor.org_id).await?;
+    let roles = permissions::roles(&mut tx, &actor).await?;
+    if !payvy_domain::permissions::Permission::Pay.allows(&roles) {
+        return Err(CommandError::Forbidden(
+            "nacha.batch_download requires the Payment releaser or Admin role".into(),
+        ));
+    }
+    let Some(batch_id) = payvy_store::nacha::consume_download_ticket(
+        &mut tx,
+        actor.org_id,
+        &token_hash,
+        &actor.name,
+        now,
+    )
+    .await?
+    else {
+        return Err(CommandError::Forbidden(
+            "download ticket is invalid, expired, or already used".into(),
+        ));
+    };
+    let batch = payvy_store::nacha::read_batch(&mut tx, batch_id)
+        .await?
+        .ok_or(CommandError::NotFound("nacha batch"))?;
+    let sealed = batch.file_sealed.as_deref().ok_or_else(|| {
+        CommandError::Conflict(
+            "this NACHA file was purged 14 days after the batch closed; its hash and totals remain on record"
+                .into(),
+        )
+    })?;
+    let plain = vault.open(
+        actor.org_id,
+        &commands::nacha_batch_file_purpose(batch.id),
+        sealed,
+    )?;
+    let actual_sha = hex::encode(Sha256::digest(&plain));
+    if actual_sha != batch.sha256 {
+        return Err(CommandError::Internal(anyhow::anyhow!(
+            "NACHA batch {} failed SHA-256 integrity check on download",
+            batch.id
+        )));
+    }
+    tx.commit().await.map_err(anyhow::Error::from)?;
+
+    let safe_name: String = batch
+        .filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .collect();
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        if safe_name.is_empty() {
+            "payvy-ach.ach"
+        } else {
+            &safe_name
+        }
+    );
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=us-ascii".to_owned(),
+            ),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        plain,
     )
         .into_response())
 }
