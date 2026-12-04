@@ -165,7 +165,7 @@ fn attached(docs: &[st::VendorDocument]) -> Vec<Attached> {
 
 /// Who may act on a step that names nobody: Admins and Payment releasers.
 async fn open_pool(cx: &mut Cx<'_>) -> Result<Vec<String>, CommandError> {
-    Ok(st::people_with_roles(&mut cx.tx, &["admin", "payment_releaser"]).await?)
+    Ok(st::people_with_roles(&mut cx.tx, cx.org, &["admin", "payment_releaser"]).await?)
 }
 
 /// Why `cx` may not complete this request now, or None if they may: a
@@ -294,7 +294,7 @@ async fn settle(
     core: &mut Core,
     answers: &Answers,
 ) -> Result<(String, Option<Uuid>), CommandError> {
-    let people = st::people_names(&mut cx.tx).await?;
+    let people = st::people_names(&mut cx.tx, cx.org).await?;
     let owner = match text(core.owner_actor.clone()) {
         Some(o) => o,
         None if is_person(cx) => me(cx).to_owned(),
@@ -572,7 +572,7 @@ async fn validate_workflow(
         .map_err(|e| CommandError::Invalid(format!("definition: {e}")))?;
     def.validate(outcome)
         .map_err(|e| CommandError::Invalid(e.to_string()))?;
-    let people = st::people_names(&mut cx.tx).await?;
+    let people = st::people_names(&mut cx.tx, cx.org).await?;
     let missing: Vec<&str> = def
         .named_people()
         .into_iter()
@@ -932,7 +932,7 @@ pub async fn archive_workflow(
 // ── People ──────────────────────────────────────────────────────────────────
 
 pub async fn people(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
-    let people: Vec<Value> = st::people_names(&mut cx.tx)
+    let people: Vec<Value> = st::people_names(&mut cx.tx, cx.org)
         .await?
         .into_iter()
         .map(|(actor, name)| json!({ "actor": actor, "name": name }))
