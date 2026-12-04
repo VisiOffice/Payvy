@@ -732,7 +732,8 @@ async fn stack_arrival(
 // ── Read ────────────────────────────────────────────────────────────────────
 
 mod list;
-pub use list::{List, list};
+pub(super) use list::inbox_rows;
+pub use list::list;
 
 /// Whether a step is waiting on this person: named, or open to anyone.
 fn waits_on(status: &Status, who: &str) -> bool {
@@ -2172,6 +2173,11 @@ pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, Comman
     if input.paid_on < bill.invoice_date {
         return Err(CommandError::Invalid(
             "paid_on is before the invoice date".into(),
+        ));
+    }
+    if input.paid_on > cx.now.date_naive() {
+        return Err(CommandError::Invalid(
+            "paid_on cannot be in the future".into(),
         ));
     }
     let reference = text(input.reference);
