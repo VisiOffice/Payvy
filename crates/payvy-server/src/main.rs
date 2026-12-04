@@ -472,6 +472,18 @@ async fn main() -> anyhow::Result<()> {
             // Settings mistakes fail now, before anything connects.
             let mailer = web.mailer()?;
             let mut state = payvy_server::AppState::connect(&database_url()?, &api_key).await?;
+            // Browser integration tests move the same injected clock as command tests.
+            // Only the test server opts in. Release builds always use the real clock.
+            #[cfg(debug_assertions)]
+            if let Some(path) = std::env::var_os("PAYVY_E2E_CLOCK_FILE") {
+                state = state.with_clock(std::sync::Arc::new(move || {
+                    std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|iso| iso.trim().parse().ok())
+                        .unwrap_or_else(chrono::Utc::now)
+                }));
+            }
+
             if let Some(op_key) = operator_key {
                 tracing::info!("operator API enabled");
                 state = state.with_operator_key(op_key);

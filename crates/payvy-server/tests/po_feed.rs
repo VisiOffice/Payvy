@@ -1146,3 +1146,58 @@ async fn a_bill_goes_against_the_one_po_it_plainly_belongs_to_whichever_arrives_
     assert!(bare.get("auto_matched").is_none(), "{bare}");
     db.drop().await;
 }
+
+#[tokio::test]
+async fn sender_resends_acquire_a_new_site_and_respect_a_manual_clear() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    po_on(&db).await;
+    let admin = person("admin");
+    let v = vendor(&db.state, &admin, "West storage").await;
+    let sender = quarry(authorize(&db, &v, 10_000).await.key_id);
+    let resend = async || {
+        commit(
+            &db.state,
+            &sender,
+            "po.upsert",
+            body(&v, "W01", "west", 7000),
+        )
+        .await
+        .unwrap()["result"]
+            .clone()
+    };
+    let po = resend().await;
+    assert!(po["site_id"].is_null());
+    let site = commit(
+        &db.state,
+        &admin,
+        "site.create",
+        json!({"vendor_id":v,"name":"Dock","service_address":"1 Quarry Road"}),
+    )
+    .await
+    .unwrap()["result"]["site"]["id"]
+        .clone();
+    assert_eq!(resend().await["site_id"], site);
+    assert_eq!(resend().await["outcome"], "unchanged");
+    commit(
+        &db.state,
+        &admin,
+        "po.set_site",
+        json!({"po_id":po["id"],"site_id":null,"reason":"Reviewed billing location"}),
+    )
+    .await
+    .unwrap();
+    assert!(resend().await["site_id"].is_null());
+    assert!(
+        commit(
+            &db.state,
+            &admin,
+            "po.set_site",
+            json!({"po_id":po["id"],"reason":"missing site field"})
+        )
+        .await
+        .is_err()
+    );
+    db.drop().await;
+}

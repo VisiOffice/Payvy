@@ -22,6 +22,7 @@ import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill, type BillItem, type Inbox as InboxData, type PayeeChange, type WorkflowProposal } from '../inbox/types';
 import { ProposalSummary, ProposalHeadline, type RequestProposalItem } from '../requests/ProposalSummary';
 import { DueText } from '../Due';
+import { findings } from '../sites/period';
 import { date, dueLabel, money } from '../money';
 import { describeStep, type Names } from '../workflow';
 import { loadPeople } from '../workflows/Builder';
@@ -237,6 +238,17 @@ export function Inbox() {
         </VStack>
       )}
 
+      {data && (view === 'all' || view === 'changes') && !!data.site_notices?.length && (
+        <VStack gap={2}>
+          <Heading level={2}>Site invoices</Heading>
+          {data.site_notices.map(n => (
+            <Card key={n.site_id + n.period.start}>
+              <Link href={`/vendors/${n.vendor_id}/sites/${n.site_id}`}>{n.name}</Link>
+              <Text>{date(n.period.start)} – {date(n.period.end)} · {findings(n.period)}</Text>
+            </Card>
+          ))}
+        </VStack>
+      )}
       {data && (view === 'all' || view === 'changes') && (data.funding_withdrawn?.length ?? 0) > 0 && (
         <VStack gap={3}>
           <Heading level={2}>Customer funding withdrawn</Heading>
@@ -563,6 +575,7 @@ function changes(d: InboxData) {
     d.payee_changes.filter((c) => c.proposal.can_accept !== false).length +
     d.workflow_proposals.length +
     (d.request_workflow_proposals?.length ?? 0) +
+    (d.site_notices?.length ?? 0) +
     (d.funding_withdrawn?.length ?? 0) +
     (d.requests?.length ?? 0) +
     (d.requests_sent_back?.length ?? 0)

@@ -4,6 +4,7 @@ import path from 'node:path';
 
 export const ROOT = path.resolve(import.meta.dirname, '../..');
 export const STATE_DIR = path.join(import.meta.dirname, '.state');
+export const TEST_CLOCK = path.join(STATE_DIR, 'clock.txt');
 /** The signed-in browser state global setup saves. */
 export const SIGNED_IN = path.join(STATE_DIR, 'signed-in.json');
 /** What global setup made, for the tests: see State. */

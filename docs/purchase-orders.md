@@ -570,3 +570,7 @@ can ask the configured extraction model to locate printed text on the invoice.
   at 3 total attempts per bill; failed calls are recorded and counted so nothing loops.
 
 Cover, matching and declaration pairing judge a bill by what it will pay (the payable amount), not the invoiced amount, when part of it is disputed. See `docs/disputes.md`.
+
+## Service sites
+
+A PO may name a vendor site explicitly or acquire one by its exact normalized street address. A missing address allows an exact, unique vendor reference. A bill derives its site from all its live allocations. A site provides context in match diagnoses and can flag missing, extra or unexpectedly priced invoices. Person-set policy can enforce bill findings through the existing override gate. [Recurring sites](sites.md)

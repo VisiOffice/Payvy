@@ -215,6 +215,7 @@ pub struct DraftLine {
 
 #[derive(Debug, Clone)]
 pub struct BillDraft {
+    pub site_segment_ids: Vec<String>,
     pub bill_id: Uuid,
     /// The service period the bill covers, when known (an allocated PO's
     /// period). Part of the post body and therefore of its hash: changing
@@ -250,6 +251,8 @@ pub struct PaymentDraft {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BillLineBody {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub segment_ids: Vec<String>,
     pub account_id: String,
     pub amount: String,
     pub memo: String,
@@ -811,16 +814,50 @@ fn compose_lines(books: &Books, draft: &BillDraft) -> Vec<BillLineBody> {
     };
     source
         .iter()
-        .map(|line| BillLineBody {
-            account_id: filled(&Some(line.account_id.clone()))
-                .or_else(|| filled(&books.vendor_default_account))
-                .or_else(|| books.defaults.expense_account_id.clone())
-                .unwrap_or_default(),
-            amount: cents_to_amount(line.amount_cents),
-            memo: line.memo.clone(),
-            department_id: segment(line, &books.defaults, "department"),
-            class_id: segment(line, &books.defaults, "class"),
-            location_id: segment(line, &books.defaults, "location"),
+        .map(|line| {
+            let mut body = BillLineBody {
+                segment_ids: Vec::new(),
+                account_id: filled(&Some(line.account_id.clone()))
+                    .or_else(|| filled(&books.vendor_default_account))
+                    .or_else(|| books.defaults.expense_account_id.clone())
+                    .unwrap_or_default(),
+                amount: cents_to_amount(line.amount_cents),
+                memo: line.memo.clone(),
+                department_id: segment(line, &books.defaults, "department"),
+                class_id: segment(line, &books.defaults, "class"),
+                location_id: segment(line, &books.defaults, "location"),
+            };
+            // The ledger owns segment type ids. Explicit coding wins, then
+            // site defaults, then company defaults of each remaining type.
+            let type_of = |id: &str| {
+                books
+                    .segments
+                    .iter()
+                    .find(|s| s.external_id == id)
+                    .map(|s| &s.type_id)
+            };
+            for id in &draft.site_segment_ids {
+                let kind = type_of(id);
+                if kind.is_some()
+                    && [&line.department_id, &line.class_id, &line.location_id]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| type_of(v) == kind)
+                {
+                    continue;
+                }
+                for slot in [
+                    &mut body.department_id,
+                    &mut body.class_id,
+                    &mut body.location_id,
+                ] {
+                    if kind.is_some() && slot.as_ref().is_some_and(|v| type_of(v) == kind) {
+                        *slot = None;
+                    }
+                }
+                body.segment_ids.push(id.clone());
+            }
+            body
         })
         .collect()
 }
@@ -1001,8 +1038,9 @@ fn validate_line(books: &Books, line: &BillLineBody) -> Result<(), PrepareError>
     let line_segments: Vec<&String> = [&line.department_id, &line.class_id, &line.location_id]
         .into_iter()
         .flatten()
+        .chain(line.segment_ids.iter())
         .collect();
-    if !books.segments.is_empty() {
+    if !books.segments.is_empty() || !line.segment_ids.is_empty() {
         for id in &line_segments {
             match books.segments.iter().find(|s| &s.external_id == *id) {
                 Some(segment) if segment.usable => {}
@@ -1196,6 +1234,7 @@ mod tests {
 
     fn draft(memo: &str) -> BillDraft {
         BillDraft {
+            site_segment_ids: Vec::new(),
             bill_id: Uuid::from_u128(7),
             service_period: None,
             post_date: None,
@@ -1207,6 +1246,46 @@ mod tests {
             amount_cents: 1_250,
             lines: vec![],
         }
+    }
+
+    #[test]
+    fn site_segments_take_precedence_by_ledger_type_and_are_checked_again_on_post() {
+        let mut books = books();
+        let mut draft = draft("");
+        for (id, kind) in [
+            ("from-site", "office"),
+            ("from-company", "office"),
+            ("from-line", "office"),
+        ] {
+            books.segments.push(SegmentRec {
+                external_id: id.into(),
+                type_id: kind.into(),
+                usable: true,
+            });
+        }
+        books.defaults.location_id = Some("from-company".into());
+        draft.site_segment_ids = vec!["from-site".into()];
+        let body = compose_lines(&books, &draft);
+        assert_eq!(body[0].location_id, None);
+        assert_eq!(body[0].segment_ids, ["from-site"]);
+        draft.lines = vec![DraftLine {
+            account_id: "65".into(),
+            amount_cents: 1250,
+            memo: String::new(),
+            class_id: None,
+            department_id: None,
+            location_id: Some("from-line".into()),
+        }];
+        let body = compose_lines(&books, &draft);
+        assert_eq!(body[0].location_id.as_deref(), Some("from-line"));
+        assert!(body[0].segment_ids.is_empty());
+        draft.lines.clear();
+        let body = compose_bill(&books, &draft).0;
+        validate_bill(&books, &draft, &body).unwrap();
+        books.segments[0].usable = false;
+        assert!(matches!(validate_bill(&books, &draft, &body),
+            Err(PrepareError::Ledger(error)) if error.code == Code::MissingField
+                && error.detail.contains("from-site")));
     }
 
     #[test]

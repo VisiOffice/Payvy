@@ -21,7 +21,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         return Ok(json!({
             "bills": [], "payee_changes": [], "workflow_proposals": [],
             "request_workflow_proposals": [],
-            "funding_withdrawn": [],
+            "site_notices":[],"funding_withdrawn": [],
             "stale_nacha_batches": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
@@ -156,7 +156,8 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
     }
 
-    Ok(json!({
+    let site_notices = super::sites::waiting(cx).await?;
+    Ok(json!({"site_notices":site_notices,
         "bills": bills,
         "payee_changes": payees,
         "workflow_proposals": workflows,
@@ -167,6 +168,6 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         "requests_sent_back": requests_sent_back,
         "count": yours + actionable_payees + workflows.len()
             + request_workflow_proposals.len() + funding_withdrawn.len()
-            + stale_nacha_batches.len() + request_count,
+            + stale_nacha_batches.len() + site_notices.len() + request_count,
     }))
 }
