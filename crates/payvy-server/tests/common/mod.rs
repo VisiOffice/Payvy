@@ -44,8 +44,9 @@ impl TestDb {
             .unwrap();
         let db_url = format!("{app_url}/{name}");
         let store = payvy_store::Store::connect(&db_url).await.unwrap();
+        // Existing payment fixtures record outside payments through January 20.
         let clock = Arc::new(Mutex::new(
-            DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            "2027-01-20T08:00:00Z".parse::<DateTime<Utc>>().unwrap(),
         ));
         let c = clock.clone();
         let state =

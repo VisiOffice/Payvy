@@ -174,7 +174,7 @@ pub async fn run(
         return Err(CommandError::PersonOnly(spec.name));
     }
     let preview = matches!(mode, Mode::Preview);
-    let mut tx = if name == "bill.list" {
+    let mut tx = if matches!(name, "bill.list" | "inbox.get") {
         state.store.begin_list(actor.org_id).await?
     } else {
         state.store.begin(actor.org_id).await?

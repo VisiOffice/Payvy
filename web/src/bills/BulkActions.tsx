@@ -58,7 +58,7 @@ function blockSummary(blocks: (string | null)[]): string | null {
 export function BulkBar({ bills, onClear, onDone }: { bills: Listed[]; onClear: () => void; onDone: () => void }) {
   const can = useCan();
   const [open, setOpen] = useState<'release' | 'mark_paid' | null>(null);
-  const total = bills.reduce((sum, l) => sum + l.bill.amount_cents, 0);
+  const total = bills.reduce((sum, l) => sum + l.payable_cents, 0);
   const releaseWhy = blockSummary(bills.map(releaseBlock));
   const markWhy = blockSummary(bills.map(markPaidBlock));
   const canRelease = can('bill.release');
@@ -126,7 +126,7 @@ function RowLine({ row, detail }: { row: Row; detail: string }) {
   return (
     <HStack gap={3} hAlign="between" vAlign="center">
       <VStack gap={0}>
-        <Text>{l.bill.vendor_name} · {l.bill.invoice_number} · {money(l.bill.amount_cents)}</Text>
+        <Text>{l.bill.vendor_name} · {l.bill.invoice_number} · {money(l.payable_cents)}</Text>
         <Text type="supporting">{detail}</Text>
       </VStack>
       {row.phase === 'previewing' && <Spinner label="Checking" />}
@@ -389,8 +389,8 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
   const ready = rows.filter((r) => r.phase === 'ready');
   const previewing = rows.some((r) => r.phase === 'previewing');
   const future = paidOn > today;
-  const total = bills.reduce((sum, l) => sum + l.bill.amount_cents, 0);
-  const readyTotal = ready.reduce((sum, r) => sum + r.listed.bill.amount_cents, 0);
+  const total = bills.reduce((sum, l) => sum + l.payable_cents, 0);
+  const readyTotal = ready.reduce((sum, r) => sum + r.listed.payable_cents, 0);
 
   async function check() {
     setStage('preview');
@@ -398,9 +398,9 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
     for (const listed of bills) {
       if (stopRef.current) return;
       try {
-        const p = await preview('bill.mark_paid', { bill_id: listed.bill.id, ...input });
+        const p = await preview<{ payable_cents: number }>('bill.mark_paid', { bill_id: listed.bill.id, ...input });
         setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id ? {
-          ...r, phase: 'ready', token: p.confirm_token,
+          ...r, listed: { ...listed, payable_cents: p.result.payable_cents }, phase: 'ready', token: p.confirm_token,
           message: `Paid ${date(paidOn)} by ${METHODS.find((m) => m.value === method)?.label ?? method}${reference.trim() ? ` · ref ${reference.trim()}` : ''}`,
         } : r));
       } catch (e) {
@@ -435,12 +435,12 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
 
   return (
     <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
-      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle={`One payment of ${money(total)}`} onOpenChange={(open) => !open && close()} />
+      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle={stage === 'form' ? `One payment of ${money(total)}` : undefined} onOpenChange={(open) => !open && close()} />
       <VStack gap={4} padding={4}>
         {stage === 'form' && (
           <Table
             data={[
-              ...bills.map((l) => ({ id: l.bill.id, vendor: l.bill.vendor_name, invoice: l.bill.invoice_number, amount: l.bill.amount_cents, isTotal: false })),
+              ...bills.map((l) => ({ id: l.bill.id, vendor: l.bill.vendor_name, invoice: l.bill.invoice_number, amount: l.payable_cents, isTotal: false })),
               { id: 'total', vendor: 'Total', invoice: '', amount: total, isTotal: true },
             ]}
             columns={PAID_COLUMNS}
