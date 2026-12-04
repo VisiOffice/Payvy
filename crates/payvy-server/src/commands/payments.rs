@@ -19,13 +19,16 @@ use super::{CommandError, Cx, bank};
 pub(super) fn is_live(status: &str) -> bool {
     matches!(
         status,
-        "submitting" | "awaiting_bank_approval" | "pending" | "sent"
+        "submitting" | "awaiting_bank_approval" | "pending" | "exported" | "sent"
     )
 }
 
-/// Still waiting on the bank.
+/// Still waiting on the bank (or on a NACHA batch to settle).
 pub(super) fn is_open(status: &str) -> bool {
-    matches!(status, "submitting" | "awaiting_bank_approval" | "pending")
+    matches!(
+        status,
+        "submitting" | "awaiting_bank_approval" | "pending" | "exported"
+    )
 }
 
 /// The plan for what will actually be sent: the payable amount.
@@ -735,6 +738,12 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
     let row = store::get_payment(&mut cx.tx, input.payment_id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
+    if row.nacha_batch_id.is_some() {
+        return Err(CommandError::Conflict(
+            "NACHA batch payments have no bank API; mark the batch paid or record a return instead"
+                .into(),
+        ));
+    }
     let bill = store::get_bill(&mut cx.tx, row.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
@@ -744,6 +753,12 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
     let c = store::get_connection(&mut cx.tx, row.connection_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("payment {} has no connection", row.id))?;
+    if c.provider == "nacha" {
+        return Err(CommandError::Conflict(
+            "NACHA batch payments have no bank API; mark the batch paid or record a return instead"
+                .into(),
+        ));
+    }
     let before = row.status.clone();
     let outcome = if row.status == "submitting" {
         let payee = store::get_payee(&mut cx.tx, row.payee_id)
@@ -827,6 +842,11 @@ pub async fn recheck(cx: &mut Cx<'_>, input: Recheck) -> Result<Value, CommandEr
     let row = store::get_payment(&mut cx.tx, input.payment_id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
+    if row.nacha_batch_id.is_some() {
+        return Err(CommandError::Conflict(
+            "NACHA batch payments have no bank API to recheck".into(),
+        ));
+    }
     let bill = store::get_bill(&mut cx.tx, row.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;

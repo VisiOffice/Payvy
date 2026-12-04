@@ -97,6 +97,7 @@ interface Detail extends ReleaseContext {
     external_ref?: string | null;
     request_id?: string | null;
     transaction_id?: string | null;
+    nacha_batch_id?: string | null;
   }[];
   outside_payment?: {
     state: 'awaiting_confirmation' | 'awaiting_release' | 'paid' | 'live_payment_conflict' | 'ambiguous';
@@ -579,15 +580,20 @@ export function BillPage() {
                   <Card key={pm.id}>
                     <HStack hAlign="between" gap={3}>
                       <VStack gap={0}>
-                        <Text>{pm.method ? (METHOD[pm.method] ?? pm.method) : 'Paid elsewhere'}</Text>
+                        <Text>
+                          {pm.method ? (METHOD[pm.method] ?? pm.method) : 'Paid elsewhere'}
+                          {pm.nacha_batch_id && (
+                            <> · <Link href={`/nacha-batches/${pm.nacha_batch_id}`}>NACHA batch</Link></>
+                          )}
+                        </Text>
                         <Text type="supporting">{date(pm.created_at)}</Text>
                       </VStack>
                       <VStack gap={0} hAlign="end">
                         <Text hasTabularNumbers>{money(pm.amount_cents)}</Text>
-                        <Badge label={pm.status.replaceAll('_', ' ')} />
+                        <Badge label={pm.status === 'exported' ? 'Exported (NACHA)' : pm.status.replaceAll('_', ' ')} />
                       </VStack>
                     </HStack>
-                    {['failed', 'cancelled', 'rejected'].includes(pm.status) && (pm.request_id || pm.transaction_id) && (
+                    {!pm.nacha_batch_id && ['failed', 'cancelled', 'rejected'].includes(pm.status) && (pm.request_id || pm.transaction_id) && (
                       <Allowed command="payment.recheck">
                         <Button label="Check again with the bank" variant="ghost" size="sm" clickAction={() => recheckPayment(pm.id)} />
                       </Allowed>

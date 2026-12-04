@@ -20,6 +20,7 @@ mod reading;
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
 pub(crate) use ledger::{JobOutcome, execute_job};
+pub(crate) use nacha::batch_file_purpose as nacha_batch_file_purpose;
 pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
 mod agents;
@@ -158,7 +159,7 @@ pub async fn run(
     // A set of bills is the same input in any order: canonicalize
     // before the confirm token is issued or checked, so a preview's
     // token commits the same set reordered (and no other).
-    if name == "bill.release_together"
+    if matches!(name, "bill.release_together" | "nacha.batch_create")
         && let Some(ids) = input.get_mut("bill_ids").and_then(|v| v.as_array_mut())
     {
         ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
@@ -359,6 +360,13 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "vendor.propose_payee" => bank::propose_payee(cx, parse(input)?).await,
         "vendor.create_recipient" => bank::create_recipient(cx, parse(input)?).await,
         "nacha.recipient_create" => nacha::recipient_create(cx, parse(input)?).await,
+        "nacha.batch_create" => nacha::batch_create(cx, parse(input)?).await,
+        "nacha.batch_download" => nacha::batch_download(cx, parse(input)?).await,
+        "nacha.batch_list" => nacha::batch_list(cx, parse(input)?).await,
+        "nacha.batch_get" => nacha::batch_get(cx, parse(input)?).await,
+        "nacha.batch_mark_paid" => nacha::batch_mark_paid(cx, parse(input)?).await,
+        "nacha.payment_return" => nacha::payment_return(cx, parse(input)?).await,
+        "nacha.batch_cancel" => nacha::batch_cancel(cx, parse(input)?).await,
         "vendor.accept_payee" => bank::decide_payee(cx, parse(input)?, true).await,
         "vendor.decline_payee" => bank::decide_payee(cx, parse(input)?, false).await,
         "auto_pay.limits" => auto_pay::limits(cx, parse(input)?).await,

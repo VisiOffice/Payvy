@@ -378,6 +378,64 @@ export interface NachaRecipientCreateInput {
   sec_code?: "CCD" | "PPD";
 }
 
+export interface NachaBatchCreateInput {
+  /**
+   * @minItems 1
+   * @maxItems 500
+   */
+  bill_ids: [string, ...string[]];
+  /**
+   * US Federal Reserve business day (YYYY-MM-DD); defaults to the next business day
+   */
+  effective_date?: string;
+  /**
+   * Whether to email remittance advice when the batch is later marked paid (default true)
+   */
+  send_remittance?: boolean;
+}
+
+export interface NachaBatchDownloadInput {
+  batch_id: string;
+}
+
+export interface NachaBatchListInput {
+  limit?: number;
+  status?: "exported" | "paid" | "partially_returned" | "all_returned" | "cancelled";
+}
+
+export interface NachaBatchGetInput {
+  batch_id: string;
+}
+
+export interface NachaBatchMarkPaidInput {
+  batch_id: string;
+  /**
+   * Settlement date (YYYY-MM-DD); defaults to today
+   */
+  settled_on?: string;
+}
+
+export interface NachaPaymentReturnInput {
+  payment_id: string;
+  /**
+   * NACHA return or rejection code, e.g. R01, R03, R04
+   */
+  return_code: string;
+  /**
+   * Explanation of the return
+   */
+  reason: string;
+}
+
+export interface NachaBatchCancelInput {
+  batch_id: string;
+  reason: string;
+  /**
+   * Required true when the batch file has been downloaded at least once
+   */
+  confirmed_not_uploaded?: boolean;
+}
+
 export interface VendorAcceptPayeeInput {
   proposal_id: string;
   reason?: string;
@@ -2653,6 +2711,13 @@ export interface CommandInputs {
   "vendor.propose_payee": VendorProposePayeeInput;
   "vendor.create_recipient": VendorCreateRecipientInput;
   "nacha.recipient_create": NachaRecipientCreateInput;
+  "nacha.batch_create": NachaBatchCreateInput;
+  "nacha.batch_download": NachaBatchDownloadInput;
+  "nacha.batch_list": NachaBatchListInput;
+  "nacha.batch_get": NachaBatchGetInput;
+  "nacha.batch_mark_paid": NachaBatchMarkPaidInput;
+  "nacha.payment_return": NachaPaymentReturnInput;
+  "nacha.batch_cancel": NachaBatchCancelInput;
   "vendor.accept_payee": VendorAcceptPayeeInput;
   "vendor.decline_payee": VendorDeclinePayeeInput;
   "workflow.get": WorkflowGetInput;
@@ -2857,6 +2922,13 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to: a recipient already set up in the connected bank (see bank.recipients) and a method. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
   "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a recipient in the connected Mercury account from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Preview shows the last four and sends nothing. The numbers go to Mercury and are never stored. Prefer vendor.invite_payee, which keeps the numbers out of Payvy entirely. An unclear answer is never retried: check Mercury's recipients first." },
   "nacha.recipient_create": { tier: "confirmed", personOnly: true, summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log." },
+  "nacha.batch_create": { tier: "confirmed", personOnly: true, summary: "Export 1 to 500 approved bills into a standard 94-character NACHA .ach file for upload to your bank's commercial portal. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY and a live NACHA connection. Preview validates every bill via the shared release checks and flags first-time or recently accepted vendor bank details without writing a batch or consuming a daily File ID Modifier." },
+  "nacha.batch_download": { tier: "routine", personOnly: true, summary: "Issue a single-use, 60-second download ticket for an exported NACHA .ach file and record the download event. Only a person with Pay permission may run it. Redeem the ticket via POST /api/nacha-batches/download with JSON body {\"ticket\": \"...\"}." },
+  "nacha.batch_list": { tier: "read", personOnly: false, summary: "List exported NACHA batches with their derived status, download count, totals, and whether the encrypted .ach file is still available for download (purged 14 days after close)." },
+  "nacha.batch_get": { tier: "read", personOnly: false, summary: "Show one exported NACHA batch with its derived status, download history, SHA-256 hash, and included bill payments (never raw account numbers or file bytes)." },
+  "nacha.batch_mark_paid": { tier: "confirmed", personOnly: true, summary: "Record bank settlement for the remaining exported payments in a NACHA batch, marking those bills paid and queuing remittance advice for opted-in vendors. Refused if the .ach file has never been downloaded. Only a person with Pay permission may run it." },
+  "nacha.payment_return": { tier: "confirmed", personOnly: true, summary: "Record an ACH return or bank rejection on a single payment in a NACHA batch (works while exported before settlement or after marked sent), reopening only that bill. Only a person with Pay permission may run it." },
+  "nacha.batch_cancel": { tier: "confirmed", personOnly: true, summary: "Cancel an exported NACHA batch while all its payments are still exported, reopening every included bill. If the file was downloaded at least once, commit requires confirmed_not_uploaded: true to avoid paying twice. Only a person with Pay permission may run it." },
   "vendor.accept_payee": { tier: "routine", personOnly: true, summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens." },
   "vendor.decline_payee": { tier: "routine", personOnly: true, summary: "Decline a payee proposal." },
   "workflow.get": { tier: "read", personOnly: false, summary: "The workflow a vendor's bills follow (or, without vendor_id, the organization default): its steps, a Mermaid chart, where it comes from, and open proposals." },

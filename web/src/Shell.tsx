@@ -110,6 +110,29 @@ export function Shell({ children }: { children: ReactNode }) {
     .filter(g => g.items.length > 0);
   const billing = !!me.plan?.billing && can('billing.checkout');
   const [waiting, setWaiting] = useState<number | null>(null);
+  const [showNachaNav, setShowNachaNav] = useState(false);
+
+  useEffect(() => {
+    if (!company || !can('nacha.batch_list')) {
+      setShowNachaNav(false);
+      return;
+    }
+    let live = true;
+    const refresh = () => {
+      Promise.all([
+        run<{ connection?: { provider?: string } | null }>('bank.get', {}).catch(() => null),
+        run<{ batches: unknown[] }>('nacha.batch_list', { limit: 1 }).catch(() => null),
+      ]).then(([b, list]) => {
+        if (!live) return;
+        const isNacha = b?.result?.connection?.provider === 'nacha';
+        const hasBatches = (list?.result?.batches?.length ?? 0) > 0;
+        setShowNachaNav(isNacha || hasBatches);
+      });
+    };
+    refresh();
+    window.addEventListener('payvy:changed', refresh);
+    return () => { live = false; window.removeEventListener('payvy:changed', refresh); };
+  }, [company, can, access]);
 
   useEffect(() => {
     let live = true;
@@ -205,6 +228,14 @@ export function Shell({ children }: { children: ReactNode }) {
                 isSelected={n.href === '/' ? pathname === '/' : pathname.startsWith(n.href)}
               />
             ))}
+            {showNachaNav && (
+              <SideNavItem
+                label="NACHA batches"
+                icon={<NavIcon name="batches" />}
+                href="/nacha-batches"
+                isSelected={pathname.startsWith('/nacha-batches')}
+              />
+            )}
             {starting && <SideNavItem label="Get started" icon={<NavIcon name="start" />} href="/start" isSelected={pathname === '/start'} />}
           </SideNavSection>
         </SideNav>
