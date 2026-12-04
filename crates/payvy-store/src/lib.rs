@@ -21,6 +21,7 @@ mod operator;
 mod reader_keys;
 pub mod requests;
 mod roles;
+pub mod webhooks;
 pub use notifications::*;
 pub use oauth::*;
 pub use operator::*;

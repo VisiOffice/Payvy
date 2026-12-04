@@ -20,6 +20,8 @@ pub mod payment_worker;
 pub mod secrets;
 pub mod sigv4;
 pub mod source_text;
+pub mod webhook_delivery;
+pub mod webhook_worker;
 
 mod permissions;
 
