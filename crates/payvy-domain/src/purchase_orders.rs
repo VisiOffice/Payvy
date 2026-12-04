@@ -181,6 +181,8 @@ pub const LEAD_DAYS: i64 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Policies {
+    #[serde(default)]
+    pub sites: SitePolicy,
     pub over_period: OverPeriod,
     pub quantity_matching: QuantityMatching,
     pub paid_outside: PaidOutside,
@@ -189,11 +191,28 @@ pub struct Policies {
     pub period_rule: PeriodRule,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SitePolicy {
+    pub enforce: bool,
+    pub grace_days: i32,
+    pub tolerance_cents: i64,
+}
+impl Default for SitePolicy {
+    fn default() -> Self {
+        Self {
+            enforce: false,
+            grace_days: 10,
+            tolerance_cents: 0,
+        }
+    }
+}
+
 impl Default for Policies {
     /// The safe defaults: flag; do not silently match; person confirms outside
     /// payments; model suggests but never reserves without a person.
     fn default() -> Self {
         Policies {
+            sites: SitePolicy::default(),
             over_period: OverPeriod::FlagOnly,
             quantity_matching: QuantityMatching::FlagOnly,
             paid_outside: PaidOutside::PersonConfirms,
@@ -657,6 +676,25 @@ pub enum MatchDiagnosis {
     },
 }
 
+/// Optional context for the explanation. It never participates in choosing a PO.
+#[derive(Debug, serde::Serialize)]
+pub struct DiagnosedSite {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub pos: Vec<DiagnosedPo>,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct DiagnosedPo {
+    pub id: uuid::Uuid,
+    pub po_number: String,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct SiteMatchDiagnosis {
+    #[serde(flatten)]
+    pub diagnosis: MatchDiagnosis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<DiagnosedSite>,
+}
 /// A not-matched diagnosis naming at most one PO.
 fn nm(
     reason: NotMatchedReason,

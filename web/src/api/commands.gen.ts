@@ -808,6 +808,8 @@ export interface PoCreateInput {
     amount_cents: number;
     account?: string;
   }[];
+  site_id?: string;
+  vendor_reference?: string;
 }
 
 export interface PoUpdateInput {
@@ -893,6 +895,7 @@ export interface PoUpsertInput {
     amount_cents: number;
     account?: string;
   }[];
+  site_id?: string;
 }
 
 export interface PoSourceAuthorizeInput {
@@ -990,6 +993,9 @@ export interface PoPolicySetInput {
    */
   period_rule?: "invoice_date" | "nearest_start";
   reason?: string;
+  site_expectation?: "flag_only" | "enforce";
+  site_grace_days?: number;
+  site_tolerance_cents?: number;
 }
 
 export interface PoDeclarePaidInput {
@@ -1476,6 +1482,7 @@ export interface VendorLinkCardInput {
    * Purchase orders of this vendor this card is scoped to; omit for the general card
    */
   po_ids?: string[];
+  site_ids?: string[];
 }
 
 export interface VendorUnlinkCardInput {
@@ -1485,6 +1492,66 @@ export interface VendorUnlinkCardInput {
    * Which card, when the vendor has several; not needed when it has exactly one
    */
   vendor_card_id?: string;
+}
+
+export interface SiteCreateInput {
+  vendor_id: string;
+  service_address: string;
+  name: string;
+  vendor_reference?: string | null;
+  expectation?: {
+    expected_cents: number;
+    anchor_date: string;
+    cadence: "every_days" | "monthly";
+    every_days?: number;
+  } | null;
+  ledger_segment_ids?: string[];
+}
+
+export interface SiteUpdateInput {
+  site_id: string;
+  name?: string;
+  vendor_reference?: string | null;
+  expectation?: {
+    expected_cents: number;
+    anchor_date: string;
+    cadence: "every_days" | "monthly";
+    every_days?: number;
+  } | null;
+  ledger_segment_ids?: string[];
+}
+
+export interface SiteRetireInput {
+  site_id: string;
+  reason: string;
+}
+
+export interface SiteReactivateInput {
+  site_id: string;
+  reason: string;
+}
+
+export interface SiteListInput {
+  vendor_id: string;
+}
+
+export interface SiteGetInput {
+  site_id: string;
+}
+
+export interface SiteSuggestInput {
+  vendor_id: string;
+}
+
+export interface PoSetSiteInput {
+  po_id: string;
+  site_id: string | null;
+  reason: string;
+}
+
+export interface VendorCardSetSitesInput {
+  vendor_card_id: string;
+  site_ids: string[];
 }
 
 export interface VendorCardSetPosInput {
@@ -2885,6 +2952,15 @@ export interface CommandInputs {
   "bank.cards": BankCardsInput;
   "vendor.link_card": VendorLinkCardInput;
   "vendor.unlink_card": VendorUnlinkCardInput;
+  "site.create": SiteCreateInput;
+  "site.update": SiteUpdateInput;
+  "site.retire": SiteRetireInput;
+  "site.reactivate": SiteReactivateInput;
+  "site.list": SiteListInput;
+  "site.get": SiteGetInput;
+  "site.suggest": SiteSuggestInput;
+  "po.set_site": PoSetSiteInput;
+  "vendor.card_set_sites": VendorCardSetSitesInput;
   "vendor.card_set_pos": VendorCardSetPosInput;
   "card.sync": CardSyncInput;
   "card.charges": CardChargesInput;
@@ -3107,6 +3183,15 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.cards": { tier: "read", personOnly: false, summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards." },
   "vendor.link_card": { tier: "routine", personOnly: true, summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time." },
   "vendor.unlink_card": { tier: "routine", personOnly: true, summary: "Stop treating a card as this vendor's card on file. Charges already seen stay; releasing its bills pays its payee again, if it has one." },
+  "site.create": { tier: "routine", personOnly: false, summary: "Record a recurring service site for a vendor." },
+  "site.update": { tier: "routine", personOnly: false, summary: "Edit the name, reference, expected invoices or coding defaults of a site." },
+  "site.retire": { tier: "routine", personOnly: false, summary: "Retire a site with a reason and preserve its history." },
+  "site.reactivate": { tier: "routine", personOnly: false, summary: "Reactivate a retired site with a reason." },
+  "site.list": { tier: "read", personOnly: false, summary: "List sites of a visible vendor with recurring invoice findings." },
+  "site.get": { tier: "read", personOnly: false, summary: "Read the periods, purchase orders and invoices for a visible site." },
+  "site.suggest": { tier: "read", personOnly: false, summary: "Find recurring PO addresses without a site." },
+  "po.set_site": { tier: "routine", personOnly: false, summary: "Assign or clear a purchase order’s service site with a reason." },
+  "vendor.card_set_sites": { tier: "routine", personOnly: true, summary: "Scope a card to the vendor’s sites. An empty list makes it general." },
   "vendor.card_set_pos": { tier: "routine", personOnly: true, summary: "Change which purchase orders a card on file is scoped to. An empty list makes it the vendor's general card (refused when another general card is active); a non-empty list scopes it to those of the vendor's purchase orders (one active card per purchase order). Refused while an open bill that resolves to this card is released and unpaid." },
   "card.sync": { tier: "routine", personOnly: false, summary: "Read the charges on every card on file from the bank, record them, pair each with a bill when exactly one open bill of that vendor has the same amount near the charge date, and mark cleared bills paid. Payvy does this on its own every few minutes." },
   "card.charges": { tier: "read", personOnly: false, summary: "Charges seen on cards on file, newest first, with the bill each pays. open: only those a person still has to look at (paying no bill, or paying one charged before it was released)." },

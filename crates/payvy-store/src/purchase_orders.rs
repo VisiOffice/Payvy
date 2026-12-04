@@ -37,6 +37,8 @@ pub struct PurchaseOrder {
     pub activated_by: Option<String>,
     pub external_source: Option<String>,
     pub external_id: Option<String>,
+    pub site_id: Option<Uuid>,
+    pub site_assigned_manually: bool,
     pub service_address: Option<String>,
     pub period_start: Option<NaiveDate>,
     pub period_end: Option<NaiveDate>,
@@ -108,6 +110,8 @@ fn po(r: &PgRow) -> PurchaseOrder {
         activated_by: r.get("activated_by"),
         external_source: r.get("external_source"),
         external_id: r.get("external_id"),
+        site_id: r.get("site_id"),
+        site_assigned_manually: r.get("site_assigned_manually"),
         service_address: r.get("service_address"),
         period_start: r.get("period_start"),
         period_end: r.get("period_end"),
@@ -124,7 +128,7 @@ fn po(r: &PgRow) -> PurchaseOrder {
 }
 
 macro_rules! po_query {
-    ($tail:literal) => { concat!("SELECT p.id, p.vendor_id, v.name AS vendor_name, p.po_number, p.status, p.currency, p.owner, p.activated_by, p.external_source, p.external_id, p.service_address, p.period_start, p.period_end, p.vendor_reference, p.metadata, p.final_period, p.body_hash, p.person_hold, p.lifecycle_reason, p.created_by, p.created_at, r.id AS rid, r.revision, r.authorized_cents, r.overage_cents_cap, r.overage_percent_bp, r.allowance_cents, r.reason AS rreason, r.created_by AS rcreated_by, r.created_at AS rcreated_at", " FROM purchase_orders p JOIN vendors v ON v.id = p.vendor_id LEFT JOIN LATERAL (SELECT * FROM po_revisions WHERE po_id = p.id ORDER BY revision DESC LIMIT 1) r ON true", $tail) };
+    ($tail:literal) => { concat!("SELECT p.id, p.vendor_id, v.name AS vendor_name, p.po_number, p.status, p.currency, p.owner, p.activated_by, p.external_source, p.external_id, p.site_id, p.site_assigned_manually,p.service_address, p.period_start, p.period_end, p.vendor_reference, p.metadata, p.final_period, p.body_hash, p.person_hold, p.lifecycle_reason, p.created_by, p.created_at, r.id AS rid, r.revision, r.authorized_cents, r.overage_cents_cap, r.overage_percent_bp, r.allowance_cents, r.reason AS rreason, r.created_by AS rcreated_by, r.created_at AS rcreated_at", " FROM purchase_orders p JOIN vendors v ON v.id = p.vendor_id LEFT JOIN LATERAL (SELECT * FROM po_revisions WHERE po_id = p.id ORDER BY revision DESC LIMIT 1) r ON true", $tail) };
 }
 
 pub async fn get_po(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PurchaseOrder>> {
@@ -619,6 +623,9 @@ pub async fn lock_company_settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<()>
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PolicyVersion {
+    pub site_expectation: String,
+    pub site_grace_days: i32,
+    pub site_tolerance_cents: i64,
     pub id: Uuid,
     pub vendor_id: Uuid,
     pub version: i32,
@@ -640,6 +647,9 @@ pub struct PolicyVersion {
 
 fn policy_version(r: &PgRow) -> PolicyVersion {
     PolicyVersion {
+        site_expectation: r.get("site_expectation"),
+        site_grace_days: r.get("site_grace_days"),
+        site_tolerance_cents: r.get("site_tolerance_cents"),
         id: r.get("id"),
         vendor_id: r.get("vendor_id"),
         version: r.get("version"),
@@ -657,7 +667,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
 
 macro_rules! policy_cols {
     () => {
-        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at"
+        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, site_expectation,site_grace_days,site_tolerance_cents,reason, created_by, created_at"
     };
 }
 
@@ -699,6 +709,9 @@ pub async fn set_policy(
     paid_outside: &str,
     matching: &str,
     period_rule: &str,
+    site_expectation: &str,
+    site_grace_days: i32,
+    site_tolerance_cents: i64,
     reason: Option<&str>,
     by: &str,
     now: DateTime<Utc>,
@@ -725,9 +738,9 @@ pub async fn set_policy(
     .get("v");
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12)",
+        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at,site_expectation,site_grace_days,site_tolerance_cents) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
     )
-    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(period_rule).bind(reason).bind(by).bind(now)
+    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(period_rule).bind(reason).bind(by).bind(now).bind(site_expectation).bind(site_grace_days).bind(site_tolerance_cents)
     .execute(&mut **tx)
     .await?;
     policy_by_id(tx, id)
@@ -2380,3 +2393,12 @@ pub async fn bills_needing_po_suggestion(
 }
 
 pub mod bill_inputs;
+
+pub async fn set_reference(tx: &mut Tx, id: Uuid, reference: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE purchase_orders SET vendor_reference=$2 WHERE id=$1")
+        .bind(id)
+        .bind(reference)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}

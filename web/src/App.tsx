@@ -36,6 +36,7 @@ const NotificationSettings = lazy(() => import('./pages/NotificationSettings').t
 const Webhooks = lazy(() => import('./pages/Webhooks').then(m => ({ default: m.Webhooks })));
 const SsoSettings = lazy(() => import('./pages/SsoSettings').then(m => ({ default: m.SsoSettings })));
 const ApprovalSettings = lazy(() => import('./pages/ApprovalSettings').then((m) => ({ default: m.ApprovalSettings })));
+const SitePage = lazy(() => import('./pages/Sites').then(m=>({default:m.SitePage})));
 const VendorPage = lazy(() => import('./pages/Vendor').then((m) => ({ default: m.VendorPage })));
 const PurchaseOrderSettings = lazy(() => import('./pages/PurchaseOrderSettings').then((m) => ({ default: m.PurchaseOrderSettings })));
 const AgentSettings = lazy(() => import('./pages/AgentSettings').then((m) => ({ default: m.AgentSettings })));
@@ -171,6 +172,7 @@ export function App() {
             }
           />
           <Route path="/workflows/:key" element={<OldWorkflowLink />} />
+          <Route path="/vendors/:id/sites/:siteId" element={<Suspense fallback={<Spinner label="Loading site"/>}><SitePage/></Suspense>} />
           <Route path="/vendors" element={<Vendors />} />
           <Route
             path="/purchase-orders"

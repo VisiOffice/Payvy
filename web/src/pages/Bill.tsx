@@ -117,6 +117,7 @@ interface Detail extends ReleaseContext {
     declarations?: { id: string; amount_cents: number; method: string; paid_on: string; declared_by: string }[];
   } | null;
   purchase_orders: {
+    site?: { id: string; name: string; vendor_id: string } | null;
     /** Purchase orders are on for the company; off hides this section. */
     enabled: boolean;
     /** The caller may permit the exception: an admin who didn't prepare the bill. */
@@ -132,6 +133,7 @@ interface Detail extends ReleaseContext {
     /** Customer funding was withdrawn after release/payment (notice only). */
     funding_withdrawn?: { reason: string | null } | null;
     diagnosis?: {
+      site?: { id: string; name: string; pos: { id: string; po_number: string }[] };
       outcome: 'matched' | 'not_matched';
       reason?: string;
       candidate_count?: number;
@@ -332,6 +334,7 @@ export function BillPage() {
         </HStack>
         <Text type="supporting">
           Invoice {b.invoice_number} · <Link href={`/vendors/${b.vendor_id}`}>Vendor details</Link>
+          {po.site && <> · <Link href={`/vendors/${b.vendor_id}/sites/${po.site.id}`}>{po.site.name}</Link></>}
         </Text>
         {(detail.received_count > 1 || detail.pending_revision) && (
           <HStack gap={2} vAlign="center" wrap="wrap">
@@ -715,6 +718,12 @@ interface PoPreview {
 }
 
 function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>): string {
+  const why = matchReason(d);
+  if (!d.site) return why;
+  const considered = d.site.pos.map(p => p.po_number).join(', ') || 'none';
+  return `${why} Site ${d.site.name}. Purchase orders considered here: ${considered}.`;
+}
+function matchReason(d: NonNullable<Detail['purchase_orders']['diagnosis']>): string {
   const n = d.candidate_count ?? 0;
   const openPos = n === 1 ? '1 open purchase order' : `${n} open purchase orders`;
   switch (d.reason) {

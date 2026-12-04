@@ -1,0 +1,252 @@
+//! Recurring sites through the command boundary, including the injected clock.
+mod common;
+use common::{TestDb, agent, commit, confirm, person, set_workflow, vendor};
+use serde_json::{Value, json};
+
+async fn call(db: &TestDb, cmd: &str, input: Value) -> Value {
+    commit(&db.state, &person("admin"), cmd, input)
+        .await
+        .unwrap()["result"]
+        .clone()
+}
+#[tokio::test]
+async fn live_names_addresses_resends_and_visible_vendor_scope() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    let v = vendor(&db.state, &person("admin"), "Service provider").await;
+    let create = json!({"vendor_id":v,"name":"Yard","service_address":"18 Depot Street","vendor_reference":"C-7"});
+    let a = commit(&db.state, &agent("setup"), "site.create", create.clone())
+        .await
+        .unwrap()["result"]["site"]["id"]
+        .clone();
+    for (name, address) in [("YARD", "39 Other Rd"), ("Other", "18 Depot St.")] {
+        let r = commit(
+            &db.state,
+            &agent("setup"),
+            "site.create",
+            json!({"vendor_id":v,"name":name,"service_address":address}),
+        )
+        .await;
+        assert!(r.is_err());
+    }
+    let other=call(&db,"site.create",json!({"vendor_id":v,"name":"Shop","service_address":"22 North Lane","vendor_reference":"C7"})).await["site"]["id"].clone();
+    for (n, fields, expected) in [
+        (
+            "plain",
+            json!({"service_address":"18 DEPOT ST., Chicago"}),
+            a.clone(),
+        ),
+        (
+            "near",
+            json!({"service_address":"19 Depot Street","vendor_reference":"C7"}),
+            Value::Null,
+        ),
+        ("amb", json!({"vendor_reference":"C7"}), Value::Null),
+    ] {
+        let mut input = fields;
+        input["vendor_id"] = json!(v);
+        input["po_number"] = json!(n);
+        assert_eq!(call(&db, "po.create", input).await["site_id"], expected);
+    }
+    call(
+        &db,
+        "site.retire",
+        json!({"site_id":other,"reason":"Lease ended"}),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &db,
+            "po.create",
+            json!({"vendor_id":v,"po_number":"reference","vendor_reference":"C7"})
+        )
+        .await["site_id"],
+        a
+    );
+    assert!(
+        call(
+            &db,
+            "po.create",
+            json!({"vendor_id":v,"po_number":"retired","service_address":"22 North Ln"})
+        )
+        .await["site_id"]
+            .is_null()
+    );
+    call(
+        &db,
+        "site.reactivate",
+        json!({"site_id":other,"reason":"Lease renewed"}),
+    )
+    .await;
+    assert!(
+        commit(
+            &db.state,
+            &agent("a"),
+            "site.update",
+            json!({"site_id":a,"name":"Yard"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        commit(
+            &db.state,
+            &agent("a"),
+            "site.update",
+            json!({"site_id":a,"ledger_segment_ids":["9"]})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        commit(
+            &db.state,
+            &agent("a"),
+            "po.policy_set",
+            json!({"vendor_id":v,"site_expectation":"enforce"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        commit(
+            &db.state,
+            &agent("a"),
+            "vendor.card_set_sites",
+            json!({"vendor_card_id":other,"site_ids":[a]})
+        )
+        .await
+        .is_err()
+    );
+    call(&db,"person.add",json!({"name":"Owner","actor":"owner","email":"owner@example.com","roles":["vendor_owner"]})).await;
+    let owner = payvy_server::Actor::person(payvy_store::DEFAULT_ORG, "owner");
+    assert!(
+        commit(&db.state, &owner, "site.get", json!({"site_id":a}))
+            .await
+            .is_err()
+    );
+    call(
+        &db,
+        "vendor.update",
+        json!({"vendor_id":v,"owner_actor":"owner"}),
+    )
+    .await;
+    assert!(
+        commit(&db.state, &owner, "site.list", json!({"vendor_id":v}))
+            .await
+            .unwrap()["result"]["sites"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 2
+    );
+    let outsider = payvy_server::Actor::administrator(db.add_org().await, "other");
+    assert!(
+        commit(&db.state, &outsider, "site.get", json!({"site_id":a}))
+            .await
+            .is_err()
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn expectation_pins_enforce_and_overrides_require_a_person() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    call(
+        &db,
+        "person.add",
+        json!({"name":"Owner","actor":"owner","email":"owner@example.com","roles":["admin"]}),
+    )
+    .await;
+    let v = vendor(&db.state, &person("admin"), "Rental").await;
+    set_workflow(
+        &db.state,
+        &agent("setup"),
+        Some(&v),
+        json!([{"id":"pay","type":"pay","release":"auto"}]),
+    )
+    .await;
+    let s=call(&db,"site.create",json!({"vendor_id":v,"name":"North shop","service_address":"10 Mill Rd","expectation":{"expected_cents":9900,"anchor_date":"2027-01-01","cadence":"every_days","every_days":7}})).await["site"]["id"].clone();
+    let po=call(&db,"po.create",json!({"vendor_id":v,"po_number":"R1","authorized_cents":50000,"owner":"owner","service_address":"10 Mill Road","period_start":"2027-01-01","period_end":"2027-01-07"})).await["id"].clone();
+    call(&db, "po.activate", json!({"po_id":po})).await;
+    let create_bill = async |inv: &str| {
+        commit(&db.state,&agent("setup"),"bill.create",json!({"vendor_id":v,"invoice_number":inv,"invoice_date":"2027-01-02","amount_cents":10000,"po_number":"R1"})).await.unwrap()["result"]["bill"]["id"].clone()
+    };
+    let first = create_bill("first").await;
+    call(
+        &db,
+        "po.policy_set",
+        json!({"vendor_id":v,"site_expectation":"enforce"}),
+    )
+    .await;
+    let second = create_bill("second").await;
+    let bill = async |id: &Value| call(&db, "bill.get", json!({"bill_id":id})).await;
+    let f = bill(&first).await;
+    assert_eq!(f["purchase_orders"]["site"]["id"], s);
+    assert!(
+        f["purchase_orders"]["exceptions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        f["purchase_orders"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "amount_differs")
+    );
+    let b = bill(&second).await;
+    assert_eq!(
+        b["purchase_orders"]["exceptions"].as_array().unwrap().len(),
+        2
+    );
+    assert!(
+        confirm(
+            &db.state,
+            &person("approver"),
+            "bill.release",
+            json!({"bill_id":second})
+        )
+        .await
+        .is_err()
+    );
+    for _ in 0..2 {
+        confirm(&db.state,&person("reviewer"),"po.override",json!({"bill_id":second,"authorized_excess_cents":0,"reason":"Verified invoice with vendor"})).await.unwrap();
+    }
+    assert_eq!(
+        bill(&second).await["progress"]["status"],
+        "awaiting_release"
+    );
+    confirm(
+        &db.state,
+        &person("approver"),
+        "bill.release",
+        json!({"bill_id":second}),
+    )
+    .await
+    .unwrap();
+    let before = call(&db, "site.get", json!({"site_id":s})).await;
+    assert!(
+        !before["site"]["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["missing"] == true)
+    );
+    db.advance(12);
+    let after = call(&db, "site.get", json!({"site_id":s})).await;
+    assert!(
+        after["site"]["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["missing"] == true)
+    );
+    db.drop().await;
+}

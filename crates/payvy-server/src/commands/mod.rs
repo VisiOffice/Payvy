@@ -17,6 +17,7 @@ mod inbox;
 mod invoice_reviews;
 mod ledger;
 mod reading;
+mod sites;
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
 pub(crate) use ledger::{JobOutcome, execute_job};
@@ -256,7 +257,9 @@ pub async fn run(
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
     };
-    let result = execute(&mut cx, spec.name, &input).await;
+    // The dispatcher contains every command's future. Keep that large frame
+    // out of callers such as the payment worker, which can issue commands.
+    let result = Box::pin(execute(&mut cx, spec.name, &input)).await;
     let Cx {
         tx,
         events,
@@ -419,6 +422,15 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "bank.cards" => cards::list_cards(cx, parse(input)?).await,
         "vendor.link_card" => cards::link(cx, parse(input)?).await,
         "vendor.unlink_card" => cards::unlink(cx, parse(input)?).await,
+        "site.create" => sites::create(cx, parse(input)?).await,
+        "site.update" => sites::update(cx, parse(input)?).await,
+        "site.retire" => sites::retirement(cx, parse(input)?, true).await,
+        "site.reactivate" => sites::retirement(cx, parse(input)?, false).await,
+        "site.list" => sites::list(cx, parse(input)?).await,
+        "site.get" => sites::get(cx, parse(input)?).await,
+        "site.suggest" => sites::suggest(cx, parse(input)?).await,
+        "po.set_site" => sites::set_po(cx, parse(input)?).await,
+        "vendor.card_set_sites" => cards::set_sites(cx, parse(input)?).await,
         "vendor.card_set_pos" => cards::set_pos(cx, parse(input)?).await,
         "card.sync" => cards::sync(cx, parse(input)?).await,
         "card.charges" => cards::list_charges(cx, parse(input)?).await,

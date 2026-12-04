@@ -537,7 +537,7 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"po_number\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"authorized_cents\":{\"type\":\"integer\",\"minimum\":1},\"service_address\":{\"type\":\"string\"},\"period_start\":{\"type\":\"string\",\"format\":\"date\"},\"period_end\":{\"type\":\"string\",\"format\":\"date\"},\"external_source\":{\"type\":\"string\"},\"external_id\":{\"type\":\"string\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"quantity\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"account\":{\"type\":\"string\"}}}}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"po_number\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"authorized_cents\":{\"type\":\"integer\",\"minimum\":1},\"service_address\":{\"type\":\"string\"},\"period_start\":{\"type\":\"string\",\"format\":\"date\"},\"period_end\":{\"type\":\"string\",\"format\":\"date\"},\"external_source\":{\"type\":\"string\"},\"external_id\":{\"type\":\"string\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"quantity\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"account\":{\"type\":\"string\"}}}},\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"vendor_reference\":{\"type\":\"string\"}}}",
       "name": "po.create",
       "permission": "prepare",
       "person_only": false,
@@ -617,7 +617,7 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"po_number\",\"external_source\",\"external_id\",\"authorized_cents\",\"lines\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\"},\"external_source\":{\"type\":\"string\"},\"external_id\":{\"type\":\"string\"},\"authorized_cents\":{\"type\":\"integer\",\"minimum\":1},\"owner\":{\"type\":\"string\"},\"service_address\":{\"type\":\"string\"},\"period_start\":{\"type\":\"string\",\"format\":\"date\"},\"period_end\":{\"type\":\"string\",\"format\":\"date\"},\"vendor_reference\":{\"type\":\"string\"},\"final_period\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"object\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"quantity\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"account\":{\"type\":\"string\"}}}}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"po_number\",\"external_source\",\"external_id\",\"authorized_cents\",\"lines\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\"},\"external_source\":{\"type\":\"string\"},\"external_id\":{\"type\":\"string\"},\"authorized_cents\":{\"type\":\"integer\",\"minimum\":1},\"owner\":{\"type\":\"string\"},\"service_address\":{\"type\":\"string\"},\"period_start\":{\"type\":\"string\",\"format\":\"date\"},\"period_end\":{\"type\":\"string\",\"format\":\"date\"},\"vendor_reference\":{\"type\":\"string\"},\"final_period\":{\"type\":\"boolean\"},\"metadata\":{\"type\":\"object\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"quantity\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"account\":{\"type\":\"string\"}}}},\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
       "name": "po.upsert",
       "permission": "prepare",
       "person_only": false,
@@ -697,7 +697,7 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"over_period\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"require_full_cover\"]},\"quantity_matching\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"enforce\"],\"description\":\"enforce: quantity_over and rate_mismatch block payment\"},\"paid_outside\":{\"type\":\"string\",\"enum\":[\"person_confirms\",\"accept_from_source\"],\"description\":\"person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once\"},\"matching\":{\"type\":\"string\",\"enum\":[\"plain\",\"suggest\",\"auto\"],\"description\":\"plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once\"},\"period_rule\":{\"type\":\"string\",\"enum\":[\"invoice_date\",\"nearest_start\"],\"description\":\"invoice_date (default): the period the invoice date falls in; nearest_start: the period starting nearest the invoice date, for vendors that invoice ahead. The only policy an agent may set\"},\"reason\":{\"type\":\"string\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"over_period\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"require_full_cover\"]},\"quantity_matching\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"enforce\"],\"description\":\"enforce: quantity_over and rate_mismatch block payment\"},\"paid_outside\":{\"type\":\"string\",\"enum\":[\"person_confirms\",\"accept_from_source\"],\"description\":\"person_confirms (default): a paid-outside declaration needs confirmation by someone else; accept_from_source: a declaration from the standing-authorization source key is effective at once\"},\"matching\":{\"type\":\"string\",\"enum\":[\"plain\",\"suggest\",\"auto\"],\"description\":\"plain: no model call; suggest (default): model locates printed text and suggests a PO for a person; auto: verified model-located hint reserves at once\"},\"period_rule\":{\"type\":\"string\",\"enum\":[\"invoice_date\",\"nearest_start\"],\"description\":\"invoice_date (default): the period the invoice date falls in; nearest_start: the period starting nearest the invoice date, for vendors that invoice ahead. The only policy an agent may set\"},\"reason\":{\"type\":\"string\"},\"site_expectation\":{\"type\":\"string\",\"enum\":[\"flag_only\",\"enforce\"]},\"site_grace_days\":{\"type\":\"integer\",\"minimum\":0},\"site_tolerance_cents\":{\"type\":\"integer\",\"minimum\":0}}}",
       "name": "po.policy_set",
       "permission": "admin",
       "person_only": false,
@@ -1145,7 +1145,7 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"card_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"card_id\":{\"type\":\"string\",\"description\":\"The card's id at the bank, from bank.cards\"},\"charges_from\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Match charges from this day on; default 30 days ago\"},\"reason\":{\"type\":\"string\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Purchase orders of this vendor this card is scoped to; omit for the general card\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"card_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"card_id\":{\"type\":\"string\",\"description\":\"The card's id at the bank, from bank.cards\"},\"charges_from\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Match charges from this day on; default 30 days ago\"},\"reason\":{\"type\":\"string\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Purchase orders of this vendor this card is scoped to; omit for the general card\"},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
       "name": "vendor.link_card",
       "permission": "pay",
       "person_only": true,
@@ -1158,6 +1158,78 @@
       "permission": "pay",
       "person_only": true,
       "summary": "Stop treating a card as this vendor's card on file. Charges already seen stay; releasing its bills pays its payee again, if it has one.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"name\",\"service_address\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"service_address\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"vendor_reference\":{\"type\":[\"string\",\"null\"]},\"expectation\":{\"type\":[\"object\",\"null\"],\"required\":[\"expected_cents\",\"anchor_date\",\"cadence\"],\"properties\":{\"expected_cents\":{\"type\":\"integer\",\"minimum\":0},\"anchor_date\":{\"type\":\"string\",\"format\":\"date\"},\"cadence\":{\"type\":\"string\",\"enum\":[\"every_days\",\"monthly\"]},\"every_days\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":366}}},\"ledger_segment_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+      "name": "site.create",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Record a recurring service site for a vendor.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"site_id\"],\"properties\":{\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"name\":{\"type\":\"string\"},\"vendor_reference\":{\"type\":[\"string\",\"null\"]},\"expectation\":{\"type\":[\"object\",\"null\"],\"required\":[\"expected_cents\",\"anchor_date\",\"cadence\"],\"properties\":{\"expected_cents\":{\"type\":\"integer\",\"minimum\":0},\"anchor_date\":{\"type\":\"string\",\"format\":\"date\"},\"cadence\":{\"type\":\"string\",\"enum\":[\"every_days\",\"monthly\"]},\"every_days\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":366}}},\"ledger_segment_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+      "name": "site.update",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Edit the name, reference, expected invoices or coding defaults of a site.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"site_id\",\"reason\"],\"properties\":{\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
+      "name": "site.retire",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Retire a site with a reason and preserve its history.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"site_id\",\"reason\"],\"properties\":{\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
+      "name": "site.reactivate",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Reactivate a retired site with a reason.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "site.list",
+      "permission": "request",
+      "person_only": false,
+      "summary": "List sites of a visible vendor with recurring invoice findings.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"site_id\"],\"properties\":{\"site_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "site.get",
+      "permission": "request",
+      "person_only": false,
+      "summary": "Read the periods, purchase orders and invoices for a visible site.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "site.suggest",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Find recurring PO addresses without a site.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"po_id\",\"site_id\",\"reason\"],\"properties\":{\"po_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"site_id\":{\"type\":[\"string\",\"null\"],\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
+      "name": "po.set_site",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Assign or clear a purchase order’s service site with a reason.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_card_id\",\"site_ids\"],\"properties\":{\"vendor_card_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "name": "vendor.card_set_sites",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Scope a card to the vendor’s sites. An empty list makes it general.",
       "tier": "routine"
     },
     {

@@ -63,6 +63,8 @@ export interface PurchaseOrder extends Record<string, unknown> {
   owner: string | null;
   activated_by: string | null;
   vendor_reference: string | null;
+  site_id?: string | null;
+  site_name?: string | null;
   service_address: string | null;
   period_start: string | null;
   period_end: string | null;
@@ -264,6 +266,7 @@ function PurchaseOrderList() {
               : `Available ${money(selected.amounts.available_cents)}`}
             {selected.amounts.allowance_cents > 0 && ` (includes ${money(selected.amounts.allowance_cents)} overage allowance)`}
           </Text>
+          {selected.site_id && <Link href={`/vendors/${selected.vendor_id}/sites/${selected.site_id}`}>{selected.site_name ?? 'Site'}</Link>}
           {(selected.vendor_reference || selected.service_address || selected.period_start || selected.final_period) && (
             <Text type="supporting">
               {selected.final_period ? 'Final period' : 'Period'}

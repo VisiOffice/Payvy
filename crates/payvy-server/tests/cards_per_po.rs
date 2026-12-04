@@ -904,3 +904,140 @@ async fn replacing_a_token_deletes_the_old_webhook_with_the_new_token() {
     assert_eq!(after["result"]["connection"]["webhook_id"], "wh-2");
     db.drop().await;
 }
+
+#[tokio::test]
+async fn a_site_card_follows_the_next_period_and_specific_po_wins() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let v = acme(&db).await;
+    let site = commit(
+        &db.state,
+        &agent("setup"),
+        "site.create",
+        json!({"vendor_id":v,"name":"Warehouse","service_address":"75 First Street"}),
+    )
+    .await
+    .unwrap()["result"]["site"]["id"]
+        .clone();
+    let k = link(&db, &v, CARD_A, None).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.card_set_sites",
+        json!({"vendor_card_id":k,"site_ids":[site]}),
+    )
+    .await
+    .unwrap();
+    for (n, expected) in [("A", "4242"), ("B", "4242"), ("C", "1111")] {
+        let po=commit(&db.state,&agent("setup"),"po.create",json!({"vendor_id":v,"po_number":n,"owner":"robert","authorized_cents":20000,"service_address":"75 First St."})).await.unwrap()["result"]["id"].as_str().unwrap().to_owned();
+        commit(
+            &db.state,
+            &person("robert"),
+            "po.activate",
+            json!({"po_id":po}),
+        )
+        .await
+        .unwrap();
+        if n == "C" {
+            link(&db, &v, CARD_B, Some(vec![&po])).await;
+        }
+        let b = bill(&db.state, &agent("setup"), &v, n, 10000).await;
+        allocate(&db, &b, &po, 10000).await;
+        assert_eq!(
+            get_bill(&db, &b).await["card_on_file"]["card"]["last_four"],
+            expected
+        );
+        confirm(
+            &db.state,
+            &person("robert"),
+            "bill.release",
+            json!({"bill_id":b}),
+        )
+        .await
+        .unwrap();
+        let card = if n == "C" { CARD_B } else { CARD_A };
+        fake.charge(&format!("charge-{n}"), card, 100.0);
+        sync(&db).await;
+        assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn two_distinct_site_cards_hold_a_split_bill_and_agents_cannot_redirect_an_allocated_bill() {
+    let Some((db, _)) = db().await else { return };
+    connect(&db).await;
+    let v = acme(&db).await;
+    let mut pos = Vec::new();
+    let mut sites = Vec::new();
+    for (i, card) in [CARD_A, CARD_B].iter().enumerate() {
+        let address = format!("{} Lake Rd", i + 1);
+        let site = commit(
+            &db.state,
+            &agent("setup"),
+            "site.create",
+            json!({"vendor_id":v,"name":format!("Unit {i}"),"service_address":address}),
+        )
+        .await
+        .unwrap()["result"]["site"]["id"]
+            .clone();
+        commit(
+            &db.state,
+            &person("robert"),
+            "vendor.link_card",
+            json!({"vendor_id":v,"card_id":card,"site_ids":[site]}),
+        )
+        .await
+        .unwrap();
+        let po = active_po(&db, &v, &format!("Mixed-{i}"), 10000).await;
+        commit(
+            &db.state,
+            &agent("setup"),
+            "po.set_site",
+            json!({"po_id":po,"site_id":site,"reason":"Contract confirmed"}),
+        )
+        .await
+        .unwrap();
+        pos.push(po);
+        sites.push(site);
+    }
+    let b = bill(&db.state, &agent("setup"), &v, "mix", 10000).await;
+    allocate(&db, &b, &pos[0], 5000).await;
+    let err = commit(
+        &db.state,
+        &agent("setup"),
+        "po.set_site",
+        json!({"po_id":pos[0],"site_id":sites[1],"reason":"move"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("person must change"), "{err}");
+    confirm(
+        &db.state,
+        &agent("setup"),
+        "po.match_apply",
+        json!({"bill_id":b,"allocations":[{"po_id":pos[1],"amount_cents":5000}]}),
+    )
+    .await
+    .unwrap();
+    let got = get_bill(&db, &b).await;
+    assert!(got["purchase_orders"]["site"].is_null());
+    assert_eq!(
+        got["card_on_file"]["ambiguous_cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        confirm(
+            &db.state,
+            &person("robert"),
+            "bill.release",
+            json!({"bill_id":b})
+        )
+        .await
+        .is_err()
+    );
+    db.drop().await;
+}

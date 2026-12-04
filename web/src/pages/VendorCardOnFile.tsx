@@ -21,6 +21,13 @@ import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
 import { Allowed } from '../permissions';
 
+type CardScope = 'general' | 'pos' | 'sites';
+const scopeOptions = [
+  { value: 'general', label: 'Any bill (the general card)' },
+  { value: 'pos', label: 'Specific purchase orders' },
+  { value: 'sites', label: 'Specific sites' },
+];
+
 export interface CardOnFile {
   id: string;
   last_four: string;
@@ -30,6 +37,8 @@ export interface CardOnFile {
   general: boolean;
   linked_by: string;
   linked_at: string;
+  site_ids?: string[];
+  sites?: { id: string; name: string }[];
   pos: { po_id: string; po_number: string; service_address: string | null }[];
 }
 
@@ -80,11 +89,14 @@ export function VendorCardOnFile({
   bills: Listed[] | null;
   onChanged: () => Promise<void>;
 }) {
-  const [scope, setScope] = useState<'general' | 'pos'>('general');
+  const [scope, setScope] = useState<CardScope>('general');
   const [linkPos, setLinkPos] = useState<string[]>([]);
   const [vendorPos, setVendorPos] = useState<VendorPo[] | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [editGeneral, setEditGeneral] = useState(true);
+  const [editScope, setEditScope] = useState<CardScope>('general');
+  const [siteOptions, setSiteOptions] = useState<{ value: string; label: string }[]>([]);
+  const [linkSites, setLinkSites] = useState<string[]>([]);
+  const [editSites, setEditSites] = useState<string[]>([]);
   const [editPos, setEditPos] = useState<string[]>([]);
   const [choosing, setChoosing] = useState(false);
   const [cards, setCards] = useState<BankCard[] | null>(null);
@@ -95,11 +107,12 @@ export function VendorCardOnFile({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function act(f: () => Promise<unknown>) {
+  async function act(f: () => Promise<unknown>, onCommitted?: () => void) {
     setBusy(true);
     setError(null);
     try {
       await f();
+      onCommitted?.();
       await onChanged();
       return true;
     } catch (e) {
@@ -110,17 +123,22 @@ export function VendorCardOnFile({
     }
   }
 
-  async function loadPos() {
+  async function loadScopes() {
     try {
       const r = await run<{ purchase_orders: VendorPo[] }>('po.list', { vendor_id: vendorId });
       setVendorPos(r.result.purchase_orders);
+      const { result } = await run<{ sites: { id: string; name: string; retired_at: string | null }[] }>(
+        'site.list', { vendor_id: vendorId },
+      );
+      setSiteOptions(result.sites.filter(s => !s.retired_at).map(s => ({ value: s.id, label: s.name })));
     } catch (e) { setError(message(e)); }
   }
 
   async function openChooser() {
-    void loadPos();
+    void loadScopes();
     setScope('general');
     setLinkPos([]);
+    setLinkSites([]);
     setChoosing(true);
     setChosen(undefined);
     setError(null);
@@ -152,7 +170,8 @@ export function VendorCardOnFile({
                 <MetadataListItem label="For">
                   {k.general
                     ? 'Any bill (the general card)'
-                    : k.pos.map((po) => po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number).join(', ') || 'No purchase orders yet'}
+                    : k.sites?.length ? k.sites.map(s => s.name).join(', ')
+                      : k.pos.map((po) => po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number).join(', ') || 'No purchase orders yet'}
                 </MetadataListItem>
                 <MetadataListItem label="Linked by">
                   {k.linked_by} on {date(k.linked_at)}
@@ -161,7 +180,13 @@ export function VendorCardOnFile({
               <HStack gap={2} wrap="wrap">
                 <Allowed command="vendor.card_set_pos">
                   <Button label="Change scope…" variant="ghost" size="sm" isDisabled={busy}
-                    onClick={() => { void loadPos(); setEditing(k.id); setEditGeneral(k.general); setEditPos(k.pos.map((po) => po.po_id)); }} />
+                    onClick={() => {
+                      void loadScopes();
+                      setEditing(k.id);
+                      setEditScope(k.general ? 'general' : k.site_ids?.length ? 'sites' : 'pos');
+                      setEditSites(k.site_ids ?? []);
+                      setEditPos(k.pos.map(po => po.po_id));
+                    }} />
                 </Allowed>
                 <Allowed command="vendor.unlink_card">
                   <Button label="Remove card" aria-label={`Remove card ${label(k)}`} variant="ghost" size="sm" isDisabled={busy}
@@ -170,17 +195,21 @@ export function VendorCardOnFile({
               </HStack>
               {editing === k.id && (
                 <VStack gap={2}>
-                  <Selector label="This card is for" value={editGeneral ? 'general' : 'pos'}
-                    onChange={(v) => setEditGeneral(v === 'general')}
-                    options={[{ value: 'general', label: 'Any bill (the general card)' }, { value: 'pos', label: 'Specific purchase orders' }]} />
-                  {!editGeneral && (
+                  <Selector label="This card is for" value={editScope}
+                    onChange={(v) => setEditScope(v as typeof editScope)}
+                    options={scopeOptions} />
+                  {editScope === 'pos' && (
                     <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={editPos} onChange={setEditPos}
                       options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
                   )}
+                  {editScope === 'sites' && <MultiSelector label="Sites" value={editSites} onChange={setEditSites} options={siteOptions} />}
                   <HStack gap={2}>
-                    <Button label="Save scope" isDisabled={busy || (!editGeneral && editPos.length === 0)}
+                    <Button label="Save scope" isDisabled={busy || ((editScope === 'pos' && !editPos.length) || (editScope === 'sites' && !editSites.length))}
                       clickAction={async () => {
-                        if (await act(() => run('vendor.card_set_pos', { vendor_card_id: k.id, po_ids: editGeneral ? [] as string[] : editPos as [string, ...string[]] }))) setEditing(null);
+                        const saved = await act(() => editScope === 'sites'
+                          ? run('vendor.card_set_sites', { vendor_card_id: k.id, site_ids: editSites })
+                          : run('vendor.card_set_pos', { vendor_card_id: k.id, po_ids: editScope === 'general' ? [] : editPos }));
+                        if (saved) setEditing(null);
                       }} />
                     <Button label="Cancel" variant="ghost" onClick={() => setEditing(null)} />
                   </HStack>
@@ -220,9 +249,10 @@ export function VendorCardOnFile({
           <Selector
             label="This card is for"
             value={scope}
-            onChange={(v) => setScope(v as 'general' | 'pos')}
-            options={[{ value: 'general', label: 'Any bill (the general card)' }, { value: 'pos', label: 'Specific purchase orders' }]}
+            onChange={(v) => setScope(v as typeof scope)}
+            options={scopeOptions}
           />
+          {scope === 'sites' && <MultiSelector label="Sites" value={linkSites} onChange={setLinkSites} options={siteOptions} />}
           {scope === 'pos' && (
             <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={linkPos} onChange={setLinkPos}
               options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
@@ -237,16 +267,16 @@ export function VendorCardOnFile({
           <HStack gap={2}>
             <Button
               label="Link card"
-              isDisabled={busy || !chosen || (scope === 'pos' && linkPos.length === 0)}
+              isDisabled={busy || !chosen || (scope === 'sites' && !linkSites.length) || (scope === 'pos' && linkPos.length === 0)}
               clickAction={async () => {
-                const ok = await act(() =>
+                await act(() =>
                   run('vendor.link_card', {
                     vendor_id: vendorId, card_id: chosen!,
                     ...(from ? { charges_from: from } : {}),
+                    ...(scope === 'sites' ? { site_ids: linkSites } : {}),
                     ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
-                  }),
+                  }), () => setChoosing(false),
                 );
-                if (ok) setChoosing(false);
               }}
             />
             <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setChoosing(false)} />
