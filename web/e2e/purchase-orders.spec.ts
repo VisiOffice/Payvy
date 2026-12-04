@@ -121,6 +121,22 @@ test("a vendor's PO rules are set on its page and persist", async ({ page }) => 
   await expect(page.getByRole('switch', { name: 'Bills from this vendor require a PO', exact: true })).toBeChecked();
   await expect(page.getByLabel('Overage cap ($)', { exact: true })).toHaveValue('25.00');
   await expect(page.getByLabel('Overage cap (%)', { exact: true })).toHaveValue('5');
+
+  // The funding switch shows what the server holds, and turns off again.
+  const funding = page.getByRole('switch', { name: 'Wait for the customer to fund the bill', exact: true });
+  await expect(funding).not.toBeChecked();
+  const on = page.waitForResponse((r) => r.url().endsWith('/api/commands/po.set_vendor_settings'));
+  await funding.click();
+  expect((await on).ok()).toBe(true);
+  expect(await command(page, 'po.vendor_settings', { vendor_id: v })).toMatchObject({ require_funding: true });
+  await page.reload();
+  await expect(funding).toBeChecked();
+  const off = page.waitForResponse((r) => r.url().endsWith('/api/commands/po.set_vendor_settings'));
+  await funding.click();
+  expect((await off).ok()).toBe(true);
+  expect(await command(page, 'po.vendor_settings', { vendor_id: v })).toMatchObject({ require_funding: false, require_po: true });
+  await page.reload();
+  await expect(funding).not.toBeChecked();
 });
 
 test('candidate POs sort fitting period first, hoist shared address, and reserve whole bill in one click', async ({ page }, info) => {
