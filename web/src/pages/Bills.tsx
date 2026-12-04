@@ -5,7 +5,7 @@ import { Button } from '@astryxdesign/core/Button';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
-import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Page } from '../Page';
 import { run } from '../api/client';
@@ -159,20 +159,20 @@ function AllBills() {
       eyebrow="Accounts payable"
       actions={<Button label="Add invoices" href="/inbox" variant="primary" size="sm" />}
     >
+      {/* The same switch the inbox uses for its lists, with each list's count after its name. */}
       <div className="payvy-bill-tabs">
-        <TabList value={view.tab.id} onChange={changeTab} hasDivider role="tablist">
+        <SegmentedControl label="Which bills" value={view.tab.id} onChange={changeTab}>
           {tabs.map((t) => (
-            <Tab
+            <SegmentedControlItem
               key={t.id}
               value={t.id}
-              panelId="bill-results"
               label={t.label}
-              endContent={
+              icon={
                 <span className="payvy-bill-count">{data?.tabs[t.id].count.toLocaleString() ?? '…'}</span>
               }
             />
           ))}
-        </TabList>
+        </SegmentedControl>
       </div>
       <div className="payvy-bill-toolbar">
         <Search value={view.q ?? ''} update={update} onPending={setTyping} />
@@ -189,7 +189,7 @@ function AllBills() {
       <FilterChips view={view} vendors={vendors} update={update} />
       <section
         id="bill-results"
-        role="tabpanel"
+        role="region"
         aria-label={view.tab.label}
         className="payvy-bill-results"
         aria-busy={busy || typing}

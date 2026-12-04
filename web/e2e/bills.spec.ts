@@ -219,8 +219,8 @@ test('server views keep their counts, filters and selection across pages', async
       }),
     );
     await page.goto('/bills');
-    const tab = (label: string) => page.getByRole('tab', { name: new RegExp('^' + label + '(?:\\s|$)') });
-    await expect(tab('Open')).toHaveAttribute('aria-selected', 'true');
+    const tab = (label: string) => page.getByRole('radio', { name: new RegExp('^' + label + '(?:\\s|$)') });
+    await expect(tab('Open')).toHaveAttribute('aria-checked', 'true');
     await page.getByRole('button', { name: 'Vendor', exact: true }).click();
     await page.getByLabel('Find vendor').fill(name);
     await page.getByRole('checkbox', { name, exact: true }).check();
@@ -269,7 +269,7 @@ test('server views keep their counts, filters and selection across pages', async
       await page.emulateMedia({ colorScheme: theme });
       for (const label of ['Open', 'Needs approval', 'Ready to pay', 'In payment', 'Paid', 'All']) {
         await tab(label).click();
-        await expect(tab(label)).toHaveAttribute('aria-selected', 'true');
+        await expect(tab(label)).toHaveAttribute('aria-checked', 'true');
         await expect(
           page.getByRole('tabpanel', { name: label, exact: true }).locator('.payvy-list-caption'),
         ).toBeVisible();
