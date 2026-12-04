@@ -13,7 +13,6 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import type { VendorProposePayeeInput } from '../api/commands.gen';
 import { METHOD } from '../inbox/types';
-import { useCan } from '../permissions';
 
 interface Recipient {
   id: string;
@@ -50,23 +49,18 @@ export function ChooseRecipientDialog({ vendor, onClose, onChanged }: {
     return needle ? all.filter((r) => r.name.toLowerCase().includes(needle)) : all;
   }, [recipients, search]);
 
-  // Whoever may accept a payee does both steps here, with one confirmation:
-  // the proposal and the acceptance are still two commands on the record.
-  const canAccept = useCan()('vendor.accept_payee');
   const [picked, setPicked] = useState<{ recipient: Recipient; method: Method; destination: string } | null>(null);
 
   async function confirm() {
     if (!picked) return;
     setBusy(true); setError(null);
     try {
-      const r = await run<{ proposal: { id: string } }>('vendor.propose_payee', {
+      await run('vendor.propose_payee', {
         vendor_id: vendor.id, recipient_id: picked.recipient.id, method: picked.method,
       });
-      if (canAccept) await run('vendor.accept_payee', { proposal_id: r.result.proposal.id });
       await onChanged();
       onClose();
     } catch (e) {
-      // The proposal may stand even if accepting it failed: show what is there.
       await onChanged().catch(() => {});
       setError(message(e));
     } finally { setBusy(false); }
@@ -83,14 +77,12 @@ export function ChooseRecipientDialog({ vendor, onClose, onChanged }: {
               Pay {vendor.name} by {METHOD[picked.method] ?? picked.method} to {picked.recipient.name} {picked.destination}?
             </Text>
             <Text type="supporting">
-              {canAccept
-                ? 'Check the last four digits against the account you already pay. Bills from this vendor are paid there from now on.'
-                : 'This proposes the change. Someone who can release payments accepts it in Waiting on you.'}
+              This proposes the destination. Someone else accepts it before bills are paid there, or if nobody else in the company can, you can accept it after confirming by phone.
             </Text>
             {error && <Banner status="error" title={error} />}
             <HStack gap={2} hAlign="end">
               <Button label="Back" variant="ghost" isDisabled={busy} onClick={() => { setPicked(null); setError(null); }} />
-              <Button label={canAccept ? 'Use this account' : 'Propose'} variant="primary" isDisabled={busy} clickAction={confirm} />
+              <Button label="Propose" variant="primary" isDisabled={busy} clickAction={confirm} />
             </HStack>
           </VStack>
         ) : (<>

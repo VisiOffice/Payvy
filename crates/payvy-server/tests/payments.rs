@@ -2231,3 +2231,541 @@ async fn a_transaction_list_that_ignores_the_filter_never_pays_a_bill_with_someo
     assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
     db.drop().await;
 }
+
+impl Fake {
+    fn complete_invite(&self, id: &str, recipient_id: &str) {
+        let mut b = self.0.lock().unwrap();
+        let remote = b.invites.get_mut(id).unwrap();
+        remote["status"] = json!("completed");
+        remote["recipientId"] = json!(recipient_id);
+    }
+}
+
+async fn add_person(db: &TestDb, actor: &str, roles: &[&str]) -> payvy_server::Actor {
+    commit(
+        &db.state,
+        &person("operator"),
+        "person.add",
+        json!({
+            "email": format!("{actor}@example.com"),
+            "name": actor,
+            "actor": actor,
+            "roles": roles,
+        }),
+    )
+    .await
+    .unwrap();
+    payvy_server::Actor::person(payvy_store::DEFAULT_ORG, actor)
+}
+
+fn recipient_input(vendor_id: &str) -> Value {
+    json!({
+        "vendor_id": vendor_id,
+        "method": "ach",
+        "email": "ar@two-person.example",
+        "account_number": "000987654321",
+        "routing_number": "121000248",
+        "address": {
+            "address1": "1 Main St",
+            "city": "Mesa",
+            "region": "AZ",
+            "postal_code": "85201",
+            "country": "US",
+        }
+    })
+}
+
+async fn last_event_payload(db: &TestDb, kind: &str) -> Value {
+    let evs = commit(
+        &db.state,
+        &person("operator"),
+        "event.list",
+        json!({ "limit": 50 }),
+    )
+    .await
+    .unwrap();
+    evs["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == kind)
+        .unwrap_or_else(|| panic!("expected event {kind} in {evs}"))["payload"]
+        .clone()
+}
+
+/// Two people who can accept: whoever a payee proposal came from (typed bank
+/// details, picking a bank recipient, or sending an invitation — even when the
+/// bank worker completes it or someone else recovers it) cannot accept it.
+/// The other person accepts, and read views report origin/can_accept/accept_refusal.
+#[tokio::test]
+async fn two_person_payee_rule_covers_create_propose_and_invite() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db, "request").await;
+    let ann = add_person(&db, "ann", &["admin"]).await;
+    let bob = add_person(&db, "bob", &["payment_releaser"]).await;
+
+    // 1. Typed bank details (`vendor.create_recipient`)
+    let v1 = vendor(&db.state, &ann, "Typed Details Co").await;
+    let made = confirm(
+        &db.state,
+        &ann,
+        "vendor.create_recipient",
+        recipient_input(&v1),
+    )
+    .await
+    .unwrap();
+    let p1 = made["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(made["result"]["proposal"]["origin"], "ann");
+    assert_eq!(made["result"]["proposal"]["can_accept"], false);
+    assert!(
+        made["result"]["proposal"]["accept_refusal"]
+            .as_str()
+            .unwrap()
+            .contains("Waiting for someone else")
+    );
+
+    // Read views (`vendor.get` and `inbox.get`) agree for each caller.
+    let ann_vendor = commit(&db.state, &ann, "vendor.get", json!({ "vendor_id": v1 }))
+        .await
+        .unwrap();
+    assert_eq!(ann_vendor["result"]["payees"][0]["origin"], "ann");
+    assert_eq!(ann_vendor["result"]["payees"][0]["can_accept"], false);
+    assert_eq!(ann_vendor["result"]["payees"][0]["sole_approver"], false);
+    assert!(
+        ann_vendor["result"]["payees"][0]["accept_refusal"]
+            .as_str()
+            .unwrap()
+            .contains("You proposed this payee")
+    );
+    let bob_vendor = commit(&db.state, &bob, "vendor.get", json!({ "vendor_id": v1 }))
+        .await
+        .unwrap();
+    assert_eq!(bob_vendor["result"]["payees"][0]["origin"], "ann");
+    assert_eq!(bob_vendor["result"]["payees"][0]["can_accept"], true);
+    assert_eq!(bob_vendor["result"]["payees"][0]["sole_approver"], false);
+    assert!(
+        bob_vendor["result"]["payees"][0]
+            .get("accept_refusal")
+            .is_none()
+    );
+
+    let ann_inbox = commit(&db.state, &ann, "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ann_inbox["result"]["count"], 0);
+    assert_eq!(
+        ann_inbox["result"]["payee_changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ann_inbox["result"]["payee_changes"][0]["proposal"]["can_accept"],
+        false
+    );
+    let bob_inbox = commit(&db.state, &bob, "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(bob_inbox["result"]["count"], 1);
+    assert_eq!(
+        bob_inbox["result"]["payee_changes"][0]["proposal"]["can_accept"],
+        true
+    );
+
+    // Ann is refused accepting; Bob accepts and payee becomes active.
+    let err = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p1 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Forbidden(_)), "{err:?}");
+    let accepted = commit(
+        &db.state,
+        &bob,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["result"]["sole_approver"], false);
+    assert_eq!(accepted["result"]["payees"][0]["status"], "active");
+    let ev = last_event_payload(&db, "vendor.payee_accepted").await;
+    assert_eq!(ev["sole_approver"], false);
+
+    // 2. Picking an existing bank recipient (`vendor.propose_payee`)
+    let v2 = vendor(&db.state, &ann, "Picked Recipient Co").await;
+    let prop = commit(
+        &db.state,
+        &ann,
+        "vendor.propose_payee",
+        json!({ "vendor_id": v2, "recipient_id": KING, "method": "ach" }),
+    )
+    .await
+    .unwrap();
+    let p2 = prop["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let err = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p2 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Forbidden(_)), "{err:?}");
+    let ok = commit(
+        &db.state,
+        &bob,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["result"]["sole_approver"], false);
+    assert_eq!(ok["result"]["payees"][0]["status"], "active");
+
+    // 3. Invitation (`vendor.invite_payee`), completed by the background `bank` worker.
+    let v3 = vendor(&db.state, &ann, "Invited Vendor Co").await;
+    let inv = confirm(
+        &db.state,
+        &ann,
+        "vendor.invite_payee",
+        json!({ "vendor_id": v3, "email": "inv@example.com", "method": "ach" }),
+    )
+    .await
+    .unwrap();
+    let merc_id = inv["result"]["invite"]["mercury_invite_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.complete_invite(&merc_id, KING);
+    // Worker runs refresh as agent `bank`, NOT as `ann`.
+    assert_eq!(payment_worker::check_invites(&db.state).await.unwrap(), 1);
+    let got = commit(&db.state, &ann, "vendor.get", json!({ "vendor_id": v3 }))
+        .await
+        .unwrap();
+    let p3 = got["result"]["payees"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(got["result"]["payees"][0]["proposed_by"], "bank");
+    assert_eq!(got["result"]["payees"][0]["origin"], "ann");
+    assert_eq!(got["result"]["payees"][0]["can_accept"], false);
+
+    // Ann sent the invite, so Ann is refused even though `bank` created the proposal row.
+    let err = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p3 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Forbidden(_)), "{err:?}");
+    let ok = commit(
+        &db.state,
+        &bob,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p3 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["result"]["sole_approver"], false);
+    assert_eq!(ok["result"]["payees"][0]["status"], "active");
+
+    // 4. Invitation with uncertain delivery, recovered by Bob: origin is still Ann (the inviter).
+    let v4 = vendor(&db.state, &ann, "Recovered Invite Co").await;
+    fake.0.lock().unwrap().invite_failure = Some(503);
+    let unc = confirm(
+        &db.state,
+        &ann,
+        "vendor.invite_payee",
+        json!({ "vendor_id": v4, "email": "rec@example.com", "method": "ach" }),
+    )
+    .await
+    .unwrap();
+    let invite_id = unc["result"]["invite"]["id"].as_str().unwrap().to_owned();
+    let merc_id = format!("invite-{}", fake.0.lock().unwrap().invite_posts.len());
+    fake.complete_invite(&merc_id, KING);
+    commit(
+        &db.state,
+        &bob,
+        "vendor.refresh_payee_invite",
+        json!({ "invite_id": invite_id, "mercury_invite_id": merc_id }),
+    )
+    .await
+    .unwrap();
+    let got4 = commit(&db.state, &ann, "vendor.get", json!({ "vendor_id": v4 }))
+        .await
+        .unwrap();
+    let p4 = got4["result"]["payees"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(got4["result"]["payees"][0]["origin"], "ann");
+    assert_eq!(got4["result"]["payees"][0]["can_accept"], false);
+    assert!(matches!(
+        commit(
+            &db.state,
+            &ann,
+            "vendor.accept_payee",
+            json!({ "proposal_id": p4 })
+        )
+        .await,
+        Err(CommandError::Forbidden(_))
+    ));
+    commit(
+        &db.state,
+        &bob,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p4 }),
+    )
+    .await
+    .unwrap();
+
+    db.drop().await;
+}
+
+/// Sole approver, non-paying coworkers, live role changes after proposal,
+/// agent proposals, agent/OAuth refusal, and declining by origin.
+#[tokio::test]
+async fn two_person_payee_sole_approver_role_changes_agents_and_decline() {
+    let Some((db, _fake)) = db().await else {
+        return;
+    };
+    connect(&db, "request").await;
+    let ann = add_person(&db, "ann", &["admin"]).await;
+
+    // 1. One person in the company: Ann accepts her own proposal as sole approver.
+    let v1 = vendor(&db.state, &ann, "Solo Vendor").await;
+    let p1 = confirm(
+        &db.state,
+        &ann,
+        "vendor.create_recipient",
+        recipient_input(&v1),
+    )
+    .await
+    .unwrap()["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let view = commit(&db.state, &ann, "vendor.get", json!({ "vendor_id": v1 }))
+        .await
+        .unwrap();
+    assert_eq!(view["result"]["payees"][0]["can_accept"], true);
+    assert_eq!(view["result"]["payees"][0]["sole_approver"], true);
+    let accepted = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["result"]["sole_approver"], true);
+    assert_eq!(accepted["result"]["payees"][0]["status"], "active");
+    let ev = last_event_payload(&db, "vendor.payee_accepted").await;
+    assert_eq!(ev["sole_approver"], true);
+
+    // 2. Second person is AP clerk only: Ann is still the sole approver.
+    let clerk = add_person(&db, "carol", &["ap_clerk"]).await;
+    let v2 = vendor(&db.state, &ann, "Clerk Coworker Co").await;
+    let p2 = commit(
+        &db.state,
+        &ann,
+        "vendor.propose_payee",
+        json!({ "vendor_id": v2, "recipient_id": KING, "method": "ach" }),
+    )
+    .await
+    .unwrap()["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let clerk_view = commit(&db.state, &clerk, "vendor.get", json!({ "vendor_id": v2 }))
+        .await
+        .unwrap();
+    assert_eq!(clerk_view["result"]["payees"][0]["can_accept"], false);
+    let ok = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["result"]["sole_approver"], true);
+
+    // 3. Carol gains payment_releaser AFTER Ann proposes: Ann is now refused.
+    let v3 = vendor(&db.state, &ann, "Role Change Co").await;
+    let p3 = commit(
+        &db.state,
+        &ann,
+        "vendor.propose_payee",
+        json!({ "vendor_id": v3, "recipient_id": KING, "method": "ach" }),
+    )
+    .await
+    .unwrap()["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    commit(
+        &db.state,
+        &ann,
+        "person.set_roles",
+        json!({ "actor": "carol", "roles": ["ap_clerk", "payment_releaser"] }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        commit(
+            &db.state,
+            &ann,
+            "vendor.accept_payee",
+            json!({ "proposal_id": p3 })
+        )
+        .await,
+        Err(CommandError::Forbidden(_))
+    ));
+
+    // Carol loses payment_releaser after the proposal: Ann can now accept as sole approver.
+    commit(
+        &db.state,
+        &ann,
+        "person.set_roles",
+        json!({ "actor": "carol", "roles": ["ap_clerk"] }),
+    )
+    .await
+    .unwrap();
+    let ok = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p3 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["result"]["sole_approver"], true);
+
+    // 4. Add Dave as payment_releaser, then remove Dave after proposal: Ann can accept.
+    let _dave = add_person(&db, "dave", &["payment_releaser"]).await;
+    let v4 = vendor(&db.state, &ann, "Removed Coworker Co").await;
+    let p4 = commit(
+        &db.state,
+        &ann,
+        "vendor.propose_payee",
+        json!({ "vendor_id": v4, "recipient_id": KING, "method": "ach" }),
+    )
+    .await
+    .unwrap()["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(matches!(
+        commit(
+            &db.state,
+            &ann,
+            "vendor.accept_payee",
+            json!({ "proposal_id": p4 })
+        )
+        .await,
+        Err(CommandError::Forbidden(_))
+    ));
+    commit(&db.state, &ann, "person.remove", json!({ "actor": "dave" }))
+        .await
+        .unwrap();
+    let ok = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p4 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["result"]["sole_approver"], true);
+
+    // 5. Proposal from an agent: any permitted person accepts it (`sole_approver: false`),
+    //    while neither an agent key nor an OAuth agent connection may accept.
+    let _erin = add_person(&db, "erin", &["payment_releaser"]).await;
+    let v5 = vendor(&db.state, &ann, "Agent Proposed Co").await;
+    let p5 = commit(
+        &db.state,
+        &agent("claude-ap"),
+        "vendor.propose_payee",
+        json!({ "vendor_id": v5, "recipient_id": KING, "method": "ach" }),
+    )
+    .await
+    .unwrap()["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(matches!(
+        commit(
+            &db.state,
+            &agent("claude-ap"),
+            "vendor.accept_payee",
+            json!({ "proposal_id": p5 })
+        )
+        .await,
+        Err(CommandError::PersonOnly("vendor.accept_payee"))
+    ));
+    let oauth_agent = payvy_server::Actor::connection(
+        payvy_store::DEFAULT_ORG,
+        uuid::Uuid::new_v4(),
+        "claude-oauth",
+        vec!["read".into(), "prepare".into()],
+    );
+    assert!(matches!(
+        commit(
+            &db.state,
+            &oauth_agent,
+            "vendor.accept_payee",
+            json!({ "proposal_id": p5 })
+        )
+        .await,
+        Err(CommandError::PersonOnly("vendor.accept_payee"))
+    ));
+    let ok = commit(
+        &db.state,
+        &ann,
+        "vendor.accept_payee",
+        json!({ "proposal_id": p5 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["result"]["sole_approver"], false);
+    assert_eq!(ok["result"]["payees"][0]["status"], "active");
+
+    // 6. Declining by the origin still works even when another person can accept.
+    let v6 = vendor(&db.state, &ann, "Declined By Origin Co").await;
+    let p6 = commit(
+        &db.state,
+        &ann,
+        "vendor.propose_payee",
+        json!({ "vendor_id": v6, "recipient_id": KING, "method": "ach" }),
+    )
+    .await
+    .unwrap()["result"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let declined = commit(
+        &db.state,
+        &ann,
+        "vendor.decline_payee",
+        json!({ "proposal_id": p6, "reason": "wrong recipient" }),
+    )
+    .await
+    .unwrap();
+    assert!(declined["result"]["payees"].as_array().unwrap().is_empty());
+
+    db.drop().await;
+}

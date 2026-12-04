@@ -202,6 +202,7 @@ impl Fx {
                 destination: "1234",
                 reason: None,
                 proposed_by: "ada",
+                originated_by: None,
                 created_at: now,
             },
         )

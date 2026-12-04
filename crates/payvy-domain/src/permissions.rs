@@ -15,6 +15,14 @@ pub enum Role {
     VendorOwner,
 }
 impl Role {
+    pub const ALL: [Self; 5] = [
+        Self::Admin,
+        Self::ApClerk,
+        Self::Approver,
+        Self::PaymentReleaser,
+        Self::VendorOwner,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Admin => "admin",
@@ -54,6 +62,13 @@ impl Permission {
             Self::Pay => roles.contains(&Role::PaymentReleaser),
             Self::Admin => false,
         }
+    }
+    /// Every role that grants this permission on its own.
+    pub fn granting_roles(self) -> Vec<Role> {
+        Role::ALL
+            .into_iter()
+            .filter(|&r| self.allows(&[r]))
+            .collect()
     }
     pub fn label(self) -> &'static str {
         match self {
