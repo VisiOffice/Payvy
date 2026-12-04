@@ -160,6 +160,9 @@ pub const TURNED_OFF: &str = "Purchase orders are turned off for this company. A
 
 /// Whether this company uses purchase orders. Off until an admin turns it on.
 pub async fn enabled(cx: &mut Cx<'_>) -> Result<bool, CommandError> {
+    if let Some(f) = &cx.bill_inputs {
+        return Ok(f.enabled);
+    }
     Ok(po_store::company_settings(&mut cx.tx).await?.enabled)
 }
 
@@ -1078,6 +1081,10 @@ async fn policies_for_bill(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<(Policies, Option<i32>), CommandError> {
+    if let Some(f) = &cx.bill_inputs {
+        let policy = bill.policy_version_id.and_then(|id| f.policies.get(&id));
+        return Ok((policies_of(policy), policy.map(|p| p.version)));
+    }
     match bill.policy_version_id {
         Some(id) => {
             let v = po_store::policy_by_id(&mut cx.tx, id).await?;
@@ -1099,7 +1106,7 @@ async fn over_period_allocations(
     let (policies, _) = policies_for_bill(cx, bill).await?;
     let mut out = Vec::new();
     for a in allocs {
-        if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await?
+        if let Some(po) = bill_po(cx, a.po_id).await?
             && payvy_domain::purchase_orders::allocation_outside(
                 po.period_start,
                 po.period_end,
@@ -1126,30 +1133,39 @@ async fn quantity_check(
     let Some(rev) = &po.revision else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let ordered: Vec<OrderedLine> = po_store::lines_for(&mut cx.tx, rev.id)
-        .await?
-        .into_iter()
-        .filter_map(|l| {
-            l.quantity.map(|q| OrderedLine {
-                description: l.description,
-                unit: l.unit,
-                ordered_micro: (q * 1_000_000.0).round() as i64,
-                unit_price_cents: l.unit_price_cents,
-            })
+    let ordered: Vec<OrderedLine> = match &cx.bill_inputs {
+        Some(f) => f.po_lines.get(&rev.id).cloned().unwrap_or_default(),
+        None => po_store::lines_for(&mut cx.tx, rev.id).await?,
+    }
+    .into_iter()
+    .filter_map(|l| {
+        l.quantity.map(|q| OrderedLine {
+            description: l.description,
+            unit: l.unit,
+            ordered_micro: (q * 1_000_000.0).round() as i64,
+            unit_price_cents: l.unit_price_cents,
         })
-        .collect();
+    })
+    .collect();
     if ordered.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let raw_current = store::bill_lines(&mut cx.tx, bill.id).await?;
     // "Prior" is bills that allocated to this PO before this one did —
     // a later bill never makes an earlier bill retroactively over. Each
     // bill's lines count only in the share this PO carries of it (its
     // allocations ÷ its amount), so a bill split across POs isn't
     // counted in full against each. Unallocated (a preview): every
     // allocated bill is prior, at full share for this bill.
-    let stakes = po_store::allocated_bill_lines(&mut cx.tx, po.id).await?;
+    let stakes = match &cx.bill_inputs {
+        Some(f) => f.stakes.get(&po.id).cloned().unwrap_or_default(),
+        None => po_store::allocated_bill_lines(&mut cx.tx, po.id).await?,
+    };
     let mine = stakes.iter().find(|s| s.bill_id == bill.id);
+    let raw_current = if cx.bill_inputs.is_some() {
+        mine.map(|b| b.lines.clone()).unwrap_or_default()
+    } else {
+        store::bill_lines(&mut cx.tx, bill.id).await?
+    };
     let current: Vec<_> = raw_current
         .iter()
         .map(|l| match mine {
@@ -1600,8 +1616,11 @@ pub async fn bill_exceptions(
     if !enabled(cx).await? {
         return Ok(Vec::new());
     }
-    let settings = po_store::vendor_settings(&mut cx.tx, bill.vendor_id).await?;
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let settings = match &cx.bill_inputs {
+        Some(f) => f.settings.get(&bill.vendor_id).cloned().unwrap_or_default(),
+        None => po_store::vendor_settings(&mut cx.tx, bill.vendor_id).await?,
+    };
+    let allocs = bill_allocations(cx, bill.id).await?;
     let covered: Cents = allocs.iter().map(|a| a.amount_cents).sum();
     // Cover is judged against what the bill will pay, not the invoice.
     let (_, payable_cents) = super::bills::payable(cx, bill).await?;
@@ -1611,7 +1630,7 @@ pub async fn bill_exceptions(
     let mut suspended: Option<Exception> = None;
     let mut ineligible: Option<Exception> = None;
     for a in &allocs {
-        if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await? {
+        if let Some(po) = bill_po(cx, a.po_id).await? {
             if po.status == "suspended" {
                 if suspended.is_none() {
                     suspended = Some(Exception {
@@ -1677,12 +1696,20 @@ pub async fn bill_exceptions(
     if settings.require_po && covered > 0 && covered < payable_cents {
         // over_available when no active PO of this vendor has room for the
         // rest either; uncovered when room exists and it just isn't used.
-        let mut others_available: Cents = 0;
-        for po in po_store::list_pos(&mut cx.tx, Some(bill.vendor_id)).await? {
-            if po.status == "active" {
-                others_available += po_store::amounts(&mut cx.tx, &po).await?.available_cents();
+        let others_available = if let Some(f) = &cx.bill_inputs {
+            f.available
+                .get(&bill.vendor_id)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            let mut others_available: Cents = 0;
+            for po in po_store::list_pos(&mut cx.tx, Some(bill.vendor_id)).await? {
+                if po.status == "active" {
+                    others_available += po_store::amounts(&mut cx.tx, &po).await?.available_cents();
+                }
             }
-        }
+            others_available
+        };
         let kind =
             payvy_domain::purchase_orders::shortfall_kind(covered, payable_cents, others_available);
         out.push(Exception {
@@ -1742,7 +1769,7 @@ pub async fn bill_exceptions(
             if !seen.insert(a.po_id) {
                 continue;
             }
-            if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await? {
+            if let Some(po) = bill_po(cx, a.po_id).await? {
                 let (findings, _) = quantity_check(cx, bill, &po).await?;
                 for f in findings.iter().filter(|f| f.blocks()) {
                     has_quantity_over |= f.kind() == "quantity_over";
@@ -1792,18 +1819,27 @@ pub async fn bill_customer_funded(
     cx: &mut Cx<'_>,
     bill_id: Uuid,
 ) -> Result<BillFunding, CommandError> {
-    let has_signal = po_store::bill_has_signal(&mut cx.tx, bill_id, "customer_funded").await?;
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill_id).await?;
+    let has_signal = match &cx.bill_inputs {
+        Some(f) => f.signalled.contains(&bill_id),
+        None => po_store::bill_has_signal(&mut cx.tx, bill_id, "customer_funded").await?,
+    };
+    let allocs = bill_allocations(cx, bill_id).await?;
     let mut po_ids: Vec<Uuid> = Vec::new();
     for a in &allocs {
         if !po_ids.contains(&a.po_id) {
             po_ids.push(a.po_id);
         }
     }
-    let rows = po_store::funding_for_pos(&mut cx.tx, &po_ids).await?;
+    let rows = match &cx.bill_inputs {
+        Some(f) => po_ids
+            .iter()
+            .flat_map(|id| f.funding.get(id).into_iter().flatten().cloned())
+            .collect(),
+        None => po_store::funding_for_pos(&mut cx.tx, &po_ids).await?,
+    };
     let mut po_funded = Vec::new();
     for id in &po_ids {
-        let Some(po) = po_store::get_po(&mut cx.tx, *id).await? else {
+        let Some(po) = bill_po(cx, *id).await? else {
             continue;
         };
         let entries: Vec<payvy_domain::purchase_orders::FundingEntry> = rows
@@ -1995,10 +2031,13 @@ async fn valid_override(
     bill: &store::Bill,
     ex: &Exception,
 ) -> Result<Option<po_store::Override>, CommandError> {
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let allocs = bill_allocations(cx, bill.id).await?;
     // Any recorded override may permit this exception: a bill can carry
     // several (one per kind), and the newest may be for another kind.
-    for o in po_store::overrides_for_bill(&mut cx.tx, bill.id).await? {
+    for o in match &cx.bill_inputs {
+        Some(f) => f.overrides.get(&bill.id).cloned().unwrap_or_default(),
+        None => po_store::overrides_for_bill(&mut cx.tx, bill.id).await?,
+    } {
         let valid = override_family(&o.exception_kind) == override_family(ex.kind)
             && o.bill_amount_cents == bill.amount_cents
             && o.authorized_excess_cents >= ex.excess_cents
@@ -2017,6 +2056,13 @@ pub async fn payable_by_override(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<bool, CommandError> {
+    if cx
+        .bill_inputs
+        .as_ref()
+        .is_some_and(|f| !f.overrides.contains_key(&bill.id))
+    {
+        return Ok(false);
+    }
     let exceptions = bill_exceptions(cx, bill).await?;
     if exceptions.is_empty() {
         return Ok(false);
@@ -2036,6 +2082,13 @@ pub async fn overridden_by(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<Option<String>, CommandError> {
+    if cx
+        .bill_inputs
+        .as_ref()
+        .is_some_and(|f| !f.overrides.contains_key(&bill.id))
+    {
+        return Ok(None);
+    }
     let Some(ex) = bill_exception(cx, bill).await? else {
         return Ok(None);
     };
@@ -2046,6 +2099,13 @@ pub async fn overridden_by(
 /// exceptions. A bill can be payable through several overrides by several
 /// people; every one of them is barred from releasing it.
 pub async fn overriders(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Vec<String>, CommandError> {
+    if cx
+        .bill_inputs
+        .as_ref()
+        .is_some_and(|f| !f.overrides.contains_key(&bill.id))
+    {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for ex in bill_exceptions(cx, bill).await? {
         if let Some(o) = valid_override(cx, bill, &ex).await?
@@ -4124,8 +4184,11 @@ pub(super) async fn bill_outside_payment(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<BillOutsidePayment, CommandError> {
-    if let Some(decl) = po_store::outside_payment_for_bill(&mut cx.tx, bill.id).await? {
-        let po_number = po_store::get_po(&mut cx.tx, decl.po_id)
+    if let Some(decl) = match &cx.bill_inputs {
+        Some(f) => f.settled.get(&bill.id).cloned(),
+        None => po_store::outside_payment_for_bill(&mut cx.tx, bill.id).await?,
+    } {
+        let po_number = bill_po(cx, decl.po_id)
             .await?
             .map(|p| p.po_number)
             .unwrap_or_default();
@@ -4137,7 +4200,7 @@ pub(super) async fn bill_outside_payment(
     if bill.state != payvy_domain::bills::State::Open {
         return Ok(BillOutsidePayment::None);
     }
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let allocs = bill_allocations(cx, bill.id).await?;
     let mut po_ids: Vec<Uuid> = allocs.iter().map(|a| a.po_id).collect();
     po_ids.sort();
     po_ids.dedup();
@@ -4149,17 +4212,23 @@ pub(super) async fn bill_outside_payment(
     let mut ambiguous: Option<(String, Vec<po_store::OutsidePayment>)> = None;
 
     for po_id in po_ids {
-        let decls = po_store::live_outside_payments_for_po(&mut cx.tx, po_id).await?;
+        let decls = match &cx.bill_inputs {
+            Some(f) => f.declarations.get(&po_id).cloned().unwrap_or_default(),
+            None => po_store::live_outside_payments_for_po(&mut cx.tx, po_id).await?,
+        };
         if decls.is_empty() {
             continue;
         }
-        let Some(po) = po_store::get_po(&mut cx.tx, po_id).await? else {
+        let Some(po) = bill_po(cx, po_id).await? else {
             continue;
         };
         if po.vendor_id != bill.vendor_id {
             continue;
         }
-        let open_bills = po_store::open_bills_on_po(&mut cx.tx, po_id, po.vendor_id).await?;
+        let open_bills = match &cx.bill_inputs {
+            Some(f) => f.peers.get(&po_id).cloned().unwrap_or_default(),
+            None => po_store::open_bills_on_po(&mut cx.tx, po_id, po.vendor_id).await?,
+        };
         let domain_decls: Vec<payvy_domain::purchase_orders::OutsideDeclaration> = decls
             .iter()
             .map(|d| payvy_domain::purchase_orders::OutsideDeclaration {
@@ -4169,7 +4238,7 @@ pub(super) async fn bill_outside_payment(
             .collect();
         let mut domain_bills = Vec::with_capacity(open_bills.len());
         for b in &open_bills {
-            let disputed = store::counting_disputed_cents(&mut cx.tx, b.bill_id).await?;
+            let disputed = super::bills::withheld(cx, b.bill_id).await?;
             domain_bills.push(payvy_domain::purchase_orders::PoBillCandidate {
                 amount_cents: payvy_domain::bills::payable_cents(b.amount_cents, disputed),
                 invoice_number: b.invoice_number.clone(),
@@ -4362,31 +4431,28 @@ pub(super) fn bill_outside_payment_view_from(
     }
 }
 
-pub(super) async fn bill_outside_payment_summary_from(
-    cx: &mut Cx<'_>,
-    bill: &store::Bill,
+pub(super) fn bill_outside_payment_summary_from(
     state: &BillOutsidePayment,
-) -> Result<Value, CommandError> {
+    live_payment: bool,
+) -> Value {
     match state {
-        BillOutsidePayment::None => Ok(Value::Null),
+        BillOutsidePayment::None => Value::Null,
         BillOutsidePayment::Settled {
             po_number,
             declaration,
-        } => Ok(json!({
+        } => json!({
             "state": "paid",
             "po_number": po_number,
             "declaration_id": declaration.id,
             "amount_cents": declaration.amount_cents,
             "method": declaration.method,
             "paid_on": declaration.paid_on,
-        })),
+        }),
         BillOutsidePayment::Paired {
             po_number,
             declaration,
             effective,
         } => {
-            let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
-            let live_payment = payments.iter().any(|p| super::payments::is_live(&p.status));
             let state = if live_payment {
                 "live_payment_conflict"
             } else if !effective {
@@ -4394,7 +4460,7 @@ pub(super) async fn bill_outside_payment_summary_from(
             } else {
                 "awaiting_release"
             };
-            Ok(json!({
+            json!({
                 "state": state,
                 "po_number": po_number,
                 "declaration_id": declaration.id,
@@ -4402,16 +4468,16 @@ pub(super) async fn bill_outside_payment_summary_from(
                 "method": declaration.method,
                 "paid_on": declaration.paid_on,
                 "effective": effective,
-            }))
+            })
         }
         BillOutsidePayment::Ambiguous {
             po_number,
             declarations,
-        } => Ok(json!({
+        } => json!({
             "state": "ambiguous",
             "po_number": po_number,
             "count": declarations.len(),
-        })),
+        }),
     }
 }
 
@@ -5877,4 +5943,23 @@ pub async fn suggestion_reject(
         "suggestion": view,
         "applied": applied,
     }))
+}
+
+pub(super) async fn bill_allocations(
+    cx: &mut Cx<'_>,
+    id: Uuid,
+) -> Result<Vec<po_store::Allocation>, CommandError> {
+    match &cx.bill_inputs {
+        Some(f) => Ok(f.allocations.get(&id).cloned().unwrap_or_default()),
+        None => Ok(po_store::allocations_for_bill(&mut cx.tx, id).await?),
+    }
+}
+pub(super) async fn bill_po(
+    cx: &mut Cx<'_>,
+    id: Uuid,
+) -> Result<Option<po_store::PurchaseOrder>, CommandError> {
+    match &cx.bill_inputs {
+        Some(f) => Ok(f.pos.get(&id).cloned()),
+        None => Ok(po_store::get_po(&mut cx.tx, id).await?),
+    }
 }

@@ -1,5 +1,5 @@
 //! Keyset paging and aggregates share exactly the same tenant-scoped predicates.
-use super::{Bill, Tx, bill};
+use super::{Bill, PgRow, Tx, bill};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -35,6 +35,10 @@ pub struct Filter {
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub through: DateTime<Utc>,
+    /// Select recorded releases for evaluation, or unreleased work for the Open tab.
+    pub recorded: Option<bool>,
+    /// Recorded releases whose workflow still waits at an earlier step.
+    pub still_open: Vec<Uuid>,
     pub adjustments: (Vec<Uuid>, Vec<i64>),
 }
 
@@ -53,6 +57,7 @@ macro_rules! matching {
                OR ($4::text <> '' AND strpos(split_part(b.invoice_key,'~',1),$4)>0))
           AND ($13::text[] IS NULL OR b.state=ANY($13))
           AND ($14::uuid[] IS NULL OR b.state <> 'open' OR b.id=ANY($14))
+          AND ($15::boolean IS NULL OR ((b.released_at IS NOT NULL AND NOT b.id=ANY($16::uuid[]))=$15))
       ), matches AS (
         SELECT * FROM candidates WHERE ($6::date IS NULL OR filter_date >= $6)
           AND ($7::date IS NULL OR filter_date <= $7)
@@ -76,6 +81,8 @@ macro_rules! bind_filter {
             .bind(&$f.adjustments.1)
             .bind($states)
             .bind($ids)
+            .bind($f.recorded)
+            .bind(&$f.still_open)
     };
 }
 
@@ -128,26 +135,26 @@ pub async fn page(
                 "SELECT *, (",
                 $key,
                 ")::text AS cursor_value FROM matches
-            WHERE $15::uuid IS NULL OR ((",
+            WHERE $17::uuid IS NULL OR ((",
                 $key,
                 ") ",
                 $op,
-                " $16::text::",
+                " $18::text::",
                 $type,
                 ")
             OR ((",
                 $key,
-                ") IS NULL AND $16::text IS NOT NULL)
+                ") IS NULL AND $18::text IS NOT NULL)
             OR ((",
                 $key,
-                ") IS NOT DISTINCT FROM $16::text::",
+                ") IS NOT DISTINCT FROM $18::text::",
                 $type,
-                " AND id > $15)
+                " AND id > $17)
             ORDER BY ",
                 $key,
                 " ",
                 $dir,
-                " NULLS LAST, id LIMIT $17"
+                " NULLS LAST, id LIMIT $19"
             )
         };
     }
@@ -165,19 +172,48 @@ pub async fn page(
         .bind(limit)
         .fetch_all(&mut **tx)
         .await?;
+    rows.iter().map(|row| entry(row, sort, f.through)).collect()
+}
+
+fn entry(row: &PgRow, sort: Sort, through: DateTime<Utc>) -> anyhow::Result<Entry> {
+    Ok(Entry {
+        bill: bill(row)?,
+        payable: row.get("payable"),
+        position: Position {
+            sort,
+            value: row.get("cursor_value"),
+            id: row.get("id"),
+            through,
+        },
+    })
+}
+
+/// Only recorded releases with possible earlier steps need the evaluator to
+/// check the primary partition. The general workflow-status window is separate.
+pub async fn releases_with_prerequisites(
+    tx: &mut Tx,
+    f: &Filter,
+    already_read: &[Uuid],
+    builtin_has_prerequisites: bool,
+) -> anyhow::Result<Vec<Entry>> {
+    let rows = bind_filter!(
+        sqlx::query(concat!(
+            matching!(),
+            "SELECT m.*,m.received_at::text AS cursor_value FROM matches m
+             LEFT JOIN workflows w ON w.id=m.workflow_id
+             WHERE m.released_at IS NOT NULL AND NOT m.id=ANY($17::uuid[])
+             AND coalesce(jsonb_array_length(w.definition->'steps')>1,$18)"
+        )),
+        f,
+        Some(&["open".to_owned()][..]),
+        Option::<&[Uuid]>::None
+    )
+    .bind(already_read)
+    .bind(builtin_has_prerequisites)
+    .fetch_all(&mut **tx)
+    .await?;
     rows.iter()
-        .map(|r| {
-            Ok(Entry {
-                bill: bill(r)?,
-                payable: r.get("payable"),
-                position: Position {
-                    sort,
-                    value: r.get("cursor_value"),
-                    id: r.get::<Uuid, _>("id"),
-                    through: f.through,
-                },
-            })
-        })
+        .map(|row| entry(row, Sort::ReceivedDesc, f.through))
         .collect()
 }
 
@@ -210,4 +246,13 @@ impl Position {
             Sort::VendorAsc => true,
         }
     }
+}
+
+pub async fn payment_statuses(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, String)>> {
+    Ok(
+        sqlx::query_as("SELECT bill_id,status FROM payments WHERE bill_id=ANY($1)")
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await?,
+    )
 }

@@ -261,23 +261,24 @@ pub async fn insert_revision(
     Ok(id)
 }
 
+fn po_line(r: &PgRow) -> PoLine {
+    PoLine {
+        id: r.get("id"),
+        revision_id: r.get("revision_id"),
+        position: r.get("position"),
+        description: r.get("description"),
+        quantity: r.get("quantity"),
+        unit: r.get("unit"),
+        unit_price_cents: r.get("unit_price_cents"),
+        amount_cents: r.get("amount_cents"),
+        account: r.get("account"),
+    }
+}
+
 pub async fn lines_for(tx: &mut Tx, revision_id: Uuid) -> anyhow::Result<Vec<PoLine>> {
     let rows = sqlx::query("SELECT id, revision_id, position, description, quantity, unit, unit_price_cents, amount_cents, account FROM po_lines WHERE revision_id = $1 ORDER BY position")
         .bind(revision_id).fetch_all(&mut **tx).await?;
-    Ok(rows
-        .iter()
-        .map(|r| PoLine {
-            id: r.get("id"),
-            revision_id: r.get("revision_id"),
-            position: r.get("position"),
-            description: r.get("description"),
-            quantity: r.get("quantity"),
-            unit: r.get("unit"),
-            unit_price_cents: r.get("unit_price_cents"),
-            amount_cents: r.get("amount_cents"),
-            account: r.get("account"),
-        })
-        .collect())
+    Ok(rows.iter().map(po_line).collect())
 }
 
 pub async fn set_status(
@@ -386,7 +387,7 @@ pub async fn set_allocation_state(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 pub struct VendorSettings {
     pub require_po: bool,
     pub require_funding: bool,
@@ -503,23 +504,24 @@ pub async fn insert_override(
     Ok(id)
 }
 
+fn bill_override(r: &PgRow) -> Override {
+    Override {
+        id: r.get("id"),
+        bill_id: r.get("bill_id"),
+        exception_kind: r.get("exception_kind"),
+        authorized_excess_cents: r.get("authorized_excess_cents"),
+        bill_amount_cents: r.get("bill_amount_cents"),
+        fingerprint: r.get("fingerprint"),
+        reason: r.get("reason"),
+        created_by: r.get("created_by"),
+    }
+}
+
 /// Every override ever recorded for this bill, newest first.
 pub async fn overrides_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Vec<Override>> {
     let rows = sqlx::query("SELECT id, bill_id, exception_kind, authorized_excess_cents, bill_amount_cents, fingerprint, reason, created_by FROM po_overrides WHERE bill_id = $1 ORDER BY created_at DESC")
         .bind(bill_id).fetch_all(&mut **tx).await?;
-    Ok(rows
-        .iter()
-        .map(|r| Override {
-            id: r.get("id"),
-            bill_id: r.get("bill_id"),
-            exception_kind: r.get("exception_kind"),
-            authorized_excess_cents: r.get("authorized_excess_cents"),
-            bill_amount_cents: r.get("bill_amount_cents"),
-            fingerprint: r.get("fingerprint"),
-            reason: r.get("reason"),
-            created_by: r.get("created_by"),
-        })
-        .collect())
+    Ok(rows.iter().map(bill_override).collect())
 }
 
 pub async fn latest_override(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<Override>> {
@@ -750,26 +752,36 @@ pub struct AllocatedBill {
 /// Every bill with a live (not released) allocation to this PO, once each
 /// (a bill may hold several allocations), in first-allocation order.
 pub async fn allocated_bill_lines(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Vec<AllocatedBill>> {
+    Ok(allocated_lines_by_po(tx, &[po_id])
+        .await?
+        .remove(&po_id)
+        .unwrap_or_default())
+}
+
+async fn allocated_lines_by_po(
+    tx: &mut Tx,
+    po_ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, Vec<AllocatedBill>>> {
     let rows = sqlx::query(
         "WITH per_bill AS (\
-             SELECT a.bill_id, min(a.seq) AS first_seq, sum(a.amount_cents)::bigint AS allocated, \
+             SELECT a.po_id,a.bill_id, min(a.seq) AS first_seq, sum(a.amount_cents)::bigint AS allocated, \
                     (SELECT sum(x.amount_cents)::bigint FROM po_allocations x \
                       WHERE x.bill_id = a.bill_id AND x.state <> 'released') AS total_allocated \
              FROM po_allocations a \
-             WHERE a.po_id = $1 AND a.state <> 'released' AND a.bill_id IS NOT NULL \
-             GROUP BY a.bill_id) \
-         SELECT pb.bill_id AS bill_id, pb.first_seq AS first_seq, pb.allocated AS allocated, pb.total_allocated AS total_allocated, \
+             WHERE a.po_id = ANY($1) AND a.state <> 'released' AND a.bill_id IS NOT NULL \
+             GROUP BY a.po_id,a.bill_id) \
+         SELECT pb.po_id,pb.bill_id AS bill_id, pb.first_seq AS first_seq, pb.allocated AS allocated, pb.total_allocated AS total_allocated, \
                 b.amount_cents AS bill_amount, bl.description, bl.amount_cents, bl.account, \
                 bl.quantity_micro, bl.unit, bl.unit_price_cents \
          FROM per_bill pb \
          JOIN bills b ON b.id = pb.bill_id \
          JOIN bill_lines bl ON bl.bill_id = pb.bill_id \
-         ORDER BY pb.first_seq, pb.bill_id, bl.position",
+         ORDER BY pb.po_id,pb.first_seq, pb.bill_id, bl.position",
     )
-    .bind(po_id)
+    .bind(po_ids)
     .fetch_all(&mut **tx)
     .await?;
-    let mut out: Vec<AllocatedBill> = Vec::new();
+    let mut grouped = std::collections::HashMap::<Uuid, Vec<AllocatedBill>>::new();
     for r in &rows {
         let bill_id: Uuid = r.get("bill_id");
         let micro: Option<i64> = r.get("quantity_micro");
@@ -781,7 +793,8 @@ pub async fn allocated_bill_lines(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Ve
             unit: r.get("unit"),
             unit_price_cents: r.get("unit_price_cents"),
         };
-        match out.iter_mut().find(|b| b.bill_id == bill_id) {
+        let out = grouped.entry(r.get("po_id")).or_default();
+        match out.last_mut().filter(|b| b.bill_id == bill_id) {
             Some(b) => b.lines.push(line),
             None => out.push(AllocatedBill {
                 bill_id,
@@ -793,7 +806,7 @@ pub async fn allocated_bill_lines(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Ve
             }),
         }
     }
-    Ok(out)
+    Ok(grouped)
 }
 
 /// Lock the PO with this external id, if it exists.
@@ -2365,3 +2378,5 @@ pub async fn bills_needing_po_suggestion(
         .map(|r| (r.get("id"), r.get("last_tried_at"), r.get("received_at")))
         .collect())
 }
+
+pub mod bill_inputs;
