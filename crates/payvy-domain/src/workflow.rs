@@ -291,6 +291,14 @@ pub struct Signal {
     pub at: DateTime<Utc>,
 }
 
+/// Customer funding reaching a bill through its purchase orders: who
+/// recorded the latest live funding row and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FundedMark {
+    pub by: String,
+    pub at: DateTime<Utc>,
+}
+
 /// Everything evaluation needs to know about one open bill.
 #[derive(Debug, Clone)]
 pub struct Facts<'a> {
@@ -319,6 +327,11 @@ pub struct Facts<'a> {
     /// credited): it never pays automatically, whatever the pay step
     /// says. The reason names the dispute.
     pub disputed: Option<String>,
+    /// The customer has paid for this bill through its purchase orders
+    /// (server-computed from the POs' funding rows): who recorded the
+    /// latest live funding and when. Satisfies a `wait_for
+    /// customer_funded` step the way the bill's own signal does.
+    pub customer_funded: Option<FundedMark>,
     /// The most an automatic pay step may pay without a person. A bill over
     /// it waits for a release, whatever its workflow says.
     pub auto_pay_limit: AutoPayLimit,
@@ -581,7 +594,13 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                     .filter(|s| &s.key == signal)
                     .map(|s| s.at)
                     .min()
-                {
+                    .or_else(|| {
+                        if signal == "customer_funded" {
+                            facts.customer_funded.as_ref().map(|m| m.at)
+                        } else {
+                            None
+                        }
+                    }) {
                     Some(at) => {
                         cursor = cursor.max(at);
                         steps.push(progress(StepState::Done { at: cursor }));
@@ -694,6 +713,7 @@ mod tests {
             declared_paid_outside: None,
             card_conflict: None,
             disputed: None,
+            customer_funded: None,
             auto_pay_limit: AutoPayLimit::effective(None, None),
             now: t(now),
         }

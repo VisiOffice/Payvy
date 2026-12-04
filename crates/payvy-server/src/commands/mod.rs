@@ -457,6 +457,8 @@ async fn execute(cx: &mut Cx<'_>, name: &str, input: &Value) -> Result<Value, Co
         "po.policy_get" => purchase_orders::policy_get(cx, parse(input)?).await,
         "po.policy_set" => purchase_orders::policy_set(cx, parse(input)?).await,
         "po.declare_paid" => purchase_orders::declare_paid(cx, parse(input)?).await,
+        "po.declare_funded" => purchase_orders::declare_funded(cx, parse(input)?).await,
+        "po.withdraw_funded" => purchase_orders::withdraw_funded(cx, parse(input)?).await,
         "po.confirm_paid" => purchase_orders::confirm_paid(cx, parse(input)?).await,
         "po.withdraw_paid" => purchase_orders::withdraw_paid(cx, parse(input)?).await,
         "po.match_preview" => purchase_orders::match_preview(cx, parse(input)?).await,

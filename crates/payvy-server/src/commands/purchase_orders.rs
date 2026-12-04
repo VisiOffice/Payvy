@@ -119,6 +119,7 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
     };
     let allocations = po_store::allocations_for(&mut cx.tx, po.id).await?;
     let outside_payments = po_store::outside_payments_for_po(&mut cx.tx, po.id).await?;
+    let funding = funding_for_view(cx, po.id).await?;
     Ok(json!({
         "id": po.id, "vendor_id": po.vendor_id, "vendor_name": po.vendor_name,
         "po_number": po.po_number, "status": po.status, "currency": po.currency,
@@ -143,6 +144,7 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
             "progress": amounts.progress(),
         },
         "lines": lines, "allocations": allocations, "outside_payments": outside_payments,
+        "funding": funding,
     }))
 }
 
@@ -688,12 +690,25 @@ async fn bills_paid(
         } else {
             None
         };
+        // The funding-withdrawn notice, derived as on the bill: this
+        // bill was released or paid, funding is required, it is not now
+        // funded, and no override permitted it knowingly.
+        let funding_notice = if (bill.released_at.is_some()
+            || bill.state == payvy_domain::bills::State::Paid)
+            && funding_block_reason(cx, &bill).await?.is_some()
+        {
+            let funding = bill_customer_funded(cx, bill.id).await?;
+            json!({ "reason": funding.withdrawal_reason })
+        } else {
+            Value::Null
+        };
         bills.push(json!({
             "bill_id": bill.id, "invoice_number": bill.invoice_number,
             "invoice_date": bill.invoice_date, "amount_cents": bill.amount_cents,
             "allocated_cents": share,
             "status": super::bills::evaluated_status_name(cx, &bill).await?,
             "paid": paid,
+            "funding_withdrawn": funding_notice,
         }));
     }
     Ok((bills, paid_cents))
@@ -1692,11 +1707,30 @@ pub async fn bill_exceptions(
             },
         });
     }
-    if settings.require_funding
-        && !po_store::bill_has_signal(&mut cx.tx, bill.id, "customer_funded").await?
-    {
-        out.push(Exception { kind: "funding_not_verified", excess_cents: 0, scope: String::new(),
-            detail: "customer funding is required and no customer_funded signal is on record (a signal, not verified payment)".into() });
+    if settings.require_funding {
+        let funding = bill_customer_funded(cx, bill.id).await?;
+        if !funding.funded {
+            let detail = if funding.po_funded.is_empty() {
+                "customer funding is required and the bill is matched to no purchase order and has no customer_funded signal (a report, not verified payment)".to_string()
+            } else {
+                let unfunded: Vec<&str> = funding
+                    .po_funded
+                    .iter()
+                    .filter(|(_, _, f)| !f)
+                    .map(|(_, n, _)| n.as_str())
+                    .collect();
+                format!(
+                    "customer funding is required and PO {} is not funded (a report, not verified payment)",
+                    unfunded.join(", PO ")
+                )
+            };
+            out.push(Exception {
+                kind: "funding_not_verified",
+                excess_cents: 0,
+                scope: String::new(),
+                detail,
+            });
+        }
     }
     // Quantity matching comes last, after the coverage and funding gates:
     // a quantity finding never hides a no_po, uncovered or funding
@@ -1738,6 +1772,191 @@ pub async fn bill_exceptions(
         }
     }
     Ok(out)
+}
+
+/// How a bill stands on customer funding, derived from its
+/// `customer_funded` signal and the funding rows of the POs it is
+/// allocated on. Every caller that asks "has the customer paid" uses
+/// this (exceptions, workflow evaluation, the payment gate, reads).
+pub struct BillFunding {
+    pub funded: bool,
+    /// `"signal"`, `"purchase_orders"`, or neither.
+    pub funded_by: Option<&'static str>,
+    /// Who recorded the latest live funding and when (PO route only).
+    pub mark: Option<payvy_domain::workflow::FundedMark>,
+    /// Each distinct PO the bill is allocated on: id, number, funded.
+    pub po_funded: Vec<(Uuid, String, bool)>,
+    /// The latest withdrawal reason across the bill's POs, if any.
+    pub withdrawal_reason: Option<String>,
+}
+
+pub async fn bill_customer_funded(
+    cx: &mut Cx<'_>,
+    bill_id: Uuid,
+) -> Result<BillFunding, CommandError> {
+    let has_signal = po_store::bill_has_signal(&mut cx.tx, bill_id, "customer_funded").await?;
+    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill_id).await?;
+    let mut po_ids: Vec<Uuid> = Vec::new();
+    for a in &allocs {
+        if !po_ids.contains(&a.po_id) {
+            po_ids.push(a.po_id);
+        }
+    }
+    let rows = po_store::funding_for_pos(&mut cx.tx, &po_ids).await?;
+    let mut po_funded = Vec::new();
+    for id in &po_ids {
+        let Some(po) = po_store::get_po(&mut cx.tx, *id).await? else {
+            continue;
+        };
+        let entries: Vec<payvy_domain::purchase_orders::FundingEntry> = rows
+            .iter()
+            .filter(|r| r.po_id == *id)
+            .map(|r| payvy_domain::purchase_orders::FundingEntry {
+                full: r.status == "full",
+                withdrawn: r.withdrawn_at.is_some(),
+            })
+            .collect();
+        po_funded.push((
+            *id,
+            po.po_number,
+            payvy_domain::purchase_orders::po_funded(&entries),
+        ));
+    }
+    let flags: Vec<bool> = po_funded.iter().map(|(_, _, f)| *f).collect();
+    let funded = payvy_domain::purchase_orders::bill_funded(has_signal, &flags);
+    let funded_by = if has_signal {
+        Some("signal")
+    } else if funded {
+        Some("purchase_orders")
+    } else {
+        None
+    };
+    let mark = if !has_signal && funded {
+        rows.iter()
+            .filter(|r| r.status == "full" && r.withdrawn_at.is_none())
+            .max_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then(a.id.cmp(&b.id)))
+            .map(|r| payvy_domain::workflow::FundedMark {
+                by: r.recorded_by.clone(),
+                at: r.recorded_at,
+            })
+    } else {
+        None
+    };
+    let withdrawal_reason = rows
+        .iter()
+        .filter(|r| r.withdrawn_at.is_some())
+        .max_by(|a, b| a.withdrawn_at.cmp(&b.withdrawn_at).then(a.id.cmp(&b.id)))
+        .and_then(|r| r.withdrawn_reason.clone());
+    Ok(BillFunding {
+        funded,
+        funded_by,
+        mark,
+        po_funded,
+        withdrawal_reason,
+    })
+}
+
+/// Whether funding gates this bill at all: its vendor requires it, or
+/// its pinned workflow waits for the `customer_funded` signal. When it
+/// gates and the bill is not funded — and the funding exception was not
+/// permitted by an override — this is why the payment gate refuses.
+pub async fn funding_block_reason(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+) -> Result<Option<String>, CommandError> {
+    if !enabled(cx).await? {
+        return Ok(None);
+    }
+    let settings = po_store::vendor_settings(&mut cx.tx, bill.vendor_id).await?;
+    let wf = super::bills::workflow_of(cx, bill).await?;
+    let waits = wf.steps.iter().any(|s| {
+        matches!(&s.kind,
+        payvy_domain::workflow::StepKind::WaitFor { signal, .. } if signal == "customer_funded")
+    });
+    if !settings.require_funding && !waits {
+        return Ok(None);
+    }
+    let funding = bill_customer_funded(cx, bill.id).await?;
+    if funding.funded {
+        return Ok(None);
+    }
+    // A funding exception a person permitted by override was released
+    // knowingly; the gate honours that the same way ensure_payable does.
+    if settings.require_funding {
+        let ex = Exception {
+            kind: "funding_not_verified",
+            excess_cents: 0,
+            scope: String::new(),
+            detail: String::new(),
+        };
+        if valid_override(cx, bill, &ex).await?.is_some() {
+            return Ok(None);
+        }
+    }
+    let detail = if funding.po_funded.is_empty() {
+        "it is matched to no purchase order and has no customer_funded signal".to_string()
+    } else {
+        let unfunded: Vec<&str> = funding
+            .po_funded
+            .iter()
+            .filter(|(_, _, f)| !f)
+            .map(|(_, n, _)| n.as_str())
+            .collect();
+        format!("PO {} is not customer funded", unfunded.join(", PO "))
+    };
+    Ok(Some(format!(
+        "customer funding is required and {detail} (a report, not verified payment)"
+    )))
+}
+
+/// Run what `bill.signal` runs for every open bill allocated on a PO
+/// whose funding just changed, so a bill that became ready is treated
+/// exactly as if it had been signalled.
+async fn funding_progressed(cx: &mut Cx<'_>, po_id: Uuid) -> Result<(), CommandError> {
+    for bill_id in po_store::bills_allocated_to_po(&mut cx.tx, po_id).await? {
+        if let Some(bill) = store::get_bill(&mut cx.tx, bill_id).await?
+            && bill.state == payvy_domain::bills::State::Open
+        {
+            super::ledger::on_bill_progressed(cx, bill_id).await?;
+        }
+    }
+    Ok(())
+}
+
+fn funding_view(r: &po_store::FundingRow) -> Value {
+    json!({
+        "id": r.id, "po_id": r.po_id, "event_key": r.event_key, "status": r.status,
+        "received_cents": r.received_cents, "due_cents": r.due_cents, "funded_on": r.funded_on,
+        "method": r.method, "reference": r.reference, "note": r.note,
+        "recorded_by": r.recorded_by, "recorded_at": r.recorded_at,
+        "withdrawn_by": r.withdrawn_by, "withdrawn_at": r.withdrawn_at,
+        "withdrawn_reason": r.withdrawn_reason,
+    })
+}
+
+/// A PO's funding as reads return it: derived state plus every row.
+pub async fn funding_for_view(cx: &mut Cx<'_>, po_id: Uuid) -> Result<Value, CommandError> {
+    let rows = po_store::funding_for_po(&mut cx.tx, po_id).await?;
+    let entries: Vec<payvy_domain::purchase_orders::FundingEntry> = rows
+        .iter()
+        .map(|r| payvy_domain::purchase_orders::FundingEntry {
+            full: r.status == "full",
+            withdrawn: r.withdrawn_at.is_some(),
+        })
+        .collect();
+    let funded = payvy_domain::purchase_orders::po_funded(&entries);
+    let state = if funded {
+        "funded"
+    } else if payvy_domain::purchase_orders::po_part_funded(&entries) {
+        "partial"
+    } else {
+        "none"
+    };
+    Ok(json!({
+        "funded": funded, "state": state,
+        "live_keys": rows.iter().filter(|r| r.withdrawn_at.is_none()).map(|r| r.event_key.clone()).collect::<Vec<_>>(),
+        "rows": rows.iter().map(funding_view).collect::<Vec<_>>(),
+    }))
 }
 
 /// The override that currently permits this exception, if one does.
@@ -1897,6 +2116,32 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
             "amount_cents": a.amount_cents, "allocated_cents": a.amount_cents,
             "state": a.state, "kind": a.kind }));
     }
+    let funding = bill_customer_funded(cx, bill.id).await?;
+    {
+        let funded_by_po: std::collections::HashMap<Uuid, bool> = funding
+            .po_funded
+            .iter()
+            .map(|(id, _, f)| (*id, *f))
+            .collect();
+        for row in rows.iter_mut() {
+            let po_id = row["po_id"].as_str().and_then(|s| s.parse::<Uuid>().ok());
+            row["po_funded"] = json!(
+                po_id
+                    .and_then(|id| funded_by_po.get(&id).copied())
+                    .unwrap_or(false)
+            );
+        }
+    }
+    // The funding-withdrawn notice, derived: released or paid, funding
+    // required, not now funded, and not released knowingly by override.
+    let funding_notice = if (bill.released_at.is_some()
+        || bill.state == payvy_domain::bills::State::Paid)
+        && funding_block_reason(cx, bill).await?.is_some()
+    {
+        json!({ "reason": funding.withdrawal_reason })
+    } else {
+        Value::Null
+    };
     let exceptions = bill_exceptions(cx, bill).await?;
     let ex = exceptions.first();
     let holding = match ex {
@@ -2004,6 +2249,9 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         "notices": notices,
         "quantity_lines": quantity_lines,
         "quantity_findings": quantity_findings,
+        "customer_funded": funding.funded,
+        "funded_by": funding.funded_by,
+        "funding_withdrawn": funding_notice,
         "policy": { "over_period": policies.over_period.as_str(),
                     "quantity_matching": policies.quantity_matching.as_str(),
                     "paid_outside": policies.paid_outside.as_str(),
@@ -3425,6 +3673,250 @@ pub struct ConfirmPaid {
     /// The person's choice not to email a remittance if confirming
     /// settles a bill now (absent or true sends one).
     send_remittance: Option<bool>,
+}
+
+// ── Customer funding ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclareFunded {
+    po_id: Option<Uuid>,
+    external_source: Option<String>,
+    external_id: Option<String>,
+    event_key: String,
+    status: String,
+    received_cents: Cents,
+    due_cents: Option<Cents>,
+    funded_on: NaiveDate,
+    method: Option<String>,
+    reference: Option<String>,
+    note: Option<String>,
+}
+
+/// Resolve the PO a funding command names and check this caller may
+/// record funding on it: a person with Prepare by `po_id`, or the agent
+/// key on the standing authorization by `external_source` +
+/// `external_id` for its own source and vendors. Takes the payment
+/// gate's advisory lock first, then the PO row (the documented order),
+/// so a funding change and `payments::submit` never interleave.
+async fn funding_target(
+    command: &'static str,
+    cx: &mut Cx<'_>,
+    po_id: Option<Uuid>,
+    external_source: Option<String>,
+    external_id: Option<String>,
+) -> Result<po_store::PurchaseOrder, CommandError> {
+    if po_id.is_some() && cx.actor.kind != store::ActorKind::Person {
+        return Err(CommandError::PersonOnly(command));
+    }
+    po_store::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let by_external = po_id.is_none();
+    let po = match (po_id, text(external_source), text(external_id)) {
+        (Some(id), None, None) => must_po(cx, id).await?,
+        (None, Some(source), Some(ext)) => po_store::po_by_external(&mut cx.tx, &source, &ext)
+            .await?
+            .ok_or(CommandError::NotFound("purchase order"))?,
+        _ => {
+            return Err(CommandError::Invalid(
+                "give po_id, or external_source and external_id".into(),
+            ));
+        }
+    };
+    let locked = po_store::lock_pos(&mut cx.tx, &[po.id]).await?;
+    let po = locked
+        .into_iter()
+        .next()
+        .ok_or(CommandError::NotFound("purchase order"))?;
+    if by_external {
+        let source = po.external_source.as_deref().unwrap_or("");
+        if standing_auth(cx, po.vendor_id, source).await?.is_none() {
+            return Err(CommandError::Conflict(
+                "po_source: only the authorized key can record customer funding for this source"
+                    .into(),
+            ));
+        }
+    }
+    if po.status == "canceled" {
+        return Err(CommandError::Conflict(format!(
+            "PO {} is canceled; customer funding cannot be recorded on it",
+            po.po_number
+        )));
+    }
+    Ok(po)
+}
+
+pub async fn declare_funded(cx: &mut Cx<'_>, input: DeclareFunded) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let event_key = text(Some(input.event_key.clone())).ok_or_else(|| {
+        CommandError::Invalid("event_key is required (1 to 120 characters)".into())
+    })?;
+    if event_key.chars().count() > 120 {
+        return Err(CommandError::Invalid(
+            "event_key must be at most 120 characters".into(),
+        ));
+    }
+    if input.status != "full" && input.status != "partial" {
+        return Err(CommandError::Invalid("status is full or partial".into()));
+    }
+    if input.received_cents <= 0 {
+        return Err(CommandError::Invalid(
+            "received_cents must be greater than zero".into(),
+        ));
+    }
+    if input.due_cents.is_some_and(|d| d <= 0) {
+        return Err(CommandError::Invalid(
+            "due_cents must be greater than zero".into(),
+        ));
+    }
+    if let Some(m) = &input.method
+        && !OUTSIDE_METHODS.contains(&m.as_str())
+    {
+        return Err(CommandError::Invalid(
+            "method is card, check, ach, wire, cash or other".into(),
+        ));
+    }
+    let reference = text(input.reference);
+    if let Some(ref r) = reference {
+        if r.chars().count() > 64 {
+            return Err(CommandError::Invalid(
+                "reference must be at most 64 characters".into(),
+            ));
+        }
+        if payvy_pay::redact_numbers(r) != *r {
+            return Err(CommandError::Invalid(
+                "reference must not contain a card, account or routing number".into(),
+            ));
+        }
+    }
+    if input.funded_on > cx.now.date_naive() {
+        return Err(CommandError::Invalid(
+            "funded_on cannot be in the future".into(),
+        ));
+    }
+    let note = text(input.note);
+    let po = funding_target(
+        "po.declare_funded",
+        cx,
+        input.po_id,
+        input.external_source,
+        input.external_id,
+    )
+    .await?;
+    let new = po_store::NewFunding {
+        po_id: po.id,
+        event_key: &event_key,
+        status: &input.status,
+        received_cents: input.received_cents,
+        due_cents: input.due_cents,
+        funded_on: input.funded_on,
+        method: input.method.as_deref(),
+        reference: reference.as_deref(),
+        note: note.as_deref(),
+        recorded_by: &cx.actor.name,
+        recorded_at: cx.now,
+    };
+    match po_store::funding_by_key(&mut cx.tx, po.id, &event_key, true).await? {
+        Some(row) if row.withdrawn_at.is_some() => Err(CommandError::Conflict(format!(
+            "po_funding_withdrawn: event {event_key} on PO {} was withdrawn ({}); send a new event_key",
+            po.po_number,
+            row.withdrawn_reason
+                .as_deref()
+                .unwrap_or("no reason recorded")
+        ))),
+        Some(row) => {
+            let unchanged = row.status == new.status
+                && row.received_cents == new.received_cents
+                && row.due_cents == new.due_cents
+                && row.funded_on == new.funded_on
+                && row.method.as_deref() == new.method
+                && row.reference.as_deref() == new.reference
+                && row.note.as_deref() == new.note;
+            if unchanged {
+                return Err(CommandError::Conflict(format!(
+                    "po_funding_unchanged: event {event_key} on PO {} already records this funding",
+                    po.po_number
+                )));
+            }
+            let before = funding_view(&row);
+            let updated = po_store::update_funding(&mut cx.tx, row.id, &new).await?;
+            cx.emit(
+                "po.funding_updated",
+                po.id,
+                json!({ "funding_id": updated.id, "po_id": po.id, "po_number": po.po_number,
+                        "event_key": event_key, "before": before, "after": funding_view(&updated) }),
+            )
+            .await?;
+            funding_progressed(cx, po.id).await?;
+            Ok(json!({ "funding": funding_view(&updated), "purchase_order": view(cx, &po).await? }))
+        }
+        None => {
+            let inserted = po_store::insert_funding(&mut cx.tx, cx.org, &new).await?;
+            cx.emit(
+                "po.funding_declared",
+                po.id,
+                json!({ "funding_id": inserted.id, "po_id": po.id, "po_number": po.po_number,
+                        "event_key": event_key, "status": inserted.status,
+                        "received_cents": inserted.received_cents, "due_cents": inserted.due_cents,
+                        "funded_on": inserted.funded_on, "method": inserted.method,
+                        "reference": inserted.reference, "note": inserted.note }),
+            )
+            .await?;
+            funding_progressed(cx, po.id).await?;
+            Ok(
+                json!({ "funding": funding_view(&inserted), "purchase_order": view(cx, &po).await? }),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawFunded {
+    po_id: Option<Uuid>,
+    external_source: Option<String>,
+    external_id: Option<String>,
+    event_key: String,
+    reason: String,
+}
+
+pub async fn withdraw_funded(
+    cx: &mut Cx<'_>,
+    input: WithdrawFunded,
+) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let event_key = text(Some(input.event_key.clone())).ok_or_else(|| {
+        CommandError::Invalid("event_key is required (1 to 120 characters)".into())
+    })?;
+    let reason = text(Some(input.reason.clone()))
+        .ok_or_else(|| CommandError::Invalid("a reason is required".into()))?;
+    let po = funding_target(
+        "po.withdraw_funded",
+        cx,
+        input.po_id,
+        input.external_source,
+        input.external_id,
+    )
+    .await?;
+    let row = po_store::funding_by_key(&mut cx.tx, po.id, &event_key, true)
+        .await?
+        .ok_or_else(|| CommandError::NotFound("customer funding with that event_key on this PO"))?;
+    if row.withdrawn_at.is_some() {
+        return Err(CommandError::Conflict(format!(
+            "event {event_key} on PO {} is already withdrawn",
+            po.po_number
+        )));
+    }
+    let withdrawn =
+        po_store::withdraw_funding(&mut cx.tx, row.id, &cx.actor.name, cx.now, &reason).await?;
+    cx.emit(
+        "po.funding_withdrawn",
+        po.id,
+        json!({ "funding_id": withdrawn.id, "po_id": po.id, "po_number": po.po_number,
+                "event_key": event_key, "reason": reason }),
+    )
+    .await?;
+    funding_progressed(cx, po.id).await?;
+    Ok(json!({ "funding": funding_view(&withdrawn), "purchase_order": view(cx, &po).await? }))
 }
 
 pub async fn confirm_paid(cx: &mut Cx<'_>, input: ConfirmPaid) -> Result<Value, CommandError> {

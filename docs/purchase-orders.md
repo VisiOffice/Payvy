@@ -351,6 +351,8 @@ The system that sent a PO can read back what happened to it, two ways:
    authorized amount. A bill paid and then reopened (a returned ACH, a
    reversed card charge) is not paid: `paid` is null again and its share
    leaves `paid_cents`. Status is evaluated, never stored, as everywhere.
+   It also returns `funding` (below): whether the PO is customer funded
+   and the live `event_key`s, so a sender can reconcile what it recorded.
 2. **Follow the event feed.** `event.list` with `kinds` and `after_id`
    reads forward in id order and returns `next_after_id` to pass next
    time. Follow `bill.paid` and `bill.payment_returned`, take the bill id
@@ -369,6 +371,97 @@ so a reader should be safe to re-read a PO it already handled: reconcile
 from `po.get`, never from the events alone. References never carry an
 account, routing or card number; they are the value already shown on the
 bill.
+
+## Customer funding on a purchase order
+
+A company can require that its customer has paid before a vendor's bill
+is paid: the vendor setting `require_funding`, and the workflow step
+`wait_for customer_funded`. The system that knows the customer has paid
+is usually the one that sends the POs — it never sees Payvy's bills — so
+funding is recorded on the **purchase order**, by that system or by a
+person, and a bill counts as funded when the purchase orders it is
+matched to are funded.
+
+**The model** (`po_funding`, migration 0052): each row is one customer
+payment as the caller reports it — the caller's own stable `event_key`
+(unique per PO), `status` (`full` or `partial`), `received_cents` and
+optional `due_cents`, `funded_on`, optional `method`, `reference` (at
+most 64 characters, never a card, account or routing number) and `note`,
+who and when recorded it, and who, when and why it was withdrawn. Rows
+are never deleted. `full` means the customer has paid in full for what
+this PO covers; Payvy does not work that out. Customer prices and vendor
+costs are different money: `received_cents` and `due_cents` are **never
+compared** with the PO's amounts or a bill's amount. They are recorded
+and shown, nothing more.
+
+Derived, never stored:
+
+- A PO is **funded** when it has at least one live (not withdrawn) row
+  with `status = 'full'`; **part funded** with a live partial row only.
+- A bill is **customer funded** when it has a `customer_funded` signal
+  (`bill.signal`, unchanged), or it has at least one live allocation and
+  **every** PO it is allocated on is funded. An unmatched bill is not
+  funded by the second route. One pure rule per level lives in
+  `payvy-domain/src/purchase_orders.rs` (`po_funded`, `bill_funded`),
+  and one server helper (`bill_customer_funded`) feeds every caller:
+  the `funding_not_verified` exception (whose detail names the PO that
+  is not funded, or that the bill is matched to no PO), the workflow
+  `wait_for customer_funded` step (passed to `workflow::evaluate` as the
+  `customer_funded` fact — who recorded the latest live funding and
+  when), lists and bill/PO reads, and the payment gate. Funding declared
+  or withdrawn runs `ledger::on_bill_progressed` for every open bill
+  allocated on the PO, as `bill.signal` does.
+
+**The commands.** `po.declare_funded` (Routine, `Permission::Prepare`)
+takes `po_id`, or `external_source` + `external_id` exactly as
+`po.declare_paid` resolves a PO, plus `event_key`, `status`,
+`received_cents`, `funded_on` (not in the future) and optional
+`due_cents`, `method` (the outside-payment enum), `reference` and
+`note`. Purchase orders must be switched on. A person calls by `po_id`;
+the agent key on the standing authorization calls by the external form
+for its own source and vendors (reusing `standing_auth`; the standing
+limit does not apply — this moves no money); any other agent is
+refused. Any PO whose status is not `canceled` accepts funding — draft,
+active and closed, since a customer can pay before a PO is activated
+and after it is closed; suspension is a separate flag and is ignored.
+A new `event_key` inserts and emits `po.funding_declared`. The same key
+with different details updates and emits `po.funding_updated` with
+before and after — a payment applied in steps grows, `partial` becomes
+`full`, and `full` corrected to `partial` un-funds the PO exactly as a
+withdrawal does. An exact repeat is refused with a conflict starting
+`po_funding_unchanged:`, as `po_already_declared:` does for
+`po.declare_paid`. A withdrawn key is never revived: it is refused and
+the caller sends a new `event_key`. `po.withdraw_funded` (same callers,
+including the source key — on purpose, unlike person-only
+`po.withdraw_paid`: the sending system is the one that learns of a
+refund, and withdrawing can only stop a payment) takes the PO,
+`event_key` and a required `reason`, marks the row withdrawn and emits
+`po.funding_withdrawn`. Both return the PO as `po.get` does. `po.get`
+returns `funding: { funded, state, live_keys, rows }`, `po.list` rows
+carry the same `funding`, and `bill.get`'s `purchase_orders` carries
+`customer_funded`, `funded_by` (`signal` | `purchase_orders`) and a
+per-allocation `po_funded`.
+
+**Withdrawal and payment.** Before a bill is released there is nothing
+to do: the bill is derived, so it goes back to waiting and an automatic
+pay step no longer sees it as ready. `payments::submit` re-checks under
+its locks, as it does for the auto-pay limit and outside declarations:
+a bill whose vendor requires funding, or whose pinned workflow waits
+for `customer_funded`, is not sent if it is not funded at that moment,
+unless a person permitted its funding exception by override (such a
+bill was released knowingly; the gate honours that). Funding commands
+take the same per-org advisory lock `submit` takes
+(`lock_outside_payments`), then the PO row — the documented order — so
+a withdrawal or a full-to-partial correction and a payment never
+interleave (`tests/po_funding.rs` holds the lock, un-funds inside it,
+and proves auto-pay refuses). After a bill is released or paid nothing
+is reversed: the derived `funding_withdrawn` notice (released or paid,
+funding required, not now funded, and not permitted by an override)
+shows on the bill's Purchase orders tab and beside the bill on the PO
+with the latest withdrawal reason for as long as it holds, and in
+Waiting on you — for bills released and not yet paid, for people who
+can release — as a notice with no action. It goes away when funding is
+declared again.
 
 ## Payments made outside Payvy
 

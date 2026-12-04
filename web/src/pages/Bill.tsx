@@ -120,7 +120,12 @@ interface Detail {
     overridden_by: string | null;
     covered_cents: number;
     uncovered_cents: number;
-    allocations: { allocation_id: string; po_id: string; po_number: string | null; amount_cents: number; state: string; kind: string }[];
+    allocations: { allocation_id: string; po_id: string; po_number: string | null; amount_cents: number; state: string; kind: string; po_funded?: boolean }[];
+    /** Whether the customer has paid for this bill, and by which route. */
+    customer_funded?: boolean;
+    funded_by?: 'signal' | 'purchase_orders' | null;
+    /** Customer funding was withdrawn after release/payment (notice only). */
+    funding_withdrawn?: { reason: string | null } | null;
     diagnosis?: {
       outcome: 'matched' | 'not_matched';
       reason?: string;
@@ -1320,6 +1325,31 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
           );
         })}
 
+        {po.funding_withdrawn && (
+          <Banner
+            status="warning"
+            title="Customer funding withdrawn after this bill was released"
+            description={po.funding_withdrawn.reason
+              ? `Reason: ${po.funding_withdrawn.reason}. Nothing is reversed; this is on the record.`
+              : 'Nothing is reversed; this is on the record.'}
+          />
+        )}
+
+        {po.exceptions.some((e) => e.kind === 'funding_not_verified') && po.allocations.filter((a) => !a.po_funded).length > 0 && (
+          <Banner
+            status="info"
+            title="Customer funding is recorded on the purchase order"
+            description="Payment waits until every purchase order this bill is matched to is funded, or a customer_funded signal is recorded on the bill."
+            endContent={
+              <HStack gap={2}>
+                {po.allocations.filter((a) => !a.po_funded).map((a) => (
+                  <Button key={a.allocation_id} label={a.po_number ?? 'Purchase order'} variant="ghost" size="sm" href="/purchase-orders" />
+                ))}
+              </HStack>
+            }
+          />
+        )}
+
         {uniqueNotices.map((n, i) => (
           <Banner
             key={`${n.kind}-${n.po_number ?? i}`}
@@ -1360,6 +1390,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
                   </div>
                   <div className="payvy-po-row-sub">
                     <Badge label={badge.label} variant={badge.variant} />
+                    {a.po_funded && <Badge label="Funded" variant="success" />}
                     {period && <span>{period}</span>}
                     {period && street && <span aria-hidden="true">·</span>}
                     {street && <span title={info?.service_address ?? undefined}>{street}</span>}

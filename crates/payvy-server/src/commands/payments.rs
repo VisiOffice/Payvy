@@ -105,6 +105,14 @@ pub(super) async fn submit(
     // Check under the advisory lock that no live outside-payment declaration
     // concerns this bill, so a concurrent po.declare_paid cannot race past.
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    // Funding changes take the same advisory lock, so this re-check is
+    // settled: a bill that stopped being customer funded after it was
+    // evaluated (a withdrawal, or a full-to-partial correction) is not
+    // sent. A funding exception permitted by override was released
+    // knowingly and is honoured inside funding_block_reason.
+    if let Some(reason) = super::purchase_orders::funding_block_reason(cx, bill).await? {
+        return Err(CommandError::Conflict(reason));
+    }
     super::purchase_orders::ensure_no_outside_payment_for_submit(
         cx,
         bill,

@@ -177,6 +177,19 @@ Conventions follow Visirent (`~/Code/visirent`).
   requires confirmation by someone else (`po.confirm_paid`, person-only) or the source key under
   the pinned `paid_outside: accept_from_source` policy. `po.withdraw_paid` (person-only) withdraws
   before settlement. See `docs/purchase-orders.md`.
+- **Customer funding is recorded on the PO, never worked out from amounts** (`po_funding`,
+  migration 0052, `po.declare_funded`/`po.withdraw_funded`). A PO is funded when a live row says
+  `full`; a bill is funded by its `customer_funded` signal or when every PO it is allocated on is
+  funded — one pure rule per level (`payvy_domain::purchase_orders::{po_funded, bill_funded}`) and
+  one server helper (`bill_customer_funded`) behind the exception, the `wait_for` fact, reads and
+  the payment gate. `received_cents`/`due_cents` are the customer's money and are never compared
+  with PO or bill amounts. The source key records and withdraws for its own POs (withdrawing only
+  ever stops a payment); a withdrawn `event_key` is never revived, and an exact repeat answers
+  `po_funding_unchanged:`. Funding commands take the payment gate's advisory lock before the PO
+  row, and `payments::submit` re-checks the helper under it (an override-permitted funding
+  exception was released knowingly and is honoured). Withdrawal after release/paid reverses
+  nothing: a derived notice shows while the bill stands released/paid, requires funding, is
+  unfunded and was not override-permitted. See `docs/purchase-orders.md`.
 - **Quantity matching is cumulative, exact, and policy-gated** (`payvy-domain/src/quantity.rs`).
   Bill lines carry quantity/unit/unit-price as printed (extraction details, invoice review,
   or `bill.create`); a bill line maps to a PO line by normalized description (+unit when

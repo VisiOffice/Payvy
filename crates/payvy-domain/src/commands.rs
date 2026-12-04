@@ -690,6 +690,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","required":["amount_cents","method","paid_on","note"],"properties":{"po_id":{"type":"string","format":"uuid"},"external_source":{"type":"string"},"external_id":{"type":"string"},"amount_cents":{"type":"integer","minimum":1},"method":{"type":"string","enum":["card","check","ach","wire","cash","other"]},"paid_on":{"type":"string","format":"date"},"note":{"type":"string","description":"What it paid for and who agreed to it"},"reference":{"type":"string","maxLength":64,"description":"Optional check number, auth code, or bank trace (at most 64 chars). Never put a card number, account number, or routing number here."},"invoice_number":{"type":"string","description":"Optional vendor invoice number it paid, when known"}}}"#,
     },
     CommandSpec {
+        name: "po.declare_funded",
+        summary: "Record that the customer has paid for what a purchase order covers, in full or in part. A person with Prepare passes po_id; the agent key on the standing authorization passes external_source and external_id for its own source and vendors; any other agent is refused. Allowed on any PO that isn't canceled. event_key is the caller's own stable id for the customer payment: a new key inserts, the same key with different details updates (full can correct to partial, which un-funds like a withdrawal), an exact repeat is refused with po_funding_unchanged:, and a withdrawn key is never revived. received_cents/due_cents are the customer's amounts and are never compared with PO or bill amounts. A bill counts as funded when every PO it is matched to is funded, or it carries a customer_funded signal. Never put a card number, account number or routing number in reference (at most 64 characters).",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","required":["event_key","status","received_cents","funded_on"],"properties":{"po_id":{"type":"string","format":"uuid"},"external_source":{"type":"string"},"external_id":{"type":"string"},"event_key":{"type":"string","minLength":1,"maxLength":120,"description":"The caller's stable id for this customer payment"},"status":{"type":"string","enum":["full","partial"]},"received_cents":{"type":"integer","minimum":1},"due_cents":{"type":["integer","null"],"minimum":1},"funded_on":{"type":"string","format":"date"},"method":{"type":["string","null"],"enum":["card","check","ach","wire","cash","other",null]},"reference":{"type":"string","maxLength":64,"description":"At most 64 chars. Never a card number, account number, or routing number."},"note":{"type":"string"}}}"#,
+    },
+    CommandSpec {
+        name: "po.withdraw_funded",
+        summary: "Withdraw customer funding recorded on a purchase order (the customer's payment was refunded or returned), with a reason. A person with Prepare passes po_id; the agent key on the standing authorization passes external_source and external_id for its own source — on purpose, unlike po.withdraw_paid: the sending system learns of a refund, and withdrawing can only stop a payment. Withdrawing an unknown or already withdrawn event_key is an error; rows are never deleted.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","required":["event_key","reason"],"properties":{"po_id":{"type":"string","format":"uuid"},"external_source":{"type":"string"},"external_id":{"type":"string"},"event_key":{"type":"string","minLength":1,"maxLength":120},"reason":{"type":"string"}}}"#,
+    },
+    CommandSpec {
         name: "po.confirm_paid",
         summary: "Confirm a paid-outside declaration on a purchase order (person only, Pay permission). Refused for the person who declared it. Once confirmed, a paired bill that is already released is marked paid at once.",
         tier: RiskTier::Routine,
