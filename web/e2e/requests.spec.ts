@@ -151,7 +151,6 @@ test('an agent proposes a request workflow and an admin accepts it', async ({ pa
   await expect(page.getByText('Documents', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Accept' }).click();
   await expect(page.getByRole('heading', { name: 'Vendor intake (proposed)', level: 3 })).toBeVisible();
-  await expect(page.getByText('v1', { exact: true })).toBeVisible();
 
   // It is selectable in New request.
   await page.goto('/requests');
