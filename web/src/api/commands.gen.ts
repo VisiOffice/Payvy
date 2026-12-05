@@ -219,6 +219,18 @@ export interface NotificationDeliverInput {
   notification_id: string;
 }
 
+export interface RequestNotificationListInput {
+  request_id: string;
+}
+
+export interface RequestNotificationQueueInput {
+  request_id: string;
+}
+
+export interface RequestNotificationDeliverInput {
+  notification_id: string;
+}
+
 export interface VendorCreateInput {
   name: string;
   email?: string;
@@ -3058,6 +3070,9 @@ export interface CommandInputs {
   "vendor.set_remittance_mode": VendorSetRemittanceModeInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
+  "request_notification.list": RequestNotificationListInput;
+  "request_notification.queue": RequestNotificationQueueInput;
+  "request_notification.deliver": RequestNotificationDeliverInput;
   "vendor.create": VendorCreateInput;
   "vendor.link_external": VendorLinkExternalInput;
   "vendor.update": VendorUpdateInput;
@@ -3303,6 +3318,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.set_remittance_mode": { tier: "routine", personOnly: true, summary: "Whether a vendor's remittances follow the company setting (default), are always sent, or are never sent, whatever the company setting says." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
+  "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },
+  "request_notification.queue": { tier: "routine", personOnly: false, summary: "Queue the workflow emails now due on one open request: its current step's reviewers, whoever completes it once approved, or its requester and owner when sent back, plus capped approval reminders. Company opt-in required; deduplicated per revision." },
+  "request_notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued request email after rechecking that it still applies to its recipient. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "vendor.create": { tier: "routine", personOnly: false, summary: "Create a vendor." },
   "vendor.link_external": { tier: "routine", personOnly: true, summary: "Link a vendor to its id in another system, once per source. The same link again changes nothing. A different id for this vendor, or this id already on another vendor, is refused. An admin does this once, by hand." },
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email, payment terms, owner or custom fields. Send null to clear a field; leave a field out to keep it. Only a person can change name, email or owner, since they decide which invoices match the vendor and where payment-detail invitations go." },

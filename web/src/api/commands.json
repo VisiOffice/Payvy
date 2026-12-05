@@ -145,6 +145,30 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"request_id\"],\"properties\":{\"request_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "request_notification.list",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"request_id\"],\"properties\":{\"request_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "request_notification.queue",
+      "permission": "admin",
+      "person_only": false,
+      "summary": "Queue the workflow emails now due on one open request: its current step's reviewers, whoever completes it once approved, or its requester and owner when sent back, plus capped approval reminders. Company opt-in required; deduplicated per revision.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"notification_id\"],\"properties\":{\"notification_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "request_notification.deliver",
+      "permission": "admin",
+      "person_only": false,
+      "summary": "Deliver a queued request email after rechecking that it still applies to its recipient. No arbitrary recipient or content. Uncertain delivery is never automatically retried.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\",\"format\":\"email\"},\"terms_days\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":365,\"description\":\"Payment terms, e.g. 30 for net 30\"},\"custom\":{\"type\":\"object\",\"additionalProperties\":true,\"description\":\"Company-defined custom field values keyed by field key\"}}}",
       "name": "vendor.create",
       "permission": "prepare",

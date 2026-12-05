@@ -118,7 +118,38 @@ A person whose only role is Vendor owner:
 
 Combined with any other role, a person reads the company as that role allows.
 
+## Emails
+
+With company notifications on (**Settings → Notifications**, the same switch as bills),
+Payvy emails people about requests through the notification outbox (`request_notifications`,
+migration 0063, `commands/request_notifications.rs`). Each email links to `/requests/{id}`;
+it never approves, completes or declines anything.
+
+| Notice | When | Who |
+| --- | --- | --- |
+| `approve` | Submitted, on a step | Everyone who could approve that step now (`requests::turn`), Vendor owners named on it included; reminders after 48 hours, then daily, at most three, while reminders are on |
+| `complete` | Every step approved and nothing missing | Admins and Payment releasers who may complete it (not its requester or owner while someone else can) |
+| `sent_back` | Sent back | Its requester and owner |
+| `completed` / `declined` | Closed that way | Its requester and owner, never whoever closed it |
+
+Recipients are people still in the company with a role, worked out from the request's current
+revision and everyone's current roles by one function (`requests::notice_targets`) that both
+queueing and delivery call, so a notice that no longer applies is cancelled at send time. Notices
+are unique per request, revision, step, kind, person and reminder: a resubmitted request
+(a new revision) tells its reviewers again.
+
+The worker reconciles open requests (submitted or sent back) every pass through
+`request_notification.queue`. Closing notices are queued only by the transaction that completes
+or declines the request (`queue_closing`), best effort: with notifications off or no sender it
+does nothing and never fails the close. So switching notifications on never emails anyone about
+requests that had already closed.
+
+Emails say only what the recipient could see on the request: the workflow, step, vendor name,
+expected amount, and who asked, sent back or decided, with the note or reason. Never possible
+duplicates, payment details, other vendors or custom answers. `request_notification.list` needs
+company read access, so a Vendor owner alone never sees who else was emailed.
+
 ## Tests
 
 Domain: `payvy-domain/src/requests.rs`. Commands, permissions and storage:
-`payvy-server/tests/requests.rs`. Browser: `web/e2e/requests.spec.ts`.
+`payvy-server/tests/requests.rs`; emails: `payvy-server/tests/request_notifications.rs`. Browser: `web/e2e/requests.spec.ts`.

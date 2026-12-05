@@ -24,6 +24,7 @@ import { Page } from '../Page';
 import { run } from '../api/client';
 import { useCan } from '../permissions';
 import { ReasonDialog } from '../inbox/ReasonDialog';
+import { deliveryLabel, isDeliveryProblem, requestEmails, type RequestEmail } from '../notifications/billEmail';
 import { DocumentLink, RequestForm } from '../requests/Form';
 import {
   LIFECYCLE, preview, visibleFields, type Answers, type Core, type PersonName, type RequestView, type StepProgress,
@@ -46,6 +47,10 @@ export function RequestPage() {
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<Open>(null);
+  const [emails, setEmails] = useState<RequestEmail[]>([]);
+  // Who was emailed is company-wide information: a Vendor owner alone
+  // never sees it (the server refuses them too).
+  const seesEmails = can('request_notification.list');
 
   const take = useCallback((v: RequestView) => {
     setView(v);
@@ -57,6 +62,12 @@ export function RequestPage() {
     run<RequestView>('request.get', { request_id: id }).then(r => { take(r.result); setError(null); }, e => setError(e.message));
   }, [id, take]);
   useEffect(load, [load]);
+  const lifecycle = view?.request.lifecycle;
+  const revision = view?.request.revision;
+  useEffect(() => {
+    if (!seesEmails || !lifecycle) return;
+    requestEmails(id).then(setEmails, () => setEmails([]));
+  }, [id, seesEmails, lifecycle, revision]);
   useEffect(() => {
     run<{ people: PersonName[] }>('request.people', {}).then(r => setPeople(r.result.people), () => {});
     run<{ vendors: { id: string; name: string }[] }>('vendor.list', {}).then(r => setVendors(r.result.vendors), () => {});
@@ -229,6 +240,21 @@ export function RequestPage() {
               {a.revision !== r.revision ? ` (revision ${a.revision})` : ''} · {new Date(a.approved_at).toLocaleString()}
               {a.note ? ` — ${a.note}` : ''}
             </Text>)}
+          </VStack></Card>}
+
+          {seesEmails && emails.length > 0 && <Card><VStack gap={2}>
+            <Heading level={2}>Emails</Heading>
+            {emails.map(m => <VStack key={m.id} gap={1}>
+              <HStack gap={2} wrap="wrap" vAlign="center">
+                <Text>{m.subject} · {name(m.actor)}</Text>
+                <Badge label={deliveryLabel(m.status, 'notification')} variant={isDeliveryProblem(m.status) ? 'warning' : 'neutral'} />
+              </HStack>
+              <Text type="supporting">
+                {m.step_id ? `${view.workflow.definition.steps.find(s => s.id === m.step_id)?.label ?? m.step_id} · ` : ''}
+                {m.revision !== r.revision ? `revision ${m.revision} · ` : ''}{new Date(m.at).toLocaleString()}
+                {m.reason ? ` — ${m.reason}` : ''}
+              </Text>
+            </VStack>)}
           </VStack></Card>}
         </VStack>
       </div>

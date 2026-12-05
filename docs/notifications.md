@@ -3,6 +3,9 @@
 An admin enables company email notices in **Settings → Notifications**. They are
 off by default, including after upgrade. Enabling them includes existing open
 bills that are currently actionable; it does not mail old completed steps.
+The same switch covers requests: reviewers on a request's current step, whoever
+completes it, and its requester when it is sent back, completed or declined. See
+`docs/requests.md#emails`.
 The notification worker starts with web sign-in (`PAYVY_PUBLIC_URL`) and does not
 require a bank connection. It checks about once a minute and uses the same
 Cloudflare/SES mail adapter as sign-in. No new provider credentials are needed.
@@ -143,6 +146,12 @@ send.
   admins and automation, constrained by company opt-in and evaluated eligibility.
   Calling them early, repeatedly, or for another company cannot generate extra
   notices. No-change attempts return conflict.
+
+- `request_notification.list {request_id}` (company read access),
+  `request_notification.queue {request_id}` and
+  `request_notification.deliver {notification_id}` (admins and automation): the
+  same rules for requests, in their own outbox (`request_notifications`,
+  migration 0063).
 
 Migration `0019_notifications.sql` adds RLS-protected settings and a durable outbox.
 No bill status is stored or changed. The worker uses keyset pagination across all

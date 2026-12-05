@@ -50,13 +50,47 @@ async fn reconcile(state: &AppState, org: Uuid) -> anyhow::Result<()> {
             }
         }
     }
+    // Open requests: reviewers, completers and sent-back requesters. Closed
+    // requests are never backfilled; their notices are queued at closing.
+    let mut after = None;
+    loop {
+        let mut tx = state.store.begin(org).await?;
+        let ids = store::notification_request_page(&mut tx, after).await?;
+        tx.rollback().await?;
+        if ids.is_empty() {
+            break;
+        }
+        after = ids.last().copied();
+        for id in ids {
+            match commands::run(
+                state,
+                &actor,
+                "request_notification.queue",
+                json!({"request_id":id}),
+                Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await
+            {
+                Ok(_) | Err(CommandError::Conflict(_)) => {}
+                Err(e) => tracing::warn!(request=%id,"request notification queue: {e}"),
+            }
+        }
+    }
     Ok(())
 }
-async fn deliver_remittances(state: &AppState, org: Uuid) -> anyhow::Result<usize> {
+
+/// Delivers due notices of one kind through `command`, five at a time. No
+/// lock is held during mail delivery.
+async fn deliver_due(
+    state: &AppState,
+    org: Uuid,
+    ids: Vec<Uuid>,
+    command: &'static str,
+    key: &'static str,
+) -> usize {
     let mut changed = 0;
-    let mut tx = state.store.begin(org).await?;
-    let ids = store::remittances_due(&mut tx, (state.clock)()).await?;
-    tx.rollback().await?;
     for batch in ids.chunks(5) {
         let mut tasks = tokio::task::JoinSet::new();
         for &id in batch {
@@ -65,8 +99,8 @@ async fn deliver_remittances(state: &AppState, org: Uuid) -> anyhow::Result<usiz
                 commands::run(
                     &state,
                     &Actor::agent(org, "notifications"),
-                    "remittance.deliver",
-                    json!({"remittance_id":id}),
+                    command,
+                    json!({ key: id }),
                     Mode::Commit {
                         confirm_token: None,
                     },
@@ -78,14 +112,13 @@ async fn deliver_remittances(state: &AppState, org: Uuid) -> anyhow::Result<usiz
             match result {
                 Ok(Ok(_)) => changed += 1,
                 Ok(Err(CommandError::Conflict(_))) => {}
-                Ok(Err(e)) => tracing::warn!("remittance delivery: {e}"),
-                Err(e) => tracing::warn!("remittance task: {e}"),
+                Ok(Err(e)) => tracing::warn!("{command}: {e}"),
+                Err(e) => tracing::warn!("{command} task: {e}"),
             }
         }
     }
-    Ok(changed)
+    changed
 }
-
 /// Returns delivery attempts/cancellations settled through the command API.
 pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
     let mut changed = 0;
@@ -93,40 +126,29 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
         if let Err(e) = reconcile(state, org).await {
             tracing::warn!(%org,"notification reconciliation: {e:#}");
         }
-        match deliver_remittances(state, org).await {
-            Ok(n) => changed += n,
-            Err(e) => tracing::warn!(%org,"remittance delivery pass: {e:#}"),
-        }
+        let now = (state.clock)();
         let mut tx = state.store.begin(org).await?;
-        let ids = store::notifications_due(&mut tx, (state.clock)()).await?;
+        let remittances = store::remittances_due(&mut tx, now).await?;
+        let bills = store::notifications_due(&mut tx, now).await?;
+        let requests = store::request_notifications_due(&mut tx, now).await?;
         tx.rollback().await?;
-        // Bound external I/O concurrency. No lock is held during mail delivery.
-        for batch in ids.chunks(5) {
-            let mut tasks = tokio::task::JoinSet::new();
-            for &id in batch {
-                let state = state.clone();
-                tasks.spawn(async move {
-                    commands::run(
-                        &state,
-                        &Actor::agent(org, "notifications"),
-                        "notification.deliver",
-                        json!({"notification_id":id}),
-                        Mode::Commit {
-                            confirm_token: None,
-                        },
-                    )
-                    .await
-                });
-            }
-            while let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok(Ok(_)) => changed += 1,
-                    Ok(Err(CommandError::Conflict(_))) => {}
-                    Ok(Err(e)) => tracing::warn!("notification delivery: {e}"),
-                    Err(e) => tracing::warn!("notification task: {e}"),
-                }
-            }
-        }
+        changed += deliver_due(
+            state,
+            org,
+            remittances,
+            "remittance.deliver",
+            "remittance_id",
+        )
+        .await;
+        changed += deliver_due(state, org, bills, "notification.deliver", "notification_id").await;
+        changed += deliver_due(
+            state,
+            org,
+            requests,
+            "request_notification.deliver",
+            "notification_id",
+        )
+        .await;
     }
     Ok(changed)
 }
