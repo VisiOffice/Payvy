@@ -35,7 +35,7 @@ export function billStatus(s: string, context?: ReleaseContext): { label: string
       const extra = typeof p.days_after === 'number' ? p.days_after : 0;
       const label =
         extra === 0
-          ? `Waiting until ${when}, when the period ends`
+          ? `Waiting until ${when}, after the period ends`
           : extra === 1
             ? `Waiting until ${when} (1 day after period ends)`
             : `Waiting until ${when} (${extra} days after period ends)`;

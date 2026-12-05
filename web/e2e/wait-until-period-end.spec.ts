@@ -31,7 +31,7 @@ test('workflow builder adds wait_until po_period_end, holds bill with date, and 
   const periodStart = utcDay(-14);
   const periodEnd = utcDay(0);
   const readyDay = utcDay(1);
-  const expectedWait = `Waiting until ${shortDate(readyDay)}, when the period ends`;
+  const expectedWait = `Waiting until ${shortDate(readyDay)}, after the period ends`;
 
   fs.writeFileSync(TEST_CLOCK, `${periodEnd}T12:00:00Z`);
   try {
@@ -79,7 +79,7 @@ test('workflow builder adds wait_until po_period_end, holds bill with date, and 
     });
     const billId = created.bill.id;
 
-    // 3. On periodEnd: bill page and All bills both show "Waiting until <readyDay>, when the period ends".
+    // 3. On periodEnd: bill page and All bills both show "Waiting until <readyDay>, after the period ends".
     await page.goto(`/bills/${billId}`);
     await expect(page.getByText(expectedWait)).toBeVisible();
     await expect(page.getByRole('button', { name: 'Pay…' })).toHaveCount(0);

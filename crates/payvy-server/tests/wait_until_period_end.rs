@@ -257,7 +257,7 @@ async fn bill_waits_until_period_end_then_auto_pays_when_clock_moves() {
     assert_eq!(before["result"]["progress"]["until"], "2026-12-28");
     assert_eq!(
         before["result"]["progress"]["reason"],
-        "waiting until 2026-12-28, when the period ends"
+        "waiting until 2026-12-28, after the period ends"
     );
 
     // Mirrors wait_for: not in Waiting on you (`inbox.get` / `mine: true`), and `bill.release` refused.

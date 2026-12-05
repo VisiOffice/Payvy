@@ -722,7 +722,7 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                             steps.push(progress(StepState::Done { at: cursor }));
                         } else {
                             let reason = match *days_after {
-                                0 => format!("waiting until {ready_on}, when the period ends"),
+                                0 => format!("waiting until {ready_on}, after the period ends"),
                                 1 => format!(
                                     "waiting until {ready_on} (1 day after the period ends)"
                                 ),
@@ -1173,7 +1173,7 @@ mod tests {
                     what: "po_period_end".into(),
                     until: NaiveDate::from_ymd_opt(2026, 12, 28),
                     days_after: 0,
-                    reason: "waiting until 2026-12-28, when the period ends".into(),
+                    reason: "waiting until 2026-12-28, after the period ends".into(),
                 }
             );
         }

@@ -43,7 +43,7 @@ services, or containers where credits arrive during the period):
   - No live PO allocation: `"not matched to a purchase order"` (`until` omitted).
   - Any allocated PO lacks `period_end`: `"PO <po_number> has no period end"`
     (or `"POs <list> have no period end"`) (`until` omitted).
-  - Target date not yet passed: `"waiting until YYYY-MM-DD, when the period ends"`
+  - Target date not yet passed: `"waiting until YYYY-MM-DD, after the period ends"`
     (or `"waiting until YYYY-MM-DD (N days after the period ends)"`) with
     `until: "YYYY-MM-DD"` naming the first UTC date on which the step passes.
 - **No command or job lifts the wait:** once the clock passes `max(period_end) + days_after`,
