@@ -31,7 +31,7 @@ test('opt in, deliver an actionable notice, sign in to its bill, and read delive
   await page.goto('/settings/notifications');
   await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible();
   await expect(page.getByText('Development mode: emails are logged')).toBeVisible();
-  const enabled = page.getByRole('switch', { name: 'Email people when a bill needs them', exact: true });
+  const enabled = page.getByRole('switch', { name: 'Email people when a bill or request needs them', exact: true });
   await expect(enabled).not.toBeChecked();
   await enabled.click();
   await expect(enabled).toBeChecked();

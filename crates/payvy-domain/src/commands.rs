@@ -194,6 +194,30 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Admin,
         input_schema: r#"{"type":"object","required":["notification_id"],"properties":{"notification_id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "request_notification.list",
+        summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["request_id"],"properties":{"request_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "request_notification.queue",
+        summary: "Queue the workflow emails now due on one open request: its current step's reviewers, whoever completes it once approved, or its requester and owner when sent back, plus capped approval reminders. Company opt-in required; deduplicated per revision.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["request_id"],"properties":{"request_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "request_notification.deliver",
+        summary: "Deliver a queued request email after rechecking that it still applies to its recipient. No arbitrary recipient or content. Uncertain delivery is never automatically retried.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["notification_id"],"properties":{"notification_id":{"type":"string","format":"uuid"}}}"#,
+    },
     // ── Vendors ─────────────────────────────────────────────────────────────
     CommandSpec {
         name: "vendor.create",

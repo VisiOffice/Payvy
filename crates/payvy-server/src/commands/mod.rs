@@ -38,6 +38,7 @@ mod ramp;
 mod ramp_health;
 mod reader_key;
 mod remittances;
+mod request_notifications;
 mod requests;
 mod sso;
 mod usage;
@@ -386,6 +387,11 @@ where
         "notification.list" => Box::pin(notifications::list(cx, parse(input)?)),
         "notification.queue" => Box::pin(notifications::queue(cx, parse(input)?)),
         "notification.deliver" => Box::pin(notifications::deliver(cx, parse(input)?)),
+        "request_notification.list" => Box::pin(request_notifications::list(cx, parse(input)?)),
+        "request_notification.queue" => Box::pin(request_notifications::queue(cx, parse(input)?)),
+        "request_notification.deliver" => {
+            Box::pin(request_notifications::deliver(cx, parse(input)?))
+        }
         "remittance.settings" => Box::pin(remittances::settings(cx, parse(input)?)),
         "remittance.configure" => Box::pin(remittances::configure(cx, parse(input)?)),
         "remittance.list" => Box::pin(remittances::list(cx, parse(input)?)),

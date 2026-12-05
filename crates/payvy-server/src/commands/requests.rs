@@ -1476,6 +1476,7 @@ pub async fn decline(cx: &mut Cx<'_>, input: Decline) -> Result<Value, CommandEr
         json!({ "request_id": req.id, "revision": req.revision, "reason": reason }),
     )
     .await?;
+    super::request_notifications::queue_closing(cx, req.id).await?;
     let l = load(cx, req.id, false).await?;
     view(cx, &l).await
 }
@@ -1588,6 +1589,7 @@ async fn run_outcome(cx: &mut Cx<'_>, l: &Loaded, adjust: Adjust) -> Result<Uuid
         json!({ "request_id": req.id, "vendor_id": vendor_id, "outcome": req.outcome, "documents_filed": filed }),
     )
     .await?;
+    super::request_notifications::queue_closing(cx, req.id).await?;
     Ok(vendor_id)
 }
 
@@ -1639,6 +1641,109 @@ async fn owner_approves_bills(
 }
 
 // ── For other commands ──────────────────────────────────────────────────────
+
+// ── Who workflow emails go to ───────────────────────────────────────────────
+
+/// What a request's workflow email says, and who it goes to now.
+pub(super) struct NoticeTargets {
+    pub request: st::Request,
+    pub workflow_name: String,
+    pub outcome: Outcome,
+    /// `approve`, `complete` or `sent_back` while open, `completed` or
+    /// `declined` once closed that way; None when no notice applies.
+    pub kind: Option<&'static str>,
+    /// The active step for `approve`, otherwise empty.
+    pub step_id: String,
+    pub step_label: String,
+    pub vendor: Option<String>,
+    pub amount_cents: Option<i64>,
+    pub recipients: Vec<store::Person>,
+}
+
+/// Who should hear about this request now, worked out from its current
+/// revision, approvals and everyone's current roles: the same rules the
+/// commands they'd use apply. Queueing and delivery both call it, so a
+/// notice is sent only while it still holds. Only people still in the
+/// company with a role, never agents.
+pub(super) async fn notice_targets(
+    cx: &mut Cx<'_>,
+    request_id: Uuid,
+    lock: bool,
+) -> Result<NoticeTargets, CommandError> {
+    let l = load(cx, request_id, lock).await?;
+    let all = st::approvals(&mut cx.tx, l.req.id).await?;
+    let approvals = current_approvals(&all, l.req.revision);
+    let progress = rq::evaluate(&l.def, &l.core, &l.answers, &approvals);
+    let docs = st::request_documents(&mut cx.tx, l.req.id).await?;
+    let pool = open_pool(cx).await?;
+    let requesters = l.requesters();
+    let others_complete = pool.iter().any(|p| !requesters.contains(p));
+    let kind = match l.lifecycle {
+        Lifecycle::Submitted if !progress.approved => Some("approve"),
+        Lifecycle::Submitted
+            if rq::completion_problem(&l.def, l.outcome, &attached(&docs)).is_none() =>
+        {
+            Some("complete")
+        }
+        Lifecycle::SentBack => Some("sent_back"),
+        Lifecycle::Completed => Some("completed"),
+        Lifecycle::Declined => Some("declined"),
+        _ => None,
+    };
+    let step = match kind {
+        Some("approve") => progress
+            .active_step
+            .as_deref()
+            .and_then(|id| l.def.step(id)),
+        _ => None,
+    };
+    let mut recipients = vec![];
+    if let Some(kind) = kind {
+        let ctx = rq::Context {
+            def: &l.def,
+            core: &l.core,
+            answers: &l.answers,
+            approvals: &approvals,
+            requesters: &requesters,
+            open_pool: &pool,
+        };
+        for person in store::people(&mut cx.tx, cx.org).await? {
+            let roles = store::actor_roles(&mut cx.tx, cx.org, &person.actor).await?;
+            if !Permission::Request.allows(&roles) {
+                continue;
+            }
+            let who = person.actor.as_str();
+            let eligible = match kind {
+                "approve" => rq::turn(&ctx, who, true).is_some_and(|t| t.can_act),
+                "complete" => {
+                    Permission::Pay.allows(&roles) && (!l.is_party(who) || !others_complete)
+                }
+                "sent_back" => l.is_party(who) && l.req.sent_back_by.as_deref() != Some(who),
+                _ => l.is_party(who) && l.req.decided_by.as_deref() != Some(who),
+            };
+            if eligible {
+                recipients.push(person);
+            }
+        }
+    }
+    let vendor = match (l.outcome, l.req.vendor_id) {
+        (Outcome::ExistingVendor, Some(id)) | (Outcome::NewVendor, Some(id)) => {
+            store::get_vendor(&mut cx.tx, id).await?.map(|v| v.name)
+        }
+        _ => text(l.core.vendor_name.clone()),
+    };
+    Ok(NoticeTargets {
+        workflow_name: l.workflow.name.clone(),
+        outcome: l.outcome,
+        kind,
+        step_id: step.map(|s| s.id.clone()).unwrap_or_default(),
+        step_label: step.map(|s| s.label.clone()).unwrap_or_default(),
+        vendor,
+        amount_cents: l.core.expected_amount_cents,
+        recipients,
+        request: l.req,
+    })
+}
 
 /// Requests waiting on `cx`'s actor: steps they can act on now, and their
 /// own requests sent back for changes. For the inbox.

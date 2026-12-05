@@ -331,6 +331,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   and never replay unknown delivery. Only explicit rate limits get bounded retries. Preview
   never sends. Initial notices and capped approval reminders are unique by bill/step/person/
   ordinal. Sender response bodies must never enter history or events. See `docs/notifications.md`.
+  Requests use the same discipline in their own outbox (`request_notification.*`,
+  `request_notifications`, migration 0063): one function (`requests::notice_targets`) decides
+  recipients for queueing and delivery; the worker reconciles only open requests, and
+  `completed`/`declined` notices are queued only in the closing transaction (never backfilled,
+  never failing the close). Emails never carry duplicates, payment details or custom answers.
 - **Remittance emails go only to an address a person set** (`remittance.*`, `vendor.set_remittance_*`,
   migration 0045). One per payment, queued when the bill is recorded paid — bank-sent, card
   charge, or paid another way — never at release or preview, and never to the vendor's contact

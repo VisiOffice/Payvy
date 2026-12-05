@@ -63,7 +63,7 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     .await?;
     settings(cx, Empty {}).await
 }
-fn auth<'a>(cx: &Cx<'a>) -> Result<&'a crate::auth::Auth, CommandError> {
+pub(super) fn auth<'a>(cx: &Cx<'a>) -> Result<&'a crate::auth::Auth, CommandError> {
     let auth = cx.auth.ok_or(CommandError::NotConfigured(
         "configure PAYVY_PUBLIC_URL and an email sender first",
     ))?;
@@ -153,7 +153,7 @@ async fn finish(
     cx.emit("notification.delivery",n.bill_id,json!({"notification_id":n.id,"actor":n.actor,"step_id":n.step_id,"reminder":n.reminder,"status":status,"reason":reason,"retry_at":retry})).await?;
     Ok(json!({"notification":store::notification_get(&mut cx.tx,n.id).await?}))
 }
-fn line(s: &str) -> String {
+pub(super) fn line(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(250).collect()
 }
 pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandError> {
