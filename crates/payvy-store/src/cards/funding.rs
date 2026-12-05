@@ -2,6 +2,37 @@
 use super::*;
 use payvy_domain::cards::{ChargeResolution, ChargeStatus, WindowCharge};
 
+/// Bill writers can run concurrently until an active card needs per-bill funding.
+/// The shared mode lock prevents the first activation racing this decision. Check
+/// for cards in a separate READ COMMITTED statement after acquiring the lock.
+pub async fn lock_payments_if_funded(tx: &mut Tx, org: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(format!("card funding mode:{org}"))
+        .execute(&mut **tx)
+        .await?;
+    let managed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM vendor_cards k
+        JOIN bank_connections c ON c.id=k.connection_id
+        WHERE k.org_id=$1 AND k.status='active' AND k.funding='per_bill' AND c.retired_at IS NULL)",
+    )
+    .bind(org)
+    .fetch_one(&mut **tx)
+    .await?;
+    if managed {
+        crate::purchase_orders::lock_outside_payments(tx, org).await?;
+    }
+    Ok(())
+}
+
+/// Take before the payment and bank locks when introducing per-bill funding.
+pub async fn lock_mode_change(tx: &mut Tx, org: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("card funding mode:{org}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn released_to(tx: &mut Tx, bill: Uuid, card: Uuid) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE bills SET released_vendor_card_id=$2 WHERE id=$1 AND released_at IS NOT NULL",

@@ -23,6 +23,8 @@ const CARD: &str = "card-localbin";
 #[derive(Default)]
 struct Bank0 {
     transactions: Vec<Value>,
+    pause_transactions: Option<Pause>,
+    pause_card_read: Option<Pause>,
     refuse_cards: bool,
     issued: Vec<Value>,
     lose_issue_response: bool,
@@ -37,6 +39,19 @@ struct Bank0 {
 struct Fake(Arc<Mutex<Bank0>>);
 
 type Reply = (StatusCode, Json<Value>);
+
+/// Hold a fake HTTP response while a second transaction probes the payment gate.
+type Pause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+async fn paused(pause: Option<Pause>) {
+    if let Some((entered, resume)) = pause {
+        let _ = entered.send(());
+        let _ = resume.await;
+    }
+}
 
 impl Fake {
     /// Authorize a new purchase against the actual limit Payvy set on this fake bank.
@@ -166,6 +181,8 @@ async fn issued_card(
     State(f): State<Fake>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Reply {
+    let pause = f.0.lock().unwrap().pause_card_read.take();
+    paused(pause).await;
     f.0.lock()
         .unwrap()
         .issued
@@ -199,6 +216,8 @@ async fn set_limit(
 }
 
 async fn transactions(State(f): State<Fake>, RawQuery(q): RawQuery) -> Reply {
+    let pause = f.0.lock().unwrap().pause_transactions.take();
+    paused(pause).await;
     let q = q.unwrap_or_default();
     let mut b = f.0.lock().unwrap();
     b.asked.push(q.clone());
@@ -1113,6 +1132,225 @@ async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release()
     assert_eq!(
         bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
         7000
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn card_sync_leaves_payment_gate_free_during_bank_reads() {
+    use tokio::time::{Duration, timeout};
+    let Some((db, bank)) = db().await else { return };
+    let v = local_bin(&db).await;
+    link(&db, &v).await;
+    for per_bill in [false, true] {
+        if per_bill {
+            managed_vendor(&db, "manual").await;
+        }
+        let (entered, reading) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        if per_bill {
+            bank.0.lock().unwrap().pause_card_read = Some((entered, wait));
+        } else {
+            bank.0.lock().unwrap().pause_transactions = Some((entered, wait));
+        }
+        let state = db.state.clone();
+        let syncing = tokio::spawn(async move {
+            commit(&state, &agent("bank"), "card.sync", json!({}))
+                .await
+                .unwrap()
+        });
+        timeout(Duration::from_secs(5), reading)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tx = db
+            .state
+            .store
+            .begin(payvy_store::DEFAULT_ORG)
+            .await
+            .unwrap();
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let gate =
+            payvy_store::purchase_orders::lock_outside_payments(&mut tx, payvy_store::DEFAULT_ORG)
+                .await;
+        tx.rollback().await.unwrap();
+        // An open link removed while Mercury was answering must be ignored.
+        if gate.is_ok() && !per_bill {
+            commit(
+                &db.state,
+                &person("robert"),
+                "vendor.unlink_card",
+                json!({"vendor_id":v,"reason":"Vendor stopped using this card"}),
+            )
+            .await
+            .unwrap();
+        }
+        resume.send(()).unwrap();
+        let result = syncing.await.unwrap();
+        gate.expect("card.sync held the payment gate during a bank read");
+        assert_eq!(result["result"]["cards"], if per_bill { 1 } else { 0 });
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn ordinary_bill_work_with_open_cards_does_not_wait_for_the_payment_gate() {
+    use payvy_server::commands::{Mode, run};
+    use tokio::time::{Duration, timeout};
+    let Some((db, _)) = db().await else { return };
+    let v = local_bin(&db).await;
+    link(&db, &v).await;
+    let id = bill(&db, &v, "UNCHARGED", 1000, "2027-01-20").await;
+    release(&db, &id).await;
+    let admin = person("robert");
+    let mut tx = db.state.store.begin(admin.org_id).await.unwrap();
+    payvy_store::purchase_orders::lock_outside_payments(&mut tx, admin.org_id)
+        .await
+        .unwrap();
+    let second = timeout(
+        Duration::from_secs(2),
+        bill(&db, &v, "NEXT", 2000, "2027-01-20"),
+    )
+    .await
+    .expect("bill.create waited for the payment gate");
+    assert_eq!(
+        timeout(Duration::from_secs(2), sync(&db))
+            .await
+            .expect("open-card sync waited for the payment gate")["cards"],
+        1
+    );
+    let missing = uuid::Uuid::new_v4();
+    for (name, input) in [
+        (
+            "bill.dispute",
+            json!({"bill_id":second,"disputed_cents":100,"reason":"Incorrect tax"}),
+        ),
+        (
+            "bill.mark_paid",
+            json!({"bill_id":id,"paid_on":"2027-01-20","method":"other"}),
+        ),
+        ("bill.reject", json!({"bill_id":id,"reason":"Duplicate"})),
+        ("bill.void", json!({"bill_id":id,"reason":"Duplicate"})),
+        (
+            "document.create_bills",
+            json!({"document_id":missing,"request_id":missing,"expected_version":1,"groups":[[1]]}),
+        ),
+    ] {
+        let result = timeout(
+            Duration::from_secs(2),
+            run(&db.state, &admin, name, input, Mode::Preview),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} waited for the payment gate"));
+        if name == "document.create_bills" {
+            assert!(matches!(result, Err(CommandError::NotFound("document"))));
+        } else {
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_delayed_sync_cannot_replace_a_newer_charge_correction() {
+    use tokio::time::{Duration, timeout};
+    let Some((db, bank)) = db().await else { return };
+    let (v, _) = managed_vendor(&db, "manual").await;
+    let id = bill(&db, &v, "CORRECTED", 10000, "2027-01-20").await;
+    release(&db, &id).await;
+    let mercury_id = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bank.charge("purchase", &mercury_id, -100.0, "sent", "2027-01-20");
+
+    // The slow sync has the original $100 in hand and is waiting for the limit read.
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    bank.0.lock().unwrap().pause_card_read = Some((entered, wait));
+    let state = db.state.clone();
+    let slow =
+        tokio::spawn(async move { commit(&state, &agent("bank"), "card.sync", json!({})).await });
+    timeout(Duration::from_secs(5), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    bank.charge("purchase", &mercury_id, -30.0, "sent", "2027-01-20");
+    let corrected = timeout(Duration::from_secs(2), sync(&db)).await;
+    resume.send(()).unwrap();
+    let late = slow.await.unwrap().unwrap();
+    assert_eq!(corrected.unwrap()["recorded"], 1);
+    assert_eq!(late["result"]["recorded"], 0);
+    assert_eq!(get_bill(&db, &id).await["progress"]["status"], "released");
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn enabling_the_first_funded_card_serializes_with_an_in_flight_bill_change() {
+    use tokio::time::{Duration, timeout};
+    let Some((db, _)) = db().await else { return };
+    let (v, card) = managed_vendor(&db, "manual").await;
+    let admin = person("robert");
+    let input = json!({"vendor_card_id":card["id"],"funding":"open"});
+    confirm(&db.state, &admin, "vendor.card_set_funding", input)
+        .await
+        .unwrap();
+
+    // Hold the same shared mode lock as an ordinary bill writer. A second bill
+    // proceeds concurrently, while a real conversion must wait for the first.
+    let mut writer = db.state.store.begin(admin.org_id).await.unwrap();
+    payvy_store::cards::funding::lock_payments_if_funded(&mut writer, admin.org_id)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(2),
+        bill(&db, &v, "CONCURRENT", 1000, "2027-01-20"),
+    )
+    .await
+    .expect("two ordinary bill writers serialized");
+    let state = db.state.clone();
+    let converting = tokio::spawn(async move {
+        commit(
+            &state,
+            &admin,
+            "vendor.card_set_funding",
+            json!({"vendor_card_id":card["id"],"funding":"per_bill"}),
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_locks
+                WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            assert!(
+                !converting.is_finished(),
+                "conversion passed an active bill writer"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("conversion did not reach the mode lock");
+    writer.commit().await.unwrap();
+    assert_eq!(
+        converting.await.unwrap().unwrap()["result"]["funding"],
+        "per_bill"
     );
     db.drop().await;
 }

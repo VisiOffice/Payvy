@@ -798,32 +798,102 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
     refresh(cx, None).await
 }
 
-pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandError> {
-    funded::lock(cx).await?;
+struct Feed {
+    connection: Uuid,
+    links: BTreeSet<Uuid>,
+    transactions: Vec<payvy_pay::CardTransaction>,
+    versions: HashMap<String, String>,
+    limits: HashMap<Uuid, Result<payvy_pay::mercury_cards::SpendLimit, BankError>>,
+}
+
+async fn fetch_feed(
+    cx: &mut Cx<'_>,
+    only: Option<Uuid>,
+    observe_limits: bool,
+) -> Result<Option<Feed>, CommandError> {
     let Some(c) = store::live_paying_connection(&mut cx.tx)
         .await?
         .filter(|c| c.provider == "mercury")
     else {
-        return Ok(json!({ "cards": 0, "note": "no Mercury connection" }));
+        return Ok(None);
     };
     let links: Vec<_> = cards::vendor_cards_at(&mut cx.tx, c.id)
         .await?
         .into_iter()
         .filter(|k| only.is_none_or(|id| k.id == id))
         .collect();
-    let Some(since) = links.iter().map(|k| k.charges_from).min() else {
-        return Ok(json!({ "cards": 0 }));
+    let mut feed = Feed {
+        connection: c.id,
+        links: links.iter().map(|k| k.id).collect(),
+        transactions: Vec::new(),
+        versions: HashMap::new(),
+        limits: HashMap::new(),
     };
-    let ids: Vec<String> = links.iter().map(|k| k.card_id.clone()).collect();
-    let seen = bank::mercury(cx, &c)?
-        .card_transactions(&ids, &since.to_string())
-        .await?;
-
-    let links: HashMap<String, VendorCard> =
-        links.into_iter().map(|k| (k.card_id.clone(), k)).collect();
-    for k in links.values().filter(|k| k.funding == "per_bill") {
-        cx.card_updates.entry(k.id).or_default();
+    if let Some(since) = links.iter().map(|k| k.charges_from).min() {
+        let bank = bank::mercury(cx, &c)?;
+        let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
+        feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, since).await?;
+        feed.transactions = bank.card_transactions(&ids, &since.to_string()).await?;
+        for k in links
+            .iter()
+            .filter(|k| observe_limits && k.funding == "per_bill")
+        {
+            feed.limits
+                .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
+        }
     }
+    Ok(Some(feed))
+}
+
+/// A funded release already holds the payment lock and will read the limit
+/// under it when staging the release. Only the transactions are needed here.
+pub(super) async fn refresh_for_release(cx: &mut Cx<'_>, id: Uuid) -> Result<(), CommandError> {
+    let feed = fetch_feed(cx, Some(id), false)
+        .await?
+        .filter(|f| f.links.contains(&id))
+        .ok_or(CommandError::NotFound("linked Mercury card"))?;
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    record_feed(cx, feed).await?;
+    Ok(())
+}
+
+async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandError> {
+    let Some(feed) = fetch_feed(cx, only, true).await? else {
+        return Ok(json!({ "cards": 0, "note": "no Mercury connection" }));
+    };
+    if feed.links.is_empty() {
+        return Ok(json!({ "cards": 0 }));
+    }
+    cards::funding::lock_payments_if_funded(&mut cx.tx, cx.org).await?;
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    record_feed(cx, feed).await
+}
+
+/// Check the original connection and link IDs under the bank lock. Even a new
+/// link to the same Mercury card must wait for its own feed.
+async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandError> {
+    if store::live_paying_connection(&mut cx.tx)
+        .await?
+        .is_none_or(|c| c.id != feed.connection)
+    {
+        return Ok(json!({ "cards": 0, "note": "Mercury connection changed" }));
+    }
+    let links: HashMap<String, VendorCard> = cards::vendor_cards_at(&mut cx.tx, feed.connection)
+        .await?
+        .into_iter()
+        .filter(|k| feed.links.contains(&k.id))
+        .map(|k| (k.card_id.clone(), k))
+        .collect();
+    for k in links.values().filter(|k| k.funding == "per_bill") {
+        // A card converted after the read needs a fresh limit observation.
+        let change = feed
+            .limits
+            .remove(&k.id)
+            .map(limits::Change::Sync)
+            .unwrap_or_default();
+        cx.card_updates.insert(k.id, change);
+    }
+    let seen = feed.transactions;
     let mut recorded = 0;
     let mut vendors = BTreeSet::new();
     for t in &seen {
@@ -839,11 +909,11 @@ pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value
         }
         vendors.insert(k.vendor_id);
         let status = ChargeStatus::from_mercury(&t.status);
-        let (id, before) = cards::record_charge(
+        let Some((id, before)) = cards::record_charge(
             &mut cx.tx,
             cx.org,
             &SeenCharge {
-                connection_id: c.id,
+                connection_id: feed.connection,
                 vendor_card_id: k.id,
                 vendor_id: k.vendor_id,
                 transaction_id: &t.id,
@@ -855,8 +925,12 @@ pub(super) async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value
                 link: t.link.as_deref(),
             },
             cx.now,
+            feed.versions.get(&t.id).map(String::as_str),
         )
-        .await?;
+        .await?
+        else {
+            continue;
+        };
         let previous_status = before.as_ref().map(|(s, _)| s.as_str());
         let amount_changed = k.funding == "per_bill"
             && before

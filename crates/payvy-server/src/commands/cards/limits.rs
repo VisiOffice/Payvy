@@ -13,10 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) enum Change {
     #[default]
     Reconcile,
+    Sync(Result<SpendLimit, BankError>),
     Convert(SpendLimit),
     Release {
         bill_id: Uuid,
@@ -94,9 +95,9 @@ pub struct Reconcile {
 }
 
 pub async fn reconcile(cx: &mut Cx<'_>, input: Reconcile) -> Result<Value, CommandError> {
-    funded::lock(cx).await?;
+    managed(cx, input.vendor_card_id).await?;
+    super::refresh(cx, Some(input.vendor_card_id)).await?;
     let k = managed(cx, input.vendor_card_id).await?;
-    super::refresh(cx, Some(k.id)).await?;
     Ok(json!({"card":super::shown(&k),"target":target(cx,k.id).await?}))
 }
 
@@ -179,11 +180,25 @@ async fn prepare(
             automatic: false,
         } => (Some(bill_id), "release"),
         Change::Convert(_) => (None, "mode_change"),
-        Change::Reconcile => (None, "reconcile"),
+        Change::Reconcile | Change::Sync(_) => (None, "reconcile"),
     };
     let k = managed(cx, id).await?;
     let bank = client(cx, &k).await?;
+    let converting = matches!(change, Change::Convert(_));
+    let pending = db::pending(&mut cx.tx, id).await?;
+    let last = db::latest_applied(&mut cx.tx, id).await?;
     let snapshot = match change {
+        // A pre-lock read can confirm a no-op. Never use it to settle an
+        // uncertain POST or authorize a change that raced the feed.
+        Change::Sync(Err(e)) => Err(e),
+        Change::Sync(Ok(limit))
+            if pending.is_empty()
+                && last == Some(limit.amount_cents)
+                && limit == daily(target(cx, id).await?.limit_cents)
+                && db::latest_state(&mut cx.tx, id).await?.as_deref() == Some("applied") =>
+        {
+            return Ok(None);
+        }
         Change::Convert(before) => Ok(before),
         _ => bank.get_card(&k.card_id).await.map(|c| c.limit),
     };
@@ -199,8 +214,8 @@ async fn prepare(
             return Err(e.into());
         }
         Err(_) => {
-            if db::pending(&mut cx.tx, id).await?.is_empty()
-                && let Some(old) = db::latest_applied(&mut cx.tx, id).await?
+            if pending.is_empty()
+                && let Some(old) = last
             {
                 let wanted = target(cx, id).await?.limit_cents;
                 if wanted != old {
@@ -221,8 +236,6 @@ async fn prepare(
             return Ok(None);
         }
     };
-    let pending = db::pending(&mut cx.tx, id).await?;
-    let last = db::latest_applied(&mut cx.tx, id).await?;
     if pending.is_empty() && last.is_some_and(|v| observed != daily(v)) {
         let expected_cents = target(cx, id).await?.limit_cents;
         cx.emit(
@@ -242,7 +255,7 @@ async fn prepare(
     }
     let wanted = target(cx, id).await?.limit_cents;
     if bill_id.is_none()
-        && !matches!(change, Change::Convert(_))
+        && !converting
         && last == Some(wanted)
         && observed == daily(wanted)
         && db::latest_state(&mut cx.tx, id).await?.as_deref() == Some("applied")
@@ -398,8 +411,7 @@ pub struct SetFunding {
     vendor_card_id: Uuid,
     funding: String,
 }
-pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, CommandError> {
-    funded::lock(cx).await?;
+async fn card_to_change(cx: &mut Cx<'_>, input: &SetFunding) -> Result<VendorCard, CommandError> {
     let k = store::cards::vendor_card(&mut cx.tx, input.vendor_card_id)
         .await?
         .filter(|k| k.status == "active")
@@ -412,11 +424,30 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
             "Card funding mode is unchanged".into(),
         ));
     }
+    Ok(k)
+}
+
+pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, CommandError> {
+    let feed = if input.funding == "per_bill" {
+        card_to_change(cx, &input).await?;
+        let feed = super::fetch_feed(cx, Some(input.vendor_card_id), false).await?;
+        db::lock_mode_change(&mut cx.tx, cx.org).await?;
+        feed
+    } else {
+        None
+    };
+    funded::lock(cx).await?;
+    let k = card_to_change(cx, &input).await?;
     let bank = client(cx, &k).await?;
     let old = bank.get_card(&k.card_id).await?;
     let mut after = old.limit;
     if input.funding == "per_bill" {
-        super::refresh(cx, Some(k.id)).await?;
+        let feed = feed
+            .filter(|f| f.connection == k.connection_id && f.links.contains(&k.id))
+            .ok_or(CommandError::Conflict(
+                "The card link changed. Preview funding again.".into(),
+            ))?;
+        super::record_feed(cx, feed).await?;
         // Legacy releases predate the recorded card id. Only adopt a release
         // whose event explicitly identifies this card and whose route still agrees.
         for (id, route) in super::released_routes(cx, k.vendor_id).await? {

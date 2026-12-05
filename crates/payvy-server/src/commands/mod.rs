@@ -262,14 +262,9 @@ pub async fn run(
     };
     if matches!(
         name,
-        "bill.create"
-            | "bill.dispute"
-            | "bill.reject"
-            | "bill.void"
-            | "bill.mark_paid"
-            | "document.create_bills"
+        "bill.create" | "bill.dispute" | "bill.reject" | "bill.void" | "bill.mark_paid"
     ) {
-        store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+        store::cards::funding::lock_payments_if_funded(&mut cx.tx, cx.org).await?;
     }
     let result = match execute(&mut cx, spec.name, &input) {
         Ok(fut) => fut.await,

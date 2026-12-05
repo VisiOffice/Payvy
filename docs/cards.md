@@ -130,7 +130,7 @@ Mercury exposes absolute spending limits on virtual debit and credit cards. A de
 
 Only reusable virtual cards with `spendLimitType: cardLimit` qualify. Mercury can return a spending limit on a budget-governed debit card even though that limit does not govern purchases. Payvy checks the control type and the returned limit when reading an update. [Card update](https://docs.mercury.com/reference/updatecard)
 
-**Bank verification is pending.** The public API accepts a zero-cent limit and describes the interval as rolling. The local test bank models zero as declining purchases and a day as the preceding 24 hours. Before relying on those assumptions, verify a declined authorization at zero, the instant spend leaves the daily window, and the first authorization after a limit update on a dedicated Mercury test card. Record the times, limits and outcomes here.
+**Mercury card owner’s report, December 4, 2026.** A zero limit declined an authorization. After the owner changed the limit, the next authorization used the new limit immediately. The exact point at which a charge leaves Mercury’s daily window is still unverified. Payvy and its local fake bank use 24 hours from authorization.
 
 ### Funding and releasing a bill
 
@@ -153,5 +153,3 @@ When a card has waiting releases, Payvy sets its bank limit to **waiting payable
 A correct charge can decline while an earlier stray charge uses part of the release. The bill continues to show when it was funded. After 14 days it appears in **Waiting on you**. An admin can change the number of days in **Settings → Auto-pay limit**.
 
 Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 24-hour boundaries. It also repairs a bank limit that someone changed and records the observed and expected amounts in a drift event. Bank-side authorization uses the limit Mercury has received. A worker outage, a delayed transaction feed or a delayed limit update can leave the previous limit active across a window boundary. A rolling daily limit alone cannot guarantee a lifetime spending ceiling while Payvy is offline.
-
-The verification above used the local fake bank. The three Mercury authorization checks remain pending for the card owner to document before relying on this control.

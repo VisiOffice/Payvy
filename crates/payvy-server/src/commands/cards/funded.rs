@@ -143,6 +143,7 @@ pub async fn issue(cx: &mut Cx<'_>, input: Issue) -> Result<Value, CommandError>
         .commit()
         .await
         .map_err(anyhow::Error::from)?;
+    store::cards::funding::lock_mode_change(&mut cx.tx, cx.org).await?;
     lock(cx).await?;
     if mercury_connection(cx).await?.id != c.id {
         return Err(CommandError::Conflict(
@@ -187,6 +188,7 @@ pub(super) async fn recover(
     c: &BankConnection,
     card_id: &str,
 ) -> Result<Value, CommandError> {
+    store::cards::funding::lock_mode_change(&mut cx.tx, cx.org).await?;
     lock(cx).await?;
     let (pending, scope) = store::cards::pending_issue(&mut cx.tx, vendor.id, c.id)
         .await?

@@ -1740,7 +1740,7 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         && k.funding == "per_bill"
     {
         super::cards::limits::release_checks(cx, &bill, false).await?;
-        super::cards::refresh(cx, Some(k.id)).await?;
+        super::cards::refresh_for_release(cx, k.id).await?;
     }
     let pay = match (&connection, input.pay_elsewhere, &card, &outside_decl) {
         (Some(_), false, None, None) => {
@@ -2205,7 +2205,7 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
             let ready = async {
                 super::cards::limits::release_checks(cx, &bill, true).await?;
                 super::purchase_orders::ensure_payable(cx, &bill).await?;
-                super::cards::refresh(cx, Some(card.id)).await?;
+                super::cards::refresh_for_release(cx, card.id).await?;
                 Ok::<_, CommandError>(())
             }
             .await;

@@ -385,7 +385,29 @@ pub struct SeenCharge<'a> {
     pub link: Option<&'a str>,
 }
 
-/// Records a charge as the bank reports it now. Returns the charge and the
+/// Row versions at the start of a bank read. Overlapping feeds may finish in
+/// either order. A response may only replace the version it started from.
+pub async fn charge_versions(
+    tx: &mut Tx,
+    connection: Uuid,
+    cards: &[String],
+    since: NaiveDate,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.transaction_id, c.xmin::text FROM card_charges c
+         JOIN vendor_cards k ON k.id=c.vendor_card_id
+         WHERE c.connection_id=$1 AND k.card_id=ANY($2) AND c.charged_at >= ($3::date::timestamp AT TIME ZONE 'UTC')",
+    )
+    .bind(connection)
+    .bind(cards)
+    .bind(since)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Skips a charge changed by another transaction during the bank read.
+/// Otherwise records the charge as the bank reports it now. Returns the charge and the
 /// status and amount it had before (None when it is new). The vendor and card it was
 /// first seen under stay, even if the card is later moved.
 pub async fn record_charge(
@@ -393,15 +415,19 @@ pub async fn record_charge(
     org_id: Uuid,
     seen: &SeenCharge<'_>,
     at: DateTime<Utc>,
-) -> anyhow::Result<(Uuid, Option<(String, Cents)>)> {
-    let before: Option<(Uuid, String, Cents)> = sqlx::query_as(
-        "SELECT id, status, amount_cents FROM card_charges WHERE connection_id = $1 AND transaction_id = $2 FOR UPDATE",
+    initial_version: Option<&str>,
+) -> anyhow::Result<Option<(Uuid, Option<(String, Cents)>)>> {
+    let before: Option<(Uuid, String, Cents, String)> = sqlx::query_as(
+        "SELECT id, status, amount_cents, xmin::text FROM card_charges WHERE connection_id = $1 AND transaction_id = $2 FOR UPDATE",
     )
     .bind(seen.connection_id)
     .bind(seen.transaction_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((id, status, cents)) = before {
+    if before.as_ref().map(|row| row.3.as_str()) != initial_version {
+        return Ok(None);
+    }
+    if let Some((id, status, cents, _)) = before {
         sqlx::query(
             "UPDATE card_charges SET status = $2, amount_cents = $3, posted_at = $4,
                     link = COALESCE($5, link), counterparty = COALESCE($6, counterparty), updated_at = $7
@@ -416,7 +442,7 @@ pub async fn record_charge(
         .bind(at)
         .execute(&mut **tx)
         .await?;
-        return Ok((id, Some((status, cents))));
+        return Ok(Some((id, Some((status, cents)))));
     }
     let id = Uuid::new_v4();
     sqlx::query(
@@ -440,7 +466,7 @@ pub async fn record_charge(
     .bind(at)
     .execute(&mut **tx)
     .await?;
-    Ok((id, None))
+    Ok(Some((id, None)))
 }
 
 /// Locks the charge for the rest of the transaction.
