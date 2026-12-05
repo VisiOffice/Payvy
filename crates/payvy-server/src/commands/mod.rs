@@ -520,6 +520,7 @@ where
         "site.create" => Box::pin(sites::create(cx, parse(input)?)),
         "site.update" => Box::pin(sites::update(cx, parse(input)?)),
         "site.retire" => Box::pin(sites::retirement(cx, parse(input)?, true)),
+        "site.delete" => Box::pin(sites::delete(cx, parse(input)?)),
         "site.reactivate" => Box::pin(sites::retirement(cx, parse(input)?, false)),
         "site.list" => Box::pin(sites::list(cx, parse(input)?)),
         "site.get" => Box::pin(sites::get(cx, parse(input)?)),

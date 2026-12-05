@@ -3,7 +3,14 @@
 import path from 'node:path';
 
 export const ROOT = path.resolve(import.meta.dirname, '../..');
-export const STATE_DIR = path.join(import.meta.dirname, '.state');
+/**
+ * Which parallel lane this invocation belongs to (scripts/e2e-parallel.mjs
+ * sets it; a plain `playwright test` run has none and keeps the
+ * historical single-lane layout). A lane has its own state directory,
+ * ports, database, bucket and server log, so lanes never see each other.
+ */
+export const LANE = process.env.PAYVY_E2E_LANE ?? null;
+export const STATE_DIR = path.join(import.meta.dirname, LANE ? `.state-${LANE}` : '.state');
 export const TEST_CLOCK = path.join(STATE_DIR, 'clock.txt');
 /** The signed-in browser state global setup saves. */
 export const SIGNED_IN = path.join(STATE_DIR, 'signed-in.json');
@@ -26,7 +33,7 @@ export const S3 = {
   endpoint: process.env.PAYVY_TEST_S3_ENDPOINT ?? 'http://127.0.0.1:8336',
   accessKey: process.env.PAYVY_TEST_S3_ACCESS_KEY ?? 'payvy-dev',
   secretKey: process.env.PAYVY_TEST_S3_SECRET_KEY ?? 'payvy-dev-secret',
-  bucket: 'payvy-e2e',
+  bucket: LANE ? `payvy-e2e-${LANE}` : 'payvy-e2e',
 };
 
 export const PERSON = { email: 'robert@example.com', name: 'Robert', actor: 'robert' };

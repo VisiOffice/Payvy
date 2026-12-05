@@ -16,7 +16,7 @@ test('a person signs in with an emailed link and signs out', async ({ page }) =>
   await page.getByRole('button', { name: 'Email me a link' }).click();
   await expect(page.getByText(`Check ${PERSON.email}`)).toBeVisible();
 
-  await page.goto(await linkAfter(log, mark));
+  await page.goto(await linkAfter(log, mark, 10_000, 'robert@example.com'));
   await expect(page.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
   // The token is gone from the address bar once used.
   expect(page.url()).not.toContain('token=');
@@ -37,7 +37,7 @@ test('a link works once', async ({ page }) => {
   await page.goto('/sign-in');
   await page.getByLabel('Work email').fill(PERSON.email);
   await page.getByRole('button', { name: 'Email me a link' }).click();
-  const link = await linkAfter(log, mark);
+  const link = await linkAfter(log, mark, 10_000, 'robert@example.com');
 
   await page.goto(link);
   await expect(page.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
