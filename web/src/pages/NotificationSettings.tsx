@@ -58,20 +58,20 @@ export function NotificationSettings() {
     } catch (e) { toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }); await load(); }
     finally { setBusy(false); }
   }
-  return <Page title="Notifications" narrow description="Let people know when a bill needs their attention.">
+  return <Page title="Notifications" narrow description="Let people know when a bill or a request needs their attention.">
     {error && <Banner status="error" title="Couldn't load notification settings" description={error} />}
     {!data && !error && <Spinner label="Loading notifications" />}
     {data && <VStack gap={4}>
       {data.sender === 'unconfigured' && <Banner status="warning" title="Email isn't configured" description="Ask your server administrator to configure the web address and outgoing email before enabling notifications." />}
       {data.sender === 'log' && <Banner status="warning" title="Development mode: emails are logged" description="No email reaches anyone. Delivery history will show Logged only until an outgoing email sender is configured." />}
       <Card><VStack gap={4}>
-        <Switch label="Email people when a bill needs them" value={data.settings.enabled} isDisabled={busy || data.sender === 'unconfigured'} changeAction={enabled => change({ enabled })}
-          description="Notify eligible approvers and payment releasers. Turning this on also checks existing unpaid bills. People sign in to review and act; email never approves or pays a bill." />
+        <Switch label="Email people when a bill or request needs them" value={data.settings.enabled} isDisabled={busy || data.sender === 'unconfigured'} changeAction={enabled => change({ enabled })}
+          description="Notify eligible approvers and payment releasers about bills, and request reviewers and whoever completes requests. Requesters hear when their request is sent back, completed or declined. Turning this on also checks unpaid bills and open requests, never requests already closed. People sign in to review and act; email never approves, completes or pays anything." />
         <Switch label="Remind people about pending approvals" value={data.settings.reminders} isDisabled={busy} changeAction={reminders => change({ reminders })}
-          description="Send the first reminder 48 hours after the initial notice, then once a day, up to three reminders per person and approval step. This measures waiting time, not the invoice due date." />
+          description="Send the first reminder 48 hours after the initial notice, then once a day, up to three reminders per person and approval step, for bills and requests alike. This measures waiting time, not the invoice due date." />
       </VStack></Card>
-      <Text type="supporting">Recipients follow the bill's current step, company roles, and approval rules. Notices stop when the bill moves on or someone loses access. Automatic payment steps don't send a release notice unless they fall back to a person.</Text>
-      <Text type="supporting">Open Email activity on a bill to see its delivery history. Turning notifications off pauses pending mail; a message already being sent may still arrive.</Text>
+      <Text type="supporting">Recipients follow the bill's or request's current step, company roles, and approval rules. Notices stop when it moves on or someone loses access. Automatic payment steps don't send a release notice unless they fall back to a person.</Text>
+      <Text type="supporting">Open Email activity on a bill, or Emails on a request, to see its delivery history. Turning notifications off pauses pending mail; a message already being sent may still arrive.</Text>
       {data.settings.updated_by && <Text type="supporting">Last changed by {data.settings.updated_by}{data.settings.updated_at ? ` · ${new Date(data.settings.updated_at).toLocaleString()}` : ''}</Text>}
       {remit && <Card><VStack gap={4}>
         <Text weight="semibold">Remittance emails to vendors</Text>

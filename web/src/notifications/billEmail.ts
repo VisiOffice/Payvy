@@ -69,3 +69,18 @@ export async function remittanceEmails(billId: string): Promise<BillEmail[]> {
     paymentLater: n.payment_later ? `Payment later ${n.payment_later === 'returned' ? 'returned' : 'failed'}. No follow-up email was sent.` : undefined,
   }));
 }
+
+interface RequestNotice extends MailRow { kind: string; step_id: string; revision: number; reminder: number; actor: string }
+export interface RequestEmail { id: string; subject: string; actor: string; status: string; at: string; reason?: string; revision: number; step_id: string }
+const requestSubjects: Record<string, string> = {
+  approve: 'Approval needed', complete: 'Ready to complete', sent_back: 'Sent back for changes',
+  completed: 'Request completed', declined: 'Request declined',
+};
+export async function requestEmails(requestId: string): Promise<RequestEmail[]> {
+  const { result } = await run<{ notifications: RequestNotice[] }>('request_notification.list', { request_id: requestId });
+  return result.notifications.map(n => ({
+    id: n.id, actor: n.actor, status: n.status, at: n.finished_at ?? n.created_at, revision: n.revision, step_id: n.step_id,
+    subject: n.reminder ? `Approval reminder ${n.reminder}` : requestSubjects[n.kind] ?? n.kind,
+    reason: deliveryReason(n.reason),
+  }));
+}
