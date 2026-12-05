@@ -207,7 +207,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   one vendor per card, each general or scoped to its POs). A bill resolves to one card by
   its POs (`cards::resolve`); ambiguous bills wait for a person and never transfer. Releasing
   a resolved bill sends no transfer. `card.sync` pairs per card, the plain rule unchanged;
-  a reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
+  Issuing a virtual card (`vendor.issue_card`) is person-only and confirmed: record an unknown
+  attempt and consume the token before the Mercury POST. Recovery selects the existing card.
+  A reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
+- **Per-bill card room belongs to released bills.** Use `cards::funding_target` with payable amounts.
+  Only charges paired to releases offset spend in Mercury's rolling window. An unresolved charge still
+  reduces room once it ages out. Persist the unknown absolute-limit instruction before calling the bank,
+  and reconcile its answer under the payment gate. Card authorizations in tests use the local fake.
 - **A payment declared outside Payvy blocks the bill, and a person's release settles it.**
   `po.declare_paid` records an outside payment on an active or suspended PO (`po_outside_payments`;
   a person passes `po_id`, the standing-authorization source key passes `external_source` +

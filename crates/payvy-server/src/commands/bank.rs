@@ -274,8 +274,21 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
         "how_it_works": "Rho is read-only in Payvy: it shows accounts, balances and transactions (bank.accounts, bank.transactions). It cannot pay bills — releases still go through a paying bank such as Mercury." }))
 }
 
+pub(super) async fn ensure_card_limits_can_disconnect(cx: &mut Cx<'_>) -> Result<(), CommandError> {
+    if let Some(c) = store::live_paying_connection(&mut cx.tx).await?
+        && c.provider == "mercury"
+        && store::cards::funding::needs_connection(&mut cx.tx, c.id).await?
+    {
+        return Err(CommandError::Conflict("This connection is managing a funded or unconfirmed card limit. Settle the release, reconcile the card, or confirm a return to bank-managed funding before disconnecting.".into()));
+    }
+    Ok(())
+}
+
 pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
+    if input.provider != "rho" {
+        ensure_card_limits_can_disconnect(cx).await?;
+    }
     if input.provider == "nacha" {
         if input.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             return Err(CommandError::Invalid(
@@ -592,6 +605,9 @@ pub async fn disconnect(cx: &mut Cx<'_>, input: Disconnect) -> Result<Value, Com
             paying
         }
     };
+    if c.provider == "mercury" {
+        ensure_card_limits_can_disconnect(cx).await?;
+    }
     store::retire_connection_by_id(&mut cx.tx, c.id, cx.now, &cx.actor.name).await?;
     remove_webhook(cx, &c).await;
     cx.emit(

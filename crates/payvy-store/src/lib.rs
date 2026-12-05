@@ -875,6 +875,8 @@ pub struct Bill {
     pub received_at: DateTime<Utc>,
     pub released_at: Option<DateTime<Utc>>,
     pub released_by: Option<String>,
+    #[serde(skip)]
+    pub released_vendor_card_id: Option<Uuid>,
     /// A payment didn't go or came back: an automatic pay step now waits
     /// for a person to release the bill.
     pub release_by_person: bool,
@@ -899,7 +901,7 @@ pub struct Bill {
 macro_rules! bill_cols {
     () => {
         "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_date,
-    b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by,
+    b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
     b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
     b.po_reference, b.service_address, b.custom"
     };
@@ -922,6 +924,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
         received_at: r.get("received_at"),
         released_at: r.get("released_at"),
         released_by: r.get("released_by"),
+        released_vendor_card_id: r.get("released_vendor_card_id"),
         release_by_person: r.get("release_by_person"),
         paid_on: r.get("paid_on"),
         paid_method: r.get("paid_method"),
@@ -1277,7 +1280,7 @@ pub async fn release_bill(
     actor: &str,
     at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE bills SET released_at = $2, released_by = $3 WHERE id = $1")
+    sqlx::query("UPDATE bills SET released_vendor_card_id = NULL, released_at = $2, released_by = $3 WHERE id = $1")
         .bind(bill_id)
         .bind(at)
         .bind(actor)

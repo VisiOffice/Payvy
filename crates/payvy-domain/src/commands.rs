@@ -31,6 +31,16 @@ pub struct CommandSpec {
     pub input_schema: &'static str,
 }
 
+impl CommandSpec {
+    pub fn tier_for(&self, input: &serde_json::Value) -> RiskTier {
+        if self.name == "vendor.card_set_funding" && input["funding"] == "per_bill" {
+            RiskTier::Routine
+        } else {
+            self.tier
+        }
+    }
+}
+
 /// One workflow step, as JSON Schema. Kept in step with `workflow::StepKind`
 /// by a test.
 macro_rules! step_schema {
@@ -449,7 +459,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "bill.dispute",
-        summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment.",
+        summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Approve,
@@ -1209,6 +1219,14 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     // ── Cards on file ───────────────────────────────────────────────────────
     CommandSpec {
+        name: "bank.card_holders",
+        summary: "List the people on the connected Mercury account who can be chosen when issuing a virtual card.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","properties":{"include_accounts":{"type":"boolean","description":"Include active checking accounts for a virtual debit card"}}}"#,
+    },
+    CommandSpec {
         name: "bank.cards",
         summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards.",
         tier: RiskTier::Read,
@@ -1217,12 +1235,52 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","properties":{}}"#,
     },
     CommandSpec {
+        name: "vendor.card_set_funding",
+        summary: "Set this Mercury card to per-bill funding, applying its daily limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["vendor_card_id","funding"],"properties":{"vendor_card_id":{"type":"string","format":"uuid"},"funding":{"enum":["open","per_bill"]}}}"#,
+    },
+    CommandSpec {
+        name: "card.wait_settings",
+        summary: "Read the company waiting period for funded bills without a card charge.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","properties":{}}"#,
+    },
+    CommandSpec {
+        name: "card.set_wait_days",
+        summary: "Set the number of days before an uncharged funded bill appears in Waiting on you.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["days"],"properties":{"days":{"type":"integer","minimum":1,"maximum":2147483647}}}"#,
+    },
+    CommandSpec {
+        name: "card.reconcile",
+        summary: "Refresh Mercury charges and reconcile the daily spending limit of a per-bill card against outstanding releases and unresolved charges.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["vendor_card_id"],"properties":{"vendor_card_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor.issue_card",
+        summary: "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_id","user_id","kind"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"user_id":{"type":"string","format":"uuid"},"kind":{"enum":["debit","credit"]},"account_id":{"type":"string","format":"uuid"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
         name: "vendor.link_card",
         summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"issue_attempt_id":{"type":"string","format":"uuid","description":"Recover an uncertain issuance using the selected card and the original scope"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
     },
     CommandSpec {
         name: "vendor.unlink_card",

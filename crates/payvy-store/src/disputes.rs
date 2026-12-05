@@ -143,10 +143,17 @@ pub async fn counting_disputed_cents(tx: &mut Tx, bill_id: Uuid) -> anyhow::Resu
 // Only disputed bills need a special amount. Pass those sparse adjustments
 // into SQL so paging, sort and aggregates all consume the domain calculation.
 pub async fn disputed_payables(tx: &mut Tx) -> anyhow::Result<(Vec<Uuid>, Vec<i64>)> {
+    disputed_payables_for(tx, None).await
+}
+
+pub async fn disputed_payables_for(
+    tx: &mut Tx,
+    bills: Option<&[Uuid]>,
+) -> anyhow::Result<(Vec<Uuid>, Vec<i64>)> {
     let rows = sqlx::query("SELECT b.id,b.amount_cents,sum(d.disputed_cents)::bigint AS disputed
         FROM bill_disputes d JOIN bills b ON b.id=d.bill_id
-        WHERE d.status='open' OR d.outcome IN ('written_off','credited') OR d.remainder_bill_id IS NOT NULL
-        GROUP BY b.id").fetch_all(&mut **tx).await?;
+        WHERE (d.status='open' OR d.outcome IN ('written_off','credited') OR d.remainder_bill_id IS NOT NULL)
+          AND ($1::uuid[] IS NULL OR b.id=ANY($1)) GROUP BY b.id").bind(bills).fetch_all(&mut **tx).await?;
     Ok(rows
         .iter()
         .map(|r| {

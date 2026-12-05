@@ -405,7 +405,7 @@
       "name": "bill.dispute",
       "permission": "approve",
       "person_only": true,
-      "summary": "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Only on an open, unreleased bill with no live payment and no pending revision. The reason is required and shown to the vendor with the payment.",
+      "summary": "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment.",
       "tier": "routine"
     },
     {
@@ -1153,6 +1153,14 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"include_accounts\":{\"type\":\"boolean\",\"description\":\"Include active checking accounts for a virtual debit card\"}}}",
+      "name": "bank.card_holders",
+      "permission": "pay",
+      "person_only": false,
+      "summary": "List the people on the connected Mercury account who can be chosen when issuing a virtual card.",
+      "tier": "read"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"properties\":{}}",
       "name": "bank.cards",
       "permission": "read",
@@ -1161,7 +1169,47 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"card_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"card_id\":{\"type\":\"string\",\"description\":\"The card's id at the bank, from bank.cards\"},\"charges_from\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Match charges from this day on; default 30 days ago\"},\"reason\":{\"type\":\"string\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Purchase orders of this vendor this card is scoped to; omit for the general card\"},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_card_id\",\"funding\"],\"properties\":{\"vendor_card_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"funding\":{\"enum\":[\"open\",\"per_bill\"]}}}",
+      "name": "vendor.card_set_funding",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Set this Mercury card to per-bill funding, applying its daily limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+      "name": "card.wait_settings",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Read the company waiting period for funded bills without a card charge.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"days\"],\"properties\":{\"days\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2147483647}}}",
+      "name": "card.set_wait_days",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Set the number of days before an uncharged funded bill appears in Waiting on you.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_card_id\"],\"properties\":{\"vendor_card_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "card.reconcile",
+      "permission": "pay",
+      "person_only": false,
+      "summary": "Refresh Mercury charges and reconcile the daily spending limit of a per-bill card against outstanding releases and unresolved charges.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\",\"user_id\",\"kind\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"user_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"kind\":{\"enum\":[\"debit\",\"credit\"]},\"account_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
+      "name": "vendor.issue_card",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"card_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"card_id\":{\"type\":\"string\",\"description\":\"The card's id at the bank, from bank.cards\"},\"issue_attempt_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"Recover an uncertain issuance using the selected card and the original scope\"},\"charges_from\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Match charges from this day on; default 30 days ago\"},\"reason\":{\"type\":\"string\"},\"po_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Purchase orders of this vendor this card is scoped to; omit for the general card\"},\"site_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"uuid\"}}}}",
       "name": "vendor.link_card",
       "permission": "pay",
       "person_only": true,

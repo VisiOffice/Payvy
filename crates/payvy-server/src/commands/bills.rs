@@ -299,6 +299,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     } else {
         None
     };
+    let card_funding = store::cards::funding::bill_attempt(&mut cx.tx, bill.id).await?;
     let card_charge = store::cards::charge_for_bill(&mut cx.tx, bill.id).await?;
     let card_on_file = match super::cards::resolve_bill(cx, &bill).await? {
         super::cards::Resolved::One(k) => {
@@ -364,6 +365,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "released_to_card": release_context.is_some_and(|r|r.3),
         "outside_payment": outside_payment,
         "card_charge": card_charge,
+        "card_funding":card_funding,
         "card_on_file": card_on_file,
         "invoice_review": invoice_review,
         "invoice_review_pages_changed": invoice_review_pages_changed,
@@ -735,6 +737,7 @@ async fn stack_arrival(
     let revised = kind == rules::ArrivalKind::Revision;
     let pending = revised && bill.state == State::Open;
     if pending {
+        recall_card_release(cx, bill.id).await?;
         store::bill_arrivals::supersede_pending(&mut cx.tx, bill.id, cx.now).await?;
     }
     if let Some(doc) = document_id {
@@ -947,7 +950,7 @@ async fn list_rows(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Get {
-    bill_id: Uuid,
+    pub(super) bill_id: Uuid,
 }
 
 pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
@@ -1062,7 +1065,10 @@ pub(super) async fn dispute_reason(
     )))
 }
 
-async fn ensure_no_pending_revision(cx: &mut Cx<'_>, bill: &Bill) -> Result<(), CommandError> {
+pub(super) async fn ensure_no_pending_revision(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+) -> Result<(), CommandError> {
     if let Some(a) = pending_revision(cx, bill.id).await? {
         return Err(CommandError::Conflict(format!(
             "invoice {} was revised to {} and the bill still carries {}; \
@@ -1228,7 +1234,9 @@ pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, Comma
     let reason = text(Some(input.reason))
         .ok_or_else(|| CommandError::Invalid("a reason is required".into()))?;
     let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
-    if bill.released_at.is_some() || matches!(progress.status, Status::Released { .. }) {
+    if (bill.released_at.is_some() || matches!(progress.status, Status::Released { .. }))
+        && !recall_card_release(cx, bill.id).await?
+    {
         return Err(CommandError::Conflict(
             "this bill has already been released".into(),
         ));
@@ -1726,6 +1734,14 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         ),
         _ => (None, None),
     };
+    if let Some(k) = &card
+        && !input.pay_elsewhere
+        && outside_decl.is_none()
+        && k.funding == "per_bill"
+    {
+        super::cards::limits::release_checks(cx, &bill, false).await?;
+        super::cards::refresh_for_release(cx, k.id).await?;
+    }
     let pay = match (&connection, input.pay_elsewhere, &card, &outside_decl) {
         (Some(_), false, None, None) => {
             // A new payment through the bank needs the plan; releasing to pay
@@ -1740,10 +1756,13 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     let plan = pay
         .as_ref()
         .map(|(c, p)| payments::plan_for(c, p, release_payable));
-    let card_plan = card
+    let card_plan = match card
         .as_ref()
         .filter(|_| !input.pay_elsewhere && outside_decl.is_none())
-        .map(|k| super::cards::plan(k, &bill.vendor_name));
+    {
+        Some(k) => Some(super::cards::limits::release_plan(cx, k, &bill, false).await?),
+        None => None,
+    };
     let outside_plan = outside_decl
         .as_ref()
         .map(|(po_number, d)| super::purchase_orders::outside_payment_plan(po_number, d, true));
@@ -2092,6 +2111,14 @@ pub(super) async fn settle_by_card(
     ) {
         return Ok(false);
     }
+    if bill.released_at.is_none()
+        && let Some(k) = store::cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
+        && k.funding == "per_bill"
+    {
+        // Even an automatic workflow must authorize the release before a charge
+        // can pay it or be added back to the card's rolling limit.
+        return Ok(false);
+    }
     let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
     if payments.iter().any(|p| payments::is_live(&p.status)) {
         // A transfer is going or went too: a person sorts out which paid it.
@@ -2174,11 +2201,34 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     // A vendor with a card on file charges it itself: the pay step clears
     // the bill for that charge and sends nothing.
     if let super::cards::Resolved::One(card) = super::cards::resolve_bill(cx, &bill).await? {
-        payments::within_auto_pay_limit(cx, &bill).await?;
-        ensure_no_pending_revision(cx, &bill).await?;
-        super::purchase_orders::ensure_payable(cx, &bill).await?;
+        if card.funding == "per_bill" {
+            let ready = async {
+                super::cards::limits::release_checks(cx, &bill, true).await?;
+                super::purchase_orders::ensure_payable(cx, &bill).await?;
+                super::cards::refresh_for_release(cx, card.id).await?;
+                Ok::<_, CommandError>(())
+            }
+            .await;
+            if let Err(error) = ready {
+                if cx.preview {
+                    return Err(error);
+                }
+                store::unrelease_bill(&mut cx.tx, bill.id).await?;
+                cx.emit(
+                    "card.funding_failed",
+                    bill.id,
+                    json!({"reason":error.to_string()}),
+                )
+                .await?;
+                return detail(cx, bill.id).await;
+            }
+        } else {
+            payments::within_auto_pay_limit(cx, &bill).await?;
+            ensure_no_pending_revision(cx, &bill).await?;
+            super::purchase_orders::ensure_payable(cx, &bill).await?;
+        }
         store::release_bill(&mut cx.tx, bill.id, "workflow", cx.now).await?;
-        let plan = super::cards::plan(&card, &bill.vendor_name);
+        let plan = super::cards::limits::release_plan(cx, &card, &bill, true).await?;
         cx.emit(
             "bill.auto_released",
             bill.id,
@@ -2394,6 +2444,15 @@ pub async fn void(cx: &mut Cx<'_>, input: Close) -> Result<Value, CommandError> 
     close(cx, input, State::Void, "bill.voided").await
 }
 
+async fn recall_card_release(cx: &mut Cx<'_>, bill: Uuid) -> Result<bool, CommandError> {
+    if let Some(card) = store::cards::funding::card_for_release(&mut cx.tx, bill).await? {
+        store::unrelease_bill(&mut cx.tx, bill).await?;
+        cx.card_updates.entry(card).or_default();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn close(
     cx: &mut Cx<'_>,
     input: Close,
@@ -2404,6 +2463,7 @@ async fn close(
         .ok_or_else(|| CommandError::Invalid("reason can't be empty".into()))?;
     let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
     no_open_payment(cx, bill.id).await?;
+    recall_card_release(cx, bill.id).await?;
     store::close_bill(&mut cx.tx, bill.id, state, &reason).await?;
     let release_reason = format!(
         "bill {}",

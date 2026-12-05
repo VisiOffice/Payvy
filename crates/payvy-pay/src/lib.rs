@@ -26,6 +26,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod mercury_cards;
 pub mod ramp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +301,7 @@ pub struct Mercury {
     base: String,
     token: String,
     http: reqwest::Client,
+    card_http: reqwest::Client,
 }
 
 pub const MERCURY_PRODUCTION: &str = "https://api.mercury.com/api/v1";
@@ -354,10 +356,16 @@ impl Mercury {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()?;
+        let card_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         Ok(Self {
             base: base.trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
             http,
+            card_http,
         })
     }
 

@@ -111,9 +111,6 @@ so running it again changes nothing.
 
 ## Not yet
 
-- Issuing a new card from Payvy (a vendor-locked card, or one per purchase
-  order capped at its amount). Mercury's API can create cards; that is a
-  confirmed, person-only command still to build.
 - Cards at Ramp, Brex or Rho.
 - Mercury webhooks nudging `card.sync` (today it polls).
 
@@ -122,3 +119,37 @@ A charge pairs on the payable amount: a charge for the full invoiced amount on a
 ## Recurring sites
 
 A card can also be scoped to a vendor’s service sites with `vendor.card_set_sites` or `site_ids` on `vendor.link_card`. PO-specific cards have first priority. A single derived bill site supplies its site-scoped card next, followed by the general card. This carries the same card across new period POs at the site. Charge pairing still runs per resolved card. [Recurring sites](sites.md)
+
+## Mercury controls for funded cards
+
+On the vendor’s Payment tab, choose **Issue a virtual card**, select the Mercury cardholder and account, then choose a site, purchase orders, or the vendor’s general scope. Review the nickname, scope and zero daily limit before confirming. Give the vendor its card details from Mercury. Existing linked cards keep their bank-managed limit.
+
+Issuance uses `vendor.issue_card`, a person-only confirmed command. Payvy commits the attempt and consumes the confirmation before asking Mercury to issue the card. If the answer is uncertain, the vendor page offers **Recover issued card**. Pick the card after checking it at Mercury. Recovery uses the original vendor and scope, checks the cardholder and account, and records the link without repeating the issuance request.
+
+Mercury exposes absolute spending limits on virtual debit and credit cards. A debit card needs a checking account. A credit card can use the organization’s default credit account. The account must already have a cardholder. Payvy’s `bank.card_holders` command returns their Mercury user IDs and names. [Card creation](https://docs.mercury.com/reference/createcard) · [Mercury users](https://docs.mercury.com/reference/getusers)
+
+Only reusable virtual cards with `spendLimitType: cardLimit` qualify. Mercury can return a spending limit on a budget-governed debit card even though that limit does not govern purchases. Payvy checks the control type and the returned limit when reading an update. [Card update](https://docs.mercury.com/reference/updatecard)
+
+**Mercury card owner’s report, December 4, 2026.** A zero limit declined an authorization. After the owner changed the limit, the next authorization used the new limit immediately. The exact point at which a charge leaves Mercury’s daily window is still unverified. Payvy and its local fake bank use 24 hours from authorization.
+
+### Funding and releasing a bill
+
+On the vendor’s Payment tab, **Change funding** previews the existing limit and interval alongside the proposed ones. Per-bill funding sets a daily limit immediately, including on a card previously limited yearly. Returning the card to bank management requires a person’s confirmation. Mercury keeps its last limit until someone changes it there.
+
+Releasing a bill authorizes its payable amount on the resolved card. The release preview shows the card, the bill amount and the resulting daily limit. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization. Voiding, rejecting, disputing or receiving a revised invoice recalls the affected release. A person can release a disputed bill for its payable amount after the usual checks.
+
+### How much the vendor can spend
+
+When a card has waiting releases, Payvy sets its bank limit to **waiting payable amounts + paired charges inside the last 24 hours − unresolved unmatched charges that have aged out**, with a floor of zero. With no waiting releases the target is zero. The bank already deducts recent authorizations from the limit. Only charges paired to released bills receive an offset. A reversal removes the purchase from the calculation. If the bank corrects a paired purchase to a different amount, its previous pairing is cleared and the revised debit is accounted for again. A person can resolve a stray purchase by pairing it or dismissing it as a separate expense. A dismissed recent purchase still uses the bank’s rolling window until it expires.
+
+| One $100 release | Daily limit | Available at the fake bank |
+| --- | ---: | ---: |
+| Before any charge | $100 | $100 |
+| An unmatched $30 charge lands | $100 | $70 |
+| The $30 charge reaches 24 hours, still unresolved | $70 | $70 |
+| A person dismisses the aged charge | $100 | $100 |
+| The $100 invoice charge posts and pairs | $0 | $0 |
+
+A correct charge can decline while an earlier stray charge uses part of the release. The bill continues to show when it was funded. After 14 days it appears in **Waiting on you**. An admin can change the number of days in **Settings → Auto-pay limit**.
+
+Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 24-hour boundaries. It also repairs a bank limit that someone changed and records the observed and expected amounts in a drift event. Bank-side authorization uses the limit Mercury has received. A worker outage, a delayed transaction feed or a delayed limit update can leave the previous limit active across a window boundary. A rolling daily limit alone cannot guarantee a lifetime spending ceiling while Payvy is offline.

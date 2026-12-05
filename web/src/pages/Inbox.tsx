@@ -133,6 +133,15 @@ export function Inbox() {
 
       {queue('approve')}
       {queue('release')}
+      {data && (view === 'all' || view === 'release') && !!data.uncharged_bills?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Waiting for a card charge</Heading>
+          {data.uncharged_bills.map(b => <Card key={b.bill_id}>
+            <Link href={`/bills/${b.bill_id}`}>{b.vendor_name} · {b.invoice_number}</Link>
+            <Text type="supporting">Card ••{b.last_four} funded {date(b.funded_at)}</Text>
+          </Card>)}
+        </VStack>
+      )}
       {data && (view === 'all' || view === 'release') && (data.stale_nacha_batches?.length ?? 0) > 0 && (
         <VStack gap={3}>
           <HStack gap={3} vAlign="center" wrap="wrap">
@@ -164,7 +173,7 @@ export function Inbox() {
         </VStack>
       )}
       {data && data.count > 0 && ((view === 'approve' && !data.bills.some(b => b.action === 'approve'))
-        || (view === 'release' && !data.bills.some(b => b.action === 'release') && !(data.stale_nacha_batches?.length))
+        || (view === 'release' && !data.bills.some(b => b.action === 'release') && !(data.stale_nacha_batches?.length) && !data.uncharged_bills?.length)
         || view === 'changes' && !changes(data) && data.payee_changes.length === 0) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
 

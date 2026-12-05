@@ -191,6 +191,7 @@ pub struct AppState {
     /// Woken when someone asks for bills from a file of several invoices,
     /// so the batch worker starts at once instead of on its next pass.
     pub bill_batches: Arc<tokio::sync::Notify>,
+    pub card_window_changed: Arc<tokio::sync::Notify>,
     /// The built web app (web/dist), served for every path the API doesn't
     /// claim. None serves only the API.
     pub web_dir: Option<std::path::PathBuf>,
@@ -288,6 +289,7 @@ impl AppState {
             nacha_vault: None,
             auth: None,
             bill_batches: Arc::new(tokio::sync::Notify::new()),
+            card_window_changed: Arc::new(tokio::sync::Notify::new()),
             web_dir: None,
             ledger: None,
             billing: None,

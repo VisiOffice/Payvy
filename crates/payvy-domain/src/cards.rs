@@ -342,3 +342,174 @@ mod resolution_tests {
         );
     }
 }
+/// How Payvy accounts for a purchase when calculating authorized room.
+#[derive(Debug, Clone, Copy)]
+pub enum ChargeResolution {
+    Unresolved,
+    PairedToRelease,
+    ResolvedByPerson,
+}
+
+/// The latest bank observation for one distinct purchase, including old unresolved spend.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowCharge {
+    pub resolution: ChargeResolution,
+    pub cents: Cents,
+    pub authorized_at: chrono::DateTime<chrono::Utc>,
+    pub status: ChargeStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FundingTarget {
+    pub waiting_cents: Cents,
+    pub paired_window_cents: Cents,
+    pub aged_unresolved_cents: Cents,
+    pub limit_cents: Cents,
+}
+
+/// Calculate an absolute daily limit from outstanding authorization and spend
+/// that needs to be offset in the window. Invalid amounts or overflow must
+/// stop the update. An idle card has a zero target even if it was used today.
+pub fn funding_target(
+    waiting: impl IntoIterator<Item = Cents>,
+    charges: impl IntoIterator<Item = WindowCharge>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<FundingTarget> {
+    let waiting_cents = waiting.into_iter().try_fold(0_i64, |sum, cents| {
+        sum.checked_add(cents).filter(|_| cents >= 0)
+    })?;
+    let mut paired_window_cents: Cents = 0;
+    let mut aged_unresolved_cents: Cents = 0;
+    for charge in charges {
+        if charge.cents < 0 {
+            return None;
+        }
+        if charge.status == ChargeStatus::Reversed || charge.authorized_at > now {
+            continue;
+        }
+        let in_window = now - charge.authorized_at < chrono::Duration::hours(24);
+        match (charge.resolution, in_window) {
+            (ChargeResolution::PairedToRelease, true) => {
+                paired_window_cents = paired_window_cents.checked_add(charge.cents)?;
+            }
+            (ChargeResolution::Unresolved, false) => {
+                aged_unresolved_cents = aged_unresolved_cents.checked_add(charge.cents)?;
+            }
+            _ => {}
+        }
+    }
+    let limit_cents = if waiting_cents == 0 {
+        0
+    } else {
+        waiting_cents
+            .checked_add(paired_window_cents)?
+            .saturating_sub(aged_unresolved_cents)
+            .max(0)
+    };
+    Some(FundingTarget {
+        waiting_cents,
+        paired_window_cents,
+        aged_unresolved_cents,
+        limit_cents,
+    })
+}
+
+#[cfg(test)]
+mod funding_tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn an_unresolved_thirty_dollar_charge_leaves_seventy_across_the_daily_boundary() {
+        let now = "2026-12-04T12:34:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let charge = WindowCharge {
+            cents: 3000,
+            resolution: ChargeResolution::Unresolved,
+            authorized_at: now,
+            status: ChargeStatus::Posted,
+        };
+        let target = |at| funding_target([10000], [charge], at).unwrap().limit_cents;
+        assert_eq!(target(now) - 3000, 7000);
+        assert_eq!(target(now + Duration::hours(24)), 7000);
+        let later = now + Duration::days(7);
+        assert_eq!(target(later), 7000);
+        assert_eq!(
+            funding_target([2000], [charge], later).unwrap().limit_cents,
+            0
+        );
+        for resolution in [
+            ChargeResolution::PairedToRelease,
+            ChargeResolution::ResolvedByPerson,
+        ] {
+            assert_eq!(
+                funding_target(
+                    [10000],
+                    [WindowCharge {
+                        resolution,
+                        ..charge
+                    }],
+                    later
+                )
+                .unwrap()
+                .limit_cents,
+                10000
+            );
+        }
+    }
+
+    #[test]
+    fn the_limit_preserves_the_second_release_and_rests_at_zero() {
+        let now = "2026-12-04T12:34:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let first = WindowCharge {
+            cents: 1500,
+            resolution: ChargeResolution::PairedToRelease,
+            authorized_at: now - Duration::minutes(1),
+            status: ChargeStatus::Posted,
+        };
+        let limit = |waiting: &[Cents], charges: &[WindowCharge]| {
+            funding_target(waiting.iter().copied(), charges.iter().copied(), now)
+                .unwrap()
+                .limit_cents
+        };
+        assert_eq!(limit(&[], &[]), 0);
+        assert_eq!(limit(&[1500], &[]), 1500);
+        assert_eq!(limit(&[1500, 2600], &[]), 4100);
+        assert_eq!(limit(&[2600], &[first]), 4100);
+        assert_eq!(limit(&[], &[first]), 0);
+        assert_eq!(
+            limit(
+                &[2600],
+                &[WindowCharge {
+                    status: ChargeStatus::Reversed,
+                    ..first
+                }]
+            ),
+            2600
+        );
+        assert_eq!(
+            limit(
+                &[2600],
+                &[WindowCharge {
+                    authorized_at: now - Duration::hours(24),
+                    ..first
+                }]
+            ),
+            2600
+        );
+        assert_eq!(
+            limit(
+                &[2600],
+                &[WindowCharge {
+                    authorized_at: now - Duration::hours(24) + Duration::seconds(1),
+                    ..first
+                }]
+            ),
+            4100
+        );
+        assert!(funding_target([Cents::MAX], [first], now).is_none());
+    }
+}
