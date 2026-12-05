@@ -5,6 +5,7 @@
 // /mercury/test/* lets a test look inside or move an invitation along, or
 // put a charge on a card.
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 
 /** A Mercury token that reaches two accounts, so Payvy must ask which pays. */
 export const TWO_ACCOUNT_TOKEN = 'merc-good';
@@ -58,6 +59,13 @@ export function startFakeBank(port: number): Promise<http.Server> {
   let rampTokenTtl = 3600;
   let rampTokenRequests = 0;
   let rampWrites = 0;
+  const cards = new Map<string, Record<string, unknown>>(
+    MERCURY_CARDS.map(card => [card.id, {
+      ...card, spendLimitType: 'cardLimit', isAgentCard: false, isSingleUse: false,
+      spendLimit: { amountCents: 100_000, interval: 'yearly' },
+    }]),
+  );
+  const cardHolder = { userId: '00000000-0000-4000-8000-000000000042', firstName: 'Test', lastName: 'Cardholder' };
   const cardTransactions: Record<string, unknown>[] = [];
   const transfers: Record<string, unknown>[] = [];
   let approved = false;
@@ -107,6 +115,22 @@ export function startFakeBank(port: number): Promise<http.Server> {
     if (path === '/mercury/test/charge') {
       const charge = await json(req);
       const at = String(charge.at ?? new Date().toISOString());
+      const previous = cardTransactions.findIndex(t => t.id === charge.id && t.cardId === charge.cardId);
+      const card = cards.get(String(charge.cardId));
+      const limit = card?.spendLimit as { amountCents: number; interval: string } | undefined;
+      // Authorizations consume room immediately, settlement of the same transaction consumes it once.
+      if (previous < 0 && limit?.interval === 'daily' && Number(charge.amount) < 0
+          && ['pending', 'sent'].includes(String(charge.status ?? 'sent'))) {
+        const now = Date.parse(at);
+        const spend = cardTransactions.filter(t => t.cardId === charge.cardId
+          && ['pending', 'sent'].includes(String(t.status))
+          && Date.parse(String(t.createdAt)) > now - 86_400_000 && Date.parse(String(t.createdAt)) <= now)
+          .reduce((cents, t) => cents + Math.max(0, -Math.round(Number(t.amount) * 100)), 0);
+        if (spend - Math.round(Number(charge.amount) * 100) > limit.amountCents) {
+          return send(res, 422, { declined: true });
+        }
+      }
+      if (previous >= 0) cardTransactions.splice(previous, 1);
       cardTransactions.push({
         id: charge.id, cardId: charge.cardId, amount: charge.amount, status: charge.status ?? 'sent',
         kind: 'creditCardTransaction', counterpartyName: 'CARD VENDOR', createdAt: at,
@@ -123,12 +147,42 @@ export function startFakeBank(port: number): Promise<http.Server> {
       return send(res, 401, { title: 'Unauthorized', detail: 'token is not valid', errors: [{ message: 'token is not valid' }] });
     }
 
+    if (path === '/mercury/accounts' && new URL(req.url ?? '/', 'http://bank').searchParams.has('limit')) {
+      return send(res, 200, { accounts: [{ id: '00000000-0000-4000-8000-000000000008', name: 'Test Checking', kind: 'checking', status: 'active' }], page: {} });
+    }
     if (path === '/mercury/accounts') {
       const accounts =
         req.headers.authorization === `Bearer ${TWO_ACCOUNT_TOKEN}` ? MERCURY_ACCOUNTS : MERCURY_ACCOUNTS.slice(0, 1);
       return send(res, 200, { accounts });
     }
-    if (path === '/mercury/cards') return send(res, 200, { cards: MERCURY_CARDS, page: {} });
+    if (path === '/mercury/users') return send(res, 200, { users: [cardHolder], page: {} });
+    if (path === '/mercury/cards' && req.method === 'POST') {
+      const input = await json(req);
+      if (input.type !== 'virtual' || input.userId !== cardHolder.userId ||
+          !['debit', 'credit'].includes(String(input.kind)) || (input.kind === 'debit' && !input.accountId)) {
+        return send(res, 400, {});
+      }
+      const id = randomUUID();
+      const card = { ...input, id, accountId: input.accountId ?? '00000000-0000-4000-8000-000000000007', lastFour: '8402', status: 'active', isAgentCard: false,
+        isSingleUse: false, spendLimitType: 'cardLimit' };
+      cards.set(id, card);
+      return send(res, 200, card);
+    }
+    if (path === '/mercury/cards') return send(res, 200, { cards: [...cards.values()], page: {} });
+    if (path.startsWith('/mercury/cards/')) {
+      const card = cards.get(path.slice('/mercury/cards/'.length));
+      if (!card) return send(res, 404, {});
+      if (req.method === 'POST') {
+        const input = await json(req);
+        const limit = input.spendLimit as { amountCents?: number; interval?: string } | undefined;
+        const old = card.spendLimit as { amountCents: number; interval: string };
+        if (!limit || !Number.isSafeInteger(limit.amountCents) || limit.amountCents! < 0 ||
+            !['daily','weekly','monthly','yearly'].includes(String(limit.interval)) ||
+            (old.interval === limit.interval && old.amountCents === limit.amountCents)) return send(res, 400, {});
+        card.spendLimit = limit;
+      }
+      return send(res, 200, card);
+    }
     if (path === '/mercury/transactions') {
       const cards = new URL(req.url ?? '/', 'http://bank').searchParams.getAll('cardId');
       return send(res, 200, { transactions: cardTransactions.filter((t) => cards.includes(String(t.cardId))), page: {} });

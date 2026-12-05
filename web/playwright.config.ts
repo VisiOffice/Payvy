@@ -5,8 +5,14 @@ import { BASE_URL, SIGNED_IN } from './e2e/env';
 // app (web/dist), against a fresh database and the docker compose stores.
 // `pnpm e2e` builds both first. One worker: the tests share one database
 // and one server log, and read sign-in links from it in order.
+const LANE = process.env.PAYVY_E2E_LANE;
+
 export default defineConfig({
   testDir: './e2e',
+  // Parallel lanes (scripts/e2e-parallel.mjs) each keep their artifacts:
+  // the default output dir is wiped at startup, which would delete
+  // another lane's in-flight traces.
+  ...(LANE ? { outputDir: `test-results-${LANE}` } : {}),
   globalSetup: './e2e/global-setup.ts',
   workers: 1,
   fullyParallel: false,

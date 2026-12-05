@@ -227,6 +227,7 @@ export function AutoPaySettings() {
             </VStack>
           </Card>
           <VStack gap={3}>
+            <Allowed command="card.set_wait_days"><CardWaitingPeriod /></Allowed>
             <Heading level={2}>Vendors with their own limit</Heading>
             {limits.vendors.length === 0 ? (
               <Text type="supporting">
@@ -293,4 +294,30 @@ export function VendorAutoPayLimit({
       </VStack>
     </section>
   );
+}
+
+function CardWaitingPeriod() {
+  const [saved, setSaved] = useState<number>();
+  const [value, setValue] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    run<{days:number}>('card.wait_settings', {}).then(r => { setSaved(r.result.days); setValue(String(r.result.days)); }).catch(e => setError(message(e)));
+  }, []);
+  const days = Number(value);
+  async function save() {
+    setBusy(true);
+    try {
+      await run('card.set_wait_days', {days});
+      setSaved(days); setError('');
+    } catch (e) { setError(message(e)); }
+    finally { setBusy(false); }
+  }
+  return <Card><VStack gap={3}>
+    <Heading level={2}>Uncharged funded bills</Heading>
+    <Text type="supporting">Show the bill in Waiting on you when the vendor has gone this long without charging the card.</Text>
+    <HStack gap={2} vAlign="end"><TextInput label="Days after funding" value={value} onChange={setValue} />
+      <Button label="Save waiting period" isDisabled={busy || saved == null || days === saved || !Number.isInteger(days) || days < 1 || days > 2147483647} onClick={() => void save()} /></HStack>
+    {error && <Banner status="error" title={error} />}
+  </VStack></Card>;
 }

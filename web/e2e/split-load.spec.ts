@@ -76,7 +76,9 @@ test('38 invoices in 40 pages: one batch, honest progress, resumes after a reloa
       continue;
     }
     expect(Date.now() - started, 'the batch took too long').toBeLessThan(90_000);
-    await page.waitForTimeout(250);
+    // Wait for the progress text to move, not a fixed pause: the next
+    // sample is taken only once the batch has reported something new.
+    await expect.poll(async () => (await region(page).textContent()) ?? '', { timeout: 10_000 }).not.toBe(text);
   }
   const total = Date.now() - started;
   await expect(region(page).locator('header')).toContainText('34 bills created · 3 stacked on existing bills · 1 needs you');

@@ -49,15 +49,18 @@ test('two cards scoped to two POs, and each bill shows its card', async ({ page 
       await page.getByRole('button', { name: 'Link card' }).click();
       await expect(page.getByText(poNumber, { exact: false }).first()).toBeVisible();
     }
-    await expect(page.getByText('••4242')).toBeVisible();
-    await expect(page.getByText('••1111')).toBeVisible();
+    // The linked cards show in the page's list (a <dd> each). A bare
+    // text match also hits the still-open link form's selector and its
+    // options, so assert on the list entries themselves.
+    await expect(page.locator('dd').filter({ hasText: '••4242' })).toBeVisible();
+    await expect(page.locator('dd').filter({ hasText: '••1111' })).toBeVisible();
 
     // A bill on PO-SCA shows the first card on its Details tab.
     const b = await bill({ vendor_id: v, invoice_number: 'SC-1', invoice_date: '2026-11-01', amount_cents: 10_000 });
     await personCommand(page, 'po.match_apply', { bill_id: b, allocations: [{ po_id: poA, amount_cents: 10_000 }] }, true);
     await page.goto(`/bills/${b}`);
     await expect(page.getByText('Card on file')).toBeVisible();
-    await expect(page.getByText('••4242')).toBeVisible();
+    await expect(page.getByText('••4242').first()).toBeVisible();
   } finally {
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
     if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false }).catch(() => undefined);

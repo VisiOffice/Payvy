@@ -130,8 +130,8 @@ jobs:
         with:
           name: playwright-report
           path: |
-            web/playwright-report/
+            web/playwright-report*/
             web/test-results/
-            web/e2e/.state/server.log
+            web/e2e/.state*/server.log
           retention-days: 7
           if-no-files-found: ignore

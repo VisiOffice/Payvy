@@ -23,6 +23,7 @@ pub struct VendorCard {
     pub charges_from: NaiveDate,
     /// The vendor's general card, as opposed to one scoped to POs.
     pub general: bool,
+    pub funding: String,
     pub status: String,
     pub reason: Option<String>,
     pub linked_by: String,
@@ -33,7 +34,7 @@ pub struct VendorCard {
 
 macro_rules! card_cols {
     () => {
-        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, status, reason, linked_by, linked_at, removed_by, removed_at"
+        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, funding, status, reason, linked_by, linked_at, removed_by, removed_at"
     };
 }
 
@@ -48,6 +49,7 @@ fn card(r: &PgRow) -> VendorCard {
         kind: r.get("kind"),
         charges_from: r.get("charges_from"),
         general: r.get("general"),
+        funding: r.get("funding"),
         status: r.get("status"),
         reason: r.get("reason"),
         linked_by: r.get("linked_by"),
@@ -66,6 +68,7 @@ pub struct NewVendorCard<'a> {
     pub kind: &'a str,
     pub charges_from: NaiveDate,
     pub general: bool,
+    pub funding: &'a str,
     pub reason: Option<&'a str>,
     pub linked_by: &'a str,
     pub linked_at: DateTime<Utc>,
@@ -78,8 +81,8 @@ pub async fn insert_vendor_card(
 ) -> anyhow::Result<VendorCard> {
     let row = sqlx::query(concat!(
         "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, nickname,
-                                   kind, charges_from, general, status, reason, linked_by, linked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12) RETURNING ",
+                                   kind, charges_from, general, status, reason, linked_by, linked_at, funding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12, $14) RETURNING ",
         card_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -95,6 +98,7 @@ pub async fn insert_vendor_card(
     .bind(new.linked_by)
     .bind(new.linked_at)
     .bind(new.general)
+    .bind(new.funding)
     .fetch_one(&mut **tx)
     .await?;
     Ok(card(&row))
@@ -381,23 +385,49 @@ pub struct SeenCharge<'a> {
     pub link: Option<&'a str>,
 }
 
-/// Records a charge as the bank reports it now. Returns the charge and the
-/// status it had before (None when it is new). The vendor and card it was
+/// Row versions at the start of a bank read. Overlapping feeds may finish in
+/// either order. A response may only replace the version it started from.
+pub async fn charge_versions(
+    tx: &mut Tx,
+    connection: Uuid,
+    cards: &[String],
+    since: NaiveDate,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.transaction_id, c.xmin::text FROM card_charges c
+         JOIN vendor_cards k ON k.id=c.vendor_card_id
+         WHERE c.connection_id=$1 AND k.card_id=ANY($2) AND c.charged_at >= ($3::date::timestamp AT TIME ZONE 'UTC')",
+    )
+    .bind(connection)
+    .bind(cards)
+    .bind(since)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Skips a charge changed by another transaction during the bank read.
+/// Otherwise records the charge as the bank reports it now. Returns the charge and the
+/// status and amount it had before (None when it is new). The vendor and card it was
 /// first seen under stay, even if the card is later moved.
 pub async fn record_charge(
     tx: &mut Tx,
     org_id: Uuid,
     seen: &SeenCharge<'_>,
     at: DateTime<Utc>,
-) -> anyhow::Result<(Uuid, Option<String>)> {
-    let before: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, status FROM card_charges WHERE connection_id = $1 AND transaction_id = $2 FOR UPDATE",
+    initial_version: Option<&str>,
+) -> anyhow::Result<Option<(Uuid, Option<(String, Cents)>)>> {
+    let before: Option<(Uuid, String, Cents, String)> = sqlx::query_as(
+        "SELECT id, status, amount_cents, xmin::text FROM card_charges WHERE connection_id = $1 AND transaction_id = $2 FOR UPDATE",
     )
     .bind(seen.connection_id)
     .bind(seen.transaction_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((id, status)) = before {
+    if before.as_ref().map(|row| row.3.as_str()) != initial_version {
+        return Ok(None);
+    }
+    if let Some((id, status, cents, _)) = before {
         sqlx::query(
             "UPDATE card_charges SET status = $2, amount_cents = $3, posted_at = $4,
                     link = COALESCE($5, link), counterparty = COALESCE($6, counterparty), updated_at = $7
@@ -412,7 +442,7 @@ pub async fn record_charge(
         .bind(at)
         .execute(&mut **tx)
         .await?;
-        return Ok((id, Some(status)));
+        return Ok(Some((id, Some((status, cents)))));
     }
     let id = Uuid::new_v4();
     sqlx::query(
@@ -436,7 +466,7 @@ pub async fn record_charge(
     .bind(at)
     .execute(&mut **tx)
     .await?;
-    Ok((id, None))
+    Ok(Some((id, None)))
 }
 
 /// Locks the charge for the rest of the transaction.
@@ -629,3 +659,61 @@ pub async fn set_card_sites(
         .bind(org).bind(id).bind(sites).execute(&mut **tx).await?;
     Ok(())
 }
+
+pub async fn pending_issue(
+    tx: &mut Tx,
+    vendor: Uuid,
+    connection: Uuid,
+) -> anyhow::Result<Option<(Uuid, serde_json::Value)>> {
+    Ok(sqlx::query_as("SELECT id,requested_scope FROM card_issue_attempts WHERE vendor_id=$1 AND connection_id=$2 AND state='unknown'").bind(vendor).bind(connection).fetch_optional(&mut **tx).await?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_issue(
+    tx: &mut Tx,
+    org: Uuid,
+    id: Uuid,
+    vendor: Uuid,
+    connection: Uuid,
+    scope: &serde_json::Value,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO card_issue_attempts (id,org_id,vendor_id,connection_id,requested_scope,state,created_by,created_at) VALUES ($1,$2,$3,$4,$5,'unknown',$6,$7)")
+        .bind(id).bind(org).bind(vendor).bind(connection).bind(scope).bind(actor).bind(now).execute(&mut **tx).await?;
+    Ok(())
+}
+
+pub async fn finish_issue(tx: &mut Tx, id: Uuid, card: Option<Uuid>) -> anyhow::Result<()> {
+    let result = sqlx::query(
+        "UPDATE card_issue_attempts SET state=$2,vendor_card_id=$3 WHERE id=$1 AND state='unknown'",
+    )
+    .bind(id)
+    .bind(if card.is_some() { "applied" } else { "failed" })
+    .bind(card)
+    .execute(&mut **tx)
+    .await?;
+    anyhow::ensure!(
+        result.rows_affected() == 1,
+        "card issue is no longer pending"
+    );
+    Ok(())
+}
+
+pub async fn start_link_preview(tx: &mut Tx) -> anyhow::Result<()> {
+    sqlx::query("SAVEPOINT proposed_card")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+pub async fn rollback_link_preview(tx: &mut Tx) -> anyhow::Result<()> {
+    sqlx::query("ROLLBACK TO SAVEPOINT proposed_card")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("RELEASE SAVEPOINT proposed_card")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub mod funding;

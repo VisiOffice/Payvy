@@ -28,27 +28,88 @@ const CARDS_EVERY: Duration = Duration::from_secs(300);
 const NACHA_FILE_RETENTION_DAYS: i64 = 14;
 
 pub async fn run(state: AppState) {
+    tokio::join!(watch_card_windows(&state), run_regular(&state));
+}
+
+async fn card_windows(
+    state: &AppState,
+    since: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<(chrono::DateTime<chrono::Utc>, uuid::Uuid, uuid::Uuid)>> {
+    let mut windows = Vec::new();
+    for org in state.store.org_ids().await? {
+        let mut tx = state.store.begin(org).await?;
+        windows.extend(
+            store::cards::funding::next_boundaries(&mut tx, since)
+                .await?
+                .into_iter()
+                .map(|(at, card)| (at, org, card)),
+        );
+    }
+    windows.sort_unstable();
+    Ok(windows)
+}
+
+async fn watch_card_windows(state: &AppState) {
+    let mut since = (state.clock)();
+    loop {
+        let windows = match card_windows(state, since).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("card window lookup: {e:#}");
+                Vec::new()
+            }
+        };
+        let delay = windows
+            .first()
+            .map(|(at, _, _)| (*at - (state.clock)()).to_std().unwrap_or_default())
+            .unwrap_or(CARDS_EVERY);
+        tokio::select! {
+            _=state.card_window_changed.notified()=>{},
+            _=tokio::time::sleep(delay.min(CARDS_EVERY))=>{}
+        }
+        let now = (state.clock)();
+        for (_, org, card) in windows.into_iter().take_while(|(at, _, _)| *at <= now) {
+            let actor = Actor::agent(org, "workflow");
+            if let Err(e) = commands::run(
+                state,
+                &actor,
+                "card.reconcile",
+                json!({"vendor_card_id":card}),
+                Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await
+            {
+                tracing::warn!(%org,%card,"card window reconciliation: {e}");
+            }
+        }
+        since = now;
+    }
+}
+
+async fn run_regular(state: &AppState) {
     let mut cards_at: Option<std::time::Instant> = None;
     loop {
         if cards_at.is_none_or(|t| t.elapsed() >= CARDS_EVERY) {
             cards_at = Some(std::time::Instant::now());
-            if let Err(e) = sync_cards(&state).await {
+            if let Err(e) = sync_cards(state).await {
                 tracing::warn!("card checker: {e:#}");
             }
-            if let Err(e) = purge_expired_nacha_files(&state).await {
+            if let Err(e) = purge_expired_nacha_files(state).await {
                 tracing::warn!("nacha file purge: {e:#}");
             }
         }
-        if let Err(e) = tick(&state).await {
+        if let Err(e) = tick(state).await {
             tracing::warn!("payment checker: {e:#}");
         }
-        if let Err(e) = auto_pay(&state).await {
+        if let Err(e) = auto_pay(state).await {
             tracing::warn!("auto-pay: {e:#}");
         }
-        if let Err(e) = check_invites(&state).await {
+        if let Err(e) = check_invites(state).await {
             tracing::warn!("invitation checker: {e:#}");
         }
-        if let Err(e) = suggest_po_matches(&state).await {
+        if let Err(e) = suggest_po_matches(state).await {
             tracing::warn!("po match suggester: {e:#}");
         }
         tokio::time::sleep(EVERY).await;

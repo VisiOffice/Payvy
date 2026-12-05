@@ -85,6 +85,7 @@ interface Detail extends ReleaseContext {
   invoiced_cents?: number;
   disputed_cents?: number;
   payable_cents?: number;
+  card_funding?: { state:string; created_at:string } | null;
   card_on_file?: {
     card: { last_four: string; nickname: string | null } | null;
     ambiguous_cards: { last_four: string; nickname: string | null }[];
@@ -487,6 +488,9 @@ export function BillPage() {
                   {detail.card_on_file.card.nickname ? ` · ${detail.card_on_file.card.nickname}` : ''}
                 </MetadataListItem>
               )}
+              {detail.card_funding && b.state === 'open' && <MetadataListItem label="Card funding">
+                {detail.card_funding.state === 'applied' ? `Funded · waiting for the charge since ${date(detail.card_funding.created_at)}` : 'Waiting for Mercury to confirm the card limit'}
+              </MetadataListItem>}
               {!!detail.card_on_file?.ambiguous_cards.length && (
                 <MetadataListItem label="Card on file">
                   Several cards could pay this bill (

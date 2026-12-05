@@ -1356,6 +1356,7 @@ pub async fn execute_job(
     let mut tx = state.store.begin(org).await?;
     let roles = crate::permissions::roles(&mut tx, &actor).await?;
     let mut cx = Cx {
+        card_updates: Default::default(),
         tx,
         roles,
         store: &state.store,

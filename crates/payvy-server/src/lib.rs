@@ -191,6 +191,7 @@ pub struct AppState {
     /// Woken when someone asks for bills from a file of several invoices,
     /// so the batch worker starts at once instead of on its next pass.
     pub bill_batches: Arc<tokio::sync::Notify>,
+    pub card_window_changed: Arc<tokio::sync::Notify>,
     /// The built web app (web/dist), served for every path the API doesn't
     /// claim. None serves only the API.
     pub web_dir: Option<std::path::PathBuf>,
@@ -288,6 +289,7 @@ impl AppState {
             nacha_vault: None,
             auth: None,
             bill_batches: Arc::new(tokio::sync::Notify::new()),
+            card_window_changed: Arc::new(tokio::sync::Notify::new()),
             web_dir: None,
             ledger: None,
             billing: None,
@@ -446,8 +448,17 @@ pub fn router(state: AppState) -> Router {
         ));
     let web_dir = state.web_dir.clone();
     let operator_routes = operator::routes(state.clone());
+    // Debug builds only: lets browser tests tick the webhook worker
+    // instead of waiting for its pass. It writes no business data and
+    // bypasses no command; a release build never registers the route.
+    let debug_routes = if cfg!(debug_assertions) {
+        Router::new().route("/debug/tick-webhooks", post(debug_tick_webhooks))
+    } else {
+        Router::new()
+    };
     let api = Router::new()
         .route("/health", get(health))
+        .merge(debug_routes)
         .merge(authed)
         .merge(mcp_routes)
         .merge(operator_routes)
@@ -463,6 +474,23 @@ pub fn router(state: AppState) -> Router {
                 .fallback(tower_http::services::ServeFile::new(dir.join("index.html"))),
         ),
         None => api,
+    }
+}
+
+/// Whether this build registers the debug test hooks. A release build
+/// never does (the browser tests' tick route then 404s like any path).
+pub fn debug_hooks_registered() -> bool {
+    cfg!(debug_assertions)
+}
+
+async fn debug_tick_webhooks(State(state): State<AppState>) -> Response {
+    match crate::webhook_worker::tick(&state).await {
+        Ok(attempted) => Json(json!({ "attempted": attempted })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "code": "tick_failed", "message": format!("{e:#}") } })),
+        )
+            .into_response(),
     }
 }
 
@@ -1063,5 +1091,17 @@ mod outbound_ip_tests {
         ] {
             assert!(parse_outbound_ips(bad).is_err(), "{bad} was accepted");
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_hook_tests {
+    /// The tick route exists exactly when this build registers debug
+    /// hooks; the router adds it under the same `cfg!`, so a release
+    /// build (this test compiled out of the assertion's meaning there)
+    /// never serves it.
+    #[test]
+    fn debug_hooks_follow_the_build_profile() {
+        assert_eq!(super::debug_hooks_registered(), cfg!(debug_assertions));
     }
 }

@@ -209,7 +209,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   one vendor per card, each general or scoped to its POs). A bill resolves to one card by
   its POs (`cards::resolve`); ambiguous bills wait for a person and never transfer. Releasing
   a resolved bill sends no transfer. `card.sync` pairs per card, the plain rule unchanged;
-  a reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
+  Issuing a virtual card (`vendor.issue_card`) is person-only and confirmed: record an unknown
+  attempt and consume the token before the Mercury POST. Recovery selects the existing card.
+  A reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
+- **Per-bill card room belongs to released bills.** Use `cards::funding_target` with payable amounts.
+  Only charges paired to releases offset spend in Mercury's rolling window. An unresolved charge still
+  reduces room once it ages out. Persist the unknown absolute-limit instruction before calling the bank,
+  and reconcile its answer under the payment gate. Card authorizations in tests use the local fake.
 - **A payment declared outside Payvy blocks the bill, and a person's release settles it.**
   `po.declare_paid` records an outside payment on an active or suspended PO (`po_outside_payments`;
   a person passes `po_id`, the standing-authorization source key passes `external_source` +
@@ -384,8 +390,15 @@ and `pnpm -r check` when `web/` or `workers/` changed.
 
 ### End-to-end tests (`web/e2e`)
 
-Playwright drives the built app on the real server (`target/debug/payvy`, port 7431) against a
-fresh database it drops afterwards, and a `payvy-e2e` bucket in the compose SeaweedFS. Nothing
+Playwright drives the built app on the real server (`target/debug/payvy`) against a fresh
+database it drops afterwards, and a per-lane bucket in the compose SeaweedFS. `pnpm e2e` runs
+three parallel lanes by default (`scripts/e2e-parallel.mjs`, `E2E_LANES` overrides): each lane
+is a complete isolated invocation with its own server (ports 17431+lane×10), database, bucket,
+fake bank/model and server log, sharded with `--shard`, so no test sees another lane's company,
+sign-in links or bank state; every database and bucket is dropped afterwards. A plain
+`playwright test` (or `e2e:only`) is the single-lane layout on port 7431 with the `payvy-e2e`
+bucket. Debug builds only: `POST /debug/tick-webhooks` ticks the webhook worker so a spec can
+drive it instead of waiting for its pass; a release build never registers the route. Nothing
 else is mocked except the model and the banks: `fake-model.ts` answers as an OpenAI-compatible API
 with what each fixture invoice prints, so extraction, checks and vendor matching run for real;
 `fake-bank.ts` stands in for Mercury and Rho, reached only through sandbox connections

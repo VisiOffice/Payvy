@@ -60,6 +60,7 @@ interface VendorDetail {
   card: CardOnFile | null;
   cards: CardOnFile[];
   card_charges: CardCharge[];
+  pending_card_issue?: string | null;
   field_examples?: FieldExample[];
   page_rules?: VendorPageRule[];
   custom?: Record<string, unknown>;
@@ -420,6 +421,7 @@ function CompanyVendorPage() {
                     vendorId={vendor.id}
                     vendorName={vendor.name}
                     cardsOnFile={detail.cards ?? []}
+                    pendingIssue={detail.pending_card_issue}
                     charges={detail.card_charges}
                     bills={bills}
                     onChanged={async () => {

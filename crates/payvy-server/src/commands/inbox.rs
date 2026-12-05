@@ -21,7 +21,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         return Ok(json!({
             "bills": [], "payee_changes": [], "workflow_proposals": [],
             "request_workflow_proposals": [],
-            "site_notices":[],"funding_withdrawn": [],
+            "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
             "stale_nacha_batches": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
@@ -156,18 +156,25 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
     }
 
+    let uncharged_bills = if cx.can("bill.release") {
+        store::cards::funding::overdue(&mut cx.tx, cx.org, cx.now).await?
+    } else {
+        Vec::new()
+    };
     let site_notices = super::sites::waiting(cx).await?;
-    Ok(json!({"site_notices":site_notices,
-        "bills": bills,
-        "payee_changes": payees,
-        "workflow_proposals": workflows,
-        "request_workflow_proposals": request_workflow_proposals,
-        "funding_withdrawn": funding_withdrawn,
-        "stale_nacha_batches": stale_nacha_batches,
-        "requests": requests,
-        "requests_sent_back": requests_sent_back,
-        "count": yours + actionable_payees + workflows.len()
-            + request_workflow_proposals.len() + funding_withdrawn.len()
-            + stale_nacha_batches.len() + site_notices.len() + request_count,
-    }))
+    Ok(
+        json!({"uncharged_bills":uncharged_bills,"site_notices":site_notices,
+            "bills": bills,
+            "payee_changes": payees,
+            "workflow_proposals": workflows,
+            "request_workflow_proposals": request_workflow_proposals,
+            "funding_withdrawn": funding_withdrawn,
+            "stale_nacha_batches": stale_nacha_batches,
+            "requests": requests,
+            "requests_sent_back": requests_sent_back,
+            "count": yours + actionable_payees + workflows.len()
+                + request_workflow_proposals.len() + funding_withdrawn.len()
+                + stale_nacha_batches.len() + uncharged_bills.len() + site_notices.len() + request_count,
+        }),
+    )
 }

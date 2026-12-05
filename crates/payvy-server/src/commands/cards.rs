@@ -7,6 +7,9 @@
 //! person's say-so. Everything else waits for a person. Payvy keeps the
 //! bank's card id and the last four, never a card number. See docs/cards.md.
 
+pub(super) mod funded;
+pub(super) mod limits;
+
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -57,7 +60,7 @@ async fn fetch_cards(cx: &Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, Comma
 /// What a vendor's card looks like to people and in events.
 pub(super) fn shown(k: &VendorCard) -> Value {
     json!({ "id": k.id, "last_four": k.last_four, "nickname": k.nickname, "kind": k.kind,
-            "charges_from": k.charges_from, "general": k.general,
+            "charges_from": k.charges_from, "general": k.general, "funding": k.funding,
             "linked_by": k.linked_by, "linked_at": k.linked_at })
 }
 
@@ -65,6 +68,17 @@ pub(super) fn shown(k: &VendorCard) -> Value {
 pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Value, CommandError> {
     let pos = cards::card_pos(&mut cx.tx, k.id).await?;
     let mut v = shown(k);
+    if k.funding == "per_bill" {
+        v["target"] = json!(limits::target(cx, k.id).await?);
+        v["last_limit_cents"] = json!(cards::funding::latest_applied(&mut cx.tx, k.id).await?);
+        v["limit_state"] = json!(cards::funding::latest_state(&mut cx.tx, k.id).await?);
+        v["limit_pending"] = json!(!cards::funding::pending(&mut cx.tx, k.id).await?.is_empty());
+        v["last_drift"] = json!(
+            store::list_events_filtered(&mut cx.tx, Some(k.id), &["card.limit_drift".into()], 1)
+                .await?
+                .first()
+        );
+    }
     let sites = store::sites::card_scope(&mut cx.tx, k.id).await?;
     v["site_ids"] = json!(sites.iter().map(|(id, _)| id).collect::<Vec<_>>());
     v["sites"] = json!(
@@ -122,6 +136,12 @@ pub(super) async fn resolve_bill(
     let live = live_cards(cx, bill.vendor_id).await?;
     if live.is_empty() {
         return Ok(Resolved::None);
+    }
+    if bill.released_at.is_some()
+        && let Some(id) = bill.released_vendor_card_id
+        && let Some(card) = live.iter().find(|k| k.id == id && k.funding == "per_bill")
+    {
+        return Ok(Resolved::One(Box::new(card.clone())));
     }
     let allocs = super::purchase_orders::bill_allocations(cx, bill.id).await?;
     let bill_pos: Vec<Uuid> = {
@@ -226,6 +246,24 @@ pub(super) fn plan(k: &VendorCard, vendor: &str) -> Value {
 #[serde(deny_unknown_fields, default)]
 pub struct ListCards {}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Holders {
+    #[serde(default)]
+    include_accounts: bool,
+}
+
+pub async fn card_holders(cx: &mut Cx<'_>, input: Holders) -> Result<Value, CommandError> {
+    let c = mercury_connection(cx).await?;
+    let client = bank::mercury(cx, &c)?;
+    let holders = client.list_card_holders().await?;
+    let mut out = json!({ "holders": holders });
+    if input.include_accounts {
+        out["checking_accounts"] = json!(client.card_checking_accounts().await?);
+    }
+    Ok(out)
+}
+
 /// The company's cards at the connected bank, and which vendor each is on
 /// file with.
 pub async fn list_cards(cx: &mut Cx<'_>, _input: ListCards) -> Result<Value, CommandError> {
@@ -286,6 +324,7 @@ pub(super) fn described(c: cards::CardCharge) -> Value {
 pub struct Link {
     vendor_id: Uuid,
     card_id: String,
+    issue_attempt_id: Option<Uuid>,
     charges_from: Option<NaiveDate>,
     reason: Option<String>,
     /// Purchase orders this card is scoped to. Without them the card is
@@ -327,6 +366,25 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         .into_iter()
         .find(|k| k.id == input.card_id)
         .ok_or(CommandError::NotFound("card at the connected bank"))?;
+    if let Some(id) = input.issue_attempt_id {
+        if input.charges_from.is_some() || input.po_ids.is_some() || input.site_ids.is_some() {
+            return Err(CommandError::Invalid(
+                "Recover the card using its original scope.".into(),
+            ));
+        }
+        return funded::recover(cx, id, &vendor, &c, card.id.as_str()).await;
+    }
+    link_known(cx, input, &vendor, &c, &card, "open").await
+}
+
+async fn link_known(
+    cx: &mut Cx<'_>,
+    input: Link,
+    vendor: &store::Vendor,
+    c: &BankConnection,
+    card: &Card,
+    funding: &str,
+) -> Result<Value, CommandError> {
     if !matches!(card.status.as_str(), "active" | "frozen") {
         return Err(CommandError::Conflict(format!(
             "card ••{} is {}; a vendor can't charge it",
@@ -335,6 +393,13 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
     }
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
+    if funding == "open"
+        && let Some((id, _)) = cards::pending_issue(&mut cx.tx, vendor.id, c.id).await?
+    {
+        return Err(CommandError::Conflict(format!(
+            "Card issuance is uncertain. Select the issued card in Mercury and recover it with issue_attempt_id {id}."
+        )));
+    }
     if store::live_paying_connection(&mut cx.tx)
         .await?
         .map(|x| x.id)
@@ -372,14 +437,14 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         ));
     }
     validate_sites(cx, vendor.id, None, &site_ids).await?;
-    let released = if site_ids.is_empty() {
+    let released = if site_ids.is_empty() && funding != "per_bill" {
         None
     } else {
         Some(released_routes(cx, vendor.id).await?)
     };
     let scoped = !po_ids.is_empty() || !site_ids.is_empty();
     if scoped {
-        for po in scoped_pos(cx, &vendor, &po_ids).await? {
+        for po in scoped_pos(cx, vendor, &po_ids).await? {
             if let Some(holder) = cards::card_for_po(&mut cx.tx, po.id).await? {
                 return Err(CommandError::Conflict(format!(
                     "purchase order {} already has card ••{} on file; a purchase order has one card",
@@ -429,6 +494,11 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         ));
     }
     if let Some(p) = &previous {
+        if p.funding == "per_bill" {
+            return Err(CommandError::Conflict(
+                "Confirm a return to bank-managed funding before replacing this card".into(),
+            ));
+        }
         cards::remove_vendor_card(&mut cx.tx, p.id, &cx.actor.name, cx.now).await?;
     }
     let reason = text(input.reason);
@@ -444,6 +514,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             kind: &card.kind,
             charges_from,
             general: !scoped,
+            funding,
             reason: reason.as_deref(),
             linked_by: &cx.actor.name,
             linked_at: cx.now,
@@ -559,6 +630,11 @@ pub async fn unlink(cx: &mut Cx<'_>, input: Unlink) -> Result<Value, CommandErro
     }
     .clone();
     ensure_no_released_unpaid(cx, &k).await?;
+    if k.funding == "per_bill" {
+        return Err(CommandError::Conflict(
+            "Confirm a return to bank-managed funding before unlinking this card".into(),
+        ));
+    }
     let old_sites = store::sites::card_sites(&mut cx.tx, k.id).await?;
     let old_pos = cards::card_po_ids(&mut cx.tx, k.id).await?;
     cards::remove_vendor_card(&mut cx.tx, k.id, &cx.actor.name, cx.now).await?;
@@ -719,28 +795,105 @@ pub struct Sync {}
 /// payment worker runs it every few minutes as the agent `bank`; anyone
 /// may run it to check now.
 pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> {
+    refresh(cx, None).await
+}
+
+struct Feed {
+    connection: Uuid,
+    links: BTreeSet<Uuid>,
+    transactions: Vec<payvy_pay::CardTransaction>,
+    versions: HashMap<String, String>,
+    limits: HashMap<Uuid, Result<payvy_pay::mercury_cards::SpendLimit, BankError>>,
+}
+
+async fn fetch_feed(
+    cx: &mut Cx<'_>,
+    only: Option<Uuid>,
+    observe_limits: bool,
+) -> Result<Option<Feed>, CommandError> {
     let Some(c) = store::live_paying_connection(&mut cx.tx)
         .await?
         .filter(|c| c.provider == "mercury")
     else {
-        return Ok(json!({ "cards": 0, "note": "no Mercury connection" }));
+        return Ok(None);
     };
-    let links = cards::vendor_cards_at(&mut cx.tx, c.id).await?;
-    let Some(since) = links.iter().map(|k| k.charges_from).min() else {
-        return Ok(json!({ "cards": 0 }));
-    };
-    let ids: Vec<String> = links.iter().map(|k| k.card_id.clone()).collect();
-    let seen = bank::mercury(cx, &c)?
-        .card_transactions(&ids, &since.to_string())
-        .await?;
-
-    // The bank has answered; from here on, one sync at a time per company.
-    store::lock_bank(&mut cx.tx, cx.org).await?;
-    let links: HashMap<String, VendorCard> = cards::vendor_cards_at(&mut cx.tx, c.id)
+    let links: Vec<_> = cards::vendor_cards_at(&mut cx.tx, c.id)
         .await?
         .into_iter()
+        .filter(|k| only.is_none_or(|id| k.id == id))
+        .collect();
+    let mut feed = Feed {
+        connection: c.id,
+        links: links.iter().map(|k| k.id).collect(),
+        transactions: Vec::new(),
+        versions: HashMap::new(),
+        limits: HashMap::new(),
+    };
+    if let Some(since) = links.iter().map(|k| k.charges_from).min() {
+        let bank = bank::mercury(cx, &c)?;
+        let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
+        feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, since).await?;
+        feed.transactions = bank.card_transactions(&ids, &since.to_string()).await?;
+        for k in links
+            .iter()
+            .filter(|k| observe_limits && k.funding == "per_bill")
+        {
+            feed.limits
+                .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
+        }
+    }
+    Ok(Some(feed))
+}
+
+/// A funded release already holds the payment lock and will read the limit
+/// under it when staging the release. Only the transactions are needed here.
+pub(super) async fn refresh_for_release(cx: &mut Cx<'_>, id: Uuid) -> Result<(), CommandError> {
+    let feed = fetch_feed(cx, Some(id), false)
+        .await?
+        .filter(|f| f.links.contains(&id))
+        .ok_or(CommandError::NotFound("linked Mercury card"))?;
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    record_feed(cx, feed).await?;
+    Ok(())
+}
+
+async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandError> {
+    let Some(feed) = fetch_feed(cx, only, true).await? else {
+        return Ok(json!({ "cards": 0, "note": "no Mercury connection" }));
+    };
+    if feed.links.is_empty() {
+        return Ok(json!({ "cards": 0 }));
+    }
+    cards::funding::lock_payments_if_funded(&mut cx.tx, cx.org).await?;
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    record_feed(cx, feed).await
+}
+
+/// Check the original connection and link IDs under the bank lock. Even a new
+/// link to the same Mercury card must wait for its own feed.
+async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandError> {
+    if store::live_paying_connection(&mut cx.tx)
+        .await?
+        .is_none_or(|c| c.id != feed.connection)
+    {
+        return Ok(json!({ "cards": 0, "note": "Mercury connection changed" }));
+    }
+    let links: HashMap<String, VendorCard> = cards::vendor_cards_at(&mut cx.tx, feed.connection)
+        .await?
+        .into_iter()
+        .filter(|k| feed.links.contains(&k.id))
         .map(|k| (k.card_id.clone(), k))
         .collect();
+    for k in links.values().filter(|k| k.funding == "per_bill") {
+        // A card converted after the read needs a fresh limit observation.
+        let change = feed
+            .limits
+            .remove(&k.id)
+            .map(limits::Change::Sync)
+            .unwrap_or_default();
+        cx.card_updates.insert(k.id, change);
+    }
+    let seen = feed.transactions;
     let mut recorded = 0;
     let mut vendors = BTreeSet::new();
     for t in &seen {
@@ -756,11 +909,11 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
         }
         vendors.insert(k.vendor_id);
         let status = ChargeStatus::from_mercury(&t.status);
-        let (id, before) = cards::record_charge(
+        let Some((id, before)) = cards::record_charge(
             &mut cx.tx,
             cx.org,
             &SeenCharge {
-                connection_id: c.id,
+                connection_id: feed.connection,
                 vendor_card_id: k.id,
                 vendor_id: k.vendor_id,
                 transaction_id: &t.id,
@@ -772,9 +925,18 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
                 link: t.link.as_deref(),
             },
             cx.now,
+            feed.versions.get(&t.id).map(String::as_str),
         )
-        .await?;
-        if before.as_deref() == Some(status.as_str()) {
+        .await?
+        else {
+            continue;
+        };
+        let previous_status = before.as_ref().map(|(s, _)| s.as_str());
+        let amount_changed = k.funding == "per_bill"
+            && before
+                .as_ref()
+                .is_some_and(|(_, cents)| *cents != -t.amount_cents);
+        if previous_status == Some(status.as_str()) && !amount_changed {
             continue;
         }
         recorded += 1;
@@ -786,11 +948,32 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
             k.vendor_id,
             json!({ "charge_id": id, "vendor_id": k.vendor_id, "card": format!("••{}", k.last_four),
                     "amount_cents": charge.amount_cents, "transaction_id": t.id,
-                    "from": before, "to": status.as_str(), "bill_id": charge.bill_id }),
+                    "from": previous_status, "to": status.as_str(), "bill_id": charge.bill_id }),
         )
         .await?;
         if status == ChargeStatus::Reversed {
-            reversed(cx, &charge).await?;
+            unpair(
+                cx,
+                &charge,
+                "the card charge was reversed or cancelled at the bank",
+            )
+            .await?;
+        } else if amount_changed {
+            if let Some(id) = charge.bill_id
+                && let Some(bill) = store::get_bill(&mut cx.tx, id).await?
+                && super::bills::payable(cx, &bill).await?.1 != charge.amount_cents
+            {
+                unpair(
+                    cx,
+                    &charge,
+                    "the bank corrected the charge to a different amount",
+                )
+                .await?;
+            }
+            if charge.dismissed_at.is_some() {
+                cards::funding::reopen_dismissal(&mut cx.tx, charge.id).await?;
+            }
+            cx.emit("card.charge_amount_changed",k.vendor_id,json!({"charge_id":charge.id,"previous_cents":before.map(|(_,c)|c),"amount_cents":charge.amount_cents})).await?;
         }
     }
     let mut matched = 0;
@@ -807,7 +990,11 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
 
 /// A charge that paid a bill and then didn't go (cancelled, reversed):
 /// the bill is open again and waits for a person, like a returned ACH.
-async fn reversed(cx: &mut Cx<'_>, charge: &cards::CardCharge) -> Result<(), CommandError> {
+async fn unpair(
+    cx: &mut Cx<'_>,
+    charge: &cards::CardCharge,
+    reason: &str,
+) -> Result<(), CommandError> {
     let Some(bill_id) = charge.bill_id else {
         return Ok(());
     };
@@ -818,12 +1005,18 @@ async fn reversed(cx: &mut Cx<'_>, charge: &cards::CardCharge) -> Result<(), Com
     if bill.state == payvy_domain::bills::State::Paid
         && bill.paid_reference.as_deref() == Some(charge.transaction_id.as_str())
     {
-        store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+        if cards::funding::card_for_release(&mut cx.tx, bill.id).await?
+            == Some(charge.vendor_card_id)
+        {
+            cards::funding::reopen_funded(&mut cx.tx, bill.id).await?;
+        } else {
+            store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+        }
         cx.emit(
             "bill.payment_returned",
             bill.id,
             json!({ "bill_id": bill.id, "charge_id": charge.id, "via": "card",
-                    "failure": "the card charge was reversed or cancelled at the bank" }),
+                    "failure": reason }),
         )
         .await?;
     }
@@ -951,7 +1144,7 @@ pub struct MatchCharge {
 }
 
 pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, CommandError> {
-    store::lock_bank(&mut cx.tx, cx.org).await?;
+    funded::lock(cx).await?;
     let charge = cards::get_charge(&mut cx.tx, input.charge_id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
@@ -983,12 +1176,13 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
             bill.state.as_str()
         )));
     }
-    if bill.amount_cents != charge.amount_cents {
+    let payable = super::bills::payable(cx, &bill).await?.1;
+    if payable != charge.amount_cents {
         return Err(CommandError::Invalid(format!(
             "the charge is {} and the bill is {}: one charge pays one whole bill. If the vendor charged \
              a different amount, correct the bill first",
             payvy_domain::workflow::dollars(charge.amount_cents),
-            payvy_domain::workflow::dollars(bill.amount_cents)
+            payvy_domain::workflow::dollars(payable)
         )));
     }
     if let Some(other) = cards::charge_for_bill(&mut cx.tx, bill.id).await? {
@@ -1025,6 +1219,12 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
     )
     .await?;
     let paid = settle_bill(cx, bill.id).await?;
+    if let Some(k) = cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
+        && k.funding == "per_bill"
+        && k.status == "active"
+    {
+        cx.card_updates.entry(k.id).or_default();
+    }
     let now = cards::get_charge(&mut cx.tx, charge.id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
@@ -1042,7 +1242,7 @@ pub struct Dismiss {
 pub async fn dismiss(cx: &mut Cx<'_>, input: Dismiss) -> Result<Value, CommandError> {
     let reason = text(Some(input.reason))
         .ok_or_else(|| CommandError::Invalid("reason can't be empty".into()))?;
-    store::lock_bank(&mut cx.tx, cx.org).await?;
+    funded::lock(cx).await?;
     let charge = cards::get_charge(&mut cx.tx, input.charge_id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
@@ -1064,6 +1264,12 @@ pub async fn dismiss(cx: &mut Cx<'_>, input: Dismiss) -> Result<Value, CommandEr
                 "amount_cents": charge.amount_cents, "transaction_id": charge.transaction_id }),
     )
     .await?;
+    if let Some(k) = cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
+        && k.funding == "per_bill"
+        && k.status == "active"
+    {
+        cx.card_updates.entry(k.id).or_default();
+    }
     let now = cards::get_charge(&mut cx.tx, charge.id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
