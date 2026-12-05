@@ -1306,6 +1306,15 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
     let customer_funded = super::purchase_orders::bill_customer_funded(cx, bill.id)
         .await?
         .mark;
+    let po_period_ends = if wf
+        .steps
+        .iter()
+        .any(|s| matches!(s.kind, workflow::StepKind::WaitUntil { .. }))
+    {
+        super::purchase_orders::bill_po_period_ends(cx, bill.id).await?
+    } else {
+        Vec::new()
+    };
     let progress = workflow::evaluate(
         &wf,
         &Facts {
@@ -1320,6 +1329,7 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
             card_conflict: None,
             disputed: None,
             customer_funded,
+            po_period_ends: &po_period_ends,
             auto_pay_limit: limits.for_vendor(bill.vendor_id),
             now: cx.now,
         },
@@ -1328,8 +1338,10 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
         Status::AwaitingRelease { .. } | Status::ReadyToPay | Status::Released { .. } => {
             Posture::Post
         }
-        Status::Held { .. } => Posture::Defer,
-        Status::AwaitingApproval { .. } | Status::WaitingFor { .. } => Posture::Drop,
+        Status::Held { .. } | Status::WaitingUntil { until: Some(_), .. } => Posture::Defer,
+        Status::AwaitingApproval { .. }
+        | Status::WaitingFor { .. }
+        | Status::WaitingUntil { until: None, .. } => Posture::Drop,
     })
 }
 

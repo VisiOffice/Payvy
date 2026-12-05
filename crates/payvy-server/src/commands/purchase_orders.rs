@@ -2021,6 +2021,33 @@ pub struct BillFunding {
     pub unfunded_at: Option<DateTime<Utc>>,
 }
 
+/// Live purchase-order period ends for a bill, in allocation order (deduped by
+/// PO). Uses `cx.bill_inputs` when prefetched by `bill.list`, falling back to
+/// direct store reads otherwise.
+pub async fn bill_po_period_ends(
+    cx: &mut Cx<'_>,
+    bill_id: Uuid,
+) -> Result<Vec<payvy_domain::workflow::PoPeriodEnd>, CommandError> {
+    let allocs = bill_allocations(cx, bill_id).await?;
+    let mut po_ids: Vec<Uuid> = Vec::new();
+    for a in &allocs {
+        if !po_ids.contains(&a.po_id) {
+            po_ids.push(a.po_id);
+        }
+    }
+    let mut out = Vec::with_capacity(po_ids.len());
+    for id in po_ids {
+        let Some(po) = bill_po(cx, id).await? else {
+            continue;
+        };
+        out.push(payvy_domain::workflow::PoPeriodEnd {
+            po_number: po.po_number,
+            period_end: po.period_end,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn bill_customer_funded(
     cx: &mut Cx<'_>,
     bill_id: Uuid,

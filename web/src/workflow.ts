@@ -3,13 +3,15 @@ import { money } from './money';
 
 export interface Step {
   id: string;
-  type: 'approve' | 'hold' | 'wait_for' | 'pay';
+  type: 'approve' | 'hold' | 'wait_for' | 'wait_until' | 'pay';
   approvers?: string[];
   require?: 'any' | 'all';
   min_amount_cents?: number;
   days?: number;
   signal?: string;
   label?: string;
+  what?: string;
+  days_after?: number;
   release?: 'manual' | 'auto';
   by?: string[];
 }
@@ -38,6 +40,12 @@ export function describeStep(s: Step, name: Names = (a) => a): string {
       return `Wait ${s.days} day${s.days === 1 ? '' : 's'}`;
     case 'wait_for':
       return `Wait until ${s.label?.trim() || s.signal || 'something happens'}`;
+    case 'wait_until': {
+      const extra = s.days_after ?? 0;
+      if (extra === 1) return "Wait until the purchase order's period has ended and 1 more day";
+      if (extra > 1) return `Wait until the purchase order's period has ended and ${extra} more days`;
+      return "Wait until the purchase order's period has ended";
+    }
     case 'pay':
       return s.release === 'auto'
         ? 'Paid automatically'
@@ -52,10 +60,17 @@ export const KIND: Record<StepType, string> = {
   approve: 'Approval',
   hold: 'Hold',
   wait_for: 'Wait for',
+  wait_until: 'Wait until',
   pay: 'Pay',
 };
 
-const ID_BASE: Record<StepType, string> = { approve: 'approve', hold: 'hold', wait_for: 'wait', pay: 'pay' };
+const ID_BASE: Record<StepType, string> = {
+  approve: 'approve',
+  hold: 'hold',
+  wait_for: 'wait',
+  wait_until: 'period',
+  pay: 'pay',
+};
 
 /** A new step of this kind, with an id no other step uses. */
 export function newStep(type: StepType, steps: Step[]): Step {
@@ -70,6 +85,8 @@ export function newStep(type: StepType, steps: Step[]): Step {
       return { id, type, days: 3 };
     case 'wait_for':
       return { id, type, signal: '', label: '' };
+    case 'wait_until':
+      return { id, type, what: 'po_period_end', days_after: 0 };
     case 'pay':
       return { id, type, release: 'manual', by: [] };
   }
@@ -92,7 +109,13 @@ export function signalKey(label: string): string {
  */
 export function problems(steps: Step[]): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const s of steps) {
+  const payIndex = steps.findIndex((s) => s.type === 'pay');
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i]!;
+    if (payIndex >= 0 && i > payIndex) {
+      out[s.id] = 'No step can come after Pay';
+      continue;
+    }
     switch (s.type) {
       case 'approve':
         if (s.require === 'all' && !s.approvers?.length) out[s.id] = 'Choose who must all approve';
@@ -105,6 +128,15 @@ export function problems(steps: Step[]): Record<string, string> {
         if (!s.label?.trim() && !s.signal) out[s.id] = 'Say what to wait for';
         else if (!/^[a-z0-9_]{1,60}$/.test(s.signal ?? ''))
           out[s.id] = 'The signal is 1–60 lowercase letters, digits or _';
+        break;
+      case 'wait_until':
+        if (s.what !== 'po_period_end') out[s.id] = 'Choose what date to wait for';
+        else if (
+          s.days_after !== undefined &&
+          (!Number.isInteger(s.days_after) || s.days_after < 0 || s.days_after > 60)
+        ) {
+          out[s.id] = 'Days after period ends must be 0 to 60';
+        }
         break;
       case 'pay':
         break;
@@ -161,6 +193,13 @@ export function clean(steps: Step[]): Step[] {
         return { id: s.id, type: s.type, days: s.days };
       case 'wait_for':
         return { id: s.id, type: s.type, signal: s.signal, ...(s.label?.trim() ? { label: s.label.trim() } : {}) };
+      case 'wait_until':
+        return {
+          id: s.id,
+          type: s.type,
+          what: s.what ?? 'po_period_end',
+          ...(s.days_after ? { days_after: s.days_after } : {}),
+        };
       case 'pay':
         return s.release === 'auto'
           ? { id: s.id, type: s.type, release: 'auto', by: [] }

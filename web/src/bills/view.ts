@@ -24,6 +24,7 @@ export const statuses = {
   ready_to_pay: 'Pays automatically',
   held: 'On hold',
   waiting_for: 'Waiting for a signal',
+  waiting_until: 'Waiting for period end',
   released: 'In payment',
   paid: 'Paid',
   rejected: 'Rejected',

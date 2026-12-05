@@ -54,9 +54,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   amount; `payable_cents` (one pure function, one server helper) is what transfers, limits,
   PO cover, declarations and card charges use. A disputed bill never auto-pays, and whoever
   opened the dispute doesn't release it. See `docs/disputes.md`.
-- **Where a bill stands is derived, never stored.** `workflow::evaluate` over approvals, signals
+- **Where a bill stands is derived, never stored.** `workflow::evaluate` over approvals, signals,
+  PO period ends (`wait_until` with `what: "po_period_end"` and `days_after` 0–60, evaluated
+  against the UTC date from `Cx::now` and requiring every live allocated PO to have a `period_end`)
   and the release gives the status every time. Commands check the evaluated status before acting.
-  Don't add a `status` column to shortcut this.
+  Don't add a `status` column to shortcut this. See `docs/workflows.md`.
 - **Bills pin their workflow version.** Workflow rows are never edited, only moved
   proposed → active → superseded (or declined). Editing a vendor's workflow never changes a bill
   already in flight.

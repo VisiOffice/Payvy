@@ -546,7 +546,14 @@ export function BillPage() {
                         <Text type="supporting">
                           · {STEP_STATE[s.state].label}
                           {s.at ? ` · ${date(s.at)}` : ''}
-                          {s.reason ? ` · ${s.reason}` : ''}
+                          {s.reason
+                            ? ` · ${s.reason}`
+                            : s.state === 'active' &&
+                                status === 'waiting_until' &&
+                                typeof p === 'object' &&
+                                typeof p?.reason === 'string'
+                              ? ` · ${p.reason}`
+                              : ''}
                         </Text>
                       </Text>
                     </li>

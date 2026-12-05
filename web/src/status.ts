@@ -7,11 +7,17 @@ const STATUS: Record<string, { label: string; variant: Variant }> = {
   ready_to_pay: { label: 'Pays automatically', variant: 'info' },
   held: { label: 'On hold', variant: 'neutral' },
   waiting_for: { label: 'Waiting', variant: 'neutral' },
+  waiting_until: { label: 'Waiting', variant: 'neutral' },
   released: { label: 'Released', variant: 'neutral' },
   paid: { label: 'Paid', variant: 'success' },
   rejected: { label: 'Rejected', variant: 'error' },
   void: { label: 'Void', variant: 'neutral' },
 };
+
+function shortCalendarDate(iso: string): string {
+  const d = new Date(`${iso.slice(0, 10)}T00:00:00`);
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
 
 /** A bill's evaluated status (or its closed state) as a badge. */
 export interface ReleaseContext {
@@ -19,8 +25,26 @@ export interface ReleaseContext {
   payment_bank?: string | null;
   released_to_card?: boolean;
   outside_payment?: { state: string } | null;
+  progress?: unknown;
 }
 export function billStatus(s: string, context?: ReleaseContext): { label: string; variant: Variant } {
+  if (s === 'waiting_until' && context && typeof context.progress === 'object' && context.progress !== null) {
+    const p = context.progress as { until?: string; days_after?: number; reason?: string };
+    if (typeof p.until === 'string') {
+      const when = shortCalendarDate(p.until);
+      const extra = typeof p.days_after === 'number' ? p.days_after : 0;
+      const label =
+        extra === 0
+          ? `Waiting until ${when}, after the period ends`
+          : extra === 1
+            ? `Waiting until ${when} (1 day after period ends)`
+            : `Waiting until ${when} (${extra} days after period ends)`;
+      return { label, variant: 'neutral' };
+    }
+    if (typeof p.reason === 'string' && p.reason) {
+      return { label: `Waiting · ${p.reason}`, variant: 'neutral' };
+    }
+  }
   if (s === 'released' && context) {
     if (context.payment_status === 'awaiting_bank_approval') {
       const bank = context.payment_bank;

@@ -122,7 +122,7 @@ const COLUMNS: TableColumn<BillRow>[] = [
   {
     key: 'status',
     header: 'Status',
-    width: pixel(235),
+    width: pixel(280),
     renderCell: (row) => {
       const s = row.badge;
       return <Badge label={s.label} variant={s.variant} />;

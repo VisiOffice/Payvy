@@ -9,6 +9,7 @@ import { describeStep, KIND, type Names, type Step, type StepType } from '../wor
 const INSERTABLE: { type: StepType; description: string }[] = [
   { type: 'approve', description: 'People sign off before it moves on' },
   { type: 'wait_for', description: 'Until something outside Payvy happens' },
+  { type: 'wait_until', description: "Until the purchase order's period has ended" },
   { type: 'hold', description: 'A number of days' },
 ];
 

@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::Cents;
@@ -27,6 +27,16 @@ pub struct Step {
     pub id: String,
     #[serde(flatten)]
     pub kind: StepKind,
+}
+
+/// Maximum extra days after a purchase order's period end in `wait_until`.
+pub const MAX_WAIT_UNTIL_DAYS_AFTER: u32 = 60;
+
+/// The supported `wait_until` target.
+pub const WAIT_UNTIL_PO_PERIOD_END: &str = "po_period_end";
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +61,14 @@ pub enum StepKind {
         signal: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+    },
+    /// Wait until a derived date has passed — currently `po_period_end`,
+    /// satisfied once the current UTC date is after the latest `period_end`
+    /// of the bill's live purchase-order allocations plus `days_after` (0–60).
+    WaitUntil {
+        what: String,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        days_after: u32,
     },
     /// The last step. `auto` makes the bill ready to pay as soon as it gets
     /// here; `manual` waits for a person in `by` (empty: any person) to
@@ -101,6 +119,10 @@ pub enum WorkflowError {
     BadHold(String),
     #[error("step {0}: signal must be 1-60 characters of a-z, 0-9 or _")]
     BadSignal(String),
+    #[error("step {0}: wait_until \"what\" must be \"po_period_end\"")]
+    BadWaitUntil(String),
+    #[error("step {0}: days_after must be 0 to 60")]
+    BadWaitUntilDays(String),
     #[error(
         "step {0}: its approvers are already needed by an earlier step, and one person gives a bill one approval; name someone else"
     )]
@@ -175,6 +197,14 @@ impl Workflow {
                         return Err(WorkflowError::BadSignal(id.clone()));
                     }
                 }
+                StepKind::WaitUntil { what, days_after } => {
+                    if what != WAIT_UNTIL_PO_PERIOD_END {
+                        return Err(WorkflowError::BadWaitUntil(id.clone()));
+                    }
+                    if *days_after > MAX_WAIT_UNTIL_DAYS_AFTER {
+                        return Err(WorkflowError::BadWaitUntilDays(id.clone()));
+                    }
+                }
                 StepKind::Pay { by, .. } => {
                     if by.iter().collect::<HashSet<_>>().len() != by.len() {
                         return Err(WorkflowError::DuplicateApprover(id.clone()));
@@ -202,7 +232,7 @@ impl Workflow {
             let label = step.describe().replace('"', "'");
             let shape = match step.kind {
                 StepKind::Pay { .. } => format!("{node}[[\"{label}\"]]"),
-                StepKind::Hold { .. } | StepKind::WaitFor { .. } => {
+                StepKind::Hold { .. } | StepKind::WaitFor { .. } | StepKind::WaitUntil { .. } => {
                     format!("{node}{{{{\"{label}\"}}}}")
                 }
                 StepKind::Approve { .. } => format!("{node}[\"{label}\"]"),
@@ -240,6 +270,11 @@ impl Step {
             StepKind::WaitFor { signal, label } => {
                 format!("Wait for {}", label.as_deref().unwrap_or(signal))
             }
+            StepKind::WaitUntil { days_after, .. } => match *days_after {
+                0 => "Wait until the purchase order's period has ended".to_owned(),
+                1 => "Wait until the purchase order's period has ended and 1 more day".to_owned(),
+                n => format!("Wait until the purchase order's period has ended and {n} more days"),
+            },
             StepKind::Pay {
                 release: Release::Auto,
                 ..
@@ -299,6 +334,13 @@ pub struct FundedMark {
     pub at: DateTime<Utc>,
 }
 
+/// Period-end fact from one live purchase order allocated to a bill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoPeriodEnd {
+    pub po_number: String,
+    pub period_end: Option<NaiveDate>,
+}
+
 /// Everything evaluation needs to know about one open bill.
 #[derive(Debug, Clone)]
 pub struct Facts<'a> {
@@ -332,6 +374,10 @@ pub struct Facts<'a> {
     /// latest live funding and when. Satisfies a `wait_for
     /// customer_funded` step the way the bill's own signal does.
     pub customer_funded: Option<FundedMark>,
+    /// Live purchase-order allocations' `period_end` dates for this bill
+    /// (empty when the bill has no live allocation). Used by `wait_until`
+    /// with `what: "po_period_end"`.
+    pub po_period_ends: &'a [PoPeriodEnd],
     /// The most an automatic pay step may pay without a person. A bill over
     /// it waits for a release, whatever its workflow says.
     pub auto_pay_limit: AutoPayLimit,
@@ -448,6 +494,17 @@ pub enum Status {
         step_id: String,
         signal: String,
     },
+    WaitingUntil {
+        step_id: String,
+        what: String,
+        /// Calendar date (UTC) on which this step becomes satisfied, when
+        /// known (i.e. every allocated PO has a `period_end`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<NaiveDate>,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        days_after: u32,
+        reason: String,
+    },
     AwaitingRelease {
         by: Vec<String>,
         /// Why an automatic pay step waits for a person instead, e.g.
@@ -467,6 +524,7 @@ impl Status {
             Status::AwaitingApproval { .. } => "awaiting_approval",
             Status::Held { .. } => "held",
             Status::WaitingFor { .. } => "waiting_for",
+            Status::WaitingUntil { .. } => "waiting_until",
             Status::AwaitingRelease { .. } => "awaiting_release",
             Status::ReadyToPay => "ready_to_pay",
             Status::Released { .. } => "released",
@@ -614,6 +672,76 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                     }
                 }
             }
+            StepKind::WaitUntil { what, days_after } => {
+                if facts.po_period_ends.is_empty() {
+                    status = Some(Status::WaitingUntil {
+                        step_id: step.id.clone(),
+                        what: what.clone(),
+                        until: None,
+                        days_after: *days_after,
+                        reason: "not matched to a purchase order".into(),
+                    });
+                    steps.push(progress(StepState::Active));
+                } else {
+                    let missing: Vec<&str> = facts
+                        .po_period_ends
+                        .iter()
+                        .filter(|p| p.period_end.is_none())
+                        .map(|p| p.po_number.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        let reason = if missing.len() == 1 {
+                            format!("PO {} has no period end", missing[0])
+                        } else {
+                            format!("POs {} have no period end", missing.join(", "))
+                        };
+                        status = Some(Status::WaitingUntil {
+                            step_id: step.id.clone(),
+                            what: what.clone(),
+                            until: None,
+                            days_after: *days_after,
+                            reason,
+                        });
+                        steps.push(progress(StepState::Active));
+                    } else {
+                        let latest_end = facts
+                            .po_period_ends
+                            .iter()
+                            .filter_map(|p| p.period_end)
+                            .max()
+                            .expect("non-empty allocations all have period_end");
+                        let target = latest_end + Duration::days(i64::from(*days_after));
+                        let ready_on = target + Duration::days(1);
+                        let today = facts.now.date_naive();
+                        if today > target {
+                            let ready_at = ready_on
+                                .and_hms_opt(0, 0, 0)
+                                .expect("valid midnight")
+                                .and_utc();
+                            cursor = cursor.max(ready_at);
+                            steps.push(progress(StepState::Done { at: cursor }));
+                        } else {
+                            let reason = match *days_after {
+                                0 => format!("waiting until {ready_on}, after the period ends"),
+                                1 => format!(
+                                    "waiting until {ready_on} (1 day after the period ends)"
+                                ),
+                                n => format!(
+                                    "waiting until {ready_on} ({n} days after the period ends)"
+                                ),
+                            };
+                            status = Some(Status::WaitingUntil {
+                                step_id: step.id.clone(),
+                                what: what.clone(),
+                                until: Some(ready_on),
+                                days_after: *days_after,
+                                reason,
+                            });
+                            steps.push(progress(StepState::Active));
+                        }
+                    }
+                }
+            }
             StepKind::Pay { release, by } => match facts.released_at {
                 Some(at) => {
                     status = Some(Status::Released { at });
@@ -714,6 +842,7 @@ mod tests {
             card_conflict: None,
             disputed: None,
             customer_funded: None,
+            po_period_ends: &[],
             auto_pay_limit: AutoPayLimit::effective(None, None),
             now: t(now),
         }
@@ -963,5 +1092,219 @@ mod tests {
         assert!(check_auto_pay_limit(-1).is_err());
         assert!(check_auto_pay_limit(MAX_AUTO_PAY_LIMIT_CENTS + 1).is_err());
         assert!(check_auto_pay_limit(0).is_ok());
+    }
+
+    #[test]
+    fn wait_until_po_period_end_boundaries_days_after_and_multiple_pos() {
+        let auto_wf = |days_after: u32| {
+            wf(json!({"steps": [
+                {"id": "period", "type": "wait_until", "what": "po_period_end", "days_after": days_after},
+                {"id": "pay", "type": "pay", "release": "auto"}
+            ]}))
+        };
+        fn at_date(y: i32, m: u32, d: u32) -> DateTime<Utc> {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc()
+        }
+        fn make_facts(pos: &[PoPeriodEnd], now: DateTime<Utc>) -> Facts<'_> {
+            Facts {
+                amount_cents: 10_000,
+                received_at: at_date(2026, 12, 1),
+                approvals: &[],
+                signals: &[],
+                released_at: None,
+                release_by_person: false,
+                payable_by_override: false,
+                declared_paid_outside: None,
+                card_conflict: None,
+                disputed: None,
+                customer_funded: None,
+                po_period_ends: pos,
+                auto_pay_limit: AutoPayLimit::effective(None, None),
+                now,
+            }
+        }
+
+        let w0 = auto_wf(0);
+        // 1. No allocation -> not matched to a purchase order.
+        let p = evaluate(&w0, &make_facts(&[], at_date(2026, 12, 31)));
+        assert_eq!(
+            p.status,
+            Status::WaitingUntil {
+                step_id: "period".into(),
+                what: "po_period_end".into(),
+                until: None,
+                days_after: 0,
+                reason: "not matched to a purchase order".into(),
+            }
+        );
+
+        // 2. PO with no period_end -> names the PO.
+        let missing_po = [PoPeriodEnd {
+            po_number: "PO-404".into(),
+            period_end: None,
+        }];
+        let p = evaluate(&w0, &make_facts(&missing_po, at_date(2026, 12, 31)));
+        assert_eq!(
+            p.status,
+            Status::WaitingUntil {
+                step_id: "period".into(),
+                what: "po_period_end".into(),
+                until: None,
+                days_after: 0,
+                reason: "PO PO-404 has no period end".into(),
+            }
+        );
+
+        // 3. Single PO ending Dec 27: before (Dec 26), on (Dec 27), after (Dec 28).
+        let dec27 = [PoPeriodEnd {
+            po_number: "PO-1".into(),
+            period_end: NaiveDate::from_ymd_opt(2026, 12, 27),
+        }];
+        for (y, m, d) in [(2026, 12, 26), (2026, 12, 27)] {
+            let p = evaluate(&w0, &make_facts(&dec27, at_date(y, m, d)));
+            assert_eq!(
+                p.status,
+                Status::WaitingUntil {
+                    step_id: "period".into(),
+                    what: "po_period_end".into(),
+                    until: NaiveDate::from_ymd_opt(2026, 12, 28),
+                    days_after: 0,
+                    reason: "waiting until 2026-12-28, after the period ends".into(),
+                }
+            );
+        }
+        let ready = evaluate(&w0, &make_facts(&dec27, at_date(2026, 12, 28)));
+        assert_eq!(ready.status, Status::ReadyToPay);
+        assert!(matches!(ready.steps[0].state, StepState::Done { .. }));
+
+        // 4. days_after = 5 on Dec 27 -> target Jan 1 -> still waiting on Jan 1, ready Jan 2.
+        let w5 = auto_wf(5);
+        let p = evaluate(&w5, &make_facts(&dec27, at_date(2027, 1, 1)));
+        assert_eq!(
+            p.status,
+            Status::WaitingUntil {
+                step_id: "period".into(),
+                what: "po_period_end".into(),
+                until: NaiveDate::from_ymd_opt(2027, 1, 2),
+                days_after: 5,
+                reason: "waiting until 2027-01-02 (5 days after the period ends)".into(),
+            }
+        );
+        assert_eq!(
+            evaluate(&w5, &make_facts(&dec27, at_date(2027, 1, 2))).status,
+            Status::ReadyToPay
+        );
+
+        // 5. Several POs with different ends: the latest governs; if any has no period_end, wait and name it.
+        let two_pos = [
+            PoPeriodEnd {
+                po_number: "PO-EARLY".into(),
+                period_end: NaiveDate::from_ymd_opt(2026, 12, 15),
+            },
+            PoPeriodEnd {
+                po_number: "PO-LATE".into(),
+                period_end: NaiveDate::from_ymd_opt(2026, 12, 31),
+            },
+        ];
+        assert!(matches!(
+            evaluate(&w0, &make_facts(&two_pos, at_date(2026, 12, 31))).status,
+            Status::WaitingUntil {
+                until: Some(d),
+                ..
+            } if d == NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+        ));
+        assert_eq!(
+            evaluate(&w0, &make_facts(&two_pos, at_date(2027, 1, 1))).status,
+            Status::ReadyToPay
+        );
+
+        let mixed = [
+            PoPeriodEnd {
+                po_number: "PO-HAS-END".into(),
+                period_end: NaiveDate::from_ymd_opt(2026, 12, 10),
+            },
+            PoPeriodEnd {
+                po_number: "PO-OPEN".into(),
+                period_end: None,
+            },
+        ];
+        assert_eq!(
+            evaluate(&w0, &make_facts(&mixed, at_date(2027, 1, 10))).status,
+            Status::WaitingUntil {
+                step_id: "period".into(),
+                what: "po_period_end".into(),
+                until: None,
+                days_after: 0,
+                reason: "PO PO-OPEN has no period end".into(),
+            }
+        );
+
+        // 6. Describe & mermaid.
+        assert_eq!(
+            w0.steps[0].describe(),
+            "Wait until the purchase order's period has ended"
+        );
+        assert_eq!(
+            auto_wf(1).steps[0].describe(),
+            "Wait until the purchase order's period has ended and 1 more day"
+        );
+        assert_eq!(
+            w5.steps[0].describe(),
+            "Wait until the purchase order's period has ended and 5 more days"
+        );
+        assert!(w0.mermaid().contains("s0{{\"Wait until"));
+    }
+
+    #[test]
+    fn wait_until_validation_rules() {
+        let bad = |v: serde_json::Value| {
+            serde_json::from_value::<Workflow>(v)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+        };
+        assert_eq!(
+            bad(json!({"steps": [
+                {"id": "w", "type": "wait_until", "what": "due_date"},
+                {"id": "pay", "type": "pay"}
+            ]})),
+            WorkflowError::BadWaitUntil("w".into())
+        );
+        assert_eq!(
+            bad(json!({"steps": [
+                {"id": "w", "type": "wait_until", "what": "po_period_end", "days_after": 61},
+                {"id": "pay", "type": "pay"}
+            ]})),
+            WorkflowError::BadWaitUntilDays("w".into())
+        );
+        assert_eq!(
+            bad(json!({"steps": [
+                {"id": "pay", "type": "pay"},
+                {"id": "w", "type": "wait_until", "what": "po_period_end"}
+            ]})),
+            WorkflowError::PayNotLast
+        );
+        // 0 and 60 are valid; omitting days_after defaults to 0.
+        for days in [0, 60] {
+            wf(json!({"steps": [
+                {"id": "w", "type": "wait_until", "what": "po_period_end", "days_after": days},
+                {"id": "pay", "type": "pay"}
+            ]}));
+        }
+        let omitted = wf(json!({"steps": [
+            {"id": "w", "type": "wait_until", "what": "po_period_end"},
+            {"id": "pay", "type": "pay"}
+        ]}));
+        assert_eq!(
+            omitted.steps[0].kind,
+            StepKind::WaitUntil {
+                what: "po_period_end".into(),
+                days_after: 0
+            }
+        );
     }
 }
