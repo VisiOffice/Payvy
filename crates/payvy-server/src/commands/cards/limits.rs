@@ -186,6 +186,22 @@ async fn prepare(
     let bank = client(cx, &k).await?;
     let converting = matches!(change, Change::Convert(_));
     let pending = db::pending(&mut cx.tx, id).await?;
+    for a in &pending {
+        if !db::claim(&mut cx.tx, a.id).await? {
+            // The boundary worker and a manual sync can observe the same expiry.
+            // The sender already owns this exact limit. Let it finish without
+            // holding its payment lock or mistaking its pending POST for refusal.
+            if matches!(change, Change::Sync(_))
+                && target(cx, id).await?.limit_cents == a.new_target
+            {
+                result["card_reconcile_pending"] = json!(true);
+                return Ok(None);
+            }
+            return Err(CommandError::Conflict(
+                "A card limit update is in progress. Try again when it finishes.".into(),
+            ));
+        }
+    }
     let last = db::latest_applied(&mut cx.tx, id).await?;
     let snapshot = match change {
         // A pre-lock read can confirm a no-op. Never use it to settle an
@@ -246,11 +262,6 @@ async fn prepare(
         .await?;
     }
     for a in pending {
-        if !db::claim(&mut cx.tx, a.id).await? {
-            return Err(CommandError::Conflict(
-                "A card limit update is in progress. Try again when it finishes.".into(),
-            ));
-        }
         finish(cx, &a, observed == daily(a.new_target)).await?;
     }
     let wanted = target(cx, id).await?.limit_cents;

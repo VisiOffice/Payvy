@@ -801,10 +801,26 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     assert_eq!(limit(), 10000);
     let more = bill(&db, &another, "SECOND", 2500, "2027-01-20").await;
     bank.0.lock().unwrap().lose_update_response = true;
-    assert_eq!(release(&db, &more).await["card_plan"]["state"], "unknown");
+    let unclear = release(&db, &more).await;
+    assert_eq!(unclear["card_plan"]["state"], "unknown");
     assert_eq!(limit(), 12500);
     bank.0.lock().unwrap().lose_update_response = false;
     let before = bank.0.lock().unwrap().limit_writes;
+    // Another sender owns this checkpoint. Sync can record observations but
+    // must leave the in-flight update for its owner to settle.
+    let attempt = serde_json::from_value(unclear["card_funding"]["id"].clone()).unwrap();
+    let mut sender = db.state.store.begin(admin.org_id).await.unwrap();
+    assert!(
+        payvy_store::cards::funding::claim(&mut sender, attempt)
+            .await
+            .unwrap()
+    );
+    assert_eq!(sync(&db).await["card_reconcile_pending"], true);
+    assert_eq!(
+        get_bill(&db, &more).await["card_funding"]["state"],
+        "unknown"
+    );
+    sender.rollback().await.unwrap();
     sync(&db).await;
     assert_eq!(
         get_bill(&db, &more).await["card_funding"]["state"],

@@ -6,11 +6,11 @@ import { agent, bill, state, vendor } from './api';
 import fs from 'node:fs';
 import { TEST_CLOCK } from './env';
 
-async function personCommand(page: Page, command: string, input: object) {
+async function personCommand(page: Page, command: string, input: object, check = expect) {
   const res = await page.request.post(`/api/commands/${command}`, {
     headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input },
   });
-  expect(res.ok(), await res.text()).toBeTruthy();
+  check(res.ok(), await res.text()).toBeTruthy();
 }
 
 async function charge(id: string, dollars: number) {
@@ -104,7 +104,7 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     expect(issued.last_four).toBe('8402');
     const response = await fetch(`${state().mercuryUrl}/test/charge`, {method:'POST',body:JSON.stringify({id:'declined-before-release',cardId:issued.id,amount:-0.01})});
     expect(response.status).toBe(422);
-    const vendorRecord = await agent<{cards: {site_ids: string[]}[]}>('vendor.get',{vendor_id:vendorId});
+    const vendorRecord = await agent<{cards: {id: string; site_ids: string[]}[]}>('vendor.get',{vendor_id:vendorId});
     expect(vendorRecord.cards[0]?.site_ids).toEqual([site.site.id]);
 
     const proposal = await agent<{proposal_id:string}>('workflow.propose', {vendor_id:vendorId, workflow:{steps:[{id:'pay',type:'pay',release:'manual'}]}});
@@ -129,7 +129,16 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     expect((await purchase('too-much-inside',100)).status).toBe(422);
     now = new Date(authorizedAt.getTime() + 24*60*60*1000).toISOString();
     fs.writeFileSync(TEST_CLOCK, now);
-    await agent('card.sync', {});
+    // The boundary worker and a manual sync can observe the same expiry.
+    await Promise.all([
+      agent('card.sync', {}),
+      agent('card.reconcile', {vendor_card_id: vendorRecord.cards[0]!.id}),
+    ]);
+    // An overlapping sync can return while the worker still owns the limit update.
+    await expect.poll(async () => {
+      const {cards} = await agent<{cards: {id: string; last_limit_cents: number}[]}>('vendor.get', {vendor_id: vendorId});
+      return cards.find(c => c.id === vendorRecord.cards[0]!.id)?.last_limit_cents;
+    }).toBe(7000);
     await page.goto(`/vendors/${vendorId}?tab=payment`);
     await expect(page.getByText('$70.00 daily', {exact:true})).toBeVisible();
     expect((await purchase('too-much-after-expiry',100)).status).toBe(422);
@@ -145,7 +154,7 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     expect((await purchase('after-pairing',0.01)).status).toBe(422);
   } finally {
     fs.rmSync(TEST_CLOCK, {force:true});
-    await personCommand(page, 'bank.disconnect', {provider:'mercury'});
-    if (!settings.enabled) await personCommand(page, 'po.configure', {enabled:false});
+    await personCommand(page, 'bank.disconnect', {provider:'mercury'}, expect.soft);
+    if (!settings.enabled) await personCommand(page, 'po.configure', {enabled:false}, expect.soft);
   }
 });
