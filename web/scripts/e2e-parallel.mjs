@@ -29,6 +29,8 @@ function runLane(i) {
       PAYVY_E2E_PORT: String(port),
       PAYVY_E2E_MODEL_PORT: String(port + 1),
       PAYVY_E2E_BANK_PORT: String(port + 2),
+      // The fake OIDC provider (sso.spec.ts) binds a port per lane too.
+      PAYVY_E2E_OIDC_PORT: String(port + 3),
       // Only lane 0 runs the Cloudflare edge (edge.spec.ts skips elsewhere).
       ...(i === 0 && process.env.PAYVY_E2E_EDGE_PORT
         ? { PAYVY_E2E_EDGE_PORT: process.env.PAYVY_E2E_EDGE_PORT }
