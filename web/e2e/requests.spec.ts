@@ -45,7 +45,7 @@ test('a vendor owner requests a new vendor, an admin approves and creates it', a
     await vera.goto('/sign-in');
     await vera.getByLabel('Work email').fill('vera-owner@example.com');
     await vera.getByRole('button', { name: 'Email me a link' }).click();
-    await vera.goto(await linkAfter(state().serverLog, mark));
+    await vera.goto(await linkAfter(state().serverLog, mark, 10_000, 'vera-owner@example.com'));
     await expect(vera.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
 
     // Only Waiting on you, Requests and Vendors; nothing company-wide.

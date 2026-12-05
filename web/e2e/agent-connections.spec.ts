@@ -150,7 +150,7 @@ test.describe('signed out', () => {
     await page.getByRole('button', { name: 'Email me a link' }).click();
     await expect(page.getByText(`Check ${PERSON.email}`)).toBeVisible();
 
-    const link = await linkAfter(log, mark);
+    const link = await linkAfter(log, mark, 10_000, 'robert@example.com');
     await page.goto(link);
 
     await expect(page).toHaveURL(/\/connect\/authorize\?/);

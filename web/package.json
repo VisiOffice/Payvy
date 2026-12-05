@@ -9,7 +9,7 @@
     "deploy": "wrangler deploy --env=''",
     "deploy:check": "wrangler deploy --env='' --dry-run",
     "dev:edge": "wrangler dev --env local",
-    "e2e": "pnpm build && cargo build -q -p payvy-server && playwright test",
+    "e2e": "pnpm build && cargo build -q -p payvy-server && node scripts/e2e-parallel.mjs",
     "e2e:only": "playwright test",
     "gen:api": "cargo run -q -p payvy-server --bin payvy -- commands > src/api/commands.json && node scripts/gen-api.mjs",
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs"

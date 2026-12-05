@@ -121,7 +121,7 @@ test('two people: proposer waits for someone else, and the second person accepts
     await second.goto('/sign-in');
     await second.getByLabel('Work email').fill('second-releaser@example.com');
     await second.getByRole('button', { name: 'Email me a link' }).click();
-    await second.goto(await linkAfter(state().serverLog, mark));
+    await second.goto(await linkAfter(state().serverLog, mark, 10_000, 'second-releaser@example.com'));
     await expect(second.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
     const card = second.locator('div')
       .filter({ has: second.getByText('Two-person payee vendor', { exact: true }) })

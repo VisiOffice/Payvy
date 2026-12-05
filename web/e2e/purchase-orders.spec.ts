@@ -72,6 +72,12 @@ test('an admin turns purchase orders on, a bill is matched to one, and turning t
     await expect(off).toBeChecked();
     await off.click();
     await expect(off).not.toBeChecked();
+    // The switch shows off before the save lands; wait for the server
+    // to agree, or the next page can still read features as on.
+    await expect.poll(async () => {
+      const r = await page.request.post('/api/commands/po.settings', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: {} } });
+      return ((await r.json()) as { result: { enabled: boolean } }).result.enabled;
+    }).toBe(false);
   }
   await page.getByRole('link', { name: 'Back to app' }).click();
   await expect(poNav(page)).toHaveCount(0);

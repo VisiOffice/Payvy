@@ -47,6 +47,7 @@ test('Ramp OAuth stages funding selection, confirms replacement, and maps a spec
   expect(replay.status()).toBe(409);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`/vendors/${vendorId}`);
+  await expect(page.getByRole('tab').first()).toBeVisible();
   await page.getByRole('tab', { name: /^Payment/ }).click();
   await page.getByLabel('Search Ramp vendors').fill('Ramp');
   await page.getByRole('button', { name: 'Search Ramp', exact: true }).click();
@@ -65,7 +66,11 @@ test('Ramp OAuth stages funding selection, confirms replacement, and maps a spec
     .filter({ has: page.getByRole('button', { name: 'Accept', exact: true }) }).last();
   await card.getByRole('button', { name: 'Accept', exact: true }).click();
   await page.goto(`/vendors/${vendorId}`);
+  // The tab list renders once the vendor has loaded; clicking before
+  // that races the re-render and the click can be lost.
+  await expect(page.getByRole('tab').first()).toBeVisible();
   await page.getByRole('tab', { name: /^Payment/ }).click();
+  await expect(page.getByRole('tab', { name: /^Payment/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByText('Accepted by', { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);

@@ -32,6 +32,9 @@ test('vendor #workflow opens Workflow tab, and Add bank details link lands on Pa
   try {
     // 1. /vendors/:id#workflow lands directly on the Workflow tab.
     await page.goto(`/vendors/${vendorId}#workflow`);
+    // The tab list renders once the vendor has loaded; wait for the
+    // page itself before asking about its tabs.
+    await expect(page.getByRole('tab').first()).toBeVisible();
     const workflowTab = page.getByRole('tab', { name: /^Workflow/ });
     await expect(workflowTab).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByRole('button', { name: 'Close editor', exact: true })).toBeVisible();

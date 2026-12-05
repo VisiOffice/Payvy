@@ -31,7 +31,7 @@ test('roles combine, restrict real sessions, and update without signing in again
     await clerk.goto('/sign-in');
     await clerk.getByLabel('Work email').fill('role-clerk@example.com');
     await clerk.getByRole('button', { name: 'Email me a link' }).click();
-    await clerk.goto(await linkAfter(state().serverLog, mark));
+    await clerk.goto(await linkAfter(state().serverLog, mark, 10_000, 'role-clerk@example.com'));
     await expect(clerk.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
     await clerk.goto('/settings/people');
     await expect(clerk.getByRole('button', { name: 'Add person', exact: true })).toHaveCount(0);
