@@ -3,6 +3,7 @@ pub mod bill_batch_worker;
 pub mod billing;
 pub mod commands;
 pub mod confirm;
+pub mod dns;
 pub mod emails;
 pub mod entitlements;
 pub mod eval;
@@ -14,12 +15,14 @@ pub mod mcp;
 pub mod mercury_webhook;
 pub mod notification_worker;
 pub mod oauth;
+pub mod oidc;
 pub mod operator;
 pub mod page_count;
 pub mod payment_worker;
 pub mod secrets;
 pub mod sigv4;
 pub mod source_text;
+pub mod sso_auth;
 pub mod webhook_delivery;
 pub mod webhook_worker;
 
@@ -59,6 +62,8 @@ pub struct Actor {
     pub connection_id: Option<Uuid>,
     /// Granted OAuth scopes when `connection_id` is `Some`.
     pub scopes: Option<Vec<String>>,
+    /// Set when this caller's current browser session came from an SSO connection.
+    pub sso_connection_id: Option<Uuid>,
 }
 
 impl Actor {
@@ -72,6 +77,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            sso_connection_id: None,
         }
     }
 
@@ -84,6 +90,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            sso_connection_id: None,
         }
     }
 
@@ -96,6 +103,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            sso_connection_id: None,
         }
     }
 
@@ -114,12 +122,19 @@ impl Actor {
             key_id: None,
             connection_id: Some(connection_id),
             scopes: Some(scopes),
+            sso_connection_id: None,
         }
     }
 
     /// The `api_keys` row this caller authenticated as.
     pub fn with_key(mut self, key_id: Uuid) -> Self {
         self.key_id = Some(key_id);
+        self
+    }
+
+    /// Marks this person caller as authenticated via the given SSO connection.
+    pub fn with_sso_connection(mut self, sso_connection_id: Uuid) -> Self {
+        self.sso_connection_id = Some(sso_connection_id);
         self
     }
 
@@ -191,6 +206,10 @@ pub struct AppState {
     pub mcp_allowed_origins: Arc<Vec<String>>,
     /// Per-address sliding-window rate limiter for `/oauth/register` and `/oauth/token`.
     pub oauth_limiter: Arc<oauth::RateLimiter>,
+    /// Bounded JWKS cache for OIDC single sign-on ID token verification.
+    pub jwks_cache: oidc::JwksCache,
+    /// Injectable DNS TXT resolver for `sso.domain_verify`.
+    pub txt_resolver: Arc<dyn dns::TxtResolver>,
 }
 
 /// Paying through the customer's bank: the key bank tokens are sealed with,
@@ -279,7 +298,14 @@ impl AppState {
                     .collect(),
             ),
             oauth_limiter: Arc::new(oauth::RateLimiter::default()),
+            jwks_cache: oidc::JwksCache::new(),
+            txt_resolver: Arc::new(dns::SystemTxtResolver),
         }
+    }
+
+    pub fn with_txt_resolver(mut self, resolver: Arc<dyn dns::TxtResolver>) -> Self {
+        self.txt_resolver = resolver;
+        self
     }
 
     pub fn with_mcp_allowed_origins(mut self, origins: Vec<String>) -> Self {
@@ -436,6 +462,7 @@ pub fn router(state: AppState) -> Router {
         .merge(operator_routes)
         .merge(webhooks)
         .merge(auth::routes())
+        .merge(sso_auth::routes())
         .merge(oauth::routes())
         .with_state(state);
     match web_dir {
@@ -572,6 +599,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
                 key_id: Some(key_id),
                 connection_id: None,
                 scopes: None,
+                sso_connection_id: None,
             }),
             Ok(None) if state.auth.is_some() => {
                 let now = (state.clock)();
@@ -651,6 +679,7 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 key_id: Some(key_id),
                 connection_id: None,
                 scopes: None,
+                sso_connection_id: None,
             }),
             Err(e) => {
                 tracing::error!("api key lookup: {e:#}");
@@ -661,7 +690,13 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
         // header (a cross-site form can't add one).
         None if req.headers().contains_key(auth::CLIENT_HEADER) => {
             match auth::signed_in(&state, req.headers()).await {
-                Ok(s) => s.map(|s| Actor::person(s.person.org_id, s.person.actor)),
+                Ok(s) => s.map(|s| {
+                    let mut a = Actor::person(s.person.org_id, s.person.actor);
+                    if let Some(cid) = s.sso_connection_id {
+                        a = a.with_sso_connection(cid);
+                    }
+                    a
+                }),
                 Err(e) => {
                     tracing::error!("session lookup: {e:#}");
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();

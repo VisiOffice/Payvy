@@ -57,6 +57,15 @@ export interface ClickToCopy {
   ui: ReactNode;
 }
 
+/** The system clipboard too, where the browser allows it; otherwise the copy stays in the app. */
+export function toSystemClipboard(text: string) {
+  try {
+    void navigator.clipboard?.writeText(text).catch(() => {});
+  } catch {
+    // Not allowed here.
+  }
+}
+
 /**
  * The state of click-to-copy on one document. `editable` is false when the
  * form can't change (filed, locked, or no bill.create): clicking text still
@@ -135,12 +144,7 @@ export function useClickToCopy(editable: boolean, fill: (key: FillKey, text: str
   const onCopy = (raw: string) => {
     const text = raw.trim();
     if (!text) return;
-    // The system clipboard too, where the browser allows it.
-    try {
-      void navigator.clipboard?.writeText(text).catch(() => {});
-    } catch {
-      // Not allowed here: the copy stays in the app.
-    }
+    toSystemClipboard(text);
     if (editable && target && !clip) {
       put(target, text);
       setTarget(null);

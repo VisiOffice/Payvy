@@ -44,7 +44,16 @@ test('two bills pay together as one payment, or separately when chosen', async (
     await page.getByRole('button', { name: 'Release…' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByRole('combobox', { name: /Payment for Together Vendor/ })).toContainText('One payment of $300.00');
-    await expect(dialog.getByText(/TG-\d \$100\.00|TG-\d \$200\.00/).first()).toBeVisible();
+    const invoices = dialog.getByRole('table', { name: 'Invoices for Together Vendor' });
+    await expect(invoices.getByRole('columnheader', { name: 'Amount' })).toBeVisible();
+    await expect(invoices.getByRole('row').filter({ hasText: 'TG-1' })).toContainText('$100.00');
+    await expect(invoices.getByRole('row').filter({ hasText: 'TG-2' })).toContainText('$200.00');
+    await expect(dialog.getByText(/Fake Bank Recipient/)).toHaveCount(1);
+    await expect(dialog.getByText('1 payment to 1 payee')).toBeVisible();
+    await page.setViewportSize({ width: 360, height: 740 });
+    await expect(dialog.getByRole('button', { name: 'Release 2 bills' })).toBeInViewport();
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
     await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
     await expect(dialog.getByText('Released as one payment').first()).toBeVisible();
     await dialog.getByRole('button', { name: 'Done' }).click();
@@ -78,6 +87,7 @@ test('two bills pay together as one payment, or separately when chosen', async (
     const dialog2 = page.getByRole('dialog');
     await dialog2.getByRole('combobox', { name: /Payment for Together Vendor/ }).click();
     await page.getByRole('option', { name: 'Separate payments' }).click();
+    await expect(dialog2.getByText('2 payments to 1 payee')).toBeVisible();
     await dialog2.getByRole('button', { name: 'Release 2 bills' }).click();
     await expect(dialog2.getByText('Released', { exact: true }).first()).toBeVisible();
     await dialog2.getByRole('button', { name: 'Done' }).click();

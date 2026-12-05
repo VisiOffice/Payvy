@@ -1785,7 +1785,7 @@ async fn a_hosted_company_pays_only_while_its_plan_includes_payments() {
         .clone();
     assert_eq!(
         plan,
-        json!({ "hosted": true, "provisional": true, "reader": false, "payments": false })
+        json!({ "hosted": true, "provisional": true, "reader": false, "payments": false, "sso": false })
     );
 
     // A token issued while payments are on is refused once they lapse.
@@ -1976,7 +1976,7 @@ async fn self_hosted_has_no_plans() {
         .clone();
     assert_eq!(
         plan,
-        json!({ "hosted": false, "reader": true, "payments": true })
+        json!({ "hosted": false, "reader": true, "payments": true, "sso": true })
     );
     release(&db, &b).await;
     assert_eq!(fake.posts().len(), 1);

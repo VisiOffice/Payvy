@@ -40,43 +40,53 @@ html[data-astryx-theme='neutral'], [data-astryx-theme='neutral'] {
   --text-heading-2-weight: 600;
 }
 body { -webkit-font-smoothing: antialiased; }
-.payvy-shell .astryx-side-nav { padding: 12px 8px; }
+.payvy-shell .astryx-side-nav { padding: 8px; }
 @media (min-width: 768px) {
-  .payvy-shell .astryx-side-nav { width: 236px; }
+  .payvy-shell .astryx-side-nav { width: 256px; }
 }
 .payvy-shell .astryx-side-nav-heading { padding: 8px 8px 28px; }
 .payvy-shell .astryx-side-nav[data-mode='topbar'] .astryx-side-nav-heading { padding: 0 8px; }
-.payvy-company-menu { width: 100%; padding: 0 0 20px; }
+.payvy-company-menu { width: 100%; padding: 0 0 8px; }
 .payvy-company-switcher {
-  display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px;
-  background: transparent; color: var(--color-text-primary); border-radius: 7px;
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 48px; padding: 8px;
+  background: transparent; color: var(--color-text-primary); border-radius: 8px;
   text-align: left; font: inherit; cursor: pointer;
 }
 .payvy-company-switcher:hover, .payvy-company-switcher[aria-expanded='true'] { background: var(--color-background-muted); }
 .payvy-company-switcher:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 .payvy-company-switcher > svg { flex-shrink: 0; color: var(--color-text-secondary); }
-.payvy-company-label { display: grid; gap: 3px; flex: 1; min-width: 0; }
+.payvy-company-label { display: grid; gap: 0; flex: 1; min-width: 0; line-height: 1.25; }
 .payvy-company-label strong { font-size: 14px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.payvy-company-label > span { font-size: 11px; color: var(--color-text-secondary); }
+.payvy-company-label > span { font-size: 12px; color: var(--color-text-secondary); }
 .payvy-shell .astryx-side-nav[data-mode='topbar'] { padding: 0 8px; }
 .payvy-shell .astryx-side-nav[data-mode='topbar'] .payvy-company-menu { padding: 0; }
 .payvy-company-mark {
   display: grid; place-content: center; width: 32px; height: 32px;
-  background: var(--color-accent-muted); color: var(--color-text-accent);
-  border: 1px solid var(--color-border); border-radius: 8px;
+  background: var(--color-accent); color: var(--color-on-accent, #fff);
+  border-radius: 8px;
   font-size: 12px; font-weight: 600; line-height: 1; flex-shrink: 0;
 }
-.payvy-shell .astryx-side-nav-item { margin-bottom: 4px; }
+/* The navigation reads as one quiet list: 32px rows 4px apart, 14px labels,
+   16px icons, small muted group names, and the current page marked by a
+   neutral fill and weight, not colour. */
+.payvy-shell .astryx-side-nav-item { margin-bottom: 4px; font-weight: 450; letter-spacing: -0.005em; }
+.payvy-shell .astryx-side-nav-item > svg, .payvy-shell .astryx-side-nav-item [aria-hidden] > svg { width: 16px; height: 16px; }
 .payvy-shell .astryx-side-nav-item[aria-current='page'] {
-  background: var(--color-accent-muted); color: var(--color-text-accent); border-radius: 6px;
+  background: var(--color-neutral); color: var(--color-text-primary); border-radius: 6px; font-weight: 550;
 }
+.payvy-shell .astryx-side-nav-section > :first-child {
+  display: flex; align-items: center; height: 32px; padding: 0 8px;
+  font-size: 12px; font-weight: 500; color: var(--color-text-secondary);
+}
+.payvy-shell .astryx-side-nav-section > :first-child * { font: inherit; color: inherit; }
+.payvy-shell .astryx-side-nav-section + .astryx-side-nav-section { margin-top: 8px; }
 .payvy-nav-count, .payvy-count {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 21px; height: 21px; padding: 0 5px; border-radius: 5px;
   background: var(--color-neutral); color: var(--color-text-secondary); font-size: 11px;
   font-weight: 600; font-variant-numeric: tabular-nums;
 }
-.payvy-nav-footer { border-top: 1px solid var(--color-border); padding-top: 8px; width: 100%; }
+.payvy-nav-footer { width: 100%; }
 .payvy-account-switcher .payvy-avatar, .payvy-account-header .payvy-avatar { width: 32px; height: 32px; border-radius: 8px; font-size: 12px; }
 .payvy-account-switcher .payvy-company-label > span, .payvy-account-header .payvy-company-label > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .payvy-account-header { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-bottom: 1px solid var(--color-border); }
@@ -334,7 +344,8 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-inbox-table th { background: var(--color-background-muted); color: var(--color-text-secondary); font-size: 11px; font-weight: 500; padding: 8px 12px; white-space: nowrap; }
 .payvy-inbox-table td { padding: 10px 12px; border-top: 1px solid var(--color-border); vertical-align: top; }
 .payvy-inbox-table td > span, .payvy-inbox-table td > .payvy-muted { display: block; }
-.payvy-inbox-table tr:hover td { background: var(--color-background-muted); }
+.payvy-inbox-table tbody tr { cursor: pointer; }
+.payvy-inbox-table tbody tr:hover td, .payvy-inbox-table tbody tr:focus-within td { background: var(--color-background-muted); }
 .payvy-inbox-table .payvy-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* Extra width goes to the vendor and invoices; amount, due, needs and received keep their size. */
 .payvy-inbox-table th:nth-child(1) { width: 45%; }
@@ -487,7 +498,7 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-batch-parts li[data-state="reading"] > span:last-child { color: var(--color-text-secondary); }
 
 /* Settings: its own nav (Back to app, then groups) and a centred column. */
-.payvy-settings-back { width: 100%; padding: 0 0 16px; }
+.payvy-settings-back { width: 100%; padding: 4px 0 8px; }
 .payvy-settings-back .astryx-side-nav-item { color: var(--color-text-secondary); }
 .payvy-settings .payvy-page { max-width: 760px; }
 .payvy-settings-group { display: grid; gap: 12px; }
@@ -615,6 +626,10 @@ body { -webkit-font-smoothing: antialiased; }
 
 /* Bill list controls stay visible while a wide table scrolls within its own frame. */
 .payvy-bill-tabs { min-width: 0; max-width: 100%; overflow-x: auto; }
+/* The count sits after the name. The icon slot draws it first. */
+.payvy-bill-tabs [role="radio"] > span:has(> .payvy-bill-tab-end) { width: auto; height: auto; order: 1; }
+.payvy-bill-tab-end { display: inline-flex; align-items: center; gap: 6px; }
+@media (max-width: 640px) { .payvy-bill-tab-end .astryx-kbd { display: none; } }
 .payvy-bill-count { color: var(--color-text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
 .payvy-bill-toolbar, .payvy-bill-filter-buttons, .payvy-bill-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .payvy-bill-toolbar > :first-child { flex: 1 1 220px; min-width: 0; max-width: 430px; margin-right: auto; }
@@ -628,3 +643,35 @@ body { -webkit-font-smoothing: antialiased; }
   .payvy-bill-filter-mobile { display: block; }
   .payvy-bill-toolbar > :first-child { flex-basis: 100%; max-width: none; }
 }
+
+/* Bulk release review: keep the invoice amounts aligned within each vendor. */
+.payvy-release-body { display: grid; gap: 14px; min-height: 0; overflow: auto; padding: 8px 16px 16px; }
+.payvy-release-vendor, .payvy-release-footer { color: var(--color-text-primary); }
+.payvy-release-vendor { min-width: 0; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-card); }
+.payvy-release-vendor header, .payvy-release-grouping { padding: 12px 14px; }
+.payvy-release-vendor h3 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.payvy-release-vendor header p, .payvy-release-detail, .payvy-release-total span { margin: 3px 0 0; color: var(--color-text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.payvy-release-vendor table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.payvy-release-vendor th, .payvy-release-vendor td { padding: 8px 14px; text-align: start; vertical-align: top; }
+.payvy-release-vendor th { background: var(--color-background-muted); color: var(--color-text-secondary); font-size: 12px; font-weight: 500; }
+.payvy-release-vendor tr + tr td { border-top: 1px solid var(--color-border); }
+.payvy-release-vendor td:first-child { overflow-wrap: anywhere; }
+.payvy-release-vendor tr > :last-child { text-align: end; width: 1%; white-space: nowrap; }
+.payvy-release-detail, .payvy-release-total span { display: block; }
+.payvy-release-detail[data-phase="refused"], .payvy-release-detail[data-phase="failed"] { color: var(--color-text-danger, var(--color-text-warning)); }
+.payvy-release-grouping { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; border-top: 1px solid var(--color-border); font-size: 13px; }
+.payvy-release-footer { display: grid; gap: 16px; padding: 14px 16px 16px; border-top: 1px solid var(--color-border); }
+.payvy-release-total { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.payvy-release-total strong { font-size: 14px; font-weight: 600; }
+.payvy-release-total b { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.payvy-site-card, .payvy-site-period { background: var(--color-background-card); border: 1px solid var(--color-border); border-radius: 8px; padding: 14px 16px; }
+.payvy-site-card { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; gap: 12px; align-items: start; overflow-wrap: anywhere; }
+.payvy-site-card p, .payvy-site-period p, .payvy-site-period small { margin: 4px 0; font-size: 13px; color: var(--color-text-secondary); }
+.payvy-site-period header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.payvy-site-scroll { overflow-x: auto; max-width: 100%; }
+.payvy-site-scroll table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+.payvy-site-scroll th, .payvy-site-scroll td { text-align: start; padding: 8px 6px; border-top: 1px solid var(--color-border); }
+.payvy-site-scroll tr > :last-child { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.payvy-site-scroll small { display: block; }
+@media(max-width:600px) { .payvy-site-card { grid-template-columns: minmax(0,1fr); } }

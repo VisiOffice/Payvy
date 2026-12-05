@@ -65,6 +65,14 @@ pub(super) fn shown(k: &VendorCard) -> Value {
 pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Value, CommandError> {
     let pos = cards::card_pos(&mut cx.tx, k.id).await?;
     let mut v = shown(k);
+    let sites = store::sites::card_scope(&mut cx.tx, k.id).await?;
+    v["site_ids"] = json!(sites.iter().map(|(id, _)| id).collect::<Vec<_>>());
+    v["sites"] = json!(
+        sites
+            .iter()
+            .map(|(id, name)| json!({"id":id,"name":name}))
+            .collect::<Vec<_>>()
+    );
     v["pos"] = json!(
         pos.iter()
             .map(|(id, number, address)| json!({
@@ -76,6 +84,9 @@ pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Va
 
 /// The vendor's active cards at the live paying connection.
 async fn live_cards(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Vec<VendorCard>, CommandError> {
+    if let Some(f) = &cx.bill_inputs {
+        return Ok(f.cards.get(&vendor_id).cloned().unwrap_or_default());
+    }
     let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
         return Ok(Vec::new());
     };
@@ -94,6 +105,16 @@ pub(super) enum Resolved {
     None,
 }
 
+impl Resolved {
+    pub(super) fn ids(self) -> Vec<Uuid> {
+        match self {
+            Self::One(c) => vec![c.id],
+            Self::Ambiguous(cs) => cs.into_iter().map(|c| c.id).collect(),
+            Self::None => vec![],
+        }
+    }
+}
+
 pub(super) async fn resolve_bill(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
@@ -102,7 +123,7 @@ pub(super) async fn resolve_bill(
     if live.is_empty() {
         return Ok(Resolved::None);
     }
-    let allocs = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let allocs = super::purchase_orders::bill_allocations(cx, bill.id).await?;
     let bill_pos: Vec<Uuid> = {
         let mut seen = Vec::new();
         for a in &allocs {
@@ -116,10 +137,27 @@ pub(super) async fn resolve_bill(
     for k in &live {
         scoped.push(ScopedCard {
             general: k.general,
-            po_ids: cards::card_po_ids(&mut cx.tx, k.id).await?,
+            site_ids: match &cx.bill_inputs {
+                Some(f) => f.card_sites.get(&k.id).cloned().unwrap_or_default(),
+                None => store::sites::card_sites(&mut cx.tx, k.id).await?,
+            },
+            po_ids: match &cx.bill_inputs {
+                Some(f) => f.card_pos.get(&k.id).cloned().unwrap_or_default(),
+                None => cards::card_po_ids(&mut cx.tx, k.id).await?,
+            },
         });
     }
-    Ok(match resolve(&scoped, &bill_pos) {
+    let mut sites = Vec::new();
+    if scoped.iter().any(|c| !c.site_ids.is_empty()) {
+        for id in &bill_pos {
+            sites.push(
+                super::purchase_orders::bill_po(cx, *id)
+                    .await?
+                    .and_then(|p| p.site_id),
+            );
+        }
+    }
+    Ok(match resolve(&scoped, &bill_pos, &sites) {
         Resolution::One(i) => Resolved::One(Box::new(live[i].clone())),
         Resolution::Ambiguous(ix) => {
             Resolved::Ambiguous(ix.into_iter().map(|i| live[i].clone()).collect())
@@ -136,10 +174,10 @@ pub(super) async fn card_conflict(
 ) -> Result<Option<String>, CommandError> {
     match resolve_bill(cx, bill).await? {
         Resolved::Ambiguous(cards) => {
-            let allocs = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id).await?;
+            let allocs = super::purchase_orders::bill_allocations(cx, bill.id).await?;
             let mut numbers = Vec::new();
             for a in &allocs {
-                if let Some(po) = store::purchase_orders::get_po(&mut cx.tx, a.po_id).await?
+                if let Some(po) = super::purchase_orders::bill_po(cx, a.po_id).await?
                     && !numbers.contains(&po.po_number)
                 {
                     numbers.push(po.po_number);
@@ -150,10 +188,17 @@ pub(super) async fn card_conflict(
                 .map(|k| format!("••{}", k.last_four))
                 .collect::<Vec<_>>()
                 .join(" and ");
-            Ok(Some(format!(
-                "cards {names} are both scoped to this bill's purchase orders ({}); a person decides which card the vendor charges",
-                numbers.join(", ")
-            )))
+            Ok(Some(if cards.len() == 1 {
+                format!(
+                    "card {names} is scoped to one of this bill's sites, and the bill also covers other work ({}); a person decides how each part is paid",
+                    numbers.join(", ")
+                )
+            } else {
+                format!(
+                    "cards {names} are both scoped to this bill's purchase orders or their sites ({}); a person decides which card the vendor charges",
+                    numbers.join(", ")
+                )
+            }))
         }
         _ => Ok(None),
     }
@@ -246,6 +291,7 @@ pub struct Link {
     /// Purchase orders this card is scoped to. Without them the card is
     /// the vendor's general card and replaces the previous one.
     po_ids: Option<Vec<Uuid>>,
+    site_ids: Option<Vec<Uuid>>,
 }
 
 /// The POs named for a card scope: all of this vendor's, or a refusal.
@@ -287,6 +333,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             card.last_four, card.status
         )));
     }
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
     if store::live_paying_connection(&mut cx.tx)
         .await?
@@ -316,7 +363,21 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         v.dedup();
         v
     };
-    let scoped = !po_ids.is_empty();
+    let mut site_ids = input.site_ids.unwrap_or_default();
+    site_ids.sort();
+    site_ids.dedup();
+    if !site_ids.is_empty() && !po_ids.is_empty() {
+        return Err(CommandError::Invalid(
+            "choose either purchase orders or sites for the card".into(),
+        ));
+    }
+    validate_sites(cx, vendor.id, None, &site_ids).await?;
+    let released = if site_ids.is_empty() {
+        None
+    } else {
+        Some(released_routes(cx, vendor.id).await?)
+    };
+    let scoped = !po_ids.is_empty() || !site_ids.is_empty();
     if scoped {
         for po in scoped_pos(cx, &vendor, &po_ids).await? {
             if let Some(holder) = cards::card_for_po(&mut cx.tx, po.id).await? {
@@ -389,8 +450,17 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         },
     )
     .await?;
-    if scoped {
+    if !site_ids.is_empty() {
+        cards::set_card_sites(&mut cx.tx, cx.org, linked.id, &site_ids).await?;
+    } else if scoped {
         cards::set_card_pos(&mut cx.tx, cx.org, linked.id, &po_ids).await?;
+    }
+    if let Some(before) = released
+        && before != released_routes(cx, vendor.id).await?
+    {
+        return Err(CommandError::Conflict(
+            "this site scope would change the payment route of a released, unpaid bill".into(),
+        ));
     }
     let payee = store::active_payee(&mut cx.tx, vendor.id)
         .await?
@@ -399,7 +469,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         "vendor.card_linked",
         vendor.id,
         json!({ "vendor_id": vendor.id, "card": shown(&linked), "reason": reason,
-                "general": !scoped, "po_ids": po_ids,
+                "general": !scoped, "po_ids": po_ids,"site_ids":site_ids,
                 "replaced": previous.as_ref().map(shown),
                 "transfers_stop": payee.is_some() }),
     )
@@ -416,20 +486,28 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
     }))
 }
 
+async fn released_routes(
+    cx: &mut Cx<'_>,
+    vendor: Uuid,
+) -> Result<Vec<(Uuid, Vec<Uuid>)>, CommandError> {
+    let mut routes = Vec::new();
+    for bill in store::released_unpaid_bills(&mut cx.tx)
+        .await?
+        .into_iter()
+        .filter(|b| b.vendor_id == vendor)
+    {
+        routes.push((bill.id, resolve_bill(cx, &bill).await?.ids()));
+    }
+    Ok(routes)
+}
+
 /// Refuse while an open bill that resolves to this card is released
 /// and not yet paid: changing the card under it would change what the
 /// release meant.
 async fn ensure_no_released_unpaid(cx: &mut Cx<'_>, card: &VendorCard) -> Result<(), CommandError> {
-    let bills = store::list_bills(
-        &mut cx.tx,
-        Some(payvy_domain::bills::State::Open),
-        Some(card.vendor_id),
-        None,
-        500,
-    )
-    .await?;
+    let bills = store::released_unpaid_bills(&mut cx.tx).await?;
     let mut held = Vec::new();
-    for bill in &bills {
+    for bill in bills.iter().filter(|b| b.vendor_id == card.vendor_id) {
         if let Resolved::One(k) = resolve_bill(cx, bill).await?
             && k.id == card.id
             && super::bills::evaluated_status_name(cx, bill).await? == "released"
@@ -460,6 +538,7 @@ pub struct Unlink {
 pub async fn unlink(cx: &mut Cx<'_>, input: Unlink) -> Result<Value, CommandError> {
     let reason = text(Some(input.reason))
         .ok_or_else(|| CommandError::Invalid("reason can't be empty".into()))?;
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
     let all = cards::active_vendor_cards(&mut cx.tx, input.vendor_id).await?;
     let k = match input.vendor_card_id {
@@ -480,13 +559,14 @@ pub async fn unlink(cx: &mut Cx<'_>, input: Unlink) -> Result<Value, CommandErro
     }
     .clone();
     ensure_no_released_unpaid(cx, &k).await?;
+    let old_sites = store::sites::card_sites(&mut cx.tx, k.id).await?;
     let old_pos = cards::card_po_ids(&mut cx.tx, k.id).await?;
     cards::remove_vendor_card(&mut cx.tx, k.id, &cx.actor.name, cx.now).await?;
     cx.emit(
         "vendor.card_removed",
         k.vendor_id,
         json!({ "vendor_id": k.vendor_id, "card": shown(&k), "reason": reason,
-                "from": { "general": k.general, "po_ids": old_pos }, "to": null }),
+                "from": { "general": k.general, "po_ids": old_pos,"site_ids":old_sites }, "to": null }),
     )
     .await?;
     Ok(json!({ "removed": shown(&k),
@@ -504,8 +584,53 @@ pub struct SetPos {
 /// makes it the vendor's general card (refused when another general
 /// card is active); a non-empty list scopes it to those POs.
 pub async fn set_pos(cx: &mut Cx<'_>, input: SetPos) -> Result<Value, CommandError> {
+    set_scope(cx, input.vendor_card_id, input.po_ids, Vec::new()).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSites {
+    vendor_card_id: Uuid,
+    site_ids: Vec<Uuid>,
+}
+
+pub async fn set_sites(cx: &mut Cx<'_>, input: SetSites) -> Result<Value, CommandError> {
+    set_scope(cx, input.vendor_card_id, Vec::new(), input.site_ids).await
+}
+
+async fn validate_sites(
+    cx: &mut Cx<'_>,
+    vendor: Uuid,
+    current: Option<Uuid>,
+    ids: &[Uuid],
+) -> Result<(), CommandError> {
+    for id in ids {
+        let s = store::sites::get(&mut cx.tx, *id)
+            .await?
+            .filter(|s| s.vendor_id == vendor && s.retired_at.is_none())
+            .ok_or(CommandError::Invalid(
+                "scope a card to live sites of its own vendor".into(),
+            ))?;
+        let holder = store::sites::card_id(&mut cx.tx, *id).await?;
+        if holder.is_some() && holder != current {
+            return Err(CommandError::Conflict(format!(
+                "{} already has a scoped card",
+                s.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn set_scope(
+    cx: &mut Cx<'_>,
+    card: Uuid,
+    mut po_ids: Vec<Uuid>,
+    mut site_ids: Vec<Uuid>,
+) -> Result<Value, CommandError> {
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
-    let k = cards::vendor_card(&mut cx.tx, input.vendor_card_id)
+    let k = cards::vendor_card(&mut cx.tx, card)
         .await?
         .filter(|k| k.status == "active")
         .ok_or(CommandError::NotFound("card on file"))?;
@@ -513,12 +638,28 @@ pub async fn set_pos(cx: &mut Cx<'_>, input: SetPos) -> Result<Value, CommandErr
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     ensure_no_released_unpaid(cx, &k).await?;
-    let from =
-        json!({ "general": k.general, "po_ids": cards::card_po_ids(&mut cx.tx, k.id).await? });
-    let mut po_ids = input.po_ids.clone();
+    let from = json!({ "general": k.general, "po_ids": cards::card_po_ids(&mut cx.tx, k.id).await?, "site_ids":store::sites::card_sites(&mut cx.tx,k.id).await? });
+    let check_sites =
+        !site_ids.is_empty() || from["site_ids"].as_array().is_some_and(|a| !a.is_empty());
+    let released = if check_sites {
+        Some(released_routes(cx, vendor.id).await?)
+    } else {
+        None
+    };
+    site_ids.sort();
+    site_ids.dedup();
     po_ids.sort();
     po_ids.dedup();
-    if po_ids.is_empty() {
+    if from["site_ids"] == json!(site_ids)
+        && from["po_ids"] == json!(po_ids)
+        && k.general == (po_ids.is_empty() && site_ids.is_empty())
+    {
+        return Err(CommandError::Conflict("card scope is unchanged".into()));
+    }
+    if !site_ids.is_empty() {
+        validate_sites(cx, k.vendor_id, Some(k.id), &site_ids).await?;
+        cards::set_card_sites(&mut cx.tx, cx.org, k.id, &site_ids).await?;
+    } else if po_ids.is_empty() {
         if let Some(other) = cards::general_vendor_card(&mut cx.tx, k.vendor_id).await?
             && other.id != k.id
         {
@@ -541,6 +682,13 @@ pub async fn set_pos(cx: &mut Cx<'_>, input: SetPos) -> Result<Value, CommandErr
         }
         cards::set_card_pos(&mut cx.tx, cx.org, k.id, &po_ids).await?;
     }
+    if let Some(before) = released
+        && before != released_routes(cx, vendor.id).await?
+    {
+        return Err(CommandError::Conflict(
+            "this site scope would change the payment route of a released, unpaid bill".into(),
+        ));
+    }
     let fresh = cards::vendor_card(&mut cx.tx, k.id)
         .await?
         .ok_or(CommandError::NotFound("card on file"))?;
@@ -548,7 +696,7 @@ pub async fn set_pos(cx: &mut Cx<'_>, input: SetPos) -> Result<Value, CommandErr
         "vendor.card_scope_changed",
         k.vendor_id,
         json!({ "vendor_id": k.vendor_id, "card": shown(&fresh),
-                "from": from, "to": { "general": fresh.general, "po_ids": po_ids } }),
+                "from": from, "to": { "general": fresh.general, "po_ids": po_ids,"site_ids":site_ids } }),
     )
     .await?;
     Ok(json!({ "card": described_card(cx, &fresh).await? }))

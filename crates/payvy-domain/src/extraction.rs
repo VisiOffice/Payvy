@@ -63,6 +63,9 @@ pub struct Read {
     /// ISO 4217, e.g. USD.
     pub currency: Option<String>,
     pub po_number: Option<String>,
+    /// The vendor’s printed identifier for this service location.
+    #[serde(default)]
+    pub vendor_reference: Option<String>,
     /// Where the work was done or goods delivered, one line, if printed.
     /// Older answers don't have it.
     #[serde(default)]
@@ -450,6 +453,10 @@ pub fn schema() -> Value {
         ("currency", "ISO 4217 code, e.g. USD"),
         ("po_number", "Purchase order number, if printed"),
         (
+            "vendor_reference",
+            "The vendor’s own identifier explicitly printed for the service location or unit. Copy the identifier verbatim. Return null for a PO number, a general billing account, or an unclear reference.",
+        ),
+        (
             "service_address",
             "Where the work was done or the goods delivered (job site, service or delivery address), one line, if printed; not the vendor's or the bill-to address",
         ),
@@ -607,6 +614,9 @@ pub struct Draft {
     pub due_date: Option<NaiveDate>,
     pub currency: Option<String>,
     pub po_number: Option<String>,
+    /// The vendor’s printed identifier for this service location.
+    #[serde(default)]
+    pub vendor_reference: Option<String>,
     #[serde(default)]
     pub service_address: Option<String>,
     pub subtotal_cents: Option<Cents>,
@@ -724,6 +734,7 @@ pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
         due_date,
         currency: clean(&read.currency).map(|c| c.to_uppercase()),
         po_number: clean(&read.po_number),
+        vendor_reference: clean(&read.vendor_reference),
         service_address: clean(&read.service_address),
         subtotal_cents: subtotal,
         tax_cents: tax,

@@ -469,7 +469,7 @@ fn valid_label(s: &str) -> bool {
     (1..=120).contains(&n)
 }
 
-fn mentions_bank(s: &str) -> bool {
+pub fn mentions_bank(s: &str) -> bool {
     let s = s.to_ascii_lowercase().replace(['_', '-'], " ");
     BANK_WORDS.iter().any(|w| {
         s.split(|c: char| !c.is_ascii_alphanumeric() && c != ' ')

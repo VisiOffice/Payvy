@@ -37,6 +37,8 @@ pub struct PurchaseOrder {
     pub activated_by: Option<String>,
     pub external_source: Option<String>,
     pub external_id: Option<String>,
+    pub site_id: Option<Uuid>,
+    pub site_assigned_manually: bool,
     pub service_address: Option<String>,
     pub period_start: Option<NaiveDate>,
     pub period_end: Option<NaiveDate>,
@@ -108,6 +110,8 @@ fn po(r: &PgRow) -> PurchaseOrder {
         activated_by: r.get("activated_by"),
         external_source: r.get("external_source"),
         external_id: r.get("external_id"),
+        site_id: r.get("site_id"),
+        site_assigned_manually: r.get("site_assigned_manually"),
         service_address: r.get("service_address"),
         period_start: r.get("period_start"),
         period_end: r.get("period_end"),
@@ -124,7 +128,7 @@ fn po(r: &PgRow) -> PurchaseOrder {
 }
 
 macro_rules! po_query {
-    ($tail:literal) => { concat!("SELECT p.id, p.vendor_id, v.name AS vendor_name, p.po_number, p.status, p.currency, p.owner, p.activated_by, p.external_source, p.external_id, p.service_address, p.period_start, p.period_end, p.vendor_reference, p.metadata, p.final_period, p.body_hash, p.person_hold, p.lifecycle_reason, p.created_by, p.created_at, r.id AS rid, r.revision, r.authorized_cents, r.overage_cents_cap, r.overage_percent_bp, r.allowance_cents, r.reason AS rreason, r.created_by AS rcreated_by, r.created_at AS rcreated_at", " FROM purchase_orders p JOIN vendors v ON v.id = p.vendor_id LEFT JOIN LATERAL (SELECT * FROM po_revisions WHERE po_id = p.id ORDER BY revision DESC LIMIT 1) r ON true", $tail) };
+    ($tail:literal) => { concat!("SELECT p.id, p.vendor_id, v.name AS vendor_name, p.po_number, p.status, p.currency, p.owner, p.activated_by, p.external_source, p.external_id, p.site_id, p.site_assigned_manually,p.service_address, p.period_start, p.period_end, p.vendor_reference, p.metadata, p.final_period, p.body_hash, p.person_hold, p.lifecycle_reason, p.created_by, p.created_at, r.id AS rid, r.revision, r.authorized_cents, r.overage_cents_cap, r.overage_percent_bp, r.allowance_cents, r.reason AS rreason, r.created_by AS rcreated_by, r.created_at AS rcreated_at", " FROM purchase_orders p JOIN vendors v ON v.id = p.vendor_id LEFT JOIN LATERAL (SELECT * FROM po_revisions WHERE po_id = p.id ORDER BY revision DESC LIMIT 1) r ON true", $tail) };
 }
 
 pub async fn get_po(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PurchaseOrder>> {
@@ -136,10 +140,48 @@ pub async fn get_po(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PurchaseOrde
 }
 
 pub async fn list_pos(tx: &mut Tx, vendor_id: Option<Uuid>) -> anyhow::Result<Vec<PurchaseOrder>> {
+    list_pos_filtered(
+        tx,
+        vendor_id,
+        None,
+        &[],
+        &payvy_domain::custom_fields::CustomFilterSlots::default(),
+    )
+    .await
+}
+
+pub async fn list_pos_filtered(
+    tx: &mut Tx,
+    vendor_id: Option<Uuid>,
+    q: Option<&str>,
+    text_keys: &[String],
+    slots: &payvy_domain::custom_fields::CustomFilterSlots,
+) -> anyhow::Result<Vec<PurchaseOrder>> {
     let rows = sqlx::query(po_query!(
-        " WHERE ($1::uuid IS NULL OR p.vendor_id = $1) ORDER BY p.created_at"
+        " WHERE ($1::uuid IS NULL OR p.vendor_id = $1)
+            AND ($2::text IS NULL OR strpos(lower(p.po_number), lower($2)) > 0
+                 OR strpos(lower(v.name), lower($2)) > 0
+                 OR strpos(lower(coalesce(p.service_address, '')), lower($2)) > 0
+                 OR strpos(lower(coalesce(p.vendor_reference, '')), lower($2)) > 0
+                 OR EXISTS (
+                     SELECT 1 FROM unnest($3::text[]) AS tk
+                     WHERE jsonb_typeof(p.metadata->tk) = 'string'
+                       AND strpos(lower(p.metadata->>tk), lower($2)) > 0
+                 ))
+            AND ($4::text IS NULL OR (p.metadata ? $4 AND (p.metadata->>$4) = ANY($5::text[])))
+            AND ($6::text IS NULL OR (p.metadata ? $6 AND (p.metadata->>$6) = ANY($7::text[])))
+            AND ($8::text IS NULL OR (p.metadata ? $8 AND (p.metadata->>$8) = ANY($9::text[])))
+          ORDER BY p.created_at"
     ))
     .bind(vendor_id)
+    .bind(q)
+    .bind(text_keys)
+    .bind(slots.key(0))
+    .bind(slots.vals(0))
+    .bind(slots.key(1))
+    .bind(slots.vals(1))
+    .bind(slots.key(2))
+    .bind(slots.vals(2))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(po).collect())
@@ -261,23 +303,24 @@ pub async fn insert_revision(
     Ok(id)
 }
 
+fn po_line(r: &PgRow) -> PoLine {
+    PoLine {
+        id: r.get("id"),
+        revision_id: r.get("revision_id"),
+        position: r.get("position"),
+        description: r.get("description"),
+        quantity: r.get("quantity"),
+        unit: r.get("unit"),
+        unit_price_cents: r.get("unit_price_cents"),
+        amount_cents: r.get("amount_cents"),
+        account: r.get("account"),
+    }
+}
+
 pub async fn lines_for(tx: &mut Tx, revision_id: Uuid) -> anyhow::Result<Vec<PoLine>> {
     let rows = sqlx::query("SELECT id, revision_id, position, description, quantity, unit, unit_price_cents, amount_cents, account FROM po_lines WHERE revision_id = $1 ORDER BY position")
         .bind(revision_id).fetch_all(&mut **tx).await?;
-    Ok(rows
-        .iter()
-        .map(|r| PoLine {
-            id: r.get("id"),
-            revision_id: r.get("revision_id"),
-            position: r.get("position"),
-            description: r.get("description"),
-            quantity: r.get("quantity"),
-            unit: r.get("unit"),
-            unit_price_cents: r.get("unit_price_cents"),
-            amount_cents: r.get("amount_cents"),
-            account: r.get("account"),
-        })
-        .collect())
+    Ok(rows.iter().map(po_line).collect())
 }
 
 pub async fn set_status(
@@ -386,7 +429,7 @@ pub async fn set_allocation_state(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 pub struct VendorSettings {
     pub require_po: bool,
     pub require_funding: bool,
@@ -503,23 +546,24 @@ pub async fn insert_override(
     Ok(id)
 }
 
+fn bill_override(r: &PgRow) -> Override {
+    Override {
+        id: r.get("id"),
+        bill_id: r.get("bill_id"),
+        exception_kind: r.get("exception_kind"),
+        authorized_excess_cents: r.get("authorized_excess_cents"),
+        bill_amount_cents: r.get("bill_amount_cents"),
+        fingerprint: r.get("fingerprint"),
+        reason: r.get("reason"),
+        created_by: r.get("created_by"),
+    }
+}
+
 /// Every override ever recorded for this bill, newest first.
 pub async fn overrides_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Vec<Override>> {
     let rows = sqlx::query("SELECT id, bill_id, exception_kind, authorized_excess_cents, bill_amount_cents, fingerprint, reason, created_by FROM po_overrides WHERE bill_id = $1 ORDER BY created_at DESC")
         .bind(bill_id).fetch_all(&mut **tx).await?;
-    Ok(rows
-        .iter()
-        .map(|r| Override {
-            id: r.get("id"),
-            bill_id: r.get("bill_id"),
-            exception_kind: r.get("exception_kind"),
-            authorized_excess_cents: r.get("authorized_excess_cents"),
-            bill_amount_cents: r.get("bill_amount_cents"),
-            fingerprint: r.get("fingerprint"),
-            reason: r.get("reason"),
-            created_by: r.get("created_by"),
-        })
-        .collect())
+    Ok(rows.iter().map(bill_override).collect())
 }
 
 pub async fn latest_override(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<Override>> {
@@ -617,6 +661,9 @@ pub async fn lock_company_settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<()>
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PolicyVersion {
+    pub site_expectation: String,
+    pub site_grace_days: i32,
+    pub site_tolerance_cents: i64,
     pub id: Uuid,
     pub vendor_id: Uuid,
     pub version: i32,
@@ -638,6 +685,9 @@ pub struct PolicyVersion {
 
 fn policy_version(r: &PgRow) -> PolicyVersion {
     PolicyVersion {
+        site_expectation: r.get("site_expectation"),
+        site_grace_days: r.get("site_grace_days"),
+        site_tolerance_cents: r.get("site_tolerance_cents"),
         id: r.get("id"),
         vendor_id: r.get("vendor_id"),
         version: r.get("version"),
@@ -655,7 +705,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
 
 macro_rules! policy_cols {
     () => {
-        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at"
+        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, site_expectation,site_grace_days,site_tolerance_cents,reason, created_by, created_at"
     };
 }
 
@@ -697,6 +747,9 @@ pub async fn set_policy(
     paid_outside: &str,
     matching: &str,
     period_rule: &str,
+    site_expectation: &str,
+    site_grace_days: i32,
+    site_tolerance_cents: i64,
     reason: Option<&str>,
     by: &str,
     now: DateTime<Utc>,
@@ -723,9 +776,9 @@ pub async fn set_policy(
     .get("v");
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12)",
+        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at,site_expectation,site_grace_days,site_tolerance_cents) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
     )
-    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(period_rule).bind(reason).bind(by).bind(now)
+    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(period_rule).bind(reason).bind(by).bind(now).bind(site_expectation).bind(site_grace_days).bind(site_tolerance_cents)
     .execute(&mut **tx)
     .await?;
     policy_by_id(tx, id)
@@ -750,26 +803,36 @@ pub struct AllocatedBill {
 /// Every bill with a live (not released) allocation to this PO, once each
 /// (a bill may hold several allocations), in first-allocation order.
 pub async fn allocated_bill_lines(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Vec<AllocatedBill>> {
+    Ok(allocated_lines_by_po(tx, &[po_id])
+        .await?
+        .remove(&po_id)
+        .unwrap_or_default())
+}
+
+async fn allocated_lines_by_po(
+    tx: &mut Tx,
+    po_ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, Vec<AllocatedBill>>> {
     let rows = sqlx::query(
         "WITH per_bill AS (\
-             SELECT a.bill_id, min(a.seq) AS first_seq, sum(a.amount_cents)::bigint AS allocated, \
+             SELECT a.po_id,a.bill_id, min(a.seq) AS first_seq, sum(a.amount_cents)::bigint AS allocated, \
                     (SELECT sum(x.amount_cents)::bigint FROM po_allocations x \
                       WHERE x.bill_id = a.bill_id AND x.state <> 'released') AS total_allocated \
              FROM po_allocations a \
-             WHERE a.po_id = $1 AND a.state <> 'released' AND a.bill_id IS NOT NULL \
-             GROUP BY a.bill_id) \
-         SELECT pb.bill_id AS bill_id, pb.first_seq AS first_seq, pb.allocated AS allocated, pb.total_allocated AS total_allocated, \
+             WHERE a.po_id = ANY($1) AND a.state <> 'released' AND a.bill_id IS NOT NULL \
+             GROUP BY a.po_id,a.bill_id) \
+         SELECT pb.po_id,pb.bill_id AS bill_id, pb.first_seq AS first_seq, pb.allocated AS allocated, pb.total_allocated AS total_allocated, \
                 b.amount_cents AS bill_amount, bl.description, bl.amount_cents, bl.account, \
                 bl.quantity_micro, bl.unit, bl.unit_price_cents \
          FROM per_bill pb \
          JOIN bills b ON b.id = pb.bill_id \
          JOIN bill_lines bl ON bl.bill_id = pb.bill_id \
-         ORDER BY pb.first_seq, pb.bill_id, bl.position",
+         ORDER BY pb.po_id,pb.first_seq, pb.bill_id, bl.position",
     )
-    .bind(po_id)
+    .bind(po_ids)
     .fetch_all(&mut **tx)
     .await?;
-    let mut out: Vec<AllocatedBill> = Vec::new();
+    let mut grouped = std::collections::HashMap::<Uuid, Vec<AllocatedBill>>::new();
     for r in &rows {
         let bill_id: Uuid = r.get("bill_id");
         let micro: Option<i64> = r.get("quantity_micro");
@@ -781,7 +844,8 @@ pub async fn allocated_bill_lines(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Ve
             unit: r.get("unit"),
             unit_price_cents: r.get("unit_price_cents"),
         };
-        match out.iter_mut().find(|b| b.bill_id == bill_id) {
+        let out = grouped.entry(r.get("po_id")).or_default();
+        match out.last_mut().filter(|b| b.bill_id == bill_id) {
             Some(b) => b.lines.push(line),
             None => out.push(AllocatedBill {
                 bill_id,
@@ -793,7 +857,7 @@ pub async fn allocated_bill_lines(tx: &mut Tx, po_id: Uuid) -> anyhow::Result<Ve
             }),
         }
     }
-    Ok(out)
+    Ok(grouped)
 }
 
 /// Lock the PO with this external id, if it exists.
@@ -2364,4 +2428,15 @@ pub async fn bills_needing_po_suggestion(
         .into_iter()
         .map(|r| (r.get("id"), r.get("last_tried_at"), r.get("received_at")))
         .collect())
+}
+
+pub mod bill_inputs;
+
+pub async fn set_reference(tx: &mut Tx, id: Uuid, reference: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE purchase_orders SET vendor_reference=$2 WHERE id=$1")
+        .bind(id)
+        .bind(reference)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }

@@ -2,6 +2,8 @@
 //! and helpers that run commands through the real dispatcher.
 #![allow(dead_code)]
 
+pub mod reading;
+
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
@@ -44,8 +46,9 @@ impl TestDb {
             .unwrap();
         let db_url = format!("{app_url}/{name}");
         let store = payvy_store::Store::connect(&db_url).await.unwrap();
+        // Existing payment fixtures record outside payments through January 20.
         let clock = Arc::new(Mutex::new(
-            DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            "2027-01-20T08:00:00Z".parse::<DateTime<Utc>>().unwrap(),
         ));
         let c = clock.clone();
         let state =
@@ -104,7 +107,50 @@ impl TestDb {
         id
     }
 
+    /// The list reads a company's facts in batches; a single bill reads its
+    /// own. They must say the same thing about every open bill, so every
+    /// test's final state is checked both ways before its database goes.
+    async fn list_agrees_with_each_bill(&self) {
+        let who = Actor::administrator(payvy_store::DEFAULT_ORG, "consistency");
+        for counts in [true, false] {
+            let Ok(listed) = commit(
+                &self.state,
+                &who,
+                "bill.list",
+                serde_json::json!({ "state": "open", "limit": 500, "counts": counts }),
+            )
+            .await
+            else {
+                return;
+            };
+            for row in listed["result"]["bills"].as_array().into_iter().flatten() {
+                let id = row["bill"]["id"].clone();
+                let one = commit(
+                    &self.state,
+                    &who,
+                    "bill.get",
+                    serde_json::json!({ "bill_id": id }),
+                )
+                .await
+                .expect("bill.get for a listed bill");
+                let mut alone = one["result"]["progress"].clone();
+                if let Some(o) = alone.as_object_mut() {
+                    o.remove("steps");
+                }
+                assert_eq!(
+                    row["progress"], alone,
+                    "bill.list (counts: {counts}) and bill.get disagree on where bill {id} stands"
+                );
+                assert_eq!(
+                    row["payable_cents"], one["result"]["payable_cents"],
+                    "bill.list (counts: {counts}) and bill.get disagree on what bill {id} pays"
+                );
+            }
+        }
+    }
+
     pub async fn drop(self) {
+        Box::pin(self.list_agrees_with_each_bill()).await;
         drop(self.state);
         if let Ok(mut admin) = PgConnection::connect(&self.admin_url).await {
             let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);

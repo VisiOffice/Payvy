@@ -68,6 +68,7 @@ fn fits(c: &OpenCharge, b: &OpenBill) -> bool {
 pub struct ScopedCard<T> {
     pub general: bool,
     pub po_ids: Vec<T>,
+    pub site_ids: Vec<T>,
 }
 
 /// Which card a bill belongs to, from the cards on file and the POs the
@@ -82,25 +83,49 @@ pub enum Resolution {
     None,
 }
 
-/// The resolution rule, in order:
-/// 1. the distinct cards scoped to the POs the bill is allocated to —
-///    exactly one is the bill's card; more than one is ambiguous;
-/// 2. else the vendor's general card, if any;
-/// 3. else no card.
-pub fn resolve<T: PartialEq>(cards: &[ScopedCard<T>], bill_po_ids: &[T]) -> Resolution {
-    let scoped: Vec<usize> = cards
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !c.general && c.po_ids.iter().any(|p| bill_po_ids.contains(p)))
-        .map(|(i, _)| i)
-        .collect();
-    match scoped.len() {
-        1 => Resolution::One(scoped[0]),
-        n if n > 1 => Resolution::Ambiguous(scoped),
-        _ => match cards.iter().position(|c| c.general) {
-            Some(i) => Resolution::One(i),
-            None => Resolution::None,
-        },
+/// Resolve a PO-specific card first, then a card for the bill's single site,
+/// then the vendor's general card. Each step requires one distinct card, and
+/// a site card on a bill that isn't wholly that site's is ambiguous.
+pub fn resolve<T: PartialEq>(
+    cards: &[ScopedCard<T>],
+    bill_po_ids: &[T],
+    allocation_sites: &[Option<T>],
+) -> Resolution {
+    fn matching<T>(cards: &[ScopedCard<T>], pred: impl Fn(&ScopedCard<T>) -> bool) -> Resolution {
+        let hits: Vec<_> = cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| pred(c))
+            .map(|(i, _)| i)
+            .collect();
+        match hits.as_slice() {
+            [] => Resolution::None,
+            [one] => Resolution::One(*one),
+            _ => Resolution::Ambiguous(hits),
+        }
+    }
+    let by_po = matching(cards, |c| {
+        !c.general && c.po_ids.iter().any(|p| bill_po_ids.contains(p))
+    });
+    if by_po != Resolution::None {
+        return by_po;
+    }
+    let single = crate::sites::bill_site(allocation_sites.iter().map(Option::as_ref));
+    let by_site = matching(cards, |c| {
+        !c.general
+            && allocation_sites
+                .iter()
+                .flatten()
+                .any(|id| c.site_ids.contains(id))
+    });
+    match by_site {
+        Resolution::None => matching(cards, |c| c.general),
+        // A bill across several sites never selects a site card, and never
+        // falls through past one either: the vendor will charge that site's
+        // card for its part, so a general card or a transfer for the whole
+        // bill could pay that part twice. A person decides.
+        Resolution::One(i) if single.is_none() => Resolution::Ambiguous(vec![i]),
+        other => other,
     }
 }
 
@@ -191,9 +216,69 @@ mod tests {
 mod resolution_tests {
     use super::*;
 
+    fn resolve<T: PartialEq>(cards: &[ScopedCard<T>], pos: &[T]) -> Resolution {
+        super::resolve(cards, pos, &[])
+    }
+    #[test]
+    fn site_scope_is_between_po_and_general() {
+        let mut site = card(false, &[]);
+        site.site_ids = ids(&["yard"]);
+        let general = card(true, &[]);
+        let po = card(false, &["p"]);
+        let cards = [general, site.clone(), po];
+        let yard = String::from("yard");
+        assert_eq!(
+            super::resolve(&cards, &[], &[Some(yard.clone())]),
+            Resolution::One(1)
+        );
+        assert_eq!(
+            super::resolve(&cards, &ids(&["p"]), &[Some(yard.clone())]),
+            Resolution::One(2)
+        );
+        assert_eq!(super::resolve(&cards, &[], &[]), Resolution::One(0));
+        assert_eq!(
+            super::resolve(&[site.clone(), site], &[], &[Some(yard.clone())]),
+            Resolution::Ambiguous(vec![0, 1])
+        );
+    }
+    #[test]
+    fn mixed_sites_only_report_conflicts_and_never_select_a_site_card() {
+        let mut north = card(false, &[]);
+        north.site_ids = ids(&["north"]);
+        let mut south = card(false, &[]);
+        south.site_ids = ids(&["south"]);
+        let mixed = [Some("north".to_owned()), Some("south".to_owned())];
+        let cards = [
+            card(true, &[]),
+            north.clone(),
+            south,
+            card(false, &["specific"]),
+        ];
+        assert_eq!(
+            super::resolve(&cards, &[], &mixed),
+            Resolution::Ambiguous(vec![1, 2])
+        );
+        assert_eq!(
+            super::resolve(&cards, &ids(&["specific"]), &mixed),
+            Resolution::One(3)
+        );
+        // One site's card on a bill that also covers another site, or work
+        // with no site, waits for a person even when a general card exists.
+        assert_eq!(
+            super::resolve(&cards[..2], &[], &mixed),
+            Resolution::Ambiguous(vec![1])
+        );
+        assert_eq!(
+            super::resolve(&[north], &[], &[Some("north".to_owned()), None]),
+            Resolution::Ambiguous(vec![0])
+        );
+        // No site card in play: the general card, as before sites existed.
+        assert_eq!(super::resolve(&cards[..1], &[], &mixed), Resolution::One(0));
+    }
     fn card(general: bool, pos: &[&str]) -> ScopedCard<String> {
         ScopedCard {
             general,
+            site_ids: Vec::new(),
             po_ids: pos.iter().map(|s| s.to_string()).collect(),
         }
     }

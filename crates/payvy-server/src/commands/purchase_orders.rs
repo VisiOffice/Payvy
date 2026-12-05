@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::{CommandError, Cx, text};
 
-fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(d).map(Some)
@@ -120,12 +120,17 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
     let allocations = po_store::allocations_for(&mut cx.tx, po.id).await?;
     let outside_payments = po_store::outside_payments_for_po(&mut cx.tx, po.id).await?;
     let funding = funding_for_view(cx, po.id).await?;
-    Ok(json!({
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let site_name = match po.site_id {
+        Some(id) => store::sites::get(&mut cx.tx, id).await?.map(|s| s.name),
+        None => None,
+    };
+    let mut out = json!({
         "id": po.id, "vendor_id": po.vendor_id, "vendor_name": po.vendor_name,
         "po_number": po.po_number, "status": po.status, "currency": po.currency,
         "owner": po.owner, "activated_by": po.activated_by,
         "external_source": po.external_source, "external_id": po.external_id,
-        "service_address": po.service_address,
+        "site_id": po.site_id, "site_name":site_name, "service_address": po.service_address,
         "period_start": po.period_start, "period_end": po.period_end,
         "vendor_reference": po.vendor_reference, "metadata": po.metadata,
         "final_period": po.final_period,
@@ -145,7 +150,15 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
         },
         "lines": lines, "allocations": allocations, "outside_payments": outside_payments,
         "funding": funding,
-    }))
+    });
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        &po.metadata,
+        true,
+    );
+    Ok(out)
 }
 
 async fn must_po(cx: &mut Cx<'_>, id: Uuid) -> Result<po_store::PurchaseOrder, CommandError> {
@@ -160,11 +173,14 @@ pub const TURNED_OFF: &str = "Purchase orders are turned off for this company. A
 
 /// Whether this company uses purchase orders. Off until an admin turns it on.
 pub async fn enabled(cx: &mut Cx<'_>) -> Result<bool, CommandError> {
+    if let Some(f) = &cx.bill_inputs {
+        return Ok(f.enabled);
+    }
     Ok(po_store::company_settings(&mut cx.tx).await?.enabled)
 }
 
 /// Every po.* write starts here; reads work either way.
-async fn ensure_enabled(cx: &mut Cx<'_>) -> Result<(), CommandError> {
+pub(super) async fn ensure_enabled(cx: &mut Cx<'_>) -> Result<(), CommandError> {
     if enabled(cx).await? {
         Ok(())
     } else {
@@ -218,6 +234,8 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
+    site_id: Option<Uuid>,
+    vendor_reference: Option<String>,
     vendor_id: Uuid,
     po_number: String,
     owner: Option<String>,
@@ -227,8 +245,41 @@ pub struct Create {
     period_end: Option<NaiveDate>,
     external_source: Option<String>,
     external_id: Option<String>,
+    custom: Option<Value>,
+    metadata: Option<Value>,
     #[serde(default)]
     lines: Vec<LineIn>,
+}
+
+fn combine_po_custom_input(
+    custom: Option<Value>,
+    metadata: Option<Value>,
+) -> Result<Option<Value>, CommandError> {
+    match (custom, metadata) {
+        (None, None) => Ok(None),
+        (Some(c), None) => Ok(Some(c)),
+        (None, Some(m)) => Ok(Some(m)),
+        (Some(c), Some(m)) => {
+            let mut cm = c
+                .as_object()
+                .ok_or_else(|| CommandError::Invalid("custom must be an object".into()))?
+                .clone();
+            let mm = m
+                .as_object()
+                .ok_or_else(|| CommandError::Invalid("metadata must be an object".into()))?;
+            for (k, v) in mm {
+                if let Some(prev) = cm.get(k)
+                    && prev != v
+                {
+                    return Err(CommandError::Invalid(format!(
+                        "custom and metadata disagree on key {k:?}"
+                    )));
+                }
+                cm.insert(k.clone(), v.clone());
+            }
+            Ok(Some(Value::Object(cm)))
+        }
+    }
 }
 
 pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandError> {
@@ -245,6 +296,15 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
             "a purchase order {number} already exists"
         )));
     }
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let custom_in = combine_po_custom_input(input.custom, input.metadata)?;
+    let custom_outcome = super::custom_fields::validate_write(
+        cx,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        &json!({}),
+        custom_in.as_ref(),
+    )?;
     let external_source = text(input.external_source);
     let external_id = text(input.external_id);
     if let Some(source) = external_source.as_deref() {
@@ -267,7 +327,15 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
         cx.now,
     )
     .await?;
+    if custom_outcome.changed {
+        store::custom_fields::set_po_metadata(&mut cx.tx, id, &custom_outcome.merged, cx.now)
+            .await?;
+    }
+    if let Some(reference) = text(input.vendor_reference) {
+        po_store::set_reference(&mut cx.tx, id, &reference).await?;
+    }
     let po = must_po(cx, id).await?;
+    super::sites::attach(cx, &po, input.site_id).await?;
     if let Some(a) = input.authorized_cents {
         make_revision(cx, &po, a, Some(lines(&input.lines)?), None).await?;
     } else if !input.lines.is_empty() {
@@ -275,12 +343,11 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
             "lines need authorized_cents (a revision) to attach to".into(),
         ));
     }
-    cx.emit(
-        "po.created",
-        id,
-        json!({ "po_number": number, "vendor_id": input.vendor_id }),
-    )
-    .await?;
+    let mut created_payload = json!({ "po_number": number, "vendor_id": input.vendor_id });
+    if !custom_outcome.after.is_empty() {
+        created_payload["custom"] = Value::Object(custom_outcome.after);
+    }
+    cx.emit("po.created", id, created_payload).await?;
     {
         let fresh = must_po(cx, id).await?;
         view(cx, &fresh).await
@@ -301,6 +368,8 @@ pub struct Update {
     period_start: Option<Option<NaiveDate>>,
     #[serde(default, deserialize_with = "some")]
     period_end: Option<Option<NaiveDate>>,
+    custom: Option<Value>,
+    metadata: Option<Value>,
     lines: Option<Vec<LineIn>>,
 }
 
@@ -313,6 +382,19 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             po.po_number, po.status
         )));
     }
+    let custom_in = combine_po_custom_input(input.custom, input.metadata)?;
+    let custom_outcome = if let Some(ref c) = custom_in {
+        let cf_defs = super::custom_fields::load_defs(cx).await?;
+        Some(super::custom_fields::validate_write(
+            cx,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+            &po.metadata,
+            Some(c),
+        )?)
+    } else {
+        None
+    };
     let mut edited = false;
     if input.owner.is_some()
         || input.service_address.is_some()
@@ -366,14 +448,75 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
             .await?;
         edited = true;
     }
+    let mut custom_changed = false;
+    if let Some(outcome) = custom_outcome {
+        if outcome.changed {
+            store::custom_fields::set_po_metadata(&mut cx.tx, po.id, &outcome.merged, cx.now)
+                .await?;
+            cx.emit(
+                "po.custom_changed",
+                po.id,
+                json!({
+                    "po_id": po.id,
+                    "from": outcome.before,
+                    "to": outcome.after,
+                }),
+            )
+            .await?;
+            custom_changed = true;
+        } else if !edited {
+            return Err(CommandError::Conflict("no custom fields changed".into()));
+        }
+    }
     // A person's edit holds the PO. A later sync that would change it waits.
     if edited {
         po_store::hold_for_person(&mut cx.tx, input.po_id, cx.now).await?;
     }
+    let _ = custom_changed;
     {
         let fresh = must_po(cx, input.po_id).await?;
         view(cx, &fresh).await
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetCustom {
+    po_id: Uuid,
+    custom: Value,
+}
+
+/// Custom field values only, for an Admin or an agent. Unlike `po.update`
+/// it changes nothing the sender sends, so it places no hold on the PO.
+pub async fn set_custom(cx: &mut Cx<'_>, input: SetCustom) -> Result<Value, CommandError> {
+    ensure_enabled(cx).await?;
+    let po = must_po(cx, input.po_id).await?;
+    if po.status == "closed" || po.status == "canceled" {
+        return Err(CommandError::Conflict(format!(
+            "PO {} is {}; it cannot change",
+            po.po_number, po.status
+        )));
+    }
+    let defs = super::custom_fields::load_defs(cx).await?;
+    let outcome = super::custom_fields::validate_write(
+        cx,
+        &defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        &po.metadata,
+        Some(&input.custom),
+    )?;
+    if !outcome.changed {
+        return Err(CommandError::Conflict("no custom fields changed".into()));
+    }
+    store::custom_fields::set_po_metadata(&mut cx.tx, po.id, &outcome.merged, cx.now).await?;
+    cx.emit(
+        "po.custom_changed",
+        po.id,
+        json!({ "po_id": po.id, "from": outcome.before, "to": outcome.after }),
+    )
+    .await?;
+    let fresh = must_po(cx, po.id).await?;
+    view(cx, &fresh).await
 }
 
 /// Lift the hold a person's edit placed on a PO. An unchanged sync does not do this.
@@ -750,11 +893,32 @@ async fn paid_view(
 #[serde(deny_unknown_fields)]
 pub struct List {
     vendor_id: Option<Uuid>,
+    q: Option<String>,
+    custom: Option<Value>,
 }
 
 pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let slots = super::custom_fields::parse_filter(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+        input.custom.as_ref(),
+    )?;
+    let text_keys = payvy_domain::custom_fields::text_keys_for(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::PurchaseOrder,
+    );
+    let q = text(input.q);
     let mut out = Vec::new();
-    for po in po_store::list_pos(&mut cx.tx, input.vendor_id).await? {
+    for po in po_store::list_pos_filtered(
+        &mut cx.tx,
+        input.vendor_id,
+        q.as_deref(),
+        &text_keys,
+        &slots,
+    )
+    .await?
+    {
         out.push(view(cx, &po).await?);
     }
     Ok(json!({ "purchase_orders": out }))
@@ -793,6 +957,8 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
     let created = create(
         cx,
         Create {
+            site_id: None,
+            vendor_reference: None,
             vendor_id: input.vendor_id,
             po_number: input.po_number,
             owner: input.owner,
@@ -802,6 +968,8 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
             period_end: input.period_end,
             external_source: Some(input.external_source.clone()),
             external_id: Some(input.external_id.clone()),
+            custom: None,
+            metadata: None,
             lines: input.lines,
         },
     )
@@ -867,9 +1035,10 @@ pub async fn set_vendor_settings(
     input: VendorSettingsIn,
 ) -> Result<Value, CommandError> {
     ensure_enabled(cx).await?;
-    store::get_vendor(&mut cx.tx, input.vendor_id)
-        .await?
-        .ok_or(CommandError::NotFound("vendor"))?;
+    // Lock before reading the base version so concurrent edits preserve each other's fields.
+    if po_store::lock_vendors(&mut cx.tx, &[input.vendor_id]).await? == 0 {
+        return Err(CommandError::NotFound("vendor"));
+    }
     let cur = po_store::vendor_settings(&mut cx.tx, input.vendor_id).await?;
     let s = po_store::VendorSettings {
         require_po: input.require_po.unwrap_or(cur.require_po),
@@ -919,7 +1088,7 @@ fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
         Some(v) => json!({ "vendor_id": vendor_id, "version": v.version,
             "over_period": v.over_period, "quantity_matching": v.quantity_matching,
             "paid_outside": v.paid_outside, "matching": v.matching,
-            "period_rule": v.period_rule,
+            "period_rule": v.period_rule, "site_expectation":v.site_expectation,"site_grace_days":v.site_grace_days,"site_tolerance_cents":v.site_tolerance_cents,
             "reason": v.reason,
             "updated_by": v.created_by, "updated_at": v.created_at }),
         None => json!({ "vendor_id": vendor_id, "version": 0,
@@ -927,7 +1096,7 @@ fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
             "quantity_matching": Policies::default().quantity_matching.as_str(),
             "paid_outside": Policies::default().paid_outside.as_str(),
             "matching": Policies::default().matching.as_str(),
-            "period_rule": Policies::default().period_rule.as_str(),
+            "period_rule": Policies::default().period_rule.as_str(), "site_expectation":"flag_only","site_grace_days":10,"site_tolerance_cents":0,
             "reason": null, "updated_by": null, "updated_at": null }),
     }
 }
@@ -935,6 +1104,9 @@ fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyIn {
+    site_expectation: Option<String>,
+    site_grace_days: Option<i32>,
+    site_tolerance_cents: Option<i64>,
     vendor_id: Uuid,
     over_period: Option<String>,
     quantity_matching: Option<String>,
@@ -962,7 +1134,10 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
     // any other policy, even with its current value, refuses the whole
     // call and writes nothing.
     if cx.actor.kind == store::ActorKind::Agent {
-        if input.over_period.is_some()
+        if input.site_expectation.is_some()
+            || input.site_grace_days.is_some()
+            || input.site_tolerance_cents.is_some()
+            || input.over_period.is_some()
             || input.quantity_matching.is_some()
             || input.paid_outside.is_some()
             || input.matching.is_some()
@@ -978,10 +1153,22 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
             ));
         }
     }
-    store::get_vendor(&mut cx.tx, input.vendor_id)
-        .await?
-        .ok_or(CommandError::NotFound("vendor"))?;
+    // Lock before reading the base version so concurrent edits preserve each other's fields.
+    if po_store::lock_vendors(&mut cx.tx, &[input.vendor_id]).await? == 0 {
+        return Err(CommandError::NotFound("vendor"));
+    }
     let cur = po_store::current_policy(&mut cx.tx, input.vendor_id).await?;
+    let prior_site = cur
+        .as_ref()
+        .map_or("flag_only", |p| p.site_expectation.as_str());
+    let prior_grace = cur.as_ref().map_or(10, |p| p.site_grace_days);
+    let prior_tolerance = cur.as_ref().map_or(0, |p| p.site_tolerance_cents);
+    let site = input.site_expectation.as_deref().unwrap_or(prior_site);
+    let grace = input.site_grace_days.unwrap_or(prior_grace);
+    let tolerance = input.site_tolerance_cents.unwrap_or(prior_tolerance);
+    if !matches!(site, "flag_only" | "enforce") || grace < 0 || tolerance < 0 {
+        return Err(CommandError::Invalid("site_expectation is flag_only or enforce, with nonnegative grace days and tolerance cents".into()));
+    }
     let cur_policies = policies_of(cur.as_ref());
     let next_over = match input.over_period.as_deref() {
         Some(s) => OverPeriod::parse(s).ok_or_else(|| {
@@ -1012,7 +1199,10 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         })?,
         None => cur_policies.period_rule,
     };
-    if next_over == cur_policies.over_period
+    if site == prior_site
+        && grace == prior_grace
+        && tolerance == prior_tolerance
+        && next_over == cur_policies.over_period
         && next_qty == cur_policies.quantity_matching
         && next_paid_outside == cur_policies.paid_outside
         && next_matching == cur_policies.matching
@@ -1032,6 +1222,9 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         next_paid_outside.as_str(),
         next_matching.as_str(),
         next_period.as_str(),
+        site,
+        grace,
+        tolerance,
         reason.as_deref(),
         &cx.actor.name,
         cx.now,
@@ -1041,12 +1234,12 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         "po.policy_changed",
         input.vendor_id,
         json!({ "vendor_id": input.vendor_id, "version": v.version,
-                "from": { "over_period": cur_policies.over_period.as_str(),
+                "from": { "site_expectation":prior_site,"site_grace_days":prior_grace,"site_tolerance_cents":prior_tolerance,"over_period": cur_policies.over_period.as_str(),
                           "quantity_matching": cur_policies.quantity_matching.as_str(),
                           "paid_outside": cur_policies.paid_outside.as_str(),
                           "matching": cur_policies.matching.as_str(),
                           "period_rule": cur_policies.period_rule.as_str() },
-                "to": { "over_period": next_over.as_str(),
+                "to": { "site_expectation":site,"site_grace_days":grace,"site_tolerance_cents":tolerance,"over_period": next_over.as_str(),
                         "quantity_matching": next_qty.as_str(),
                         "paid_outside": next_paid_outside.as_str(),
                         "matching": next_matching.as_str(),
@@ -1059,6 +1252,11 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
 fn policies_of(v: Option<&po_store::PolicyVersion>) -> Policies {
     match v {
         Some(v) => Policies {
+            sites: payvy_domain::purchase_orders::SitePolicy {
+                enforce: v.site_expectation == "enforce",
+                grace_days: v.site_grace_days,
+                tolerance_cents: v.site_tolerance_cents,
+            },
             over_period: OverPeriod::parse(&v.over_period).unwrap_or(OverPeriod::FlagOnly),
             quantity_matching: QuantityMatching::parse(&v.quantity_matching)
                 .unwrap_or(QuantityMatching::FlagOnly),
@@ -1078,6 +1276,10 @@ async fn policies_for_bill(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<(Policies, Option<i32>), CommandError> {
+    if let Some(f) = &cx.bill_inputs {
+        let policy = bill.policy_version_id.and_then(|id| f.policies.get(&id));
+        return Ok((policies_of(policy), policy.map(|p| p.version)));
+    }
     match bill.policy_version_id {
         Some(id) => {
             let v = po_store::policy_by_id(&mut cx.tx, id).await?;
@@ -1099,7 +1301,7 @@ async fn over_period_allocations(
     let (policies, _) = policies_for_bill(cx, bill).await?;
     let mut out = Vec::new();
     for a in allocs {
-        if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await?
+        if let Some(po) = bill_po(cx, a.po_id).await?
             && payvy_domain::purchase_orders::allocation_outside(
                 po.period_start,
                 po.period_end,
@@ -1126,30 +1328,39 @@ async fn quantity_check(
     let Some(rev) = &po.revision else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let ordered: Vec<OrderedLine> = po_store::lines_for(&mut cx.tx, rev.id)
-        .await?
-        .into_iter()
-        .filter_map(|l| {
-            l.quantity.map(|q| OrderedLine {
-                description: l.description,
-                unit: l.unit,
-                ordered_micro: (q * 1_000_000.0).round() as i64,
-                unit_price_cents: l.unit_price_cents,
-            })
+    let ordered: Vec<OrderedLine> = match &cx.bill_inputs {
+        Some(f) => f.po_lines.get(&rev.id).cloned().unwrap_or_default(),
+        None => po_store::lines_for(&mut cx.tx, rev.id).await?,
+    }
+    .into_iter()
+    .filter_map(|l| {
+        l.quantity.map(|q| OrderedLine {
+            description: l.description,
+            unit: l.unit,
+            ordered_micro: (q * 1_000_000.0).round() as i64,
+            unit_price_cents: l.unit_price_cents,
         })
-        .collect();
+    })
+    .collect();
     if ordered.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let raw_current = store::bill_lines(&mut cx.tx, bill.id).await?;
     // "Prior" is bills that allocated to this PO before this one did —
     // a later bill never makes an earlier bill retroactively over. Each
     // bill's lines count only in the share this PO carries of it (its
     // allocations ÷ its amount), so a bill split across POs isn't
     // counted in full against each. Unallocated (a preview): every
     // allocated bill is prior, at full share for this bill.
-    let stakes = po_store::allocated_bill_lines(&mut cx.tx, po.id).await?;
+    let stakes = match &cx.bill_inputs {
+        Some(f) => f.stakes.get(&po.id).cloned().unwrap_or_default(),
+        None => po_store::allocated_bill_lines(&mut cx.tx, po.id).await?,
+    };
     let mine = stakes.iter().find(|s| s.bill_id == bill.id);
+    let raw_current = if cx.bill_inputs.is_some() {
+        mine.map(|b| b.lines.clone()).unwrap_or_default()
+    } else {
+        store::bill_lines(&mut cx.tx, bill.id).await?
+    };
     let current: Vec<_> = raw_current
         .iter()
         .map(|l| match mine {
@@ -1600,8 +1811,11 @@ pub async fn bill_exceptions(
     if !enabled(cx).await? {
         return Ok(Vec::new());
     }
-    let settings = po_store::vendor_settings(&mut cx.tx, bill.vendor_id).await?;
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let settings = match &cx.bill_inputs {
+        Some(f) => f.settings.get(&bill.vendor_id).cloned().unwrap_or_default(),
+        None => po_store::vendor_settings(&mut cx.tx, bill.vendor_id).await?,
+    };
+    let allocs = bill_allocations(cx, bill.id).await?;
     let covered: Cents = allocs.iter().map(|a| a.amount_cents).sum();
     // Cover is judged against what the bill will pay, not the invoice.
     let (_, payable_cents) = super::bills::payable(cx, bill).await?;
@@ -1611,7 +1825,7 @@ pub async fn bill_exceptions(
     let mut suspended: Option<Exception> = None;
     let mut ineligible: Option<Exception> = None;
     for a in &allocs {
-        if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await? {
+        if let Some(po) = bill_po(cx, a.po_id).await? {
             if po.status == "suspended" {
                 if suspended.is_none() {
                     suspended = Some(Exception {
@@ -1677,12 +1891,20 @@ pub async fn bill_exceptions(
     if settings.require_po && covered > 0 && covered < payable_cents {
         // over_available when no active PO of this vendor has room for the
         // rest either; uncovered when room exists and it just isn't used.
-        let mut others_available: Cents = 0;
-        for po in po_store::list_pos(&mut cx.tx, Some(bill.vendor_id)).await? {
-            if po.status == "active" {
-                others_available += po_store::amounts(&mut cx.tx, &po).await?.available_cents();
+        let others_available = if let Some(f) = &cx.bill_inputs {
+            f.available
+                .get(&bill.vendor_id)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            let mut others_available: Cents = 0;
+            for po in po_store::list_pos(&mut cx.tx, Some(bill.vendor_id)).await? {
+                if po.status == "active" {
+                    others_available += po_store::amounts(&mut cx.tx, &po).await?.available_cents();
+                }
             }
-        }
+            others_available
+        };
         let kind =
             payvy_domain::purchase_orders::shortfall_kind(covered, payable_cents, others_available);
         out.push(Exception {
@@ -1742,7 +1964,7 @@ pub async fn bill_exceptions(
             if !seen.insert(a.po_id) {
                 continue;
             }
-            if let Some(po) = po_store::get_po(&mut cx.tx, a.po_id).await? {
+            if let Some(po) = bill_po(cx, a.po_id).await? {
                 let (findings, _) = quantity_check(cx, bill, &po).await?;
                 for f in findings.iter().filter(|f| f.blocks()) {
                     has_quantity_over |= f.kind() == "quantity_over";
@@ -1765,6 +1987,17 @@ pub async fn bill_exceptions(
                 scope: scoped.join("|"),
             });
         }
+    }
+    if policies.sites.enforce && !allocs.is_empty() {
+        out.extend(
+            super::sites::bill_findings(
+                cx,
+                bill,
+                policies.sites.grace_days,
+                policies.sites.tolerance_cents,
+            )
+            .await?,
+        );
     }
     Ok(out)
 }
@@ -1792,18 +2025,27 @@ pub async fn bill_customer_funded(
     cx: &mut Cx<'_>,
     bill_id: Uuid,
 ) -> Result<BillFunding, CommandError> {
-    let has_signal = po_store::bill_has_signal(&mut cx.tx, bill_id, "customer_funded").await?;
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill_id).await?;
+    let has_signal = match &cx.bill_inputs {
+        Some(f) => f.signalled.contains(&bill_id),
+        None => po_store::bill_has_signal(&mut cx.tx, bill_id, "customer_funded").await?,
+    };
+    let allocs = bill_allocations(cx, bill_id).await?;
     let mut po_ids: Vec<Uuid> = Vec::new();
     for a in &allocs {
         if !po_ids.contains(&a.po_id) {
             po_ids.push(a.po_id);
         }
     }
-    let rows = po_store::funding_for_pos(&mut cx.tx, &po_ids).await?;
+    let rows = match &cx.bill_inputs {
+        Some(f) => po_ids
+            .iter()
+            .flat_map(|id| f.funding.get(id).into_iter().flatten().cloned())
+            .collect(),
+        None => po_store::funding_for_pos(&mut cx.tx, &po_ids).await?,
+    };
     let mut po_funded = Vec::new();
     for id in &po_ids {
-        let Some(po) = po_store::get_po(&mut cx.tx, *id).await? else {
+        let Some(po) = bill_po(cx, *id).await? else {
             continue;
         };
         let entries: Vec<payvy_domain::purchase_orders::FundingEntry> = rows
@@ -1995,10 +2237,13 @@ async fn valid_override(
     bill: &store::Bill,
     ex: &Exception,
 ) -> Result<Option<po_store::Override>, CommandError> {
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let allocs = bill_allocations(cx, bill.id).await?;
     // Any recorded override may permit this exception: a bill can carry
     // several (one per kind), and the newest may be for another kind.
-    for o in po_store::overrides_for_bill(&mut cx.tx, bill.id).await? {
+    for o in match &cx.bill_inputs {
+        Some(f) => f.overrides.get(&bill.id).cloned().unwrap_or_default(),
+        None => po_store::overrides_for_bill(&mut cx.tx, bill.id).await?,
+    } {
         let valid = override_family(&o.exception_kind) == override_family(ex.kind)
             && o.bill_amount_cents == bill.amount_cents
             && o.authorized_excess_cents >= ex.excess_cents
@@ -2017,6 +2262,13 @@ pub async fn payable_by_override(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<bool, CommandError> {
+    if cx
+        .bill_inputs
+        .as_ref()
+        .is_some_and(|f| !f.overrides.contains_key(&bill.id))
+    {
+        return Ok(false);
+    }
     let exceptions = bill_exceptions(cx, bill).await?;
     if exceptions.is_empty() {
         return Ok(false);
@@ -2036,6 +2288,13 @@ pub async fn overridden_by(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<Option<String>, CommandError> {
+    if cx
+        .bill_inputs
+        .as_ref()
+        .is_some_and(|f| !f.overrides.contains_key(&bill.id))
+    {
+        return Ok(None);
+    }
     let Some(ex) = bill_exception(cx, bill).await? else {
         return Ok(None);
     };
@@ -2046,6 +2305,13 @@ pub async fn overridden_by(
 /// exceptions. A bill can be payable through several overrides by several
 /// people; every one of them is barred from releasing it.
 pub async fn overriders(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Vec<String>, CommandError> {
+    if cx
+        .bill_inputs
+        .as_ref()
+        .is_some_and(|f| !f.overrides.contains_key(&bill.id))
+    {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for ex in bill_exceptions(cx, bill).await? {
         if let Some(o) = valid_override(cx, bill, &ex).await?
@@ -2131,14 +2397,64 @@ pub async fn ensure_payable(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<(), C
     Ok(())
 }
 
+/// A reference can seed a new site only when this bill's own reading names it
+/// and the printed value is grounded in the document by the same rule as a hand tag.
+async fn invoice_site_offer(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+    payable: Cents,
+) -> Result<Option<Value>, CommandError> {
+    use payvy_domain::{
+        invoice_evidence::{SourcePage, quote_located},
+        purchase_orders::street_key,
+    };
+    let Some((address, key)) = bill
+        .service_address
+        .as_deref()
+        .and_then(|a| street_key(a).map(|key| (a, key)))
+    else {
+        return Ok(None);
+    };
+    if store::sites::live_address_exists(&mut cx.tx, bill.vendor_id, &key).await? {
+        return Ok(None);
+    }
+    let reference = super::extract::bill_reading(cx, bill)
+        .await?
+        .and_then(|(_, reading)| {
+            let value = reading
+                .draft
+                .as_ref()
+                .and_then(|d| d["vendor_reference"].as_str())
+                .or_else(|| {
+                    reading
+                        .answer
+                        .as_ref()
+                        .and_then(|a| a["vendor_reference"].as_str())
+                })?
+                .trim();
+            let analysis = reading.analysis?;
+            let pages: Vec<SourcePage> = if let Some(page) = analysis.get("vendor_reference_page") {
+                vec![serde_json::from_value(page.clone()).ok()?]
+            } else {
+                serde_json::from_value(analysis.get("source_pages")?.clone()).ok()?
+            };
+            quote_located(value, None, &pages).then(|| value.to_owned())
+        });
+    Ok(Some(
+        json!({"service_address":address,"vendor_reference":reference,"expected_cents":payable}),
+    ))
+}
+
 /// What bill.get shows beside the invoice, and what the web app renders.
 pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, CommandError> {
     let on = enabled(cx).await?;
     let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
     let covered: Cents = allocs.iter().map(|a| a.amount_cents).sum();
     let mut rows = Vec::new();
+    let mut site_ids = Vec::new();
     for a in &allocs {
         let po = po_store::get_po(&mut cx.tx, a.po_id).await?;
+        site_ids.push(po.as_ref().and_then(|p| p.site_id));
         rows.push(json!({ "allocation_id": a.id, "po_id": a.po_id,
             "po_number": po.as_ref().map(|p| p.po_number.clone()),
             "external_source": po.as_ref().and_then(|p| p.external_source.clone()),
@@ -2196,6 +2512,32 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     // flag_only policies show beside the bill without blocking it.
     let (policies, policy_version) = policies_for_bill(cx, bill).await?;
     let mut notices = Vec::new();
+    let payable = super::bills::payable(cx, bill).await?.1;
+    let offer =
+        if bill.state == payvy_domain::bills::State::Open && site_ids.iter().all(Option::is_none) {
+            invoice_site_offer(cx, bill, payable).await?
+        } else {
+            None
+        };
+    let site_id = payvy_domain::sites::bill_site(site_ids);
+    let site = match site_id {
+        Some(id) => store::sites::get(&mut cx.tx, id)
+            .await?
+            .map(|s| json!({"id":s.id,"name":s.name,"vendor_id":s.vendor_id})),
+        None => None,
+    };
+    if !policies.sites.enforce && !allocs.is_empty() {
+        for f in super::sites::bill_findings(
+            cx,
+            bill,
+            policies.sites.grace_days,
+            policies.sites.tolerance_cents,
+        )
+        .await?
+        {
+            notices.push(json!({"kind":f.kind,"detail":f.detail}));
+        }
+    }
     let mut quantity_lines = Vec::new();
     let mut quantity_findings = Vec::new();
     {
@@ -2230,11 +2572,11 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     }
     let diagnosis = if on && bill.state == payvy_domain::bills::State::Open && allocs.is_empty() {
         let diag = diagnose_bill(cx, bill).await?;
-        match &diag {
+        match &diag.diagnosis {
             payvy_domain::purchase_orders::MatchDiagnosis::NotMatched {
                 reason: payvy_domain::purchase_orders::NotMatchedReason::NoActivePo,
                 ..
-            } => None,
+            } if diag.site.is_none() => None,
             _ => Some(diag),
         }
     } else {
@@ -2258,14 +2600,14 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     } else {
         None
     };
-    Ok(json!({
+    let mut view = json!({
         "enabled": on,
         "can_override": can_override,
         "overridden_by": holding.as_ref().map(|o| o.created_by.clone()),
         "covered_cents": covered,
-        "uncovered_cents": super::bills::payable(cx, bill).await?.1 - covered,
+        "uncovered_cents": payable - covered,
         "allocations": rows,
-        "diagnosis": diagnosis,
+        "site":site,"diagnosis": diagnosis,
         "suggestion": open_suggestion,
         "applied_suggestion": applied_suggestion,
         "matching_note": matching_note,
@@ -2283,7 +2625,11 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
                     "paid_outside": policies.paid_outside.as_str(),
                     "matching": policies.matching.as_str(),
                     "version": policy_version },
-    }))
+    });
+    if let Some(offer) = offer {
+        view["site_offer"] = offer;
+    }
+    Ok(view)
 }
 
 #[derive(Deserialize)]
@@ -2588,12 +2934,17 @@ async fn place_bill(
         let a = po_store::amounts(&mut cx.tx, po).await?;
         unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
     }
+    let site_refs = site_references(cx, bill.vendor_id).await?;
     let candidates: Vec<_> = locked
         .iter()
         .zip(&unbilled)
         .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
             po_number: &po.po_number,
             vendor_reference: po.vendor_reference.as_deref(),
+            site_reference: po
+                .site_id
+                .and_then(|id| site_refs.get(&id))
+                .map(String::as_str),
             service_address: po.service_address.as_deref(),
             unbilled_cents: left,
             in_period: !payvy_domain::purchase_orders::outside_period(
@@ -2658,6 +3009,31 @@ async fn place_bill(
 /// The caller holds a PO already, so nothing here waits on a lock: a bill
 /// or PO another write holds is skipped and placed by a person, or at the
 /// next PO change.
+/// Each live site's vendor reference, for the exact comparison in
+/// `auto_match`. A retired site's reference names nothing, and neither does
+/// one that two live sites share.
+async fn site_references(
+    cx: &mut Cx<'_>,
+    vendor: Uuid,
+) -> Result<std::collections::HashMap<Uuid, String>, CommandError> {
+    let live: Vec<_> = store::sites::list(&mut cx.tx, vendor)
+        .await?
+        .into_iter()
+        .filter(|s| s.retired_at.is_none() && s.reference_key.is_some())
+        .collect();
+    // A reference on two sites names neither.
+    Ok(live
+        .iter()
+        .filter(|s| {
+            live.iter()
+                .filter(|o| o.reference_key == s.reference_key)
+                .count()
+                == 1
+        })
+        .filter_map(|s| s.vendor_reference.clone().map(|r| (s.id, r)))
+        .collect())
+}
+
 pub async fn auto_match_vendor(
     cx: &mut Cx<'_>,
     vendor_id: Uuid,
@@ -2742,6 +3118,7 @@ fn po_number_taken(err: &anyhow::Error) -> bool {
 }
 
 struct PreparedUpsert {
+    site_id: Option<Uuid>,
     number: String,
     source: String,
     external_id: String,
@@ -2777,6 +3154,7 @@ impl PreparedUpsert {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upsert {
+    site_id: Option<Uuid>,
     vendor_id: Uuid,
     po_number: String,
     external_source: String,
@@ -2791,6 +3169,8 @@ pub struct Upsert {
     final_period: bool,
     #[serde(default)]
     metadata: Option<Value>,
+    #[serde(default)]
+    custom: Option<Value>,
     lines: Vec<LineIn>,
 }
 
@@ -2808,12 +3188,26 @@ fn prepare_upsert(input: Upsert) -> Result<PreparedUpsert, CommandError> {
             "authorized_cents must be over 0".into(),
         ));
     }
-    let metadata = metadata_object(input.metadata)?;
+    // Sender path: keep accepting arbitrary metadata (and optional custom
+    // alias) without custom-field validation so integrations never fail when
+    // an Admin defines or changes a custom field.
+    let mut metadata = metadata_object(input.metadata)?;
+    if let Some(c) = input.custom
+        && !c.is_null()
+    {
+        let c_obj = c
+            .as_object()
+            .ok_or_else(|| CommandError::Invalid("custom must be an object".into()))?;
+        let m_obj = metadata.as_object_mut().expect("metadata is object");
+        for (k, v) in c_obj {
+            m_obj.insert(k.clone(), v.clone());
+        }
+    }
     let owner = text(input.owner);
     let address = text(input.service_address);
     let reference = text(input.vendor_reference);
     let parsed = lines(&input.lines)?;
-    let body = json!({
+    let mut body = json!({
         "authorized_cents": input.authorized_cents,
         "external_id": external_id,
         "external_source": source,
@@ -2828,8 +3222,12 @@ fn prepare_upsert(input: Upsert) -> Result<PreparedUpsert, CommandError> {
         "vendor_id": input.vendor_id,
         "vendor_reference": reference,
     });
+    if let Some(site) = input.site_id {
+        body["site_id"] = json!(site);
+    }
     let hash = sha256_hex(&serde_json::to_vec(&body).expect("upsert body serializes"));
     Ok(PreparedUpsert {
+        site_id: input.site_id,
         number,
         source,
         external_id,
@@ -3036,6 +3434,9 @@ async fn same_body(
     if po.vendor_id != prepared.vendor_id || po.po_number != prepared.number {
         return Ok(false);
     }
+    if prepared.site_id.is_some() && prepared.site_id != po.site_id {
+        return Ok(false);
+    }
     if prepared.owner.is_some() && prepared.owner != po.owner {
         return Ok(false);
     }
@@ -3094,15 +3495,36 @@ fn amount_change(
 async fn apply_existing(
     cx: &mut Cx<'_>,
     po: po_store::PurchaseOrder,
-    prepared: &PreparedUpsert,
+    mut prepared: PreparedUpsert,
 ) -> Result<Value, CommandError> {
+    // The sender owns the keys it sends. A defined custom field it doesn't
+    // send keeps the value already on the PO, so a resend never erases what
+    // a person filled in.
+    if let (Some(stored), Some(sent)) = (po.metadata.as_object(), prepared.metadata.as_object_mut())
+    {
+        let defs = super::custom_fields::load_defs(cx).await?;
+        for (key, value) in stored {
+            if !sent.contains_key(key)
+                && defs.iter().any(|d| {
+                    d.key == *key
+                        && d.applies(payvy_domain::custom_fields::EntityKind::PurchaseOrder)
+                })
+            {
+                sent.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let prepared = &prepared;
     if po.status == "closed" || po.status == "canceled" {
         return Err(CommandError::Conflict(format!(
             "po_closed: PO {} is {}",
             po.po_number, po.status
         )));
     }
-    if po.body_hash.as_deref() == Some(prepared.hash.as_str()) && po.status != "draft" {
+    if po.body_hash.as_deref() == Some(prepared.hash.as_str())
+        && prepared.site_id.is_none_or(|id| Some(id) == po.site_id)
+        && po.status != "draft"
+    {
         return with_outcome(cx, po.id, "unchanged").await;
     }
     if po.vendor_id != prepared.vendor_id || po.po_number != prepared.number {
@@ -3186,7 +3608,26 @@ async fn apply_existing(
 /// `po.upsert`, then any of the vendor's open bills the PO now plainly
 /// covers are placed on it (an unchanged resend places nothing new).
 pub async fn upsert(cx: &mut Cx<'_>, input: Upsert) -> Result<Value, CommandError> {
-    let result = upsert_po(cx, input).await?;
+    po_store::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let site_id = input.site_id;
+    let mut result = upsert_po(cx, input).await?;
+    let id: Uuid = serde_json::from_value(result["id"].clone()).map_err(anyhow::Error::from)?;
+    let po = must_po(cx, id).await?;
+    // An exact resend may acquire a newly created site, but never undo a
+    // manual assignment/clear or detach an existing retired site's history.
+    if result["outcome"] != "unchanged" || (po.site_id.is_none() && !po.site_assigned_manually) {
+        super::sites::attach(cx, &po, site_id).await?;
+        let fresh = must_po(cx, id).await?;
+        if fresh.site_id != po.site_id {
+            let outcome = if result["outcome"] == "unchanged" {
+                json!("updated")
+            } else {
+                result["outcome"].clone()
+            };
+            result = view(cx, &fresh).await?;
+            result["outcome"] = outcome;
+        }
+    }
     and_auto_match(cx, result).await
 }
 
@@ -3199,7 +3640,7 @@ async fn upsert_po(cx: &mut Cx<'_>, input: Upsert) -> Result<Value, CommandError
     if let Some(po) =
         po_store::lock_po_by_external(&mut cx.tx, &prepared.source, &prepared.external_id).await?
     {
-        return apply_existing(cx, po, &prepared).await;
+        return apply_existing(cx, po, prepared).await;
     }
     ensure_can_create(cx, &prepared.source, prepared.vendor_id, true).await?;
     let inserted = po_store::insert_feed_po(
@@ -3230,7 +3671,7 @@ async fn upsert_po(cx: &mut Cx<'_>, input: Upsert) -> Result<Value, CommandError
         let po = po_store::lock_po_by_external(&mut cx.tx, &prepared.source, &prepared.external_id)
             .await?
             .ok_or(CommandError::NotFound("purchase order"))?;
-        return apply_existing(cx, po, &prepared).await;
+        return apply_existing(cx, po, prepared).await;
     };
     cx.emit(
         "po.created",
@@ -4124,8 +4565,11 @@ pub(super) async fn bill_outside_payment(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
 ) -> Result<BillOutsidePayment, CommandError> {
-    if let Some(decl) = po_store::outside_payment_for_bill(&mut cx.tx, bill.id).await? {
-        let po_number = po_store::get_po(&mut cx.tx, decl.po_id)
+    if let Some(decl) = match &cx.bill_inputs {
+        Some(f) => f.settled.get(&bill.id).cloned(),
+        None => po_store::outside_payment_for_bill(&mut cx.tx, bill.id).await?,
+    } {
+        let po_number = bill_po(cx, decl.po_id)
             .await?
             .map(|p| p.po_number)
             .unwrap_or_default();
@@ -4137,7 +4581,7 @@ pub(super) async fn bill_outside_payment(
     if bill.state != payvy_domain::bills::State::Open {
         return Ok(BillOutsidePayment::None);
     }
-    let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
+    let allocs = bill_allocations(cx, bill.id).await?;
     let mut po_ids: Vec<Uuid> = allocs.iter().map(|a| a.po_id).collect();
     po_ids.sort();
     po_ids.dedup();
@@ -4149,17 +4593,23 @@ pub(super) async fn bill_outside_payment(
     let mut ambiguous: Option<(String, Vec<po_store::OutsidePayment>)> = None;
 
     for po_id in po_ids {
-        let decls = po_store::live_outside_payments_for_po(&mut cx.tx, po_id).await?;
+        let decls = match &cx.bill_inputs {
+            Some(f) => f.declarations.get(&po_id).cloned().unwrap_or_default(),
+            None => po_store::live_outside_payments_for_po(&mut cx.tx, po_id).await?,
+        };
         if decls.is_empty() {
             continue;
         }
-        let Some(po) = po_store::get_po(&mut cx.tx, po_id).await? else {
+        let Some(po) = bill_po(cx, po_id).await? else {
             continue;
         };
         if po.vendor_id != bill.vendor_id {
             continue;
         }
-        let open_bills = po_store::open_bills_on_po(&mut cx.tx, po_id, po.vendor_id).await?;
+        let open_bills = match &cx.bill_inputs {
+            Some(f) => f.peers.get(&po_id).cloned().unwrap_or_default(),
+            None => po_store::open_bills_on_po(&mut cx.tx, po_id, po.vendor_id).await?,
+        };
         let domain_decls: Vec<payvy_domain::purchase_orders::OutsideDeclaration> = decls
             .iter()
             .map(|d| payvy_domain::purchase_orders::OutsideDeclaration {
@@ -4169,7 +4619,7 @@ pub(super) async fn bill_outside_payment(
             .collect();
         let mut domain_bills = Vec::with_capacity(open_bills.len());
         for b in &open_bills {
-            let disputed = store::counting_disputed_cents(&mut cx.tx, b.bill_id).await?;
+            let disputed = super::bills::withheld(cx, b.bill_id).await?;
             domain_bills.push(payvy_domain::purchase_orders::PoBillCandidate {
                 amount_cents: payvy_domain::bills::payable_cents(b.amount_cents, disputed),
                 invoice_number: b.invoice_number.clone(),
@@ -4362,31 +4812,28 @@ pub(super) fn bill_outside_payment_view_from(
     }
 }
 
-pub(super) async fn bill_outside_payment_summary_from(
-    cx: &mut Cx<'_>,
-    bill: &store::Bill,
+pub(super) fn bill_outside_payment_summary_from(
     state: &BillOutsidePayment,
-) -> Result<Value, CommandError> {
+    live_payment: bool,
+) -> Value {
     match state {
-        BillOutsidePayment::None => Ok(Value::Null),
+        BillOutsidePayment::None => Value::Null,
         BillOutsidePayment::Settled {
             po_number,
             declaration,
-        } => Ok(json!({
+        } => json!({
             "state": "paid",
             "po_number": po_number,
             "declaration_id": declaration.id,
             "amount_cents": declaration.amount_cents,
             "method": declaration.method,
             "paid_on": declaration.paid_on,
-        })),
+        }),
         BillOutsidePayment::Paired {
             po_number,
             declaration,
             effective,
         } => {
-            let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
-            let live_payment = payments.iter().any(|p| super::payments::is_live(&p.status));
             let state = if live_payment {
                 "live_payment_conflict"
             } else if !effective {
@@ -4394,7 +4841,7 @@ pub(super) async fn bill_outside_payment_summary_from(
             } else {
                 "awaiting_release"
             };
-            Ok(json!({
+            json!({
                 "state": state,
                 "po_number": po_number,
                 "declaration_id": declaration.id,
@@ -4402,16 +4849,16 @@ pub(super) async fn bill_outside_payment_summary_from(
                 "method": declaration.method,
                 "paid_on": declaration.paid_on,
                 "effective": effective,
-            }))
+            })
         }
         BillOutsidePayment::Ambiguous {
             po_number,
             declarations,
-        } => Ok(json!({
+        } => json!({
             "state": "ambiguous",
             "po_number": po_number,
             "count": declarations.len(),
-        })),
+        }),
     }
 }
 
@@ -4507,18 +4954,22 @@ async fn fill_hints_from_reading(
 async fn diagnose_bill(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
-) -> Result<payvy_domain::purchase_orders::MatchDiagnosis, CommandError> {
+) -> Result<payvy_domain::purchase_orders::SiteMatchDiagnosis, CommandError> {
+    use payvy_domain::purchase_orders::{DiagnosedPo, DiagnosedSite, SiteMatchDiagnosis};
     let on = enabled(cx).await?;
     if !on {
-        return Ok(payvy_domain::purchase_orders::diagnose_auto_match(
-            false,
-            bill.amount_cents,
-            bill.po_reference.as_deref(),
-            bill.service_address.as_deref(),
-            bill.invoice_date,
-            payvy_domain::purchase_orders::PeriodRule::InvoiceDate,
-            &[],
-        ));
+        return Ok(SiteMatchDiagnosis {
+            site: None,
+            diagnosis: payvy_domain::purchase_orders::diagnose_auto_match(
+                false,
+                bill.amount_cents,
+                bill.po_reference.as_deref(),
+                bill.service_address.as_deref(),
+                bill.invoice_date,
+                payvy_domain::purchase_orders::PeriodRule::InvoiceDate,
+                &[],
+            ),
+        });
     }
     let active: Vec<_> = po_store::list_pos(&mut cx.tx, Some(bill.vendor_id))
         .await?
@@ -4530,12 +4981,17 @@ async fn diagnose_bill(
         let a = po_store::amounts(&mut cx.tx, po).await?;
         unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
     }
+    let site_refs = site_references(cx, bill.vendor_id).await?;
     let candidates: Vec<_> = active
         .iter()
         .zip(&unbilled)
         .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
             po_number: &po.po_number,
             vendor_reference: po.vendor_reference.as_deref(),
+            site_reference: po
+                .site_id
+                .and_then(|id| site_refs.get(&id))
+                .map(String::as_str),
             service_address: po.service_address.as_deref(),
             unbilled_cents: left,
             in_period: !payvy_domain::purchase_orders::outside_period(
@@ -4549,15 +5005,39 @@ async fn diagnose_bill(
         .collect();
     let (bill_policies, _) = policies_for_bill(cx, bill).await?;
     let (_, cover_cents) = super::bills::payable(cx, bill).await?;
-    Ok(payvy_domain::purchase_orders::diagnose_auto_match(
-        true,
-        cover_cents,
-        bill.po_reference.as_deref(),
-        bill.service_address.as_deref(),
-        bill.invoice_date,
-        bill_policies.period_rule,
-        &candidates,
-    ))
+    let sites = store::sites::list(&mut cx.tx, bill.vendor_id).await?;
+    // Diagnosis can explain either piece of evidence, even when the other
+    // one fails. Conflicting evidence cannot name a single site.
+    let address = super::sites::plain_site(&sites, bill.service_address.as_deref(), None);
+    let reference = super::sites::plain_site(&sites, None, bill.po_reference.as_deref());
+    let site = match (address, reference) {
+        (Some(a), Some(r)) if a.id != r.id => None,
+        (a, r) => a.or(r),
+    }
+    .map(|s| DiagnosedSite {
+        id: s.id,
+        name: s.name.clone(),
+        pos: active
+            .iter()
+            .filter(|p| p.site_id == Some(s.id))
+            .map(|p| DiagnosedPo {
+                id: p.id,
+                po_number: p.po_number.clone(),
+            })
+            .collect(),
+    });
+    Ok(SiteMatchDiagnosis {
+        site,
+        diagnosis: payvy_domain::purchase_orders::diagnose_auto_match(
+            true,
+            cover_cents,
+            bill.po_reference.as_deref(),
+            bill.service_address.as_deref(),
+            bill.invoice_date,
+            bill_policies.period_rule,
+            &candidates,
+        ),
+    })
 }
 
 #[derive(Deserialize)]
@@ -4629,6 +5109,7 @@ async fn save_evidence_tags(
     let mut seen = std::collections::HashSet::new();
     let mut fill_po: Option<String> = None;
     let mut fill_addr: Option<String> = None;
+    let mut learned_site = false;
 
     for item in evidence {
         let field = item.field.as_str();
@@ -4665,16 +5146,65 @@ async fn save_evidence_tags(
                             .as_deref()
                             == Some(key.as_str())
                 });
-                match found {
+                // The PO's site keeps the vendor's own reference for the
+                // location. A quote equal to it is that identifier; when the
+                // site has none yet, a person's grounded "vendor reference"
+                // quote teaches it.
+                let mut via_site = None;
+                let mut site_notes = Vec::new();
+                if found.is_none() {
+                    for po in allocated_pos {
+                        let Some(site_id) = po.site_id else { continue };
+                        let Some(site) = store::sites::get(&mut cx.tx, site_id).await? else {
+                            continue;
+                        };
+                        if site.retired_at.is_some() {
+                            continue;
+                        }
+                        match &site.reference_key {
+                            Some(k) if *k == key => {
+                                via_site = Some(po);
+                                break;
+                            }
+                            Some(_) => site_notes.push(format!(
+                                "site {} has reference {}; change it with site.update if that is wrong",
+                                site.name,
+                                site.vendor_reference.as_deref().unwrap_or_default()
+                            )),
+                            None if field == "vendor_reference" => {
+                                if !payvy_domain::invoice_evidence::quote_located(
+                                    &quote,
+                                    item.page,
+                                    &source_pages,
+                                ) {
+                                    return Err(CommandError::Invalid(format!(
+                                        "quote {quote:?} was not found in the invoice text, so it cannot become {}'s reference",
+                                        site.name
+                                    )));
+                                }
+                                super::sites::learn_reference(cx, site.id, &quote, bill.id).await?;
+                                learned_site = true;
+                                via_site = Some(po);
+                                break;
+                            }
+                            None => site_notes.push(format!(
+                                "site {} has no reference yet; tag this as the vendor's own reference to save it there",
+                                site.name
+                            )),
+                        }
+                    }
+                }
+                match found.or(via_site) {
                     Some(po) => (po, key),
                     None => {
-                        let available: Vec<String> = allocated_pos
+                        let mut available: Vec<String> = allocated_pos
                             .iter()
                             .map(|po| match &po.vendor_reference {
                                 Some(vr) => format!("{} (vendor ref {})", po.po_number, vr),
                                 None => po.po_number.clone(),
                             })
                             .collect();
+                        available.extend(site_notes);
                         return Err(CommandError::Invalid(format!(
                             "quote {quote:?} does not match the allocated PO's number or vendor reference (allocated PO has: {})",
                             available.join(", ")
@@ -4807,6 +5337,11 @@ async fn save_evidence_tags(
             }),
         )
         .await?;
+    }
+    if learned_site {
+        // The site's new reference is an identifier now: the vendor's other
+        // waiting bills get another try, by the same plain rule.
+        Box::pin(auto_match_vendor(cx, bill.vendor_id)).await?;
     }
     Ok(saved)
 }
@@ -5364,12 +5899,17 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         let a = po_store::amounts(&mut cx.tx, po).await?;
         unbilled.push((a.authorized_cents - a.committed_cents()).max(0));
     }
+    let site_refs = site_references(cx, bill.vendor_id).await?;
     let candidates: Vec<_> = locked
         .iter()
         .zip(&unbilled)
         .map(|(po, &left)| payvy_domain::purchase_orders::AutoCandidate {
             po_number: &po.po_number,
             vendor_reference: po.vendor_reference.as_deref(),
+            site_reference: po
+                .site_id
+                .and_then(|id| site_refs.get(&id))
+                .map(String::as_str),
             service_address: po.service_address.as_deref(),
             unbilled_cents: left,
             in_period: !payvy_domain::purchase_orders::outside_period(
@@ -5877,4 +6417,23 @@ pub async fn suggestion_reject(
         "suggestion": view,
         "applied": applied,
     }))
+}
+
+pub(super) async fn bill_allocations(
+    cx: &mut Cx<'_>,
+    id: Uuid,
+) -> Result<Vec<po_store::Allocation>, CommandError> {
+    match &cx.bill_inputs {
+        Some(f) => Ok(f.allocations.get(&id).cloned().unwrap_or_default()),
+        None => Ok(po_store::allocations_for_bill(&mut cx.tx, id).await?),
+    }
+}
+pub(super) async fn bill_po(
+    cx: &mut Cx<'_>,
+    id: Uuid,
+) -> Result<Option<po_store::PurchaseOrder>, CommandError> {
+    match &cx.bill_inputs {
+        Some(f) => Ok(f.pos.get(&id).cloned()),
+        None => Ok(po_store::get_po(&mut cx.tx, id).await?),
+    }
 }

@@ -45,7 +45,10 @@ const EVENT: Record<string, string> = {
   'notification.queued': 'Email notification queued',
   'notification.sending': 'Email sending started',
   'notification.delivery': 'Email delivery updated',
-  'bill.created': 'Entered',
+  'bill.created': 'Bill entered',
+  'document.filed': 'Invoice filed',
+  'po.match_applied': 'Purchase order matched',
+  'po.allocation_accepted': 'PO allocation accepted',
   'bill.invoice_received': 'Invoice received again',
   'bill.revision_accepted': 'Revision accepted',
   'bill.revision_rejected': 'Revision rejected',
@@ -59,6 +62,7 @@ const EVENT: Record<string, string> = {
   'bill.payment_returned': 'Payment returned',
   'bill.voided': 'Voided',
   'bill.pages_arranged': 'Pages rearranged',
+  'bill.custom_changed': 'Details updated',
 };
 
 /** An event kind like `bill.created` as words. */

@@ -19,6 +19,24 @@ Conventions follow Visirent (`~/Code/visirent`).
   tokens authenticate only `/mcp` (never `/api/commands`), and removing an approver or their Admin
   role revokes their connections in the same transaction. See `docs/agent-connections.md`.
   Don't clear `person_only` to make an agent flow easier.
+- **OpenID Connect SSO vouches only for existing people in one company** (`oidc.rs`, `sso_auth.rs`,
+  `commands/sso.rs`, `dns.rs`, migration 0059). General OIDC only (no provider-specific code, no
+  provider SDK); RS256 and ES256 ID tokens verified via `ring` (`none`/`HS*` refused), full
+  `iss`/`aud`/`azp`/`exp`/`iat`/`nonce`/`email`/`email_verified` checks, PKCE `S256`, single-use
+  state consumed before outbound HTTP, HttpOnly browser-binding cookie, and webhook-shared SSRF
+  rules (`https://`, no private/loopback IPs, no redirects, bounded responses). Never creates people
+  or sets roles; first sign-in binds `(connection_id, person_id) ↔ sub` and refuses changed `sub`
+  until `sso.reset_person`; non-member, other-company member, and changed `sub` return the identical
+  browser redirect (`/sign-in?sso_error=account`) and differ only in Admin `sso.history`. An SSO
+  session (`auth_method = 'sso'`) expires in `session_hours` (1–24h, default 12) and cannot switch
+  companies. `sso.require { required: true }` is guarded by an active connection and a current SSO
+  session, ends link sessions, and suppresses links for that company; break-glass recovery is
+  operator `sso.disable` (hosted) or `payvy sso disable --org <id>` (self-hosted). Client secrets
+  are sealed under `PAYVY_SECRETS_KEY` and neither secrets nor provider error bodies ever reach
+  results, events, history, or logs. Tenant SSO tables have forced RLS; narrow pre-auth routing
+  tables (`sso_org_routes`, `sso_domain_routes`, `sso_attempt_routes`) hold only opaque lookup keys
+  to `org_id`. Hosted `sso` entitlement gates `sso.configure`/`sso.activate`, and a lapse
+  automatically clears `required` without blocking sign-in or `sso.disable`. See `docs/sso.md`.
 - **Confirmed tier** (release, mark paid, void): preview → single-use token bound to the input →
   commit. A preview runs the real command and rolls back.
 - **A resent invoice stacks, never pays twice.** Every copy of an invoice (vendor +
@@ -175,6 +193,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   allocated PO's own identifiers are grounded against the document text, fill NULL bill hints,
   and are saved in `vendor_field_examples` (`po.example_retire` retires wrong ones). See
   `docs/purchase-orders.md`.
+- **Sites group recurring service at an address.** A bill derives its site from unanimous
+  live PO allocations. An invoice can offer site creation, which always requires an explicit action.
+  A site's address only explains PO matching; its vendor reference is an identifier
+  of the site's POs in `auto_match` (exact key, unless two live sites share it), learned from
+  a person's grounded hand-match quote or set with `site.update`, either of which retries the
+  vendor's waiting bills. Cards resolve by PO scope,
+  then site scope, then general. Site expectations flag by default. Only a person sets card
+  scopes or enforces site findings through the pinned PO policy. See `docs/sites.md`.
 - **A card on file is charged by the vendor, never paid by Payvy** (`commands/cards.rs`,
   `payvy_domain::cards`). A person links the company's cards to a vendor (`vendor.link_card`,
   `vendor.card_set_pos`; the bank's card id and last four only; several cards per vendor,
@@ -272,6 +298,18 @@ Conventions follow Visirent (`~/Code/visirent`).
   `vendor.invite_payee`. The Vendor owner role (`Role::reads_company` is false) sees only
   vendors whose `owner_actor` it is and requests it is party to; every company read needs
   `Permission::Read`, which it lacks. See `docs/requests.md`.
+- **Custom fields never drive Payvy behaviour** (`payvy_domain::custom_fields`,
+  `commands/custom_fields.rs`, migration 0061). Defined per company (max 30 live, Admin
+  person-only, never deleted, choice values added/retired never renamed) and stored on the
+  entity (`bills.custom`, `vendors.custom`, existing `purchase_orders.metadata`). No workflow,
+  approval, matching, card, limit, or payment code may read a custom field (enforced by
+  `custom_fields_never_drive_behavior`). Bank words (`requests::mentions_bank`) and
+  account/card number patterns are refused at define and write. `required` applies only to
+  person saves and never blocks agents, PO senders (`po.upsert`), email import, extraction, or
+  payments. PO sender metadata is never refused by custom field definitions; mismatched values
+  show as unrecognised and undefined keys stay in `other_metadata`. Filtering uses 3 static SQL
+  slots (`custom`) plus `q` on `text` fields; Vendor owners see only vendor definitions and
+  custom values on their own vendors. See `docs/custom-fields.md`.
 - **Outgoing webhooks are nudges, not truth** (`webhook.*`, Admin person-only, migration 0058,
   `webhook_worker`). A delivery lists event ids and kinds only — never payloads — signed with
   HMAC-SHA256 in Mercury's header shape against a sealed secret shown once (24h overlap on

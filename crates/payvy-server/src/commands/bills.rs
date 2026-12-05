@@ -50,10 +50,7 @@ async fn evaluate_with_outside(
     } else {
         (false, None, None)
     };
-    let needs_po_funding = workflow.steps.iter().any(
-        |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
-    ) && !signals.iter().any(|s| s.key == "customer_funded");
-    let customer_funded = if needs_po_funding {
+    let customer_funded = if needs_po_funding(workflow, signals) {
         super::purchase_orders::bill_customer_funded(cx, bill.id)
             .await?
             .mark
@@ -78,6 +75,12 @@ async fn evaluate_with_outside(
             now: cx.now,
         },
     ))
+}
+
+fn needs_po_funding(workflow: &Workflow, signals: &[Signal]) -> bool {
+    workflow.steps.iter().any(
+        |s| matches!(&s.kind,workflow::StepKind::WaitFor{signal,..} if signal=="customer_funded"),
+    ) && !signals.iter().any(|s| s.key == "customer_funded")
 }
 
 fn automatic_step_can_apply(wf: &Workflow, bill: &Bill) -> bool {
@@ -127,14 +130,12 @@ struct Duties {
 
 async fn duties(cx: &mut Cx<'_>, bill_ids: &[Uuid]) -> Result<Duties, CommandError> {
     let rules = store::approval_rules(&mut cx.tx).await?;
-    let mut people = Vec::new();
-    for p in store::people(&mut cx.tx, cx.org).await? {
-        if payvy_domain::permissions::Permission::Approve
-            .allows(&store::actor_roles(&mut cx.tx, cx.org, &p.actor).await?)
-        {
-            people.push(p.actor);
-        }
-    }
+    let roles: Vec<_> = payvy_domain::permissions::Permission::Approve
+        .granting_roles()
+        .into_iter()
+        .map(|role| role.as_str())
+        .collect();
+    let people = store::eligible_people(&mut cx.tx, cx.org, &roles, true).await?;
     let uploaders = store::bill_uploaders(&mut cx.tx, bill_ids).await?;
     Ok(Duties {
         rules: Rules {
@@ -340,7 +341,16 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     };
     let dispute = store::current_for_bill(&mut cx.tx, bill.id).await?;
     let (disputed_cents, payable_cents) = payable(cx, &bill).await?;
-    Ok(json!({
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let mut bill_json = json!(bill);
+    super::custom_fields::attach_read_fields(
+        &mut bill_json,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        &bill.custom,
+        false,
+    );
+    let mut out = json!({
         "dispute": dispute, "invoiced_cents": bill.amount_cents,
         "disputed_cents": disputed_cents, "payable_cents": payable_cents,
         "arrivals": arrivals,
@@ -357,7 +367,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "card_on_file": card_on_file,
         "invoice_review": invoice_review,
         "invoice_review_pages_changed": invoice_review_pages_changed,
-        "bill": bill,
+        "bill": bill_json,
         "lines": lines,
         "progress": progress,
         "approval": approval,
@@ -370,7 +380,15 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "documents": documents,
         "arrangement": arrangement,
         "history": history,
-    }))
+    });
+    super::custom_fields::attach_read_fields(
+        &mut out,
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        &bill.custom,
+        false,
+    );
+    Ok(out)
 }
 
 fn status_name(p: &Progress) -> &'static str {
@@ -425,6 +443,12 @@ pub struct Create {
     pages: Option<Vec<u32>>,
     /// The document's pages.version the caller saw.
     expected_version: Option<i32>,
+    /// Company-defined custom field values keyed by field key.
+    custom: Option<Value>,
+    /// Internal-only: skip `required` check for system-generated remainder bills
+    /// created by `bill.dispute_close` so a required field never blocks dispute closure.
+    #[serde(skip)]
+    skip_required_custom: bool,
 }
 
 pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, CommandError> {
@@ -505,6 +529,25 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         due_date,
     )
     .map_err(|e| CommandError::Invalid(e.to_string()))?;
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let custom_outcome = if input.skip_required_custom {
+        payvy_domain::custom_fields::validate_and_merge_write(
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &json!({}),
+            input.custom.as_ref(),
+            false,
+        )
+        .map_err(CommandError::Invalid)?
+    } else {
+        super::custom_fields::validate_write(
+            cx,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &json!({}),
+            input.custom.as_ref(),
+        )?
+    };
     for line in &input.lines {
         if let Some(q) = &line.quantity
             && payvy_domain::invoice_evidence::quantity_micro(q).is_none()
@@ -608,16 +651,18 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     if let Some(r) = &review {
         store::link_invoice_review(&mut cx.tx, cx.org, id, r.id).await?;
     }
-    cx.emit(
-        "bill.created",
-        id,
-        json!({ "bill_id": id, "vendor_id": vendor.id, "invoice_number": invoice_number,
+    if custom_outcome.changed {
+        store::custom_fields::set_bill_custom(&mut cx.tx, id, &custom_outcome.merged).await?;
+    }
+    let mut created_payload = json!({ "bill_id": id, "vendor_id": vendor.id, "invoice_number": invoice_number,
                 "amount_cents": input.amount_cents, "workflow_id": workflow_id, "duplicate_allowed": input.allow_duplicate,
                 "extraction_id": input.extraction_id, "corrected": corrected, "review_id": input.review_id,
                 "arrangement_id": arrangement_id, "document_id": document_id,
-                "split_from": split_from }),
-    )
-    .await?;
+                "split_from": split_from });
+    if !custom_outcome.after.is_empty() {
+        created_payload["custom"] = Value::Object(custom_outcome.after);
+    }
+    cx.emit("bill.created", id, created_payload).await?;
     if let Some(doc) = document_id {
         documents::file_with_bill(cx, doc, id).await?;
     }
@@ -732,7 +777,8 @@ async fn stack_arrival(
 // ── Read ────────────────────────────────────────────────────────────────────
 
 mod list;
-pub use list::{List, list};
+pub(super) use list::inbox_rows;
+pub use list::list;
 
 /// Whether a step is waiting on this person: named, or open to anyone.
 fn waits_on(status: &Status, who: &str) -> bool {
@@ -754,6 +800,7 @@ fn can_release(cx: &Cx<'_>, status: &Status) -> bool {
 async fn list_rows(
     cx: &mut Cx<'_>,
     entries: &[store::bill_list::Entry],
+    evaluated: &mut HashMap<Uuid, Progress>,
 ) -> Result<Vec<Value>, CommandError> {
     let bills: Vec<_> = entries.iter().map(|entry| &entry.bill).collect();
     let wf_ids: Vec<Uuid> = bills.iter().filter_map(|b| b.workflow_id).collect();
@@ -766,7 +813,11 @@ async fn list_rows(
         .filter(|b| b.state == State::Open)
         .map(|b| b.id)
         .collect();
+    cx.bill_inputs =
+        Some(store::purchase_orders::bill_inputs::BillInputs::load(&mut cx.tx, &bills, &[]).await?);
     let (approvals, signals) = store::facts(&mut cx.tx, &open_ids).await?;
+    let approvals = list::group_by_bill(approvals);
+    let signals = list::group_by_bill(signals);
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
     let d = duties(cx, &open_ids).await?;
     let all_ids: Vec<Uuid> = bills.iter().map(|b| b.id).collect();
@@ -793,6 +844,14 @@ async fn list_rows(
         .into_iter()
         .map(|(id, status, bank, card)| (id, (status, bank, card)))
         .collect();
+    let live: std::collections::HashSet<_> =
+        store::bill_list::payment_statuses(&mut cx.tx, &open_ids)
+            .await?
+            .into_iter()
+            .filter(|(_, status)| super::payments::is_live(status))
+            .map(|(id, _)| id)
+            .collect();
+    let cf_defs = super::custom_fields::load_defs(cx).await?;
     let mut out = Vec::new();
     for entry in entries {
         let bill = &entry.bill;
@@ -803,27 +862,22 @@ async fn list_rows(
                 .workflow_id
                 .and_then(|id| workflows.get(&id))
                 .unwrap_or(&builtin);
-            let a: Vec<Approval> = approvals
-                .iter()
-                .filter(|(b, _)| *b == bill.id)
-                .map(|(_, a)| a.clone())
-                .collect();
-            let s: Vec<Signal> = signals
-                .iter()
-                .filter(|(b, _)| *b == bill.id)
-                .map(|(_, s)| s.clone())
-                .collect();
-            let p = evaluate_with_outside(
-                cx,
-                bill,
-                wf,
-                &a,
-                &s,
-                limits.for_vendor(bill.vendor_id),
-                super::purchase_orders::outside_payment_reason_from(&outside_state),
-            )
-            .await?;
-            approval = turn(cx, &d, bill, wf, &p, &a);
+            let a = approvals.get(&bill.id).map_or(&[][..], Vec::as_slice);
+            let p = if let Some(p) = evaluated.remove(&bill.id) {
+                p
+            } else {
+                evaluate_with_outside(
+                    cx,
+                    bill,
+                    wf,
+                    a,
+                    signals.get(&bill.id).map_or(&[][..], Vec::as_slice),
+                    limits.for_vendor(bill.vendor_id),
+                    super::purchase_orders::outside_payment_reason_from(&outside_state),
+                )
+                .await?
+            };
+            approval = turn(cx, &d, bill, wf, &p, a);
             Some(p)
         } else {
             None
@@ -849,12 +903,21 @@ async fn list_rows(
         let (received_count, pending_amount) = arrivals
             .get(&bill.id)
             .map_or((1, None), |(count, pending)| (*count, *pending));
-        let outside_payment =
-            super::purchase_orders::bill_outside_payment_summary_from(cx, bill, &outside_state)
-                .await?;
+        let outside_payment = super::purchase_orders::bill_outside_payment_summary_from(
+            &outside_state,
+            live.contains(&bill.id),
+        );
         let row_payable = entry.payable;
         let row_disputed = bill.amount_cents - row_payable;
-        let mut item = json!({ "bill": bill, "progress": progress.map(|p| p.status),
+        let mut bill_json = json!(bill);
+        super::custom_fields::attach_read_fields(
+            &mut bill_json,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &bill.custom,
+            false,
+        );
+        let mut item = json!({ "bill": bill_json, "progress": progress.map(|p| p.status),
             "disputed_cents": row_disputed, "payable_cents": row_payable,
             "can_release": releaseable, "overridden_by": overridden_by,
             "received_count": received_count,
@@ -862,6 +925,13 @@ async fn list_rows(
             "has_po_suggestion": po_suggestion_bills.contains(&bill.id),
             "grouped": grouped_ids.contains(&bill.id),
             "outside_payment": outside_payment });
+        super::custom_fields::attach_read_fields(
+            &mut item,
+            &cf_defs,
+            payvy_domain::custom_fields::EntityKind::Bill,
+            &bill.custom,
+            false,
+        );
         if let Some(t) = approval {
             item["approval"] = json!(t);
         }
@@ -882,6 +952,49 @@ pub struct Get {
 
 pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     detail(cx, input.bill_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    bill_id: Uuid,
+    custom: Value,
+}
+
+/// Updates company-defined custom fields on a bill. Emits `bill.custom_changed`
+/// with old and new values; a no-op is refused.
+pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandError> {
+    let bill = store::get_bill(&mut cx.tx, input.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if bill.state == State::Void {
+        return Err(CommandError::Conflict(
+            "voided bills cannot be edited".into(),
+        ));
+    }
+    let defs = super::custom_fields::load_defs(cx).await?;
+    let outcome = super::custom_fields::validate_write(
+        cx,
+        &defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        &bill.custom,
+        Some(&input.custom),
+    )?;
+    if !outcome.changed {
+        return Err(CommandError::Conflict("no custom fields changed".into()));
+    }
+    store::custom_fields::set_bill_custom(&mut cx.tx, bill.id, &outcome.merged).await?;
+    cx.emit(
+        "bill.custom_changed",
+        bill.id,
+        json!({
+            "bill_id": bill.id,
+            "from": outcome.before,
+            "to": outcome.after,
+        }),
+    )
+    .await?;
+    detail(cx, bill.id).await
 }
 
 // ── Revised invoices ────────────────────────────────────────────────────────
@@ -905,11 +1018,18 @@ async fn pending_revision(
 /// it records a payment that already happened.)
 /// (disputed cents still withheld, what Payvy pays) for a bill, from
 /// its disputes. One helper; every payer and matcher uses it.
+pub(super) async fn withheld(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<i64, CommandError> {
+    match &cx.bill_inputs {
+        Some(f) => Ok(f.disputed.get(&bill_id).map_or(0, |d| d.withheld)),
+        None => Ok(store::counting_disputed_cents(&mut cx.tx, bill_id).await?),
+    }
+}
+
 pub(super) async fn payable(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<(payvy_domain::Cents, payvy_domain::Cents), CommandError> {
-    let disputed = store::counting_disputed_cents(&mut cx.tx, bill.id).await?;
+    let disputed = withheld(cx, bill.id).await?;
     Ok((
         disputed,
         payvy_domain::bills::payable_cents(bill.amount_cents, disputed),
@@ -923,13 +1043,22 @@ pub(super) async fn dispute_reason(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<Option<String>, CommandError> {
-    let Some(d) = store::counting_for_bill(&mut cx.tx, bill.id).await? else {
+    let dispute = match &cx.bill_inputs {
+        Some(f) => f
+            .disputed
+            .get(&bill.id)
+            .map(|d| (d.latest_cents, d.reason.clone())),
+        None => store::counting_for_bill(&mut cx.tx, bill.id)
+            .await?
+            .map(|d| (d.disputed_cents, d.reason)),
+    };
+    let Some((amount, reason)) = dispute else {
         return Ok(None);
     };
     Ok(Some(format!(
         "{} of this bill is disputed: {}",
-        workflow::dollars(d.disputed_cents),
-        d.reason
+        workflow::dollars(amount),
+        reason
     )))
 }
 
@@ -1263,6 +1392,8 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
                 service_address: bill.service_address.clone(),
                 pages: None,
                 expected_version: None,
+                custom: None,
+                skip_required_custom: true,
             },
         )
         .await?;
@@ -2172,6 +2303,11 @@ pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, Comman
     if input.paid_on < bill.invoice_date {
         return Err(CommandError::Invalid(
             "paid_on is before the invoice date".into(),
+        ));
+    }
+    if input.paid_on > cx.now.date_naive() {
+        return Err(CommandError::Invalid(
+            "paid_on cannot be in the future".into(),
         ));
     }
     let reference = text(input.reference);

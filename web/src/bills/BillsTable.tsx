@@ -45,7 +45,7 @@ export interface Listed extends ReleaseContext {
   has_po_suggestion?: boolean;
   outside_payment?: { state: string; po_number: string } | null;
   disputed_cents?: number;
-  payable_cents?: number;
+  payable_cents: number;
 }
 
 /** Open bills' progress is a status object, closed ones have none. */
@@ -143,7 +143,7 @@ export function rows(bills: Listed[]): BillRow[] {
     invoice: l.bill.invoice_number,
     due: date(l.bill.due_date),
     dueIso: l.bill.due_date,
-    amount: money(l.payable_cents && l.disputed_cents ? l.payable_cents : l.bill.amount_cents),
+    amount: money(l.payable_cents),
     status: statusOf(l),
     badge: billStatus(statusOf(l), l),
     paidDate: date(l.bill.paid_on),

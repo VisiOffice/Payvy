@@ -181,6 +181,8 @@ pub const LEAD_DAYS: i64 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Policies {
+    #[serde(default)]
+    pub sites: SitePolicy,
     pub over_period: OverPeriod,
     pub quantity_matching: QuantityMatching,
     pub paid_outside: PaidOutside,
@@ -189,11 +191,28 @@ pub struct Policies {
     pub period_rule: PeriodRule,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SitePolicy {
+    pub enforce: bool,
+    pub grace_days: i32,
+    pub tolerance_cents: i64,
+}
+impl Default for SitePolicy {
+    fn default() -> Self {
+        Self {
+            enforce: false,
+            grace_days: 10,
+            tolerance_cents: 0,
+        }
+    }
+}
+
 impl Default for Policies {
     /// The safe defaults: flag; do not silently match; person confirms outside
     /// payments; model suggests but never reserves without a person.
     fn default() -> Self {
         Policies {
+            sites: SitePolicy::default(),
             over_period: OverPeriod::FlagOnly,
             quantity_matching: QuantityMatching::FlagOnly,
             paid_outside: PaidOutside::PersonConfirms,
@@ -353,6 +372,10 @@ impl Amounts {
 pub struct AutoCandidate<'a> {
     pub po_number: &'a str,
     pub vendor_reference: Option<&'a str>,
+    /// The vendor's own reference kept on the PO's site, when it has one.
+    /// Compared exactly like `vendor_reference`; an address never matches
+    /// through a site.
+    pub site_reference: Option<&'a str>,
     pub service_address: Option<&'a str>,
     /// Authorized less reserved and consumed: the overage allowance is
     /// never used automatically.
@@ -362,6 +385,19 @@ pub struct AutoCandidate<'a> {
     pub in_period: bool,
     pub period_start: Option<chrono::NaiveDate>,
     pub period_end: Option<chrono::NaiveDate>,
+}
+
+impl AutoCandidate<'_> {
+    /// A printed reference names this PO when its key equals the PO's number,
+    /// its vendor reference, or its site's vendor reference. Whole-key
+    /// equality only.
+    pub fn named_by(&self, key: &str) -> bool {
+        reference_key(self.po_number) == key
+            || [self.vendor_reference, self.site_reference]
+                .into_iter()
+                .flatten()
+                .any(|r| reference_key(r) == key)
+    }
 }
 
 /// Whether a PO can take a bill dated `invoice_date` under a period
@@ -560,7 +596,7 @@ fn street_part_key(part: &str) -> Option<String> {
     let words: Vec<String> = part
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
+        .map(|w| direction(&w.to_lowercase()))
         .filter(|w| !TYPES.contains(&w.as_str()))
         .collect();
     let number = words.first()?;
@@ -568,6 +604,24 @@ fn street_part_key(part: &str) -> Option<String> {
         return None;
     }
     Some(words.join(" "))
+}
+
+/// A compass word spelled out reads as its abbreviation, so "444 North Canon
+/// Drive" and "444 N CANON DR" agree. The same on both sides, so a street
+/// that really is named "N" still only matches itself.
+fn direction(word: &str) -> String {
+    match word {
+        "north" => "n",
+        "south" => "s",
+        "east" => "e",
+        "west" => "w",
+        "northeast" => "ne",
+        "northwest" => "nw",
+        "southeast" => "se",
+        "southwest" => "sw",
+        other => other,
+    }
+    .to_owned()
 }
 
 /// The one PO a bill goes against without a person choosing, or None.
@@ -590,10 +644,7 @@ pub fn auto_match(
         let hits = candidates
             .iter()
             .enumerate()
-            .filter(|(_, c)| {
-                reference_key(c.po_number) == r
-                    || c.vendor_reference.map(reference_key).as_deref() == Some(r.as_str())
-            })
+            .filter(|(_, c)| c.named_by(&r))
             .map(|(i, _)| i)
             .collect();
         (hits, AutoRule::PoNumber)
@@ -657,6 +708,25 @@ pub enum MatchDiagnosis {
     },
 }
 
+/// Optional context for the explanation. It never participates in choosing a PO.
+#[derive(Debug, serde::Serialize)]
+pub struct DiagnosedSite {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub pos: Vec<DiagnosedPo>,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct DiagnosedPo {
+    pub id: uuid::Uuid,
+    pub po_number: String,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct SiteMatchDiagnosis {
+    #[serde(flatten)]
+    pub diagnosis: MatchDiagnosis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<DiagnosedSite>,
+}
 /// A not-matched diagnosis naming at most one PO.
 fn nm(
     reason: NotMatchedReason,
@@ -698,10 +768,7 @@ pub fn diagnose_auto_match(
         let hits: Vec<usize> = candidates
             .iter()
             .enumerate()
-            .filter(|(_, c)| {
-                reference_key(c.po_number) == r
-                    || c.vendor_reference.map(reference_key).as_deref() == Some(r.as_str())
-            })
+            .filter(|(_, c)| c.named_by(&r))
             .map(|(i, _)| i)
             .collect();
         (
@@ -1153,6 +1220,7 @@ mod tests {
         AutoCandidate {
             po_number: number,
             vendor_reference: None,
+            site_reference: None,
             service_address: address,
             unbilled_cents: unbilled,
             in_period: true,
@@ -1207,6 +1275,17 @@ mod tests {
             Some("8932 beverlywood")
         );
         assert_eq!(street_key("Acme LLC, Los Angeles, CA 90034"), None);
+        // A spelled-out compass word and its abbreviation agree.
+        assert_eq!(
+            street_key("444 North Canon Drive, Beverly Hills, CA, 90210"),
+            street_key("DANIEL Z, DANIEL, 444 N CANON DR, BEVERLY HILLS, CA 90210")
+        );
+        assert_eq!(
+            street_key("12 Southwest 5th Ave").as_deref(),
+            Some("12 sw 5th")
+        );
+        assert_ne!(street_key("444 N Canon Dr"), street_key("444 S Canon Dr"));
+        assert_ne!(street_key("444 N Canon Dr"), street_key("444 Canon Dr"));
         assert_ne!(
             street_key("8932 Beverlywood St"),
             street_key("8934 Beverlywood St")
@@ -1740,6 +1819,7 @@ mod tests {
         let c1 = AutoCandidate {
             po_number: "PO-1",
             vendor_reference: None,
+            site_reference: None,
             service_address: Some("120 Main Street, Mesa AZ"),
             unbilled_cents: 100_000,
             in_period: true,
@@ -1749,6 +1829,7 @@ mod tests {
         let c2 = AutoCandidate {
             po_number: "PO-2",
             vendor_reference: None,
+            site_reference: None,
             service_address: Some("200 Elm St"),
             unbilled_cents: 100_000,
             in_period: true,
@@ -1758,6 +1839,7 @@ mod tests {
         let c_out = AutoCandidate {
             po_number: "PO-OUT",
             vendor_reference: None,
+            site_reference: None,
             service_address: Some("99 Oak Ave"),
             unbilled_cents: 100_000,
             in_period: false,
@@ -1767,6 +1849,7 @@ mod tests {
         let c_small = AutoCandidate {
             po_number: "PO-SMALL",
             vendor_reference: None,
+            site_reference: None,
             service_address: Some("50 Pine Rd"),
             unbilled_cents: 10_000,
             in_period: true,
@@ -1898,6 +1981,7 @@ mod nearest_tests {
         AutoCandidate {
             po_number: number,
             vendor_reference: Some("CONTRACT-1"),
+            site_reference: None,
             service_address: Some("1 Site Rd"),
             unbilled_cents: unbilled,
             in_period: false, // set by caller where it matters
@@ -1911,6 +1995,29 @@ mod nearest_tests {
     }
 
     #[test]
+    fn a_sites_reference_names_its_pos_exactly_like_their_own() {
+        let invoice = d(2027, 2, 3);
+        let mut jan = period("P1", (2027, 1, 1), Some((2027, 1, 31)), 10_000);
+        let mut feb = period("P2", (2027, 2, 1), Some((2027, 2, 28)), 10_000);
+        for c in [&mut jan, &mut feb] {
+            c.vendor_reference = None;
+            c.site_reference = Some("15-609146-5");
+            within(c, invoice);
+        }
+        let cands = [jan, feb];
+        let go = |reference, rule| auto_match(5_000, Some(reference), None, invoice, rule, &cands);
+        // Under the default rule two periods could take it: a person decides.
+        assert_eq!(go("15 609146 5", PeriodRule::InvoiceDate), None);
+        assert_eq!(
+            go("156091465", PeriodRule::NearestStart),
+            Some((1, AutoRule::PoNumber))
+        );
+        // Whole-key equality only.
+        assert_eq!(go("609146", PeriodRule::NearestStart), None);
+        assert_eq!(go("15-609146-55", PeriodRule::NearestStart), None);
+    }
+
+    #[test]
     fn an_undated_po_beside_a_dated_one_is_for_a_person() {
         // An open-ended PO with no period start, and a period PO starting
         // two days before the invoice: neither is the plainer answer.
@@ -1920,6 +2027,7 @@ mod nearest_tests {
         let open = AutoCandidate {
             po_number: "OPEN",
             vendor_reference: Some("CONTRACT-1"),
+            site_reference: None,
             service_address: Some("1 Site Rd"),
             unbilled_cents: 10_000,
             in_period: true,
@@ -2260,6 +2368,7 @@ mod nearest_located_tests {
             |number: &'static str, start: (i32, u32, u32), end: (i32, u32, u32)| AutoCandidate {
                 po_number: number,
                 vendor_reference: None,
+                site_reference: None,
                 service_address: Some("1 Site Rd"),
                 unbilled_cents: 9_900,
                 in_period: false,

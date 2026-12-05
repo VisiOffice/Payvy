@@ -73,7 +73,7 @@ export function BulkBar({ bills, onClear, onDone }: { bills: Listed[]; onClear: 
     return () => { live = false; };
   }, []);
 
-  const total = bills.reduce((sum, l) => sum + l.bill.amount_cents, 0);
+  const total = bills.reduce((sum, l) => sum + l.payable_cents, 0);
   const releaseWhy = blockSummary(bills.map(releaseBlock));
   const markWhy = blockSummary(bills.map(markPaidBlock));
   const canRelease = can('bill.release');
@@ -158,7 +158,7 @@ function RowLine({ row, detail }: { row: Row; detail: string }) {
   return (
     <HStack gap={3} hAlign="between" vAlign="center">
       <VStack gap={0}>
-        <Text>{l.bill.vendor_name} · {l.bill.invoice_number} · {money(l.bill.amount_cents)}</Text>
+        <Text>{l.bill.vendor_name} · {l.bill.invoice_number} · {money(l.payable_cents)}</Text>
         <Text type="supporting">{detail}</Text>
       </VStack>
       {row.phase === 'previewing' && <Spinner label="Checking" />}
@@ -176,6 +176,57 @@ function rowDetail(row: Row): string {
     case 'done': return row.message ?? 'Done';
     case 'failed': return `Failed: ${row.message ?? 'failed'}`;
   }
+}
+
+function VendorReleaseReview({ rows, members, onePayment, onChange }: {
+  rows: Row[];
+  members: Row[];
+  onePayment: boolean;
+  onChange: (one: boolean) => void;
+}) {
+  const firstRow = rows[0]!;
+  const name = firstRow.listed.bill.vendor_name;
+  const first = firstRow.plan;
+  const shared = first && rows.every((r) => r.phase === 'ready' && r.plan?.to === first.to
+    && r.plan.method === first.method && r.plan.destination === first.destination);
+  const total = members.reduce((sum, r) => sum + r.plan!.amount_cents, 0);
+  return (
+    <section className="payvy-release-vendor" aria-label={name}>
+      <header>
+        <h3>{name}</h3>
+        {shared && <p>{firstRow.message}</p>}
+      </header>
+      <table aria-label={`Invoices for ${name}`}>
+        <thead><tr><th scope="col">Invoice</th><th scope="col">Amount</th></tr></thead>
+        <tbody>{rows.map((r) => (
+          <tr key={r.listed.bill.id}>
+            <td>
+              {r.listed.bill.invoice_number}
+              {!shared && <span className="payvy-release-detail" data-phase={r.phase}>{rowDetail(r)}</span>}
+              {r.phase === 'ready' && r.plan && (r.cardPlan || r.outsidePlan || r.outsideWarning) && (
+                <span className="payvy-release-detail">Separate payment · {r.cardPlan ? 'Card on file' : 'Outside payment declaration'}</span>
+              )}
+            </td>
+            <td>{money(r.plan?.amount_cents ?? r.listed.payable_cents)}</td>
+          </tr>
+        ))}</tbody>
+      </table>
+      {members.length > 1 && (
+        <div className="payvy-release-grouping">
+          <span>Pay {members.length} invoices</span>
+          <Selector
+            label={`Payment for ${name}`} isLabelHidden
+            value={onePayment ? 'one' : 'separate'}
+            onChange={(v) => onChange(v === 'one')}
+            options={[
+              { value: 'one', label: `One payment of ${money(total)}` },
+              { value: 'separate', label: 'Separate payments' },
+            ]}
+          />
+        </div>
+      )}
+    </section>
+  );
 }
 
 function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]; onClose: () => void; onDone: () => void }) {
@@ -233,21 +284,24 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   const previewing = rows.some((r) => r.phase === 'previewing');
   // Bills that can pay together: bank plan, no card plan, no outside
   // declaration in play, grouped by vendor.
-  const groupable = (r: Row) => r.phase === 'ready' && !!r.plan && !r.cardPlan && !r.outsidePlan && !r.outsideWarning;
-  const vendorGroups = useMemo(() => {
+  const vendors = useMemo(() => {
     const byVendor = new Map<string, Row[]>();
-    for (const r of rows.filter(groupable)) {
-      byVendor.set(r.listed.bill.vendor_id, [...(byVendor.get(r.listed.bill.vendor_id) ?? []), r]);
+    for (const row of rows) {
+      const id = row.listed.bill.vendor_id;
+      const group = byVendor.get(id);
+      if (group) group.push(row);
+      else byVendor.set(id, [row]);
     }
-    return [...byVendor.entries()].filter(([, rs]) => rs.length >= 2);
+    return byVendor;
   }, [rows]);
-  const separateNote = (r: Row): string | null => {
-    if (r.phase !== 'ready' || !r.plan) return null;
-    if (r.cardPlan) return 'card on file';
-    if (r.outsidePlan || r.outsideWarning) return 'outside payment declaration';
-    return null;
-  };
-  const separateRows = rows.filter((r) => separateNote(r) !== null);
+  const vendorGroups = new Map<string, Row[]>();
+  let bankPayments = ready.length - sendsNothing;
+  for (const [id, group] of vendors) {
+    const members = group.filter((r) => r.phase === 'ready' && r.plan && !r.cardPlan && !r.outsidePlan && !r.outsideWarning);
+    if (members.length < 2 || payElsewhere) continue;
+    vendorGroups.set(id, members);
+    if (together[id] !== false) bankPayments -= members.length - 1;
+  }
   const cant = rows.filter((r) => r.phase === 'refused' && r.why);
   const reasons = new Set(cant.map((r) => r.why));
   const noPayee = new Map(cant.filter((r) => r.why === 'no_payee').map((r) => [r.listed.bill.vendor_id, r.listed.bill.vendor_name]));
@@ -319,9 +373,9 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   }
 
   return (
-    <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
-      <DialogHeader title={`Release ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} subtitle="Each bill is previewed and released on its own, as from its own page" onOpenChange={(open) => !open && close()} />
-      <VStack gap={4} padding={4}>
+    <Dialog isOpen onOpenChange={(open) => !open && close()} width={600} purpose="form">
+      <DialogHeader title={`Release ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'}`} onOpenChange={(open) => !open && close()} />
+      <div className="payvy-release-body">
         {cant.length > 0 && !payElsewhere && (
           <VStack gap={2}>
             <Banner status="warning" title={cantTitle} description="To release them anyway, tick the box and pay another way." />
@@ -334,51 +388,34 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
           </VStack>
         )}
         {payElsewhere && <Text type="supporting">Paying another way: nothing is sent through the bank for any of these.</Text>}
-        <VStack gap={2}>
-          {rows.map((row) => <RowLine key={row.listed.bill.id} row={row} detail={rowDetail(row)} />)}
-        </VStack>
-        {!payElsewhere && vendorGroups.map(([vendorId, members]) => {
-          const name = members[0]!.listed.bill.vendor_name;
-          const total = members.reduce((s, r) => s + (r.plan?.amount_cents ?? 0), 0);
-          const one = together[vendorId] !== false;
-          return (
-            <VStack key={vendorId} gap={2}>
-              <Selector
-                label={`Payment for ${name}`}
-                value={one ? 'one' : 'separate'}
-                onChange={(v) => setTogether((prev) => ({ ...prev, [vendorId]: v === 'one' }))}
-                options={[
-                  { value: 'one', label: `One payment of ${money(total)}` },
-                  { value: 'separate', label: 'Separate payments' },
-                ]}
-              />
-              {one && (
-                <Text type="supporting">
-                  {members.map((r) => `${r.listed.bill.invoice_number} ${money(r.plan?.amount_cents ?? 0)}`).join(' · ')}
-                </Text>
-              )}
-            </VStack>
-          );
-        })}
-        {!payElsewhere && separateRows.length > 0 && (
-          <Text type="supporting">
-            Released separately: {separateRows.map((r) => `${r.listed.bill.invoice_number} (${separateNote(r)})`).join(', ')}.
-          </Text>
-        )}
-        {!previewing && ready.length > 0 && (
-          <Text>{money(bankTotal)} will be sent through the bank to {payees} {payees === 1 ? 'payee' : 'payees'}; {sendsNothing} {sendsNothing === 1 ? 'bill sends' : 'bills send'} nothing.</Text>
-        )}
+        {Array.from(vendors, ([id, group]) => (
+          <VendorReleaseReview key={id} rows={group} members={running || finished ? [] : vendorGroups.get(id) ?? []}
+            onePayment={together[id] !== false}
+            onChange={(one) => setTogether((prev) => ({ ...prev, [id]: one }))} />
+        ))}
         {rows.some((r) => r.outsideWarning) && (
           <Banner status="warning" title="Unmatched outside-payment declaration" description="A selected bill's purchase order has an unmatched outside-payment declaration. Review it before sending money so the bill isn't paid twice." />
         )}
         {running && <Text type="supporting">Closing this dialog stops after the bill in flight. What was already committed stays committed.</Text>}
+      </div>
+      <footer className="payvy-release-footer">
+        {!previewing && !running && !finished && ready.length > 0 && (
+          <div className="payvy-release-total" aria-live="polite">
+            <div>
+              <strong>Bank total</strong>
+              {bankPayments > 0 && <span>{bankPayments} {bankPayments === 1 ? 'payment' : 'payments'} to {payees} {payees === 1 ? 'payee' : 'payees'}</span>}
+              {sendsNothing > 0 && <span>{sendsNothing} {sendsNothing === 1 ? 'bill releases' : 'bills release'} without a bank payment</span>}
+            </div>
+            <b>{money(bankTotal)}</b>
+          </div>
+        )}
         <HStack gap={2} hAlign="end">
           <Button label={finished ? 'Done' : 'Cancel'} variant="ghost" onClick={close} />
           {!finished && (
             <Button label={`Release ${ready.length} ${ready.length === 1 ? 'bill' : 'bills'}`} variant="primary" isDisabled={previewing || running || ready.length === 0} clickAction={commitAll} />
           )}
         </HStack>
-      </VStack>
+      </footer>
     </Dialog>
   );
 }
@@ -421,8 +458,8 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
   const ready = rows.filter((r) => r.phase === 'ready');
   const previewing = rows.some((r) => r.phase === 'previewing');
   const future = paidOn > today;
-  const total = bills.reduce((sum, l) => sum + l.bill.amount_cents, 0);
-  const readyTotal = ready.reduce((sum, r) => sum + r.listed.bill.amount_cents, 0);
+  const total = bills.reduce((sum, l) => sum + l.payable_cents, 0);
+  const readyTotal = ready.reduce((sum, r) => sum + r.listed.payable_cents, 0);
 
   async function check() {
     setStage('preview');
@@ -430,9 +467,9 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
     for (const listed of bills) {
       if (stopRef.current) return;
       try {
-        const p = await preview('bill.mark_paid', { bill_id: listed.bill.id, ...input });
+        const p = await preview<{ payable_cents: number }>('bill.mark_paid', { bill_id: listed.bill.id, ...input });
         setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id ? {
-          ...r, phase: 'ready', token: p.confirm_token,
+          ...r, listed: { ...listed, payable_cents: p.result.payable_cents }, phase: 'ready', token: p.confirm_token,
           message: `Paid ${date(paidOn)} by ${METHODS.find((m) => m.value === method)?.label ?? method}${reference.trim() ? ` · ref ${reference.trim()}` : ''}`,
         } : r));
       } catch (e) {
@@ -467,12 +504,12 @@ function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[
 
   return (
     <Dialog isOpen onOpenChange={(open) => !open && close()} width={560} purpose="form">
-      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle={`One payment of ${money(total)}`} onOpenChange={(open) => !open && close()} />
+      <DialogHeader title={`Mark ${bills.length} ${bills.length === 1 ? 'bill' : 'bills'} paid`} subtitle={stage === 'form' ? `One payment of ${money(total)}` : undefined} onOpenChange={(open) => !open && close()} />
       <VStack gap={4} padding={4}>
         {stage === 'form' && (
           <Table
             data={[
-              ...bills.map((l) => ({ id: l.bill.id, vendor: l.bill.vendor_name, invoice: l.bill.invoice_number, amount: l.bill.amount_cents, isTotal: false })),
+              ...bills.map((l) => ({ id: l.bill.id, vendor: l.bill.vendor_name, invoice: l.bill.invoice_number, amount: l.payable_cents, isTotal: false })),
               { id: 'total', vendor: 'Total', invoice: '', amount: total, isTotal: true },
             ]}
             columns={PAID_COLUMNS}

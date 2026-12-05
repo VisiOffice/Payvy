@@ -11,6 +11,7 @@ mod invoice_reviews;
 pub use invoice_reviews::*;
 mod ledger;
 pub use ledger::*;
+pub mod custom_fields;
 mod disputes;
 pub use disputes::*;
 pub mod nacha;
@@ -22,6 +23,7 @@ mod operator;
 mod reader_keys;
 pub mod requests;
 mod roles;
+pub mod sso;
 pub mod webhooks;
 pub use notifications::*;
 pub use oauth::*;
@@ -403,6 +405,8 @@ pub struct Vendor {
     /// Who owns the relationship (request workflows). A Vendor owner sees
     /// only the vendors they own.
     pub owner_actor: Option<String>,
+    /// Company-defined custom field values (JSON object keyed by field key).
+    pub custom: serde_json::Value,
 }
 
 fn vendor(r: &PgRow) -> Vendor {
@@ -414,6 +418,7 @@ fn vendor(r: &PgRow) -> Vendor {
         remittance_email: r.get("remittance_email"),
         remittance_mode: r.get("remittance_mode"),
         owner_actor: r.get("owner_actor"),
+        custom: r.get("custom"),
     }
 }
 
@@ -425,7 +430,7 @@ pub async fn set_vendor_owner(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET owner_actor = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(owner)
@@ -437,10 +442,49 @@ pub async fn set_vendor_owner(
 /// The vendors one person owns, by name.
 pub async fn vendors_owned_by(tx: &mut Tx, owner: &str) -> anyhow::Result<Vec<Vendor>> {
     let rows = sqlx::query(
-        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor
+        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom
          FROM vendors WHERE owner_actor = $1 ORDER BY lower(name)",
     )
     .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(vendor).collect())
+}
+
+/// The vendors one person owns, optionally filtered by `q` and up to 3 custom
+/// field filter slots.
+pub async fn vendors_owned_by_filtered(
+    tx: &mut Tx,
+    owner: &str,
+    q: Option<&str>,
+    text_keys: &[String],
+    slots: &payvy_domain::custom_fields::CustomFilterSlots,
+) -> anyhow::Result<Vec<Vendor>> {
+    let rows = sqlx::query(
+        "SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom
+         FROM vendors v
+         WHERE v.owner_actor = $1
+           AND ($2::text IS NULL OR strpos(lower(v.name), lower($2)) > 0
+                OR strpos(lower(coalesce(v.email, '')), lower($2)) > 0
+                OR EXISTS (
+                    SELECT 1 FROM unnest($3::text[]) AS tk
+                    WHERE jsonb_typeof(v.custom->tk) = 'string'
+                      AND strpos(lower(v.custom->>tk), lower($2)) > 0
+                ))
+           AND ($4::text IS NULL OR (v.custom ? $4 AND (v.custom->>$4) = ANY($5::text[])))
+           AND ($6::text IS NULL OR (v.custom ? $6 AND (v.custom->>$6) = ANY($7::text[])))
+           AND ($8::text IS NULL OR (v.custom ? $8 AND (v.custom->>$8) = ANY($9::text[])))
+         ORDER BY lower(v.name)",
+    )
+    .bind(owner)
+    .bind(q)
+    .bind(text_keys)
+    .bind(slots.key(0))
+    .bind(slots.vals(0))
+    .bind(slots.key(1))
+    .bind(slots.vals(1))
+    .bind(slots.key(2))
+    .bind(slots.vals(2))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(vendor).collect())
@@ -455,7 +499,7 @@ pub async fn insert_vendor(
 ) -> anyhow::Result<Vendor> {
     let row = sqlx::query(
         "INSERT INTO vendors (id, org_id, name, email, terms_days) VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(Uuid::new_v4())
     .bind(org_id)
@@ -468,7 +512,7 @@ pub async fn insert_vendor(
 }
 
 pub async fn get_vendor(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Vendor>> {
-    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor FROM vendors WHERE id = $1")
+    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom FROM vendors WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -486,7 +530,7 @@ pub async fn update_vendor(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET name = $2, email = $3, terms_days = $4 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(name)
@@ -504,7 +548,7 @@ pub async fn set_vendor_remittance_email(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET remittance_email = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(email)
@@ -520,7 +564,7 @@ pub async fn set_vendor_remittance_mode(
 ) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query(
         "UPDATE vendors SET remittance_mode = $2 WHERE id = $1
-         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor",
+         RETURNING id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom",
     )
     .bind(id)
     .bind(mode)
@@ -543,16 +587,49 @@ pub struct VendorSummary {
 }
 
 pub async fn list_vendors(tx: &mut Tx) -> anyhow::Result<Vec<VendorSummary>> {
+    list_vendors_filtered(
+        tx,
+        None,
+        &[],
+        &payvy_domain::custom_fields::CustomFilterSlots::default(),
+    )
+    .await
+}
+
+pub async fn list_vendors_filtered(
+    tx: &mut Tx,
+    q: Option<&str>,
+    text_keys: &[String],
+    slots: &payvy_domain::custom_fields::CustomFilterSlots,
+) -> anyhow::Result<Vec<VendorSummary>> {
     let rows = sqlx::query(
-        "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode, v.owner_actor,
+        "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode, v.owner_actor, v.custom,
                 count(b.id) AS open_bills, coalesce(sum(b.amount_cents), 0)::bigint AS open_cents,
                 EXISTS (SELECT 1 FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'active')
                     AS own_workflow,
                 (SELECT count(*) FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'proposed')
                     AS workflow_proposals
          FROM vendors v LEFT JOIN bills b ON b.vendor_id = v.id AND b.state = 'open'
+         WHERE ($1::text IS NULL OR strpos(lower(v.name), lower($1)) > 0
+                OR strpos(lower(coalesce(v.email, '')), lower($1)) > 0
+                OR EXISTS (
+                    SELECT 1 FROM unnest($2::text[]) AS tk
+                    WHERE jsonb_typeof(v.custom->tk) = 'string'
+                      AND strpos(lower(v.custom->>tk), lower($1)) > 0
+                ))
+           AND ($3::text IS NULL OR (v.custom ? $3 AND (v.custom->>$3) = ANY($4::text[])))
+           AND ($5::text IS NULL OR (v.custom ? $5 AND (v.custom->>$5) = ANY($6::text[])))
+           AND ($7::text IS NULL OR (v.custom ? $7 AND (v.custom->>$7) = ANY($8::text[])))
          GROUP BY v.id ORDER BY lower(v.name)",
     )
+    .bind(q)
+    .bind(text_keys)
+    .bind(slots.key(0))
+    .bind(slots.vals(0))
+    .bind(slots.key(1))
+    .bind(slots.vals(1))
+    .bind(slots.key(2))
+    .bind(slots.vals(2))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
@@ -815,6 +892,8 @@ pub struct Bill {
     pub po_reference: Option<String>,
     /// Where the work was done, as the invoice printed it.
     pub service_address: Option<String>,
+    /// Company-defined custom field values (JSON object keyed by field key).
+    pub custom: serde_json::Value,
 }
 
 macro_rules! bill_cols {
@@ -822,7 +901,7 @@ macro_rules! bill_cols {
         "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_date,
     b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by,
     b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
-    b.po_reference, b.service_address"
+    b.po_reference, b.service_address, b.custom"
     };
 }
 
@@ -853,6 +932,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
         policy_version_id: r.get("policy_version_id"),
         po_reference: r.get("po_reference"),
         service_address: r.get("service_address"),
+        custom: r.get("custom"),
     })
 }
 
@@ -3438,11 +3518,13 @@ fn person_from(r: &PgRow) -> Person {
     }
 }
 
-/// The person and the organization's name.
+/// The person, organization name, and how this session was authenticated.
 #[derive(Debug, Clone, Serialize)]
 pub struct SignedIn {
     pub person: Person,
     pub org_name: String,
+    pub auth_method: String,
+    pub sso_connection_id: Option<Uuid>,
 }
 
 pub struct NewPerson<'a> {
@@ -3611,6 +3693,8 @@ impl Store {
             .map(|r| SignedIn {
                 person: person_from(r),
                 org_name: r.get("org_name"),
+                auth_method: "link".to_owned(),
+                sso_connection_id: None,
             })
             .collect())
     }
@@ -3665,6 +3749,10 @@ impl Store {
              FROM people p
              WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > $2
                AND p.id = l.person_id AND p.removed_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sso_org_routes r
+                    WHERE r.org_id = p.org_id AND r.required = true
+               )
              RETURNING l.person_id",
         )
         .bind(link_hash)
@@ -3696,11 +3784,13 @@ impl Store {
         Ok(Some(SignedIn {
             person: person_from(&row),
             org_name: row.get("org_name"),
+            auth_method: "link".to_owned(),
+            sso_connection_id: None,
         }))
     }
 
-    /// Who a session cookie belongs to; None if unknown, ended, expired, or
-    /// the person was removed.
+    /// Who a session cookie belongs to; None if unknown, ended, expired,
+    /// past its SSO connection's `session_hours`, or the person was removed.
     pub async fn session(
         &self,
         session_hash: &str,
@@ -3709,11 +3799,14 @@ impl Store {
         let row = sqlx::query(concat!(
             "SELECT ",
             person_cols!(),
-            ", o.name AS org_name FROM sessions s
+            ", o.name AS org_name, s.auth_method, s.sso_connection_id FROM sessions s
              JOIN people p ON p.id = s.person_id
              JOIN organizations o ON o.id = p.org_id
+             LEFT JOIN sso_org_routes r ON r.connection_id = s.sso_connection_id
              WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.expires_at > $2
-               AND p.removed_at IS NULL"
+               AND p.removed_at IS NULL
+               AND (s.auth_method = 'link'
+                    OR s.created_at + make_interval(hours => COALESCE(r.session_hours, 12)) > $2)"
         ))
         .bind(session_hash)
         .bind(at)
@@ -3722,6 +3815,8 @@ impl Store {
         Ok(row.map(|r| SignedIn {
             person: person_from(&r),
             org_name: r.get("org_name"),
+            auth_method: r.get("auth_method"),
+            sso_connection_id: r.get("sso_connection_id"),
         }))
     }
 
@@ -3760,6 +3855,10 @@ pub enum NotSignedIn {
     Expired,
     /// The address doesn't belong to that company (any more).
     NotMember,
+    /// An SSO session vouches only for its own company and cannot switch.
+    SsoSession,
+    /// The target company requires single sign-on.
+    SsoRequired,
 }
 
 /// The active person with this email in this company, locked against
@@ -3784,7 +3883,57 @@ async fn member(
     Ok(row.map(|r| SignedIn {
         person: person_from(&r),
         org_name: r.get("org_name"),
+        auth_method: "link".to_owned(),
+        sso_connection_id: None,
     }))
+}
+
+/// Active person in `org_id` matching `email` (lowercase), inside an active tx.
+pub async fn person_by_email_in_org(
+    tx: &mut Tx,
+    org_id: Uuid,
+    email: &str,
+) -> anyhow::Result<Option<Person>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        person_cols!(),
+        " FROM people p WHERE p.org_id = $1 AND p.email = $2 AND p.removed_at IS NULL FOR SHARE"
+    ))
+    .bind(org_id)
+    .bind(email)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(person_from))
+}
+
+/// Active person in `org_id` matching `actor`, inside an active tx.
+pub async fn person_by_actor_in_org(
+    tx: &mut Tx,
+    org_id: Uuid,
+    actor: &str,
+) -> anyhow::Result<Option<Person>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        person_cols!(),
+        " FROM people p WHERE p.org_id = $1 AND p.actor = $2 AND p.removed_at IS NULL"
+    ))
+    .bind(org_id)
+    .bind(actor)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(person_from))
+}
+
+async fn org_requires_sso(
+    tx: &mut Transaction<'static, Postgres>,
+    org_id: Uuid,
+) -> anyhow::Result<bool> {
+    let req: Option<bool> =
+        sqlx::query_scalar("SELECT required FROM sso_org_routes WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(req.unwrap_or(false))
 }
 
 async fn insert_session(
@@ -3817,6 +3966,30 @@ pub struct OpenLink<'a> {
 }
 
 impl Store {
+    /// The companies an email address can sign in to by emailed link now
+    /// (excluding companies that require SSO), by name.
+    pub async fn companies_for_email_link(&self, email: &str) -> anyhow::Result<Vec<Company>> {
+        let rows = sqlx::query(
+            "SELECT o.id, o.name FROM people p JOIN organizations o ON o.id = p.org_id
+             WHERE p.email = $1 AND p.removed_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sso_org_routes r
+                    WHERE r.org_id = p.org_id AND r.required = true
+               )
+             ORDER BY o.name, o.id",
+        )
+        .bind(email)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Company {
+                id: r.get("id"),
+                name: r.get("name"),
+            })
+            .collect())
+    }
+
     /// The companies an email address belongs to now, by name.
     pub async fn companies_for_email(&self, email: &str) -> anyhow::Result<Vec<Company>> {
         let rows = sqlx::query(
@@ -3893,12 +4066,20 @@ impl Store {
         let email: String = row.get("email");
         let sent_for: Option<Uuid> = row.get("org_id");
         let mut target = match sent_for {
-            Some(org) => member(&mut tx, &email, org).await?,
-            None => None,
+            Some(org) if !org_requires_sso(&mut tx, org).await? => {
+                member(&mut tx, &email, org).await?
+            }
+            _ => None,
         };
         if target.is_none() {
             let companies: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT org_id FROM people WHERE email = $1 AND removed_at IS NULL ORDER BY org_id",
+                "SELECT p.org_id FROM people p
+                  WHERE p.email = $1 AND p.removed_at IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM sso_org_routes r
+                         WHERE r.org_id = p.org_id AND r.required = true
+                    )
+                  ORDER BY p.org_id",
             )
             .bind(&email)
             .fetch_all(&mut *tx)
@@ -3937,7 +4118,12 @@ impl Store {
         .await?;
         let rows = sqlx::query(
             "SELECT o.id, o.name FROM people p JOIN organizations o ON o.id = p.org_id
-             WHERE p.email = $1 AND p.removed_at IS NULL ORDER BY o.name, o.id",
+             WHERE p.email = $1 AND p.removed_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM sso_org_routes r
+                    WHERE r.org_id = p.org_id AND r.required = true
+               )
+             ORDER BY o.name, o.id",
         )
         .bind(&email)
         .fetch_all(&mut *tx)
@@ -3953,9 +4139,9 @@ impl Store {
         ))
     }
 
-    /// Picks a company with a choice ticket. Membership is checked now; a
-    /// company the address no longer belongs to is refused and the ticket
-    /// stays usable for another.
+    /// Picks a company with a choice ticket. Membership and SSO requirement are
+    /// checked now; a company the address no longer belongs to (or that
+    /// requires SSO) is refused and the ticket stays usable for another.
     pub async fn choose_company(
         &self,
         choice_hash: &str,
@@ -3977,6 +4163,9 @@ impl Store {
         let Some(email) = email else {
             return Ok(Err(NotSignedIn::Expired));
         };
+        if org_requires_sso(&mut tx, org_id).await? {
+            return Ok(Err(NotSignedIn::SsoRequired));
+        }
         let Some(signed_in) = member(&mut tx, &email, org_id).await? else {
             return Ok(Err(NotSignedIn::NotMember));
         };
@@ -3999,6 +4188,8 @@ impl Store {
 
     /// Moves a signed-in browser to another company its address belongs to:
     /// ends this session and starts one there, checking membership now.
+    /// Refused if the current session came from SSO (a provider vouches only
+    /// for its own company) or if the target company requires SSO.
     pub async fn switch_company(
         &self,
         session_hash: &str,
@@ -4008,8 +4199,8 @@ impl Store {
         session_expires_at: DateTime<Utc>,
     ) -> anyhow::Result<Result<SignedIn, NotSignedIn>> {
         let mut tx = self.pool.begin().await?;
-        let email: Option<String> = sqlx::query_scalar(
-            "SELECT p.email FROM sessions s JOIN people p ON p.id = s.person_id
+        let row = sqlx::query(
+            "SELECT p.email, s.auth_method FROM sessions s JOIN people p ON p.id = s.person_id
              WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.expires_at > $2
                AND p.removed_at IS NULL
              FOR UPDATE OF s",
@@ -4018,9 +4209,17 @@ impl Store {
         .bind(at)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(email) = email else {
+        let Some(row) = row else {
             return Ok(Err(NotSignedIn::Expired));
         };
+        let auth_method: String = row.get("auth_method");
+        if auth_method != "link" {
+            return Ok(Err(NotSignedIn::SsoSession));
+        }
+        if org_requires_sso(&mut tx, org_id).await? {
+            return Ok(Err(NotSignedIn::SsoRequired));
+        }
+        let email: String = row.get("email");
         let Some(signed_in) = member(&mut tx, &email, org_id).await? else {
             return Ok(Err(NotSignedIn::NotMember));
         };
@@ -4550,3 +4749,4 @@ pub async fn release_bill_batch_part(
     .await?;
     Ok(row.get("attempts"))
 }
+pub mod sites;

@@ -3,9 +3,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use store::bill_list::{self as query, Entry, Filter, Position, Sort};
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
+    tab: Option<ListTab>,
     state: Option<State>,
     status: Option<String>,
     vendor_id: Option<Uuid>,
@@ -27,10 +28,18 @@ pub struct List {
     cursor: Option<String>,
     #[serde(default)]
     counts: bool,
+    custom: Option<Value>,
     /// With mine: also bills waiting on you that the approval rules keep
     /// you from approving (the inbox shows them as waiting on others).
     #[serde(skip)]
-    pub(in crate::commands) include_blocked: bool,
+    include_blocked: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ListTab {
+    Open,
+    InPayment,
 }
 
 const CEILING: usize = 5000;
@@ -63,7 +72,7 @@ fn permitted_status(input: &List, status: &str) -> bool {
             .is_none_or(|ss| ss.iter().any(|s| s == status))
 }
 
-fn group_by_bill<T>(rows: Vec<(Uuid, T)>) -> HashMap<Uuid, Vec<T>> {
+pub(super) fn group_by_bill<T>(rows: Vec<(Uuid, T)>) -> HashMap<Uuid, Vec<T>> {
     let mut by_bill = HashMap::new();
     for (id, row) in rows {
         by_bill.entry(id).or_insert_with(Vec::new).push(row);
@@ -71,12 +80,21 @@ fn group_by_bill<T>(rows: Vec<(Uuid, T)>) -> HashMap<Uuid, Vec<T>> {
     by_bill
 }
 
+#[derive(Default)]
+struct Evaluated {
+    progress: HashMap<Uuid, Progress>,
+    matches: Vec<Uuid>,
+    still_open: Vec<Uuid>,
+}
+
 async fn matching_open(
     cx: &mut Cx<'_>,
     input: &List,
     candidates: &[Entry],
+    workflow_window: usize,
     tabs: &mut HashMap<&str, Total>,
-) -> Result<Vec<Uuid>, CommandError> {
+) -> Result<Evaluated, CommandError> {
+    let mut result = Evaluated::default();
     let ids: Vec<_> = candidates.iter().map(|r| r.bill.id).collect();
     let workflow_ids: Vec<_> = candidates
         .iter()
@@ -90,14 +108,35 @@ async fn matching_open(
     let (a, s) = store::facts(&mut cx.tx, &ids).await?;
     let approvals = group_by_bill(a);
     let signals = group_by_bill(s);
+    let mut pay_inputs = Vec::new();
+    let mut funding_only = Vec::new();
+    for (index, entry) in candidates.iter().enumerate() {
+        let bill = &entry.bill;
+        let wf = bill
+            .workflow_id
+            .and_then(|id| workflows.get(&id))
+            .unwrap_or(&default);
+        if index < workflow_window && (input.mine || automatic_step_can_apply(wf, bill)) {
+            pay_inputs.push(bill);
+        } else if needs_po_funding(wf, signals.get(&bill.id).map_or(&[], Vec::as_slice)) {
+            funding_only.push(bill.id);
+        }
+    }
+    cx.bill_inputs = Some(
+        store::purchase_orders::bill_inputs::BillInputs::load(
+            &mut cx.tx,
+            &pay_inputs,
+            &funding_only,
+        )
+        .await?,
+    );
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
-    let duties = if input.mine {
+    let duties = if input.mine && !input.include_blocked {
         Some(duties(cx, &ids).await?)
     } else {
         None
     };
-    let mut matches = Vec::new();
-    for r in candidates {
+    for (index, r) in candidates.iter().enumerate() {
         let b = &r.bill;
         let wf = b
             .workflow_id
@@ -114,29 +153,33 @@ async fn matching_open(
             limits.for_vendor(b.vendor_id),
         )
         .await?;
-        let status = status_name(&p);
+        let p = result.progress.entry(b.id).or_insert(p);
+        let status = status_name(p);
+        if b.released_at.is_some() && status != "released" {
+            result.still_open.push(b.id);
+        }
         let tab = match status {
             "awaiting_approval" => "awaiting_approval",
             "awaiting_release" | "ready_to_pay" => "ready_to_pay",
-            "released" => "released",
             _ => "",
         };
-        if !tab.is_empty() {
+        if input.counts && !tab.is_empty() && index < workflow_window {
             tabs.entry(tab).or_default().add(1, r.payable)?;
         }
-        if !permitted_status(input, status) {
+        if index >= workflow_window || !permitted_status(input, status) {
             continue;
         }
-        if let Some(d) = &duties {
+        if input.mine {
             if !waits_on(&p.status, &cx.actor.name) {
                 continue;
             }
             match p.status {
                 Status::AwaitingApproval { .. }
                     if !cx.can("bill.approve")
-                        || (!input.include_blocked
-                            && turn(cx, d, b, wf, &p, approvals)
-                                .is_some_and(|t| !t.can_approve)) =>
+                        || duties
+                            .as_ref()
+                            .and_then(|d| turn(cx, d, b, wf, p, approvals))
+                            .is_some_and(|t| !t.can_approve) =>
                 {
                     continue;
                 }
@@ -155,30 +198,16 @@ async fn matching_open(
                 _ => {}
             }
         }
-        matches.push(b.id);
+        result.matches.push(b.id);
     }
-    Ok(matches)
+    Ok(result)
 }
 
-pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
-    let sort = input.sort.unwrap_or_default();
-    let after = input
-        .cursor
-        .as_ref()
-        .map(|s| {
-            URL_SAFE_NO_PAD
-                .decode(s)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Position>(&bytes).ok())
-                .filter(|p| p.sort == sort && p.valid())
-                .ok_or_else(|| CommandError::Invalid("invalid cursor for this sort".into()))
-        })
-        .transpose()?;
-    if (input.mine || input.status.is_some()) && input.state.is_some_and(|s| s != State::Open) {
-        return Err(CommandError::Invalid(
-            "status and mine only apply to open bills".into(),
-        ));
-    }
+async fn sql_filter(
+    cx: &mut Cx<'_>,
+    input: &List,
+    after: Option<&Position>,
+) -> Result<Filter, CommandError> {
     let date_field = input.date_field.clone().unwrap_or_else(|| "invoice".into());
     if !matches!(date_field.as_str(), "invoice" | "paid" | "due" | "received")
         || input
@@ -208,7 +237,19 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         ),
         None => input.vendor_ids.clone(),
     };
-    let f = Filter {
+    let cf_defs = super::super::custom_fields::load_defs(cx).await?;
+    let custom = super::super::custom_fields::parse_filter(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+        input.custom.as_ref(),
+    )?;
+    let custom_text_keys = payvy_domain::custom_fields::text_keys_for(
+        &cf_defs,
+        payvy_domain::custom_fields::EntityKind::Bill,
+    );
+    Ok(Filter {
+        recorded: None,
+        still_open: Vec::new(),
         vendors,
         invoice: input.invoice_number.as_deref().map(rules::invoice_key),
         q: input
@@ -222,12 +263,96 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         to: input.date_to,
         min: input.min_cents,
         max: input.max_cents,
-        through: match &after {
+        through: match after {
             Some(p) => p.through,
             None => query::list_time(&mut cx.tx).await?,
         },
         adjustments: store::disputed_payables(&mut cx.tx).await?,
+        custom_text_keys,
+        custom,
+    })
+}
+
+/// The inbox has no Load more control. Scan all open bills in received order,
+/// evaluating and hydrating one page at a time in the same database snapshot.
+pub(in crate::commands) async fn inbox_rows(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
+    let result = inbox_rows_inner(cx).await;
+    cx.bill_inputs = None;
+    result
+}
+
+async fn inbox_rows_inner(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
+    const PAGE: i64 = 500;
+    if !cx.can("bill.approve") && !cx.can("bill.release") {
+        return Ok(Vec::new());
+    }
+    let input = List {
+        mine: true,
+        include_blocked: true,
+        ..List::default()
     };
+    let filter = sql_filter(cx, &input, None).await?;
+    let open = [String::from("open")];
+    let mut after = None;
+    let mut rows = Vec::new();
+    loop {
+        let candidates = query::page(
+            &mut cx.tx,
+            &filter,
+            Some(&open),
+            None,
+            Sort::ReceivedDesc,
+            after.as_ref(),
+            PAGE,
+        )
+        .await?;
+        if candidates.is_empty() {
+            return Ok(rows);
+        }
+        let more = candidates.len() == PAGE as usize;
+        after = candidates.last().map(|entry| entry.position.clone());
+        let window = candidates.len();
+        let mut evaluated =
+            matching_open(cx, &input, &candidates, window, &mut HashMap::new()).await?;
+        let mine: Vec<_> = candidates
+            .into_iter()
+            .filter(|entry| evaluated.matches.contains(&entry.bill.id))
+            .collect();
+        if !mine.is_empty() {
+            rows.extend(list_rows(cx, &mine, &mut evaluated.progress).await?);
+        }
+        if !more {
+            return Ok(rows);
+        }
+    }
+}
+
+pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let result = list_inner(cx, input).await;
+    cx.bill_inputs = None;
+    result
+}
+
+async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
+    let sort = input.sort.unwrap_or_default();
+    let after = input
+        .cursor
+        .as_ref()
+        .map(|s| {
+            URL_SAFE_NO_PAD
+                .decode(s)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Position>(&bytes).ok())
+                .filter(|p| p.sort == sort && p.valid())
+                .ok_or_else(|| CommandError::Invalid("invalid cursor for this sort".into()))
+        })
+        .transpose()?;
+    if (input.mine || input.status.is_some()) && input.state.is_some_and(|s| s != State::Open) {
+        return Err(CommandError::Invalid(
+            "status and mine only apply to open bills".into(),
+        ));
+    }
+    let mut f = sql_filter(cx, &input, after.as_ref()).await?;
     let derived = input.mine
         || input.status.is_some()
         || input
@@ -248,8 +373,10 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
     let mut truncated = false;
     let mut open_ids = None;
     let open = [String::from("open")];
-    if input.counts || (derived && permitted_state(&input, State::Open)) {
-        let mut candidates = query::page(
+    let mut evaluated = Evaluated::default();
+    let needs_status_window = input.counts || (derived && permitted_state(&input, State::Open));
+    let mut candidates = if needs_status_window {
+        query::page(
             &mut cx.tx,
             &f,
             Some(&open),
@@ -258,18 +385,43 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             None,
             (CEILING + 1) as i64,
         )
-        .await?;
-        truncated = candidates.len() > CEILING;
+        .await?
+    } else {
+        Vec::new()
+    };
+    if candidates.len() > CEILING {
+        truncated = true;
         candidates.truncate(CEILING);
-        let ids = matching_open(cx, &input, &candidates, &mut tabs).await?;
-        if derived {
-            open_ids = Some(ids);
-        }
     }
+    let workflow_window = candidates.len();
+    if (input.counts || input.tab.is_some()) && (truncated || !needs_status_window) {
+        // Recorded releases with earlier workflow steps can still be waiting
+        // (e.g. withdrawn PO funding). The primary tabs must partition these
+        // exactly even beyond the narrower workflow-status window.
+        let already_read: Vec<_> = candidates.iter().map(|e| e.bill.id).collect();
+        let builtin = Workflow::builtin_default();
+        candidates.extend(
+            query::releases_with_prerequisites(
+                &mut cx.tx,
+                &f,
+                &already_read,
+                builtin.steps.len() > 1,
+            )
+            .await?,
+        );
+    }
+    if !candidates.is_empty() {
+        evaluated = matching_open(cx, &input, &candidates, workflow_window, &mut tabs).await?;
+    }
+    if derived {
+        open_ids = Some(evaluated.matches);
+    }
+    f.still_open = evaluated.still_open;
     let states: Vec<_> = [State::Open, State::Paid, State::Void, State::Rejected]
         .into_iter()
         .filter(|&s| {
-            permitted_state(&input, s)
+            (input.tab.is_none() || s == State::Open)
+                && permitted_state(&input, s)
                 && if s == State::Open {
                     derived || input.statuses.is_none()
                 } else {
@@ -278,17 +430,23 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         })
         .map(|s| s.as_str().to_owned())
         .collect();
-    let mut total = Total::default();
-    for (_, n, cents) in query::totals(&mut cx.tx, &f, Some(&states), open_ids.as_deref()).await? {
-        total.add(n, cents)?;
-    }
     if input.counts {
         for (s, n, cents) in query::totals(&mut cx.tx, &f, None, None).await? {
             tabs.get_mut("all").unwrap().add(n, cents)?;
-            if let Some(t) = tabs.get_mut(s.as_str()) {
-                t.add(n, cents)?;
+            if let Some(tab) = tabs.get_mut(s.as_str()) {
+                tab.add(n, cents)?;
             }
         }
+        f.recorded = Some(true);
+        for (_, n, cents) in query::totals(&mut cx.tx, &f, Some(&open), None).await? {
+            tabs.get_mut("released").unwrap().add(n, cents)?;
+            tabs.get_mut("open").unwrap().add(-n, -cents)?;
+        }
+    }
+    f.recorded = input.tab.map(|tab| tab == ListTab::InPayment);
+    let mut total = Total::default();
+    for (_, n, cents) in query::totals(&mut cx.tx, &f, Some(&states), open_ids.as_deref()).await? {
+        total.add(n, cents)?;
     }
     let limit = input.limit.unwrap_or(100).clamp(1, 500);
     let mut page = query::page(
@@ -310,7 +468,7 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         } else {
             None
         };
-    let mut result = json!({"bills":list_rows(cx,&page).await?,"total":total,"next_cursor":next,"truncated":truncated});
+    let mut result = json!({"bills":list_rows(cx,&page,&mut evaluated.progress).await?,"total":total,"next_cursor":next,"truncated":truncated});
     if input.counts {
         result["tabs"] = json!(tabs);
     }

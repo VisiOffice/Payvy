@@ -44,12 +44,23 @@ pub async fn people_with_roles(
     org: Uuid,
     roles: &[&str],
 ) -> anyhow::Result<Vec<String>> {
+    eligible_people(tx, org, roles, false).await
+}
+
+/// Preserve the display-name order used when listing alternative approvers.
+pub async fn eligible_people(
+    tx: &mut Tx,
+    org: Uuid,
+    roles: &[&str],
+    by_name: bool,
+) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT p.actor FROM people p JOIN actor_roles r ON r.org_id = p.org_id AND r.actor = p.actor
-         WHERE p.org_id = $1 AND p.removed_at IS NULL AND r.roles && $2::text[] ORDER BY p.actor",
+         WHERE p.org_id = $1 AND p.removed_at IS NULL AND r.roles && $2::text[] ORDER BY CASE WHEN $3 THEN p.name ELSE p.actor END, p.actor",
     )
     .bind(org)
     .bind(roles)
+    .bind(by_name)
     .fetch_all(&mut **tx)
     .await?)
 }

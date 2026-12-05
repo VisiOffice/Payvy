@@ -15,7 +15,8 @@ async function personCommand<T = unknown>(page: Page, command: string, input: ob
   return body.result;
 }
 
-test('unmatched bill shows why, person matches and tags address by clicking text, vendor lists example', async ({ page }) => {
+test('unmatched bill shows why, person matches and tags address by clicking text, vendor lists example', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const before = await agent<{ enabled: boolean }>('po.settings', {});
   if (!before.enabled) {
     await personCommand(page, 'po.configure', { enabled: true });
@@ -69,9 +70,19 @@ test('unmatched bill shows why, person matches and tags address by clicking text
     const addrRun = page.locator('.payvy-viewer-canvas .payvy-copy-run[data-run="120 Main Street"]');
     await expect(addrRun).toBeVisible();
     await addrRun.click();
+    // The copy also reaches the system clipboard, for pasting outside the app.
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('120 Main Street');
     await expect(addrInput).toHaveValue('120 Main Street');
 
+    // A value that isn't on the purchase order doesn't stop the one that is:
+    // the address is saved, the wrong number stays with the reason under it.
+    const numberInput = page.getByRole('textbox', { name: /purchase order's number/ });
+    await numberInput.fill('RO-999');
     await page.getByRole('button', { name: 'Save example', exact: true }).click();
+    await expect(page.getByText(/“RO-999” isn't on this purchase order\. It has number PO-TAG-E2E/).first()).toBeVisible();
+    await expect(addrInput).toHaveValue('');
+    await expect(numberInput).toHaveValue('RO-999');
+    await page.getByRole('button', { name: 'Skip', exact: true }).click();
     await expect(page.getByText('What on the invoice ties it to PO-TAG-E2E?')).toHaveCount(0);
 
     // Vendor page lists the learned example with Retire…

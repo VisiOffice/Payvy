@@ -2,12 +2,12 @@ import type { BillListInput } from '../api/commands.gen';
 import { cents } from '../money';
 
 export const tabs = [
-  { id: 'open', label: 'Open', sort: 'due_asc' },
-  { id: 'awaiting_approval', label: 'Needs approval', sort: 'due_asc' },
-  { id: 'ready_to_pay', label: 'Ready to pay', sort: 'due_asc' },
-  { id: 'released', label: 'In payment', sort: 'released_desc' },
-  { id: 'paid', label: 'Paid', sort: 'paid_desc' },
-  { id: 'all', label: 'All', sort: 'received_desc' },
+  { id: 'open', label: 'Open', sort: 'due_asc', key: 'o' },
+  { id: 'awaiting_approval', label: 'Needs approval', sort: 'due_asc', key: 'n' },
+  { id: 'ready_to_pay', label: 'Ready to pay', sort: 'due_asc', key: 'r' },
+  { id: 'released', label: 'In payment', sort: 'released_desc', key: 'i' },
+  { id: 'paid', label: 'Paid', sort: 'paid_desc', key: 'p' },
+  { id: 'all', label: 'All', sort: 'received_desc', key: 'a' },
 ] as const;
 export const sorts = {
   due_asc: 'Due date',
@@ -53,7 +53,7 @@ export function readView(params: URLSearchParams) {
   const vendors = [...new Set(params.getAll('vendor').filter((v) => uuid.test(v)))];
   const fine = tab.id === 'open' || tab.id === 'all';
   const allowedStatuses = Object.keys(statuses).filter(
-    (s) => tab.id === 'all' || !['paid', 'rejected', 'void'].includes(s),
+    (s) => tab.id === 'all' || !['released', 'paid', 'rejected', 'void'].includes(s),
   );
   const status = params.get('status');
   const narrow = fine && known(status, statuses) && allowedStatuses.includes(status) ? status : undefined;
@@ -73,10 +73,38 @@ export function readView(params: URLSearchParams) {
     max = undefined;
   }
   const q = params.get('q')?.trim() || undefined;
+  const customFilters: Record<string, string[]> = {};
+  const customKeys: string[] = [];
+  for (const [k, v] of params.entries()) {
+    if (!k.startsWith('cf_')) continue;
+    const fieldKey = k.slice(3);
+    if (!/^[a-z0-9_]{1,40}$/.test(fieldKey)) continue;
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    let list = customFilters[fieldKey];
+    if (!list) {
+      if (customKeys.length >= 3) continue;
+      customKeys.push(fieldKey);
+      list = [];
+      customFilters[fieldKey] = list;
+    }
+    if (!list.includes(trimmed)) {
+      list.push(trimmed);
+    }
+  }
+  const customPayload: Record<string, string | string[]> | undefined =
+    customKeys.length > 0
+      ? Object.fromEntries(
+          customKeys.map((k) => {
+            const vals = customFilters[k] ?? [];
+            return [k, vals.length === 1 ? (vals[0] ?? '') : vals];
+          }),
+        )
+      : undefined;
   const input: BillListInput = {
     sort,
     limit: 100,
-    counts: true,
+    tab: tab.id === 'open' ? 'open' : tab.id === 'released' ? 'in_payment' : undefined,
     q,
     vendor_ids: vendors.length ? vendors : undefined,
     min_cents: min,
@@ -89,9 +117,10 @@ export function readView(params: URLSearchParams) {
       ? [narrow]
       : tab.id === 'ready_to_pay'
         ? ['awaiting_release', 'ready_to_pay']
-        : tab.id === 'released' || tab.id === 'awaiting_approval'
+        : tab.id === 'awaiting_approval'
           ? [tab.id]
           : undefined,
+    custom: customPayload,
   };
   return {
     tab,
@@ -107,6 +136,7 @@ export function readView(params: URLSearchParams) {
     min,
     max,
     q,
+    customFilters,
     input,
   };
 }
@@ -121,6 +151,11 @@ export const clearFilters = {
   status: null,
   q: null,
 };
+
+export function clearFiltersFor(view: View): Record<string, null> {
+  const customClears = Object.fromEntries(Object.keys(view.customFilters).map((k) => [`cf_${k}`, null]));
+  return { ...clearFilters, ...customClears };
+}
 
 function localDay(d: Date) {
   return [

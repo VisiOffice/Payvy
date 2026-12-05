@@ -437,3 +437,31 @@ async fn the_inbox_shows_what_waits_on_a_person() {
     assert_eq!(inbox["bills"][0]["action"], "release");
     db.drop().await;
 }
+
+#[tokio::test]
+async fn mark_paid_refuses_tomorrow_and_accepts_today() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.state;
+    let who = person("robert");
+    let v = vendor(s, &who, "Outside payment").await;
+    let id = bill(s, &who, &v, "EX-1", 10_000).await;
+    confirm(s, &who, "bill.release", json!({"bill_id":id}))
+        .await
+        .unwrap();
+    let today = (s.clock)().date_naive();
+    let input = |date| json!({"bill_id":id, "paid_on":date, "method":"check"});
+    let tomorrow = today.succ_opt().unwrap();
+    let result = commands::run(s, &who, "bill.mark_paid", input(tomorrow), Mode::Preview).await;
+    assert!(
+        matches!(result, Err(CommandError::Invalid(ref reason)) if reason.contains("future")),
+        "expected the future payment date to be refused"
+    );
+    assert_eq!(status(s, &who, &id).await, "released");
+    let paid = confirm(s, &who, "bill.mark_paid", input(today))
+        .await
+        .unwrap();
+    assert_eq!(paid["result"]["bill"]["paid_on"], json!(today));
+    db.drop().await;
+}

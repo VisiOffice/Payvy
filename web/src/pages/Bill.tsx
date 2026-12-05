@@ -1,7 +1,8 @@
+import { InvoiceSiteAction, type SiteOffer } from '../sites/SiteEditor';
 import type { ReviewPayload } from '../documents/LineReview';
-import { NotificationHistory } from '../notifications/History';
-import { RemittanceHistory } from '../notifications/RemittanceHistory';
-import { Allowed, useAccessVersion } from '../permissions';
+import { toSystemClipboard } from '../documents/clickToCopy';
+import { BillActivity, type BillEvent } from '../bills/BillActivity';
+import { Allowed, useAccessVersion, useCan } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Badge } from '@astryxdesign/core/Badge';
@@ -21,7 +22,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { preview as previewCommand, run } from '../api/client';
 import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
-import { type ReleaseContext, billStatus, eventLabel } from '../status';
+import { type ReleaseContext, billStatus } from '../status';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
@@ -34,6 +35,11 @@ import { ReadFields } from '../documents/ReadFields';
 import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { waitingOnOthers, type ApprovalTurn } from '../approval';
 import { usePageTitle } from '../title';
+import {
+  CustomDetailsCard,
+  type CustomFieldDef,
+  type ProjectedCustomField,
+} from '../customFields/CustomFields';
 
 interface Step {
   id: string;
@@ -118,6 +124,8 @@ interface Detail extends ReleaseContext {
     declarations?: { id: string; amount_cents: number; method: string; paid_on: string; declared_by: string }[];
   } | null;
   purchase_orders: {
+    site_offer?: SiteOffer;
+    site?: { id: string; name: string; vendor_id: string } | null;
     /** Purchase orders are on for the company; off hides this section. */
     enabled: boolean;
     /** The caller may permit the exception: an admin who didn't prepare the bill. */
@@ -133,6 +141,7 @@ interface Detail extends ReleaseContext {
     /** Customer funding was withdrawn after release/payment (notice only). */
     funding_withdrawn?: { reason: string | null } | null;
     diagnosis?: {
+      site?: { id: string; name: string; pos: { id: string; po_number: string }[] };
       outcome: 'matched' | 'not_matched';
       reason?: string;
       candidate_count?: number;
@@ -176,7 +185,10 @@ interface Detail extends ReleaseContext {
   documents: { id: string; filename: string; content_type: string }[];
   /** The page arrangement of its document the bill pinned. */
   arrangement: { version: number; pages: PageRef[] | null } | null;
-  history: { id: string; kind: string; actor: string; at: string; payload?: { summary?: string } }[];
+  history: BillEvent[];
+  custom?: Record<string, unknown>;
+  custom_fields?: ProjectedCustomField[];
+  missing_required_custom?: { key: string; label: string }[];
 }
 
 const STEP_STATE: Record<Step['state'], { label: string; variant: 'success' | 'info' | 'neutral' }> = {
@@ -190,6 +202,7 @@ type BillTab = 'details' | 'purchase-orders' | 'activity';
 
 export function BillPage() {
   const access = useAccessVersion();
+  const can = useCan();
   const { id } = useParams<{ id: string }>();
   const location = useLocation();
   const navigate = useNavigate();
@@ -197,6 +210,7 @@ export function BillPage() {
   const initialOffers = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers ?? [];
   const [pageRuleOffers, setPageRuleOffers] = useState<PageRuleOfferItem[]>(initialOffers);
   const [detail, setDetail] = useState<Detail | null>(null);
+  const [customDefs, setCustomDefs] = useState<CustomFieldDef[]>([]);
   usePageTitle(detail ? `${detail.bill.vendor_name} ${detail.bill.invoice_number}` : 'Bill');
   const [read, setRead] = useState<Read | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -220,6 +234,9 @@ export function BillPage() {
         }
       })
       .catch((e) => setError(e.message));
+    run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { include_retired: true, applies_to: 'bill' })
+      .then((r) => setCustomDefs(r.result.custom_fields))
+      .catch(() => {});
   }, [id]);
   useEffect(() => {
     const incoming = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers;
@@ -293,6 +310,8 @@ export function BillPage() {
   const badge = billStatus(status, detail);
   const po = detail.purchase_orders;
   const poOn = po.enabled;
+  const siteAction = po.site_offer && can('site.create') &&
+    <InvoiceSiteAction key={b.id} billId={b.id} vendorId={b.vendor_id} offer={po.site_offer} refresh={load} />;
   const openSuggestion = Boolean(po.suggestion && po.suggestion.po_id);
   const hasUnpermittedException = po.exceptions.some((e) => !e.overridden);
   const poNeedsPerson =
@@ -333,6 +352,7 @@ export function BillPage() {
         </HStack>
         <Text type="supporting">
           Invoice {b.invoice_number} · <Link href={`/vendors/${b.vendor_id}`}>Vendor details</Link>
+          {po.site && <> · <Link href={`/vendors/${b.vendor_id}/sites/${po.site.id}`}>{po.site.name}</Link></>}
         </Text>
         {(detail.received_count > 1 || detail.pending_revision) && (
           <HStack gap={2} vAlign="center" wrap="wrap">
@@ -441,6 +461,7 @@ export function BillPage() {
       {tab === 'details' && (
         <div role="tabpanel" id="bill-details">
           <VStack gap={5}>
+            {!poOn && siteAction}
             <MetadataList>
               <MetadataListItem label="Invoice date">{date(b.invoice_date)}</MetadataListItem>
               <MetadataListItem label="Due">
@@ -474,6 +495,18 @@ export function BillPage() {
               )}
               <MetadataListItem label="Entered by">{b.created_by}</MetadataListItem>
             </MetadataList>
+
+            <CustomDetailsCard
+              entity="bill"
+              fields={detail.custom_fields ?? []}
+              defs={customDefs}
+              canEdit={can('bill.update') && b.state !== 'void'}
+              onSave={async (custom) => {
+                await run('bill.update', { bill_id: b.id, custom });
+                toast({ body: 'Details saved' });
+                load();
+              }}
+            />
 
             {poNeedsPerson && (
               <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
@@ -545,22 +578,26 @@ export function BillPage() {
 
       {tab === 'purchase-orders' && poOn && (
         <div role="tabpanel" id="bill-purchase-orders">
-          <PoPanel
-            billId={b.id}
-            po={po}
-            copiedText={copiedText}
-            onClearCopied={() => setCopiedText(null)}
-            onRegisterCopyTarget={(fn) => {
-              onCopyRef.current = fn;
-            }}
-            onChange={load}
-          />
+          <VStack gap={3}>
+            {siteAction}
+            <PoPanel
+              billId={b.id}
+              po={po}
+              copiedText={copiedText}
+              onClearCopied={() => setCopiedText(null)}
+              onRegisterCopyTarget={(fn) => {
+                onCopyRef.current = fn;
+              }}
+              onChange={load}
+            />
+          </VStack>
         </div>
       )}
 
       {tab === 'activity' && (
         <div role="tabpanel" id="bill-activity">
           <VStack gap={5}>
+            <BillActivity key={b.id} billId={b.id} history={detail.history} />
             {detail.payments.length > 0 && (
               <VStack gap={2}>
                 <Heading level={2}>Payments</Heading>
@@ -603,9 +640,6 @@ export function BillPage() {
               </VStack>
             )}
 
-            <NotificationHistory billId={b.id} />
-            <RemittanceHistory billId={b.id} />
-
             {detail.arrivals.length > 1 && (
               <VStack gap={2}>
                 <Heading level={2}>Received {detail.received_count} times</Heading>
@@ -630,26 +664,6 @@ export function BillPage() {
                 ))}
               </VStack>
             )}
-
-            {detail.history.length > 0 && (
-              <VStack gap={2}>
-                <Heading level={2}>History</Heading>
-                <ol className="payvy-steps">
-                  {detail.history.map((h) => (
-                    <li key={h.id}>
-                      <span className="payvy-dot" aria-hidden="true" />
-                      <Text>
-                        {eventLabel(h.kind)}
-                        {h.kind === 'bill.pages_arranged' && h.payload?.summary ? `: ${h.payload.summary}` : ''}{' '}
-                        <Text type="supporting">
-                          {date(h.at)} · by {h.actor}
-                        </Text>
-                      </Text>
-                    </li>
-                  ))}
-                </ol>
-              </VStack>
-            )}
           </VStack>
         </div>
       )}
@@ -670,6 +684,8 @@ export function BillPage() {
               arrangement={detail.arrangement?.pages}
               copy={{
                 onCopy: (text) => {
+                  // Usable outside the app too, as on invoice review.
+                  toSystemClipboard(text.trim());
                   if (onCopyRef.current) {
                     onCopyRef.current(text);
                   } else {
@@ -738,6 +754,12 @@ interface PoPreview {
 }
 
 function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>): string {
+  const why = matchReason(d);
+  if (!d.site) return why;
+  const considered = d.site.pos.map(p => p.po_number).join(', ') || 'none';
+  return `${why} Site ${d.site.name}. Purchase orders considered here: ${considered}.`;
+}
+function matchReason(d: NonNullable<Detail['purchase_orders']['diagnosis']>): string {
   const n = d.candidate_count ?? 0;
   const openPos = n === 1 ? '1 open purchase order' : `${n} open purchase orders`;
   switch (d.reason) {
@@ -769,6 +791,25 @@ function diagnosisMessage(d: NonNullable<Detail['purchase_orders']['diagnosis']>
 }
 
 type EvidenceField = 'po_reference' | 'service_address' | 'vendor_reference';
+
+/** Why one quoted value wasn't saved as an example, in the person's terms. */
+function tagProblem(
+  field: EvidenceField,
+  quote: string,
+  e: unknown,
+  po?: { po_number: string; service_address?: string | null; vendor_reference?: string | null },
+): string {
+  const message = e instanceof Error ? e.message.replace(/^invalid input: /, '') : String(e);
+  if (!po || !message.includes('does not match')) return message;
+  if (field === 'service_address') {
+    return po.service_address
+      ? `“${quote}” isn't the street on this purchase order (${po.service_address}).`
+      : "This purchase order has no service address to match.";
+  }
+  return po.vendor_reference
+    ? `“${quote}” isn't on this purchase order. It has number ${po.po_number} and vendor reference “${po.vendor_reference}”; the whole value must be the same.`
+    : `“${quote}” isn't on this purchase order. It has number ${po.po_number} and no vendor reference.`;
+}
 
 /** Keep long PO numbers on one line without hiding the distinguishing suffix. */
 function shortPoNumber(poNumber: string): string {
@@ -876,6 +917,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
     service_address: '',
     vendor_reference: '',
   });
+  const [tagProblems, setTagProblems] = useState<Partial<Record<EvidenceField, string>>>({});
   const [activeField, setActiveField] = useState<EvidenceField>('service_address');
   const [retrying, setRetrying] = useState(false);
   const [suggestionBusy, setSuggestionBusy] = useState(false);
@@ -973,24 +1015,50 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
   }
 
   async function saveTag() {
-    const evList = (['po_reference', 'service_address', 'vendor_reference'] as EvidenceField[])
-      .filter((f) => evidence[f].trim().length > 0)
-      .map((f) => ({ field: f, quote: evidence[f].trim() }));
-    const [first, ...rest] = evList;
-    if (!first) {
-      setTaggingPo(null);
+    const fields = (['po_reference', 'service_address', 'vendor_reference'] as EvidenceField[])
+      .filter((f) => evidence[f].trim().length > 0);
+    if (fields.length === 0) {
+      closeTag();
       return;
     }
-    try {
-      await run('po.match_tag', { bill_id: billId, evidence: [first, ...rest] });
-      toast({ body: 'Saved matching example for this vendor' });
-      setTaggingPo(null);
-      setEvidence({ po_reference: '', service_address: '', vendor_reference: '' });
-      onClearCopied();
-      onChange();
-    } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    // One field at a time: what matches the purchase order is saved, and
+    // what doesn't stays in its box with the reason under it.
+    const problems: Partial<Record<EvidenceField, string>> = {};
+    let saved = 0;
+    for (const field of fields) {
+      try {
+        await run('po.match_tag', { bill_id: billId, evidence: [{ field, quote: evidence[field].trim() }] });
+        saved += 1;
+      } catch (e) {
+        problems[field] = tagProblem(field, evidence[field].trim(), e, taggingPo ? candidateById(taggingPo.po_id) : undefined);
+      }
     }
+    if (saved > 0) onChange();
+    const left = Object.keys(problems).length;
+    if (left === 0) {
+      toast({ body: 'Saved matching example for this vendor' });
+      closeTag();
+      return;
+    }
+    setEvidence((prev) => ({
+      po_reference: problems.po_reference ? prev.po_reference : '',
+      service_address: problems.service_address ? prev.service_address : '',
+      vendor_reference: problems.vendor_reference ? prev.vendor_reference : '',
+    }));
+    setTagProblems(problems);
+    toast({
+      body: saved > 0
+        ? `Saved ${saved} of ${fields.length}. ${left === 1 ? "One didn't" : `${left} didn't`} match this purchase order.`
+        : "Nothing saved: what you entered doesn't match this purchase order.",
+      type: saved > 0 ? undefined : 'error',
+    });
+  }
+
+  function closeTag() {
+    setTaggingPo(null);
+    setEvidence({ po_reference: '', service_address: '', vendor_reference: '' });
+    setTagProblems({});
+    onClearCopied();
   }
 
   async function accept(allocationId: string) {
@@ -1431,52 +1499,66 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         </section>
       )}
 
-      {taggingPo && (
-        <Card>
-          <VStack gap={3}>
-            <VStack gap={1}>
-              <Text weight="semibold">What on the invoice ties it to {taggingPo.po_number}?</Text>
-              <Text type="supporting">
-                Optional. Focus a field and click text on the invoice to copy it, or skip — the reservation is already applied.
-              </Text>
+      {taggingPo && (() => {
+        const tagPo = candidateById(taggingPo.po_id);
+        const field = (f: EvidenceField, label: string, description: string, placeholder: string) => (
+          <div onFocusCapture={() => setActiveField(f)}>
+            <TextInput
+              label={label}
+              description={description}
+              value={evidence[f]}
+              onChange={(v: string) => {
+                setEvidence((prev) => ({ ...prev, [f]: v }));
+                setTagProblems((prev) => ({ ...prev, [f]: undefined }));
+              }}
+              placeholder={placeholder}
+              status={tagProblems[f] ? { type: 'error', message: tagProblems[f] } : undefined}
+              statusVariant="detached"
+            />
+          </div>
+        );
+        return (
+          <Card>
+            <VStack gap={3}>
+              <VStack gap={1}>
+                <Text weight="semibold">What on the invoice ties it to {taggingPo.po_number}?</Text>
+                <Text type="supporting">
+                  Optional. Focus a field and click text on the invoice to copy it, or skip — the reservation is already applied.
+                  Each one is kept only if it is the same as what this purchase order has.
+                </Text>
+              </VStack>
+              {field(
+                'po_reference',
+                'This purchase order\'s number, as printed on the invoice',
+                `The invoice must print ${taggingPo.po_number}. Leave empty if it prints something else.`,
+                'e.g. PO-1042',
+              )}
+              {field(
+                'service_address',
+                'Service address printed on invoice',
+                tagPo?.service_address ? `Must be the same street as ${tagPo.service_address}.` : 'This purchase order has no service address.',
+                'e.g. 120 Main St',
+              )}
+              {field(
+                'vendor_reference',
+                'Vendor reference printed on invoice',
+                tagPo?.vendor_reference ? `Must be the same as “${tagPo.vendor_reference}”.` : 'This purchase order has no vendor reference.',
+                'e.g. Job #44',
+              )}
+              <HStack gap={2} wrap="wrap">
+                <div style={{ flex: '0 0 auto' }}>
+                  <Allowed command="po.match_tag">
+                    <Button label="Save example" variant="primary" size="sm" clickAction={saveTag} />
+                  </Allowed>
+                </div>
+                <div style={{ flex: '0 0 auto' }}>
+                  <Button label="Skip" variant="ghost" size="sm" onClick={closeTag} />
+                </div>
+              </HStack>
             </VStack>
-            <div onFocusCapture={() => setActiveField('po_reference')}>
-              <TextInput
-                label="PO number printed on invoice"
-                value={evidence.po_reference}
-                onChange={(v: string) => setEvidence((prev) => ({ ...prev, po_reference: v }))}
-                placeholder="e.g. PO-1042"
-              />
-            </div>
-            <div onFocusCapture={() => setActiveField('service_address')}>
-              <TextInput
-                label="Service address printed on invoice"
-                value={evidence.service_address}
-                onChange={(v: string) => setEvidence((prev) => ({ ...prev, service_address: v }))}
-                placeholder="e.g. 120 Main St"
-              />
-            </div>
-            <div onFocusCapture={() => setActiveField('vendor_reference')}>
-              <TextInput
-                label="Vendor reference printed on invoice"
-                value={evidence.vendor_reference}
-                onChange={(v: string) => setEvidence((prev) => ({ ...prev, vendor_reference: v }))}
-                placeholder="e.g. Job #44"
-              />
-            </div>
-            <HStack gap={2} wrap="wrap">
-              <div style={{ flex: '0 0 auto' }}>
-                <Allowed command="po.match_tag">
-                  <Button label="Save example" variant="primary" size="sm" clickAction={saveTag} />
-                </Allowed>
-              </div>
-              <div style={{ flex: '0 0 auto' }}>
-                <Button label="Skip" variant="ghost" size="sm" onClick={() => setTaggingPo(null)} />
-              </div>
-            </HStack>
-          </VStack>
-        </Card>
-      )}
+          </Card>
+        );
+      })()}
 
       {po.quantity_lines.length > 0 && (
         <section className="payvy-po-section" aria-label="Quantities">

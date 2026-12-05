@@ -9,7 +9,7 @@ import { Token } from '@astryxdesign/core/Token';
 import { dollars, money } from '../money';
 import {
   amount,
-  clearFilters,
+  clearFiltersFor,
   dates,
   presetRange,
   statuses,
@@ -17,6 +17,11 @@ import {
   type Update,
   type View,
 } from './view';
+import {
+  CustomFieldFilterForm,
+  MAX_CUSTOM_FILTER_SLOTS,
+  type CustomFieldDef,
+} from '../customFields/CustomFields';
 
 export type Vendor = { id: string; name: string };
 type ISODate = ComponentProps<typeof DateInput>['value'];
@@ -156,14 +161,19 @@ export function ListFilters({
   view,
   update,
   vendors,
+  customDefs = [],
   error,
 }: {
   view: View;
   update: Update;
   vendors: Vendor[];
+  customDefs?: CustomFieldDef[];
   error: string;
 }) {
-  const [open, setOpen] = useState<Group | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const activeCustomKeys = Object.keys(view.customFilters);
+  const atCustomLimit = activeCustomKeys.length >= MAX_CUSTOM_FILTER_SLOTS;
+
   function control(group: Group) {
     return (
       <Popover
@@ -188,17 +198,63 @@ export function ListFilters({
       </Popover>
     );
   }
+
+  function customControl(def: CustomFieldDef, scope: 'desktop' | 'mobile') {
+    const id = `${scope}:cf:${def.key}`;
+    const selected = view.customFilters[def.key] ?? [];
+    const disabled = selected.length === 0 && atCustomLimit;
+    return (
+      <Popover
+        key={id}
+        isOpen={open === id}
+        onOpenChange={(v) => setOpen(v ? id : null)}
+        presentation="adaptive"
+        content={
+          open === id && (
+            <CustomFieldFilterForm
+              def={def}
+              selected={selected}
+              onApply={(vals) => update({ [`cf_${def.key}`]: vals.length ? vals : null })}
+              onClose={() => setOpen(null)}
+            />
+          )
+        }
+      >
+        <Button
+          label={selected.length ? `${def.label} (${selected.length})` : def.label}
+          variant="secondary"
+          size="sm"
+          isDisabled={disabled}
+        />
+      </Popover>
+    );
+  }
+
   return (
     <>
       <div className="payvy-bill-filter-buttons">
         {(['Vendor', 'Date', 'Amount', ...(view.fine ? ['Status'] : [])] as Group[]).map(control)}
+        {customDefs.map((def) => customControl(def, 'desktop'))}
       </div>
-      <div className="payvy-bill-filter-mobile">{control('Filters')}</div>
+      <div className="payvy-bill-filter-mobile">
+        {control('Filters')}
+        {customDefs.map((def) => customControl(def, 'mobile'))}
+      </div>
     </>
   );
 }
 
-export function FilterChips({ view, update, vendors }: { view: View; update: Update; vendors: Vendor[] }) {
+export function FilterChips({
+  view,
+  update,
+  vendors,
+  customDefs = [],
+}: {
+  view: View;
+  update: Update;
+  vendors: Vendor[];
+  customDefs?: CustomFieldDef[];
+}) {
   const chips: { label: string; remove: () => void }[] = view.vendors.map((id) => ({
     label: vendors.find((v) => v.id === id)?.name ?? id,
     remove: () => update({ vendor: view.vendors.filter((v) => v !== id) }),
@@ -220,13 +276,27 @@ export function FilterChips({ view, update, vendors }: { view: View; update: Upd
             : `${money(view.min)} – ${money(view.max)}`,
       remove: () => update({ min: null, max: null }),
     });
+  for (const [key, vals] of Object.entries(view.customFilters)) {
+    const def = customDefs.find((d) => d.key === key);
+    const label = def?.label ?? key;
+    for (const v of vals) {
+      const display = def?.kind === 'boolean' ? (v === 'true' ? 'Yes' : 'No') : v;
+      chips.push({
+        label: `${label}: ${display}`,
+        remove: () => {
+          const next = vals.filter((x) => x !== v);
+          update({ [`cf_${key}`]: next.length ? next : null });
+        },
+      });
+    }
+  }
   return (
     chips.length > 0 && (
       <div className="payvy-bill-chips">
         {chips.map((c, i) => (
           <Token key={i} size="sm" label={c.label} onRemove={c.remove} />
         ))}
-        <Button size="sm" label="Clear filters" variant="ghost" onClick={() => update(clearFilters)} />
+        <Button size="sm" label="Clear filters" variant="ghost" onClick={() => update(clearFiltersFor(view))} />
       </div>
     )
   );

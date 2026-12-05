@@ -44,7 +44,8 @@ test('three bills release together through the fake bank', async ({ page }) => {
     await page.getByRole('button', { name: 'Release…' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByText(/Fake Bank Recipient/).first()).toBeVisible();
-    await expect(dialog.getByText(/\$600\.00 will be sent through the bank to 1 payee/)).toBeVisible();
+    await expect(dialog.getByText('$600.00', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('1 payment to 1 payee')).toBeVisible();
     // Separate payments: this spec is about several bills released on
     // their own; one payment for the total is bank-together.spec.ts.
     await dialog.getByRole('combobox', { name: /Payment for Multi Release Vendor/ }).click();
@@ -52,7 +53,7 @@ test('three bills release together through the fake bank', async ({ page }) => {
     await dialog.getByRole('button', { name: 'Release 3 bills' }).click();
     await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
     await dialog.getByRole('button', { name: 'Done' }).click();
-    await page.getByRole('tab', { name: /^In payment/ }).click();
+    await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'In payment' }).click();
     await expect(page.getByText('Waiting for approval at Mercury', { exact: true })).toHaveCount(3);
 
     const sent = (await transfers()).slice(before);
@@ -81,6 +82,7 @@ test('four bills mark paid together by card with one reference', async ({ page }
   await expect(dialog.getByText('Released', { exact: true }).first()).toBeVisible();
   await dialog.getByRole('button', { name: 'Done' }).click();
 
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'In payment' }).click();
   for (const n of [1, 2, 3, 4]) await selectBox(page, `MC-${n}`).check();
   await expect(page.getByText('4 selected')).toBeVisible();
   await page.getByRole('button', { name: 'Mark paid…' }).click();
@@ -97,7 +99,7 @@ test('four bills mark paid together by card with one reference', async ({ page }
   await dialog.getByRole('button', { name: 'Mark 4 paid · $500.00' }).click();
   await expect(dialog.getByText(/Marked paid/).first()).toBeVisible();
   await dialog.getByRole('button', { name: 'Done' }).click();
-  await page.getByRole('tab', { name: /^Paid/ }).click();
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'Paid' }).click();
   await expect(page.locator('table').getByText('Paid', { exact: true }).first()).toBeVisible();
 
   const today = new Date().toISOString().slice(0, 10);
@@ -246,6 +248,7 @@ test('a preview refusal is shown per bill and the rest still mark paid', async (
   await dialog.getByRole('button', { name: 'Release 2 bills' }).click();
   await dialog.getByRole('button', { name: 'Done' }).click();
 
+  await page.locator('.payvy-bill-tabs [role="radio"]').filter({ hasText: 'In payment' }).click();
   // A paid_on before RF-1's invoice date is refused for that bill only.
   for (const n of [1, 2]) await selectBox(page, `RF-${n}`).check();
   await page.getByRole('button', { name: 'Mark paid…' }).click();

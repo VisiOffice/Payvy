@@ -61,14 +61,14 @@ test('opt in, deliver an actionable notice, sign in to its bill, and read delive
     await expect(reader).toHaveURL(`${BASE_URL}/bills/${id}`);
     await expect(reader.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
     await reader.getByRole('tab', { name: 'Activity', exact: true }).click();
-    await reader.getByText('Email notifications', { exact: true }).click();
+    await reader.getByText('Email activity', { exact: true }).click();
     await expect(reader.getByText('Logged only', { exact: true })).toBeVisible();
     await expect(reader.getByText(/robert@example.com · review/)).toBeVisible();
     await reader.screenshot({ path: info.outputPath('notification-history.png'), fullPage: true });
     await reader.getByRole('button', { name: 'Approve', exact: true }).click();
     await expect(reader.getByRole('button', { name: 'Pay…', exact: true })).toBeVisible();
     await queueAndDeliver(page, id, 'pay');
-    await reader.getByRole('button', { name: 'Refresh notifications' }).click();
+    await reader.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(reader.getByText('Ready for payment release', { exact: true })).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: info.outputPath('notification-settings-mobile.png'), fullPage: true });

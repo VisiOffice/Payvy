@@ -8,6 +8,7 @@ import path from 'node:path';
 import pg from 'pg';
 import { startFakeBank } from './fake-bank';
 import { startFakeModel } from './fake-model';
+import { startFakeOidc } from './fake-oidc';
 import { linkAfter, logMark } from './mail';
 import {
   ADMIN_URL,
@@ -17,12 +18,15 @@ import {
   EDGE_PORT,
   MODEL_PORT,
   BANK_PORT,
+  OIDC_PORT,
   PERSON,
+  SSO_PERSON,
   PORT,
   ROOT,
   S3,
   SIGNED_IN,
   STATE_DIR,
+  TEST_CLOCK,
   STATE_FILE,
   skippedFirstRun,
   type State,
@@ -145,6 +149,8 @@ export default async function globalSetup() {
 
   const model = await startFakeModel(MODEL_PORT);
   const bank = await startFakeBank(BANK_PORT);
+  const oidc = await startFakeOidc(OIDC_PORT);
+  const oidcUrl = `http://127.0.0.1:${OIDC_PORT}`;
 
   // Only what this run needs: nothing from the developer's shell that could
   // point it at a real bank, mailer or model.
@@ -157,6 +163,7 @@ export default async function globalSetup() {
     PAYVY_BIND: `127.0.0.1:${PORT}`,
     PAYVY_API_KEY: randomBytes(24).toString('hex'),
     PAYVY_PUBLIC_URL: BASE_URL,
+    PAYVY_E2E_CLOCK_FILE: TEST_CLOCK,
     PAYVY_WEB_DIR: WEB,
     PAYVY_S3_ENDPOINT: S3.endpoint,
     PAYVY_S3_BUCKET: S3.bucket,
@@ -175,6 +182,7 @@ export default async function globalSetup() {
     PAYVY_INBOUND_SECRET: randomBytes(32).toString('hex'),
     PAYVY_MERCURY_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/mercury`,
     PAYVY_RHO_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/rho`,
+    PAYVY_SSO_TEST_DNS_URL: oidcUrl,
     // A documentation address (RFC 5737): Settings > Bank shows it for Mercury's allowlist.
     PAYVY_OUTBOUND_IP: '203.0.113.7',
     PAYVY_RAMP_CLIENT_ID: 'fake-client',
@@ -204,6 +212,10 @@ export default async function globalSetup() {
   cli('person', 'add', '--email', PERSON.email, '--name', PERSON.name);
   const agentKey = /pv_[0-9a-f]+/.exec(cli('key', 'create', '--kind', 'agent', '--actor', 'claude-ap'))?.[0];
   if (!agentKey) throw new Error('payvy key create printed no key');
+  const ssoOrg = JSON.parse(
+    cli('org', 'create', '--name', 'SSO Corp', '--admin-email', SSO_PERSON.email, '--admin-name', SSO_PERSON.name, '--admin-actor', SSO_PERSON.actor),
+  ) as { organization: { id: string } };
+  const ssoOrgId = ssoOrg.organization.id;
 
   // Sign in the way a person does, and keep the cookie for the tests.
   const mark = logMark(serverLog);
@@ -242,7 +254,7 @@ export default async function globalSetup() {
       origins: [skippedFirstRun(orgId)],
     }),
   );
-  fs.writeFileSync(STATE_FILE, JSON.stringify({ agentKey, orgId, serverLog, mercuryUrl: `http://127.0.0.1:${BANK_PORT}/mercury` } satisfies State));
+  fs.writeFileSync(STATE_FILE, JSON.stringify({ agentKey, orgId, ssoOrgId, oidcUrl, serverLog, mercuryUrl: `http://127.0.0.1:${BANK_PORT}/mercury` } satisfies State));
 
   return async () => {
     if (edge && edge.exitCode === null) {
@@ -253,6 +265,7 @@ export default async function globalSetup() {
     await new Promise((r) => server.once('exit', r));
     model.close();
     bank.close();
+    oidc.close();
     const admin = new pg.Client({ connectionString: ADMIN_URL });
     await admin.connect();
     await admin.query(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);

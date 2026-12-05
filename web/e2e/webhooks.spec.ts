@@ -62,16 +62,17 @@ test('an admin adds a webhook and a signed delivery names the bill events', asyn
       data: { mode: 'commit', input: { bill_id: billId }, confirm_token: token },
     });
 
-    // Drive the worker deterministically (debug builds only) instead
-    // of waiting for its next pass under load. Events are held back a
-    // few seconds by the feed's margin, so tick until one lands.
+    // The worker may deliver the webhook's own creation first: wait for
+    // the delivery that names the release. Tick the worker (debug builds
+    // only) instead of waiting for its next pass under load; events are
+    // held back a few seconds by the feed's margin, so tick until it lands.
+    const kinds = (body: string) => (JSON.parse(body) as { events: { kind: string }[] }).events.map((e) => e.kind);
+    const released = () => hits.find((h) => kinds(h.body).includes('bill.released'));
     await expect.poll(async () => {
       await fetch(`${API_URL}/debug/tick-webhooks`, { method: 'POST' });
-      return hits.length;
-    }, { timeout: 30_000, intervals: [500, 1_000, 2_000] }).toBeGreaterThan(0);
-    const hit = hits[hits.length - 1]!;
-    const delivered = JSON.parse(hit.body) as { events: { kind: string }[] };
-    expect(delivered.events.map((e) => e.kind)).toContain('bill.released');
+      return Boolean(released());
+    }, { timeout: 30_000, intervals: [500, 1_000, 2_000] }).toBe(true);
+    const hit = released()!;
     const sig = String(hit.headers['payvy-signature']);
     const [tPart, v1] = sig.split(',');
     const t = tPart!.split('=')[1];
