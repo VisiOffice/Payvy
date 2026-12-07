@@ -246,6 +246,7 @@ pub async fn run(
         clock: &state.clock,
         events: Vec::new(),
         card_updates: Default::default(),
+        mail_after_commit: Vec::new(),
         extraction_claim: None,
         bill_inputs: None,
         preview,
@@ -281,6 +282,7 @@ pub async fn run(
         tx,
         events,
         extraction_claim,
+        mail_after_commit,
         ..
     } = cx;
     let result = match result {
@@ -310,6 +312,19 @@ pub async fn run(
     if let Err(error) = finished {
         cleanup_extraction_claim(state, actor.org_id, extraction_claim).await;
         return Err(anyhow::Error::from(error).into());
+    }
+    // Mail a command queued (an invitation) goes out only once what it
+    // announces is committed, and in the background like a sign-in link:
+    // a sender that is down never fails or slows the command.
+    if !preview && let Some(auth) = &state.auth {
+        for mail in mail_after_commit {
+            let auth = auth.clone();
+            tokio::spawn(async move {
+                if let Err(e) = auth.mailer.send(mail).await {
+                    tracing::error!("invitation mail not sent: {e:#}");
+                }
+            });
+        }
     }
     // A new batch: wake the worker rather than wait for its next pass.
     if !preview && spec.name == "document.create_bills" {
@@ -443,6 +458,7 @@ where
         "connection.revoke" => Box::pin(connections::revoke(cx, parse(input)?)),
         "person.list" => Box::pin(people::list(cx)),
         "person.add" => Box::pin(people::add(cx, parse(input)?)),
+        "person.invite" => Box::pin(people::invite(cx, parse(input)?)),
         "person.set_roles" => Box::pin(people::set_roles(cx, parse(input)?)),
         "person.remove" => Box::pin(people::remove(cx, parse(input)?)),
         "org.get" => Box::pin(org::get(cx)),
@@ -652,6 +668,8 @@ pub(crate) struct Cx<'a> {
     pub clock: &'a crate::Clock,
     pub events: Vec<String>,
     card_updates: std::collections::BTreeMap<Uuid, cards::limits::Change>,
+    /// Sent in the background after a commit, never in preview or after an error.
+    mail_after_commit: Vec<crate::mailer::Mail>,
     /// Rolled back at the end. Commands with effects outside the database
     /// (writing to storage) skip them in preview.
     pub preview: bool,

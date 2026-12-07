@@ -861,3 +861,192 @@ async fn the_welcome_link_keeps_the_rules_of_any_sign_in_link() {
     assert_eq!(welcomes, 3);
     db.drop().await;
 }
+
+fn listed<'a>(list: &'a Value, actor: &str) -> &'a Value {
+    list["result"]["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["actor"] == actor)
+        .expect("listed")
+}
+
+#[tokio::test]
+async fn adding_someone_with_an_invitation_emails_them_how_to_sign_in() {
+    let Some((db, sent)) = db().await else { return };
+    // Added without one: nothing is sent, as before.
+    assert!(sent.lock().unwrap().is_empty());
+
+    let r = commit(
+        &db.state,
+        &person("robert"),
+        "person.add",
+        json!({ "email": "Dana@Example.com", "name": "Dana Lee", "roles": ["approver"], "send_invitation": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["result"]["invitation"], "sent");
+    assert_eq!(r["events"], json!(["person.added", "person.invited"]));
+
+    let mail = mails(&sent, 1).await.remove(0);
+    assert_eq!(mail.to, "dana@example.com");
+    assert_eq!(mail.subject, "Robert added you to Default on Payvy");
+    assert!(
+        mail.text.contains("Your role is Approver."),
+        "{}",
+        mail.text
+    );
+    assert!(mail.text.contains(&format!("{APP}/sign-in\n")));
+    // It signs nobody in: no token, and no link was issued for the address.
+    assert!(!mail.text.contains("token") && !mail.html.unwrap().contains("token"));
+
+    let list = commit(&db.state, &person("robert"), "person.list", json!({}))
+        .await
+        .unwrap();
+    let dana = listed(&list, "dana");
+    assert_eq!(dana["invited_by"], "robert");
+    assert!(dana["invited_at"].is_string());
+    assert!(dana["last_signed_in_at"].is_null());
+    // Robert was never invited and hasn't signed in yet.
+    assert!(listed(&list, "robert")["invited_at"].is_null());
+
+    // Signing in shows on the list.
+    sign_in(&db, &sent).await;
+    let list = commit(&db.state, &person("robert"), "person.list", json!({}))
+        .await
+        .unwrap();
+    assert!(listed(&list, "robert")["last_signed_in_at"].is_string());
+    assert!(listed(&list, "dana")["last_signed_in_at"].is_null());
+}
+
+#[tokio::test]
+async fn an_admin_invites_someone_already_added_and_not_twice_in_a_row() {
+    let Some((db, sent)) = db().await else { return };
+    commit(
+        &db.state,
+        &person("robert"),
+        "person.add",
+        json!({ "email": "dana@example.com", "name": "Dana Lee" }),
+    )
+    .await
+    .unwrap();
+
+    // Only a person, and only an Admin.
+    let err = commit(
+        &db.state,
+        &agent("claude-ap"),
+        "person.invite",
+        json!({ "actor": "dana" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::PersonOnly(_)), "{err}");
+    // Dana is an AP clerk, the default.
+    let clerk = payvy_server::Actor::person(payvy_store::DEFAULT_ORG, "dana");
+    let err = commit(
+        &db.state,
+        &clerk,
+        "person.invite",
+        json!({ "actor": "robert" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Forbidden(_)), "{err}");
+    let err = commit(
+        &db.state,
+        &person("robert"),
+        "person.invite",
+        json!({ "actor": "nobody" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::NotFound(_)), "{err}");
+    // A preview records and sends nothing.
+    payvy_server::commands::run(
+        &db.state,
+        &person("robert"),
+        "person.invite",
+        json!({ "actor": "dana" }),
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(sent.lock().unwrap().is_empty());
+
+    let r = commit(
+        &db.state,
+        &person("robert"),
+        "person.invite",
+        json!({ "actor": " Dana " }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["result"]["invited"], "dana");
+    assert_eq!(r["result"]["email"], "dana@example.com");
+    assert_eq!(r["events"], json!(["person.invited"]));
+    let mail = mails(&sent, 1).await.remove(0);
+    assert_eq!(mail.to, "dana@example.com");
+    assert!(
+        mail.text.contains("Your role is AP clerk."),
+        "{}",
+        mail.text
+    );
+
+    // Straight away again is refused and sends nothing.
+    let err = commit(
+        &db.state,
+        &person("robert"),
+        "person.invite",
+        json!({ "actor": "dana" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Conflict(m) if m.contains("less than 5 minutes ago")),
+        "{err}"
+    );
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(6);
+    commit(
+        &db.state,
+        &person("robert"),
+        "person.invite",
+        json!({ "actor": "dana" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mails(&sent, 2).await.len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_mail_sender_an_invitation_is_refused_and_adding_still_works() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let r = commit(
+        &db.state,
+        &person("robert"),
+        "person.add",
+        json!({ "email": "dana@example.com", "name": "Dana Lee", "send_invitation": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["result"]["invitation"], "not_configured");
+    assert_eq!(r["events"], json!(["person.added"]));
+    let err = commit(
+        &db.state,
+        &person("robert"),
+        "person.invite",
+        json!({ "actor": "dana" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Conflict(m) if m.contains("sends no email")),
+        "{err}"
+    );
+    let list = commit(&db.state, &person("robert"), "person.list", json!({}))
+        .await
+        .unwrap();
+    assert!(listed(&list, "dana")["invited_at"].is_null());
+}

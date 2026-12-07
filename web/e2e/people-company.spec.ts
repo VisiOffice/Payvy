@@ -31,17 +31,24 @@ test('a person adds someone, who signs in with a link, then removes them', async
   const mark = logMark(log);
   await page.getByRole('button', { name: 'Add person' }).click();
   const dialog = page.getByRole('dialog');
-  await expect(dialog).toContainText("Payvy doesn't send anything now");
+  await expect(dialog.getByRole('checkbox', { name: 'Send an invitation' })).toBeChecked();
   await dialog.getByLabel('Name').fill('Dana Whitfield');
   await dialog.getByLabel('Email').fill('Dana@Example.com');
   await expect(dialog.getByLabel('Recorded as')).toHaveAttribute('placeholder', 'dana');
   await dialog.getByRole('button', { name: 'Add person' }).click();
   await expect(dialog).toHaveCount(0);
 
-  await expect(page.getByText('Dana Whitfield can sign in now')).toBeVisible();
-  await expect(page.getByText(/Payvy doesn't email them\. Tell them to open .* and enter dana@example\.com/)).toBeVisible();
-  // Adding someone sends nothing: no mail reached the log.
-  expect(fs.readFileSync(log, 'latin1').slice(mark)).not.toContain('dana@example.com');
+  await expect(page.getByText('Dana Whitfield was invited')).toBeVisible();
+  await expect(page.getByText(/Payvy emailed dana@example\.com how to sign in/)).toBeVisible();
+  // She hasn't signed in, so the invitation can be sent again (not within five minutes).
+  await expect(page.getByText(/Invited .*, hasn't signed in yet/)).toBeVisible();
+  await page.getByRole('button', { name: 'Resend invitation to Dana Whitfield' }).click();
+  await expect(page.getByText(/Dana Whitfield was invited less than 5 minutes ago/).first()).toBeVisible();
+  // The invitation went out (to the log, with no mailer here) and carries no sign-in link.
+  await expect.poll(() => fs.readFileSync(log, 'latin1').slice(mark)).toContain('added you to');
+  const mailed = fs.readFileSync(log, 'latin1').slice(mark);
+  expect(mailed).toContain('dana@example.com');
+  expect(mailed).not.toContain('#token=');
   await expect(page.getByText('dana@example.com', { exact: true })).toBeVisible();
   await expect(page.getByText(/Added .* by robert/).first()).toBeVisible();
   expect(await actors()).toContain('dana');

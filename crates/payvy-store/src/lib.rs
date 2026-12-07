@@ -3585,6 +3585,74 @@ pub async fn people(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<Vec<Person>> {
     Ok(rows.iter().map(person_from).collect())
 }
 
+/// What Settings > People shows beside a person: when they were last invited
+/// and when they last signed in. Sign-in is read from `sessions`, which keeps
+/// ended ones, so it is never stored on the person.
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonAccess {
+    pub person_id: Uuid,
+    pub invited_at: Option<DateTime<Utc>>,
+    pub invited_by: Option<String>,
+    pub last_signed_in_at: Option<DateTime<Utc>>,
+}
+
+pub async fn people_access(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<Vec<PersonAccess>> {
+    let rows = sqlx::query(
+        "SELECT p.id, p.invited_at, p.invited_by,
+                (SELECT max(s.created_at) FROM sessions s WHERE s.person_id = p.id) AS last_signed_in_at
+         FROM people p WHERE p.org_id = $1 AND p.removed_at IS NULL",
+    )
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| PersonAccess {
+            person_id: r.get("id"),
+            invited_at: r.get("invited_at"),
+            invited_by: r.get("invited_by"),
+            last_signed_in_at: r.get("last_signed_in_at"),
+        })
+        .collect())
+}
+
+/// Locks a person for an invitation and returns them with when they were
+/// last invited. None if nobody here signs in as `actor`.
+pub async fn person_for_invitation(
+    tx: &mut Tx,
+    org_id: Uuid,
+    actor: &str,
+) -> anyhow::Result<Option<(Person, Option<DateTime<Utc>>)>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        person_cols!(),
+        ", p.invited_at FROM people p
+         WHERE p.org_id = $1 AND p.actor = $2 AND p.removed_at IS NULL FOR UPDATE"
+    ))
+    .bind(org_id)
+    .bind(actor)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(|r| (person_from(r), r.get("invited_at"))))
+}
+
+pub async fn mark_person_invited(
+    tx: &mut Tx,
+    org_id: Uuid,
+    person_id: Uuid,
+    at: DateTime<Utc>,
+    by: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE people SET invited_at = $3, invited_by = $4 WHERE org_id = $1 AND id = $2")
+        .bind(org_id)
+        .bind(person_id)
+        .bind(at)
+        .bind(by)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Removes a person and ends their sessions. None if there was no such person.
 pub async fn remove_person(
     tx: &mut Tx,

@@ -366,7 +366,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   styles, nothing fetched, everything a person typed escaped). A newly created company's first
   Admin gets the welcome instead of the sign-in mail (`org.create` with `send_sign_in_link`),
   with the operator's optional `welcome_note`; the core's own text never names a price, plan,
-  trial or site.
+  trial or site. An Admin's invitation (`person.add` with `send_invitation`, `person.invite`,
+  migration 0064) says who added someone and how to sign in and carries no token: it never
+  expires and opening it proves nothing. It is queued on the command (`Cx::mail_after_commit`)
+  and sent in the background only after the commit, never in preview. Whether someone has
+  signed in is read from `sessions`, never stored.
 - **The README compares Payvy with Bill.com.** Keep every Bill.com figure sourced and dated, and
   keep the "what Bill.com has that Payvy doesn't" list honest.
 - SQL is static strings (`concat!` with the column macros); sqlx 0.9 refuses runtime-built SQL.

@@ -1,7 +1,8 @@
 //! Who can sign in to the web app. A person signs in with a link sent to
 //! their email and acts as the actor of the same name.
 
-use payvy_store::{self as store, ActorKind, NewPerson, Role};
+use chrono::Duration;
+use payvy_store::{self as store, ActorKind, NewPerson, Person, Role};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,10 +10,16 @@ use super::{CommandError, Cx, text};
 
 pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let mut people = Vec::new();
+    let access = store::people_access(&mut cx.tx, cx.org).await?;
     for p in store::people(&mut cx.tx, cx.org).await? {
         let roles = store::actor_roles(&mut cx.tx, cx.org, &p.actor).await?;
         let mut row = json!(p);
         row["roles"] = json!(roles);
+        if let Some(a) = access.iter().find(|a| a.person_id == p.id) {
+            row["invited_at"] = json!(a.invited_at);
+            row["invited_by"] = json!(a.invited_by);
+            row["last_signed_in_at"] = json!(a.last_signed_in_at);
+        }
         people.push(row);
     }
     Ok(json!({ "people": people }))
@@ -25,6 +32,8 @@ pub struct Add {
     name: String,
     actor: Option<String>,
     roles: Option<Vec<Role>>,
+    #[serde(default)]
+    send_invitation: bool,
 }
 
 pub(crate) fn valid_actor(a: &str) -> bool {
@@ -87,12 +96,112 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
         json!({ "actor": person.actor, "email": person.email, "name": person.name, "roles": roles }),
     )
     .await?;
+    let invitation = if input.send_invitation {
+        Some(send_invitation(cx, &person, &roles).await?)
+    } else {
+        None
+    };
     let mut person = json!(person);
     person["roles"] = json!(roles);
     Ok(json!({
         "person": person,
-        "next": "they open the web app and ask for a sign-in link with this email",
+        "invitation": invitation,
+        "next": match invitation {
+            Some("sent") => "they were emailed how to sign in",
+            _ => "they open the web app and ask for a sign-in link with this email",
+        },
     }))
+}
+
+/// How long before the same person can be invited again.
+const INVITE_AGAIN_MINUTES: i64 = 5;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invite {
+    actor: String,
+}
+
+/// Emails someone who can already sign in how to do it. It carries no
+/// sign-in link: they ask for one with their address, as anyone does.
+pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandError> {
+    let actor = input.actor.trim().to_lowercase();
+    let (person, invited_at) = store::person_for_invitation(&mut cx.tx, cx.org, &actor)
+        .await?
+        .ok_or(CommandError::NotFound("person"))?;
+    if cx.auth.is_none() {
+        return Err(CommandError::Conflict(
+            "this server sends no email (PAYVY_PUBLIC_URL is not set); tell them to open the web app and enter their address".into(),
+        ));
+    }
+    if let Some(at) = invited_at
+        && cx.now - at < Duration::minutes(INVITE_AGAIN_MINUTES)
+    {
+        return Err(CommandError::Conflict(format!(
+            "{} was invited less than {INVITE_AGAIN_MINUTES} minutes ago; give the email a moment to arrive",
+            person.name
+        )));
+    }
+    let roles = store::actor_roles(&mut cx.tx, cx.org, &person.actor).await?;
+    let invitation = send_invitation(cx, &person, &roles).await?;
+    Ok(json!({
+        "invited": person.actor,
+        "email": person.email,
+        "invitation": invitation,
+        "invited_at": cx.now,
+    }))
+}
+
+/// Records the invitation and queues its mail for after the commit. Answers
+/// `sent`, or `not_configured` when this server has no way to send mail (the
+/// person is still added; nothing is recorded as an invitation).
+async fn send_invitation(
+    cx: &mut Cx<'_>,
+    person: &Person,
+    roles: &[Role],
+) -> Result<&'static str, CommandError> {
+    let Some(auth) = cx.auth else {
+        return Ok("not_configured");
+    };
+    let company = store::organization(&mut cx.tx, cx.org)
+        .await?
+        .map(|o| o.name)
+        .unwrap_or_default();
+    // The inviter by the name people know them by, when they sign in here.
+    let invited_by = store::people(&mut cx.tx, cx.org)
+        .await?
+        .into_iter()
+        .find(|p| p.actor == cx.actor.name)
+        .map(|p| p.name)
+        .unwrap_or_else(|| cx.actor.name.clone());
+    let role_words: Vec<&str> = roles.iter().map(|r| role_word(*r)).collect();
+    store::mark_person_invited(&mut cx.tx, cx.org, person.id, cx.now, &cx.actor.name).await?;
+    cx.emit(
+        "person.invited",
+        person.id,
+        json!({ "actor": person.actor, "email": person.email }),
+    )
+    .await?;
+    cx.mail_after_commit
+        .push(crate::emails::invitation(&crate::emails::Invitation {
+            to: &person.email,
+            name: &person.name,
+            company: &company,
+            invited_by: &invited_by,
+            roles: &role_words,
+            public_url: &auth.public_url,
+        }));
+    Ok("sent")
+}
+
+fn role_word(role: Role) -> &'static str {
+    match role {
+        Role::Admin => "Admin",
+        Role::ApClerk => "AP clerk",
+        Role::Approver => "Approver",
+        Role::PaymentReleaser => "Payment releaser",
+        Role::VendorOwner => "Vendor owner",
+    }
 }
 
 #[derive(Deserialize)]

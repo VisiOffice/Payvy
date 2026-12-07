@@ -968,11 +968,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "person.add",
-        summary: "Let someone sign in to the web app with a link sent to their email. They act as the person named by actor, with every right a person has: approving, releasing payments, accepting payees and workflows.",
+        summary: "Let someone sign in to the web app with a link sent to their email. They act as the person named by actor, with every right a person has: approving, releasing payments, accepting payees and workflows. With send_invitation, emails them how to sign in; otherwise sends nothing.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","required":["email","name"],"properties":{"roles":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"type":"string","enum":["admin","ap_clerk","approver","payment_releaser","vendor_owner"]},"description":"Defaults to AP clerk. Admin includes all permissions."},"email":{"type":"string","format":"email"},"name":{"type":"string","description":"Their name, for people"},"actor":{"type":"string","description":"The name their actions are recorded under, a-z 0-9 . _ -; defaults to the part of the email before @"}}}"#,
+        input_schema: r#"{"type":"object","required":["email","name"],"properties":{"roles":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"type":"string","enum":["admin","ap_clerk","approver","payment_releaser","vendor_owner"]},"description":"Defaults to AP clerk. Admin includes all permissions."},"email":{"type":"string","format":"email"},"name":{"type":"string","description":"Their name, for people"},"actor":{"type":"string","description":"The name their actions are recorded under, a-z 0-9 . _ -; defaults to the part of the email before @"},"send_invitation":{"type":"boolean","description":"Email them that they were added and how to sign in. The mail carries no sign-in link. Default false."}}}"#,
+    },
+    CommandSpec {
+        name: "person.invite",
+        summary: "Email someone who can already sign in that they were added to this company and how to sign in: open the web app and enter their address. The mail carries no sign-in link. At most once every five minutes per person. Refused when this server sends no email.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"#,
     },
     CommandSpec {
         name: "person.set_roles",

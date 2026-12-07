@@ -1,5 +1,6 @@
 //! The words of the mail Payvy sends about signing in: the ordinary sign-in
-//! link, and the welcome a newly created company's first Admin gets instead.
+//! link, the welcome a newly created company's first Admin gets instead, and
+//! the invitation someone gets when an Admin adds them (it carries no link).
 //!
 //! Every message has a text part that is complete on its own, with the full
 //! link, and an HTML part in one plain frame: inline styles only, one column,
@@ -183,6 +184,70 @@ pub fn sign_in(to: &str, link: &str, link_minutes: i64) -> Mail {
             &body,
             public_url,
         )),
+    }
+}
+
+/// What an invitation says (`person.add` with `send_invitation`, `person.invite`).
+pub struct Invitation<'a> {
+    pub to: &'a str,
+    /// The invited person's name, as the Admin typed it.
+    pub name: &'a str,
+    pub company: &'a str,
+    /// Who added them, by the name people know them by.
+    pub invited_by: &'a str,
+    /// Their roles, in words.
+    pub roles: &'a [&'a str],
+    /// `PAYVY_PUBLIC_URL`, without a trailing slash.
+    pub public_url: &'a str,
+}
+
+/// Tells someone they were added to a company and how to sign in. It carries
+/// no sign-in link, so it never expires and opening it proves nothing: they
+/// enter their address on the sign-in page and get a link like anyone else.
+pub fn invitation(i: &Invitation<'_>) -> Mail {
+    let sign_in_page = format!("{}/sign-in", i.public_url);
+    let roles = match i.roles {
+        [] => String::new(),
+        [one] => format!(" Your role is {one}."),
+        many => format!(" Your roles are {}.", many.join(", ")),
+    };
+    let added = format!(
+        "{} added you to {} on Payvy, where its bills are approved and paid.{roles}",
+        i.invited_by, i.company
+    );
+    let how = format!(
+        "Enter {} and Payvy emails you a sign-in link. There is no password.",
+        i.to
+    );
+    let why = format!(
+        "This was sent to {} because an Admin of {} added you. If you weren't expecting it, ignore this email: nothing happens unless you sign in.",
+        i.to, i.company
+    );
+    let text = format!(
+        "Hi {},\n\n{added}\n\nTo sign in, open:\n\n{sign_in_page}\n\n{how}\n\n{why}\n\nPayvy: {}\n",
+        i.name, i.public_url
+    );
+    let company = escape(i.company);
+    let mut body = format!(
+        "<h1 style=\"margin:0 0 12px;font-size:26px;font-weight:650;letter-spacing:-0.6px;line-height:1.2;\">You've been added to {company}</h1>\n\
+         <p style=\"margin:0 0 24px;\">Hi {}, {}</p>\n",
+        escape(i.name),
+        escape(&added)
+    );
+    body.push_str(&button(&sign_in_page, "Open Payvy", &escape(&how)));
+    body.push_str(&fine_print(&escape(&why), &sign_in_page));
+    // A name is one line of text; keep it one line in a header whatever it holds.
+    let subject: String = format!("{} added you to {} on Payvy", i.invited_by, i.company)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let preview = format!("Sign in with {} to get started.", escape(i.to));
+    Mail {
+        to: i.to.to_owned(),
+        reply_to: None,
+        html: Some(frame(&escape(&subject), &preview, &body, i.public_url)),
+        subject,
+        text,
     }
 }
 
@@ -549,6 +614,52 @@ mod tests {
     }
 
     #[test]
+    fn the_invitation_says_who_added_them_and_carries_no_sign_in_link() {
+        let mail = invitation(&Invitation {
+            to: "dana@example.com",
+            name: "Dana <b>Lee</b>",
+            company: "Quarry & Sons",
+            invited_by: "Robert O'Neill",
+            roles: &["Approver", "Payment releaser"],
+            public_url: "https://app.payvy.example",
+        });
+        assert_eq!(
+            mail.subject,
+            "Robert O'Neill added you to Quarry & Sons on Payvy"
+        );
+        assert_eq!(
+            mail.text,
+            "Hi Dana <b>Lee</b>,\n\nRobert O'Neill added you to Quarry & Sons on Payvy, where its bills are approved and paid. Your roles are Approver, Payment releaser.\n\nTo sign in, open:\n\nhttps://app.payvy.example/sign-in\n\nEnter dana@example.com and Payvy emails you a sign-in link. There is no password.\n\nThis was sent to dana@example.com because an Admin of Quarry & Sons added you. If you weren't expecting it, ignore this email: nothing happens unless you sign in.\n\nPayvy: https://app.payvy.example\n"
+        );
+        let html = mail.html.unwrap();
+        // Nothing in it signs anyone in.
+        assert!(!mail.text.contains("token") && !html.contains("token"));
+        assert_eq!(
+            html.matches("href=\"https://app.payvy.example/sign-in\"")
+                .count(),
+            2
+        );
+        // What people typed is escaped.
+        assert!(html.contains("Hi Dana &lt;b&gt;Lee&lt;/b&gt;,"));
+        assert!(html.contains(">You've been added to Quarry &amp; Sons</h1>"));
+        assert!(!html.contains("<b>Lee</b>"));
+    }
+
+    #[test]
+    fn an_invitation_with_one_role_names_it() {
+        let mail = invitation(&Invitation {
+            to: "dana@example.com",
+            name: "Dana",
+            company: "Quarry Rentals",
+            invited_by: "robert\nBcc: x@example.com",
+            roles: &["AP clerk"],
+            public_url: "https://app.payvy.example",
+        });
+        assert!(mail.text.contains(" Your role is AP clerk.\n"));
+        assert!(!mail.subject.contains('\n'));
+    }
+
+    #[test]
     fn the_welcome_names_the_company_and_carries_the_link_in_both_parts() {
         let mail = welcome(&sample("Quarry Rentals", None));
         assert_eq!(mail.subject, "Welcome to Payvy: Quarry Rentals is ready");
@@ -706,6 +817,17 @@ mod tests {
         for (name, mail) in [
             ("welcome", welcome(&sample("Quarry Rentals", Some(note)))),
             ("sign-in", sign_in("robert@example.com", LINK, 15)),
+            (
+                "invitation",
+                invitation(&Invitation {
+                    to: "dana@example.com",
+                    name: "Dana Lee",
+                    company: "Quarry Rentals",
+                    invited_by: "Robert O'Neill",
+                    roles: &["Approver", "Payment releaser"],
+                    public_url: "https://app.payvy.example",
+                }),
+            ),
             (
                 "remittance",
                 remittance(&Remittance {
