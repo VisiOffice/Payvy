@@ -1357,6 +1357,7 @@ pub async fn execute_job(
     let roles = crate::permissions::roles(&mut tx, &actor).await?;
     let mut cx = Cx {
         card_updates: Default::default(),
+        mail_after_commit: Vec::new(),
         tx,
         roles,
         store: &state.store,

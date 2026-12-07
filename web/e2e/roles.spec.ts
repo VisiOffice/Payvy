@@ -22,7 +22,7 @@ test('roles combine, restrict real sessions, and update without signing in again
   await page.getByRole('textbox', { name: 'Email Required', exact: true }).fill('role-clerk@example.com');
   await expect(page.getByRole('combobox', { name: 'Roles', exact: true })).toContainText('AP clerk');
   await page.getByRole('dialog').getByRole('button', { name: 'Add person', exact: true }).click();
-  await expect(page.getByText('Role Clerk can sign in now')).toBeVisible();
+  await expect(page.getByText('Role Clerk was invited')).toBeVisible();
 
   const ctx = await browser.newContext({ baseURL: BASE_URL, storageState: signedOut() });
   const clerk = await ctx.newPage();
