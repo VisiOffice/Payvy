@@ -25,7 +25,7 @@ async fn files_the_earliest_live_credit_for_each_company() {
         .await
         .unwrap();
     let migrator = sqlx::migrate!("../payvy-store/migrations");
-    migrator.run_to(71, &pool).await.unwrap();
+    migrator.run_to(72, &pool).await.unwrap();
     let companies = [payvy_store::DEFAULT_ORG, Uuid::new_v4()];
     sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'Paper Wren')")
         .bind(companies[1])
@@ -151,12 +151,12 @@ async fn files_the_earliest_live_credit_for_each_company() {
                 if case == "partial" && suffix == 2 {
                     continue;
                 }
-                let prefix = match case {
-                    "unicode match" => "CMSS²",
-                    "unicode mismatch" => "CMSS",
-                    _ => "CM",
+                // The one-time step matches a memo only by its number exactly as printed.
+                let number = if case.starts_with("unicode") {
+                    format!("CMSS² {i} {suffix}")
+                } else {
+                    format!("cm-{i:03}-{suffix:03}")
                 };
-                let number = format!("{prefix} {i} {suffix}");
                 sqlx::query("INSERT INTO vendor_credits (id, org_id, vendor_id, document_id, credit_number, credit_key, credit_date, amount_cents,
                     created_at, created_by, voided_at, voided_by, void_reason)
                     VALUES ($1,$2,$3,$4,$5,$6,'2026-01-01',100,DATE '2026-01-01' + $7::int,'seed',
@@ -164,8 +164,7 @@ async fn files_the_earliest_live_credit_for_each_company() {
                     .bind(id).bind(org).bind(vendor).bind(doc).bind(&number).bind(payvy_domain::bills::invoice_key(&number))
                     .bind(day).bind(voided).execute(&mut *tx).await.unwrap();
             }
-            let credit = matches!(case, "complete" | "hidden" | "unicode match" | "legacy")
-                .then_some(earliest_live);
+            let credit = matches!(case, "complete" | "hidden" | "legacy").then_some(earliest_live);
             if credit.is_some() {
                 status = "filed";
             }
@@ -181,7 +180,7 @@ async fn files_the_earliest_live_credit_for_each_company() {
         tx.commit().await.unwrap();
     }
 
-    migrator.run_to(72, &pool).await.unwrap();
+    migrator.run_to(73, &pool).await.unwrap();
     for (org, doc, case, status, credit, bill) in expected {
         let mut tx = pool.begin().await.unwrap();
         sqlx::query("SELECT set_config('payvy.org_id', $1, true)")

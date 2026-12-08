@@ -50,7 +50,7 @@ Migration 0073 also files existing inbox documents in each company when a live
 credit refers to the file and its latest reading attempt succeeded at the
 current arrangement version. The reading must be a statement or credit memo
 with no listed invoices, no visible page classified as an invoice, and a live
-credit from the file for every listed memo. The earliest live credit becomes
+credit from the file for every listed memo (its number exactly as printed). The earliest live credit becomes
 the filing target, with the credit ID breaking ties in recording time. The migration
 writes no event rows.
 
