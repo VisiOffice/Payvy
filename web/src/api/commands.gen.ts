@@ -211,6 +211,49 @@ export interface VendorSetRemittanceModeInput {
   mode: "follow" | "always" | "never";
 }
 
+export interface VendorContactsInput {
+  vendor_id: string;
+}
+
+export interface VendorContactAddInput {
+  vendor_id: string;
+  email: string;
+  name: string;
+  /**
+   * Whether this contact may sign in to the vendor portal (default true)
+   */
+  portal_access?: boolean;
+}
+
+export interface VendorContactSetAccessInput {
+  contact_id: string;
+  portal_access: boolean;
+}
+
+export interface VendorContactRemoveInput {
+  contact_id: string;
+}
+
+export interface VendorPortalInviteInput {
+  contact_id: string;
+}
+
+export interface VendorPortalSettingsInput {}
+
+export interface VendorPortalConfigureInput {
+  enabled: boolean;
+  /**
+   * The name portal emails come from; null uses the company name
+   */
+  sender_name?: string | null;
+  /**
+   * Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it.
+   */
+  reply_to?: string | null;
+}
+
+export interface PortalWhoamiInput {}
+
 export interface NotificationQueueInput {
   bill_id: string;
 }
@@ -3186,6 +3229,14 @@ export interface CommandInputs {
   "vendor.set_remittance_email": VendorSetRemittanceEmailInput;
   "vendor.clear_remittance_email": VendorClearRemittanceEmailInput;
   "vendor.set_remittance_mode": VendorSetRemittanceModeInput;
+  "vendor.contacts": VendorContactsInput;
+  "vendor.contact_add": VendorContactAddInput;
+  "vendor.contact_set_access": VendorContactSetAccessInput;
+  "vendor.contact_remove": VendorContactRemoveInput;
+  "vendor.portal_invite": VendorPortalInviteInput;
+  "vendor_portal.settings": VendorPortalSettingsInput;
+  "vendor_portal.configure": VendorPortalConfigureInput;
+  "portal.whoami": PortalWhoamiInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "request_notification.list": RequestNotificationListInput;
@@ -3446,6 +3497,14 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.set_remittance_email": { tier: "routine", personOnly: true, summary: "Set where a vendor's remittance emails go. Only a person sets it: the vendor's ordinary email can be written by agents and extraction, so it is never used automatically. The event records old and new." },
   "vendor.clear_remittance_email": { tier: "routine", personOnly: true, summary: "Clear a vendor's remittance address: no remittance emails go to it until a person sets one again." },
   "vendor.set_remittance_mode": { tier: "routine", personOnly: true, summary: "Whether a vendor's remittances follow the company setting (default), are always sent, or are never sent, whatever the company setting says." },
+  "vendor.contacts": { tier: "read", personOnly: false, summary: "A vendor's contacts, who may sign in to the vendor portal, when each last signed in or was invited, whether the company's portal is on, and recent portal activity." },
+  "vendor.contact_add": { tier: "routine", personOnly: true, summary: "Add a contact at a vendor: a person at the vendor who may sign in to the vendor portal with an emailed link. Only a person at the company adds one; the vendor's ordinary email (which agents and extraction can write) never becomes a contact." },
+  "vendor.contact_set_access": { tier: "routine", personOnly: true, summary: "Allow or stop a vendor contact signing in to the vendor portal. Stopping it ends the contact's portal sessions and unused links at once." },
+  "vendor.contact_remove": { tier: "routine", personOnly: true, summary: "Remove a vendor contact. Their portal sessions and unused links stop working at once." },
+  "vendor.portal_invite": { tier: "routine", personOnly: true, summary: "Email a vendor contact an invitation to the vendor portal: a link that opens once and lasts 7 days. Person-only, because it emails someone outside the company. Needs the company's vendor portal on. A new invitation replaces the contact's earlier unused one." },
+  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), and whether this server offers the portal." },
+  "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company and set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use). Turning it off stops every portal link and session at once." },
+  "portal.whoami": { tier: "read", personOnly: false, summary: "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },

@@ -32,6 +32,7 @@ const CompanySettings = lazy(() => import('./pages/CompanySettings').then((m) =>
 const FirstRun = lazy(() => import('./pages/FirstRun').then((m) => ({ default: m.FirstRun })));
 const BillingSettings = lazy(() => import('./pages/BillingSettings').then((m) => ({ default: m.BillingSettings })));
 const AutoPaySettings = lazy(() => import('./pages/AutoPaySettings').then((m) => ({ default: m.AutoPaySettings })));
+const VendorPortalSettings = lazy(() => import('./pages/VendorPortalSettings').then(m => ({ default: m.VendorPortalSettings })));
 const NotificationSettings = lazy(() => import('./pages/NotificationSettings').then(m => ({ default: m.NotificationSettings })));
 const Webhooks = lazy(() => import('./pages/Webhooks').then(m => ({ default: m.Webhooks })));
 const SsoSettings = lazy(() => import('./pages/SsoSettings').then(m => ({ default: m.SsoSettings })));
@@ -212,6 +213,7 @@ export function App() {
           <Route path="/settings/company" element={<Suspense fallback={<Spinner label="Loading" />}><CompanySettings /></Suspense>} />
           <Route path="/settings/auto-pay" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="auto_pay.raise_limit"><AutoPaySettings /></Access></Suspense>} />
           <Route path="/settings/notifications" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="notification.configure"><NotificationSettings /></Access></Suspense>} />
+          <Route path="/settings/vendor-portal" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="vendor_portal.settings"><VendorPortalSettings /></Access></Suspense>} />
           <Route path="/settings/webhooks" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="webhook.list"><Webhooks /></Access></Suspense>} />
           <Route path="/settings/sso" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="sso.get"><SsoSettings /></Access></Suspense>} />
           <Route path="/settings/custom-fields" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="custom_field.define"><CustomFieldsSettings /></Access></Suspense>} />

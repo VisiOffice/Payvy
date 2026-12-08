@@ -12,6 +12,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': api,
+      '/portal/api': api,
+      '/portal/auth': api,
       '/auth': api,
       '/mcp': api,
       '/oauth': api,
