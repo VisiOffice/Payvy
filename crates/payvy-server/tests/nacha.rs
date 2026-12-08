@@ -691,10 +691,7 @@ fn fixed_clock(start: DateTime<Utc>) -> (Arc<Mutex<DateTime<Utc>>>, payvy_server
 
 async fn api_key_for(db: &TestDb, org: Uuid, actor: &str, kind: ActorKind) -> String {
     let (raw, hash) = new_api_key().unwrap();
-    let kind_str = match kind {
-        ActorKind::Person => "person",
-        ActorKind::Agent => "agent",
-    };
+    let kind_str = kind.as_str();
     let mut tx = db.state.store.begin(org).await.unwrap();
     sqlx::query(
         "INSERT INTO api_keys (id, org_id, actor, kind, key_hash, created_at) \

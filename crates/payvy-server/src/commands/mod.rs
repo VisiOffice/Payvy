@@ -36,6 +36,7 @@ mod org;
 mod payee_invites;
 mod payments;
 mod people;
+mod portal_commands;
 mod purchase_orders;
 mod ramp;
 mod ramp_health;
@@ -45,6 +46,7 @@ mod request_notifications;
 mod requests;
 mod sso;
 mod usage;
+mod vendor_contacts;
 mod vendors;
 mod webhooks;
 mod workflows;
@@ -180,6 +182,21 @@ pub async fn run(
         }
         return Err(CommandError::Unknown(name.to_owned()));
     };
+    // The vendor portal is its own world (`permissions::allowed` holds the
+    // same line): a vendor contact runs only `portal.*`, and nobody else does.
+    let portal_command = spec.permission == payvy_domain::permissions::Permission::Portal;
+    if actor.kind == ActorKind::VendorContact && !portal_command {
+        return Err(CommandError::Forbidden(format!(
+            "{} isn't a vendor portal command",
+            spec.name
+        )));
+    }
+    if portal_command && actor.kind != ActorKind::VendorContact {
+        return Err(CommandError::Forbidden(format!(
+            "{} runs only in a vendor contact's portal session",
+            spec.name
+        )));
+    }
     if spec.person_only && actor.kind != ActorKind::Person {
         return Err(CommandError::PersonOnly(spec.name));
     }
@@ -272,6 +289,7 @@ pub async fn run(
         hosted: state.hosted,
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
+        portal: state.portal.as_deref(),
     };
     // Serialize credit balance decisions and release before locking bill rows.
     if matches!(
@@ -430,6 +448,14 @@ where
             Box::pin(vendors::clear_remittance_email(cx, parse(input)?))
         }
         "vendor.set_remittance_mode" => Box::pin(vendors::set_remittance_mode(cx, parse(input)?)),
+        "vendor.contacts" => Box::pin(vendor_contacts::list(cx, parse(input)?)),
+        "vendor.contact_add" => Box::pin(vendor_contacts::add(cx, parse(input)?)),
+        "vendor.contact_set_access" => Box::pin(vendor_contacts::set_access(cx, parse(input)?)),
+        "vendor.contact_remove" => Box::pin(vendor_contacts::remove(cx, parse(input)?)),
+        "vendor.portal_invite" => Box::pin(vendor_contacts::invite(cx, parse(input)?)),
+        "vendor_portal.settings" => Box::pin(vendor_contacts::settings(cx, parse(input)?)),
+        "vendor_portal.configure" => Box::pin(vendor_contacts::configure(cx, parse(input)?)),
+        "portal.whoami" => Box::pin(portal_commands::whoami(cx, parse(input)?)),
         "vendor.create" => Box::pin(vendors::create(cx, parse(input)?)),
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),
@@ -710,6 +736,8 @@ pub(crate) struct Cx<'a> {
     hosted: bool,
     billing: Option<&'a crate::billing::Billing>,
     txt_resolver: &'a dyn crate::dns::TxtResolver,
+    /// None when this server doesn't offer the vendor portal.
+    portal: Option<&'a crate::portal::Portal>,
 }
 
 impl<'a> Cx<'a> {

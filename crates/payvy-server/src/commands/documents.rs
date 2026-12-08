@@ -5,7 +5,7 @@ use payvy_domain::bills::State;
 use payvy_domain::documents::{self as rules};
 use payvy_domain::extraction::PageClassification;
 use payvy_domain::pages::{self, PageRef};
-use payvy_store::{self as store, ActorKind, Arrangement, NewDocument};
+use payvy_store::{self as store, Arrangement, NewDocument};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -514,10 +514,7 @@ pub async fn arrange(cx: &mut Cx<'_>, mut input: Arrange) -> Result<Value, Comma
         &cx.actor.name,
     )
     .await?;
-    let actor_kind = match cx.actor.kind {
-        ActorKind::Person => "person",
-        ActorKind::Agent => "agent",
-    };
+    let actor_kind = cx.actor.kind.as_str();
     cx.emit(
         "document.arranged",
         doc.id,

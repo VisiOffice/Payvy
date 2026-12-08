@@ -117,7 +117,7 @@ async fn json_not_found() -> Response {
 /// we take the *rightmost* `X-Forwarded-For` entry added by the nearest proxy
 /// — never the leftmost entry, which the caller can spoof. Direct connections
 /// with neither header fall back to `"local"`.
-fn client_addr(headers: &HeaderMap) -> String {
+pub(crate) fn client_addr(headers: &HeaderMap) -> String {
     if let Some(ip) = headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())

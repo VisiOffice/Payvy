@@ -176,6 +176,7 @@ pub fn sign_in(to: &str, link: &str, link_minutes: i64) -> Mail {
     Mail {
         to: to.to_owned(),
         reply_to: None,
+        from_name: None,
         subject: "Sign in to Payvy".into(),
         text: format!("Open this link to sign in to Payvy:\n\n{link}\n\n{rules}\n"),
         html: Some(frame(
@@ -245,6 +246,7 @@ pub fn invitation(i: &Invitation<'_>) -> Mail {
     Mail {
         to: i.to.to_owned(),
         reply_to: None,
+        from_name: None,
         html: Some(frame(&escape(&subject), &preview, &body, i.public_url)),
         subject,
         text,
@@ -357,7 +359,117 @@ pub fn welcome(w: &Welcome<'_>) -> Mail {
     Mail {
         to: w.to.to_owned(),
         reply_to: None,
+        from_name: None,
         html: Some(frame(&escape(&subject), &preview, &body, w.public_url)),
+        subject,
+        text,
+    }
+}
+
+/// What a vendor portal mail says: an invitation (`vendor.portal_invite`)
+/// or a sign-in link asked for on the portal's front page. Both carry a
+/// link that opens once; neither carries an amount, an id or anything about
+/// the company's workflow.
+pub struct PortalLink<'a> {
+    pub to: &'a str,
+    /// The contact's name, as a person at the company typed it.
+    pub name: &'a str,
+    pub company: &'a str,
+    pub vendor: &'a str,
+    /// `{PAYVY_PORTAL_URL}/portal/sign-in#token=...`.
+    pub link: &'a str,
+    /// The portal's front page, to ask for a new link.
+    pub sign_in_page: &'a str,
+    /// What the company set as the portal's sender name, else its name.
+    pub from_name: &'a str,
+    /// The company's reply-to (shared with remittance emails).
+    pub reply_to: Option<&'a str>,
+    /// "7 days", "30 minutes".
+    pub lasts: &'a str,
+}
+
+/// Invites a vendor's contact to the company's vendor portal.
+pub fn portal_invitation(p: &PortalLink<'_>) -> Mail {
+    let subject = format!("{} invited you to its vendor portal", p.company);
+    let rules = format!(
+        "The link works once, for {}. After that, sign in at {} with this email address and a new link is sent to you.",
+        p.lasts, p.sign_in_page
+    );
+    let why = format!(
+        "Someone at {} added {} as a contact for {}. There is no account, password or fee. If you didn't expect this, ignore this email.",
+        p.company, p.to, p.vendor
+    );
+    let text = format!(
+        "Hello {},\n\n{} invited you to its vendor portal for {}.\n\nOpen this link to sign in:\n\n{}\n\n{rules}\n\n{why}\n",
+        p.name, p.company, p.vendor, p.link
+    );
+    let body = format!(
+        concat!(
+            "<h1 style=\"margin:0 0 12px;font-size:24px;font-weight:650;letter-spacing:-0.5px;line-height:1.25;\">{company} invited you to its vendor portal</h1>\n",
+            "<p style=\"margin:0 0 24px;\">Hello {name}, you can sign in for {vendor}.</p>\n",
+            "{button}",
+            "{fine}",
+        ),
+        company = escape(p.company),
+        name = escape(p.name),
+        vendor = escape(p.vendor),
+        button = button(
+            p.link,
+            "Open the vendor portal",
+            &format!("Works once, for {}.", escape(p.lasts))
+        ),
+        fine = fine_print(&escape(&format!("{why} {rules}")), p.link),
+    );
+    Mail {
+        to: p.to.to_owned(),
+        reply_to: p.reply_to.map(str::to_owned),
+        from_name: Some(p.from_name.to_owned()),
+        html: Some(plain_frame(
+            &escape(&subject),
+            &escape(&format!("Sign in for {}.", p.vendor)),
+            &body,
+        )),
+        subject,
+        text,
+    }
+}
+
+/// The sign-in link a vendor contact asked for.
+pub fn portal_sign_in(p: &PortalLink<'_>) -> Mail {
+    let subject = format!("Sign in to {}'s vendor portal", p.company);
+    let rules = format!(
+        "The link works once, for {}. If you didn't ask for it, ignore this email: nobody can sign in without opening it.",
+        p.lasts
+    );
+    let text = format!(
+        "Open this link to sign in to {}'s vendor portal for {}:\n\n{}\n\n{rules}\n",
+        p.company, p.vendor, p.link
+    );
+    let body = format!(
+        concat!(
+            "<h1 style=\"margin:0 0 12px;font-size:24px;font-weight:650;letter-spacing:-0.5px;line-height:1.25;\">Sign in to {company}'s vendor portal</h1>\n",
+            "<p style=\"margin:0 0 24px;\">Here's the link you asked for, for {vendor}.</p>\n",
+            "{button}",
+            "{fine}",
+        ),
+        company = escape(p.company),
+        vendor = escape(p.vendor),
+        button = button(
+            p.link,
+            "Sign in",
+            &format!("Works once, for {}.", escape(p.lasts))
+        ),
+        fine = fine_print(&escape(&rules), p.link),
+    );
+    Mail {
+        to: p.to.to_owned(),
+        reply_to: p.reply_to.map(str::to_owned),
+        from_name: Some(p.from_name.to_owned()),
+        html: Some(plain_frame(
+            &escape(&subject),
+            &escape(&format!("Your sign-in link for {}.", p.vendor)),
+            &body,
+        )),
         subject,
         text,
     }
@@ -549,6 +661,7 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
     Mail {
         to: r.to.to_owned(),
         reply_to: r.reply_to.map(str::to_owned),
+        from_name: None,
         subject: subject.clone(),
         text,
         html: Some(plain_frame(

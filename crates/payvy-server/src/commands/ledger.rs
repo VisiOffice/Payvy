@@ -1656,6 +1656,7 @@ pub async fn execute_job(
         hosted: state.hosted,
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
+        portal: state.portal.as_deref(),
     };
     let result = run_job(&mut cx, job).await;
     if matches!(result, Ok(JobOutcome::Done)) {

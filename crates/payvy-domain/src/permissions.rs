@@ -48,9 +48,16 @@ pub enum Permission {
     Approve,
     Pay,
     Admin,
+    /// Vendor portal commands (`portal.*`): run only by a signed-in vendor
+    /// contact, never by a company role, an agent or the operator. No role
+    /// grants it, Admin included.
+    Portal,
 }
 impl Permission {
     pub fn allows(self, roles: &[Role]) -> bool {
+        if self == Self::Portal {
+            return false;
+        }
         if roles.contains(&Role::Admin) {
             return true;
         }
@@ -60,7 +67,7 @@ impl Permission {
             Self::Prepare => roles.contains(&Role::ApClerk),
             Self::Approve => roles.contains(&Role::Approver),
             Self::Pay => roles.contains(&Role::PaymentReleaser),
-            Self::Admin => false,
+            Self::Admin | Self::Portal => false,
         }
     }
     /// Every role that grants this permission on its own.
@@ -78,6 +85,7 @@ impl Permission {
             Self::Approve => "Approver",
             Self::Pay => "Payment releaser",
             Self::Admin => "Admin",
+            Self::Portal => "vendor contact",
         }
     }
 }
@@ -102,6 +110,12 @@ mod tests {
         ] {
             assert!(p.allows(&[Role::Admin]));
         }
+    }
+
+    #[test]
+    fn no_company_role_grants_the_vendor_portal() {
+        assert!(!Permission::Portal.allows(&Role::ALL));
+        assert!(Permission::Portal.granting_roles().is_empty());
     }
 
     #[test]

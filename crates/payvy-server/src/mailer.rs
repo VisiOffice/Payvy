@@ -13,6 +13,9 @@ pub struct Mail {
     /// Where a reply goes, when the sender wants one somewhere other
     /// than its own address (a company's AP inbox). None is as before.
     pub reply_to: Option<String>,
+    /// The name the mail comes from, in place of the configured sender's
+    /// (a company's vendor portal sender name). The address never changes.
+    pub from_name: Option<String>,
     pub subject: String,
     /// Always present, and complete on its own.
     pub text: String,
@@ -65,6 +68,31 @@ pub enum Mailer {
         endpoint: String,
         http: reqwest::Client,
     },
+}
+
+/// The configured sender (`Payvy <no-reply@payvy.com>` or a bare address)
+/// under another display name. The name loses quotes, angle brackets,
+/// backslashes and control characters, so it can't add an address or a
+/// header; an empty name keeps the sender as configured.
+pub fn from_with_name(from: &str, name: Option<&str>) -> String {
+    let Some(name) = name else {
+        return from.to_owned();
+    };
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '\\'))
+        .take(80)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return from.to_owned();
+    }
+    let from = from.trim();
+    let address = match (from.rfind('<'), from.ends_with('>')) {
+        (Some(start), true) => &from[start + 1..from.len() - 1],
+        _ => from,
+    };
+    format!("\"{clean}\" <{address}>")
 }
 
 pub const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
@@ -142,6 +170,7 @@ impl Mailer {
                 api_base,
                 http,
             } => {
+                let from = from_with_name(from, mail.from_name.as_deref());
                 let mut message = json!({
                     "from": from, "to": mail.to, "subject": mail.subject, "text": mail.text,
                 });
@@ -186,6 +215,7 @@ impl Mailer {
                 endpoint,
                 http,
             } => {
+                let from = from_with_name(from, mail.from_name.as_deref());
                 let mut message = json!({
                     "FromEmailAddress": from,
                     "Destination": { "ToAddresses": [mail.to] },
@@ -246,5 +276,37 @@ impl Mailer {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::from_with_name;
+
+    #[test]
+    fn a_display_name_never_changes_the_address() {
+        assert_eq!(
+            from_with_name("Payvy <no-reply@payvy.com>", Some("Acme Payables")),
+            "\"Acme Payables\" <no-reply@payvy.com>"
+        );
+        assert_eq!(
+            from_with_name("no-reply@payvy.com", Some("Acme")),
+            "\"Acme\" <no-reply@payvy.com>"
+        );
+        assert_eq!(
+            from_with_name(
+                "Payvy <no-reply@payvy.com>",
+                Some("Evil\" <x@evil.example>\r\nBcc: y")
+            ),
+            "\"Evil x@evil.exampleBcc: y\" <no-reply@payvy.com>"
+        );
+        assert_eq!(
+            from_with_name("Payvy <no-reply@payvy.com>", Some(" \"<>")),
+            "Payvy <no-reply@payvy.com>"
+        );
+        assert_eq!(
+            from_with_name("Payvy <no-reply@payvy.com>", None),
+            "Payvy <no-reply@payvy.com>"
+        );
     }
 }
