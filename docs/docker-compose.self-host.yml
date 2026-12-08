@@ -1,9 +1,10 @@
-# Minimal self-hosting example using a released container image, Postgres
+# Minimal self-hosting example: Payvy built from this checkout, Postgres
 # (with the non-superuser `payvy` role so row-level security is enforced), and
 # SeaweedFS for local S3-compatible document storage.
 #
-# Run from the repository root:
-#   docker compose --env-file .env -f docs/docker-compose.self-host.yml up -d
+# Check out a release tag, then run from the repository root:
+#   git checkout vX.Y.Z
+#   docker compose --env-file .env -f docs/docker-compose.self-host.yml up -d --build
 #
 # Put a TLS reverse proxy (Caddy, nginx, etc.) in front of 127.0.0.1:7430.
 # For production document storage, prefer an external S3-compatible bucket
@@ -12,7 +13,7 @@
 #
 # Set these in .env at the repository root (see .env.example for all optional
 # mail, document-reading, bank, and inbound-email settings):
-#   PAYVY_VERSION=X.Y.Z          # pin a released version; avoid `latest`
+#   PAYVY_VERSION=X.Y.Z          # the release you checked out; names the image
 #   POSTGRES_PASSWORD=...        # Postgres superuser password (first init)
 #   PAYVY_DB_PASSWORD=...        # non-superuser `payvy` role password
 #   PAYVY_API_KEY=...            # >= 32 chars (`openssl rand -hex 32`)
@@ -26,7 +27,8 @@
 
 services:
   payvy:
-    image: ghcr.io/visioffice/payvy:${PAYVY_VERSION:?set PAYVY_VERSION to a released version}
+    build: ..
+    image: payvy:${PAYVY_VERSION:?set PAYVY_VERSION to the release you checked out}
     restart: unless-stopped
     depends_on:
       postgres:

@@ -113,20 +113,19 @@ Requires Postgres and an S3-compatible store; `docker compose up -d` starts both
 web app in `web/` is built with Vite and served by the same server (one Docker image).
 See [`CLAUDE.md`](CLAUDE.md) for setup, configuration and tests.
 
-### Self-hosting from a released image
+### Self-hosting
 
-Multi-architecture container images (`linux/amd64` and `linux/arm64`) are published to GitHub
-Container Registry on each release:
+Build the image from a release tag with the included [`Dockerfile`](Dockerfile). No prebuilt
+image is published for download.
 
 ```bash
-docker pull ghcr.io/visioffice/payvy:X.Y.Z
-docker run --rm --env-file .env -p 127.0.0.1:7430:7430 ghcr.io/visioffice/payvy:X.Y.Z
+git checkout vX.Y.Z
+docker build -t payvy:X.Y.Z .
+docker run --rm --env-file .env -p 127.0.0.1:7430:7430 payvy:X.Y.Z
 ```
 
-- **Pin a version (`X.Y.Z`).** `latest` follows the newest stable release (and `X.Y` follows the
-  newest patch on that minor), while pre-releases publish only their exact tag. Payvy is pre-1.0
-  and database migrations only go forward, so pin an explicit version and back up Postgres before
-  upgrading.
+- **Build a release tag (`vX.Y.Z`), not `main`.** Payvy is pre-1.0 and database migrations only
+  go forward, so stay on a released version and back up Postgres before upgrading.
 - **Migrations run automatically at startup.** The image serves both the API and the built web app
   on port `7430` (`PAYVY_BIND=0.0.0.0:7430` and `PAYVY_WEB_DIR=/usr/share/payvy/web` are set in the
   image) and includes the local PDF/OCR tools.
@@ -138,8 +137,6 @@ docker run --rm --env-file .env -p 127.0.0.1:7430:7430 ghcr.io/visioffice/payvy:
   [`docs/docker-compose.self-host.yml`](docs/docker-compose.self-host.yml) for a minimal setup with
   Postgres and an S3-compatible store, and [`docs/deploy.md`](docs/deploy.md#self-hosting-with-the-container-image)
   for more details.
-- **Building from source** with the included [`Dockerfile`](Dockerfile) still works
-  (`docker build -t payvy .`).
 
 ### Self-hosting hardware
 
@@ -164,8 +161,8 @@ and OCR run on the CPU, with one source-extraction job at a time per API process
 CPU cores alone do not increase that concurrency. Running the model itself locally has
 separate hardware requirements that depend on the model.
 
-Use a prebuilt container image where available, or build on a separate machine; compiling
-Rust needs additional memory and disk space. The Docker image includes the PDF/OCR tools;
+Build the image on a separate machine if the server is small; compiling Rust needs additional
+memory and disk space. The Docker image includes the PDF/OCR tools;
 binary-only installations must install them separately. See the
 [richer reader documentation](docs/extraction-v2.md) for limits and evaluation requirements
 before enabling the pilot. Measure memory, latency and queueing with your invoice mix
