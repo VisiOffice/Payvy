@@ -13,7 +13,7 @@ export interface ArrangementVersion {
 }
 
 /** What kind one page of a document is, as classified by the reader. */
-export type PageKind = 'invoice' | 'statement' | 'remittance' | 'terms' | 'cover' | 'other';
+export type PageKind = 'invoice' | 'credit_memo' | 'statement' | 'remittance' | 'terms' | 'cover' | 'other';
 
 export interface PageClassification {
   page: number;
