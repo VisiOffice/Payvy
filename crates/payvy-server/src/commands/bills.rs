@@ -973,6 +973,7 @@ async fn list_rows(
         );
         let mut item = json!({ "bill": bill_json, "progress": progress.map(|p| p.status),
             "disputed_cents": amounts.disputed_cents, "credited_cents": amounts.credited_cents, "payable_cents": amounts.payable_cents,
+            "credited_dispute": amounts.credited_dispute,
             "can_release": releaseable, "overridden_by": overridden_by,
             "received_count": received_count,
             "pending_revision_amount_cents": pending_amount,

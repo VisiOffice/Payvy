@@ -14,6 +14,8 @@ export interface Doc {
   status: 'inbox' | 'filed' | 'trashed' | 'split' | 'supporting' | 'merged';
   merged_into: string | null;
   bill_id: string | null;
+  credit_id: string | null;
+  recorded_credits: Pick<import('../credits/types').Credit, 'id' | 'vendor_id' | 'credit_number' | 'voided_at'>[];
   trashed_reason: string | null;
   received_at: string;
   created_by: string;
@@ -48,6 +50,8 @@ export interface SuggestedInvoice {
 
 /** What the model read, as printed on the document. */
 export interface Read {
+  kind?: string;
+  invoices?: { pages: number[] }[] | null;
   lines?: {description:string; amount:string}[];
   vendor_name: string | null;
   invoice_number: string | null;
@@ -186,7 +190,7 @@ export interface BillBatch {
   parts: BillBatchPart[];
 }
 
-export const FIELDS: { key: Exclude<keyof Read, 'lines'>; label: string; isDate?: boolean; isAmount?: boolean }[] = [
+export const FIELDS: { key: Exclude<keyof Read, 'lines' | 'invoices'>; label: string; isDate?: boolean; isAmount?: boolean }[] = [
   { key: 'vendor_name', label: 'Vendor' },
   { key: 'invoice_number', label: 'Invoice number' },
   { key: 'invoice_date', label: 'Invoice date', isDate: true },

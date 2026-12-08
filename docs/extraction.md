@@ -72,8 +72,14 @@ A credit memo reduces what is owed; it is never offered as a bill to pay.
   made solely of credit memo pages. `extraction::credit_memos` validates credit memo page groups
   against the visible arrangement and keeps only pages classified as `credit_memo`. A standalone
   credit memo with no invoice groups can use its top-level fields when classifications are missing.
-  On an invoice, the failed `credit_memo_pages` check names each credit page and its printed credit
-  number and amount when available. The invoice keeps its own total.
+  The `credit_memo_pages` check identifies each credit page by its printed
+  memo number and amount when available and asks the reader to record it as a
+  credit. When invoice pages are present, it also says to keep the credit
+  separate from the invoice. The invoice keeps its own total.
+  The file stays in review until every listed memo matches a live credit from
+  that file by normalized credit number. Recording the last outstanding memo
+  files the document if its visible pages yield no invoice. Mixed files stay
+  in the inbox for invoice entry.
 - **Suggested credit (`CreditDraft`).** Built deterministically from a standalone `credit_memo`
   reading or from one accepted credit group (`credit_from_read`, `credit_from_group`,
   `credit_drafts`), with the vendor matched by the same rules as invoices, `credit_number`,

@@ -351,7 +351,10 @@ async fn a_revision_never_releases_allocations_and_splits_are_atomic() {
         "bill_id": other_bill,
         "allocations": [{ "po_id": a, "amount_cents": 20_000 }, { "po_id": b, "amount_cents": 20_000 }],
     })).await.unwrap_err();
-    assert!(matches!(e, CommandError::Conflict(_)), "{e}");
+    assert!(
+        matches!(e, CommandError::Conflict(ref m) if m == "Purchase order PO-B has $0.00 available. It cannot cover $200.00."),
+        "{e}"
+    );
     assert_eq!(amounts(&db, &a).await["reserved_cents"], 30_000);
     assert_eq!(amounts(&db, &b).await["reserved_cents"], 30_000);
     // And allocations may not exceed the bill itself.
@@ -366,7 +369,24 @@ async fn a_revision_never_releases_allocations_and_splits_are_atomic() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(e, CommandError::Conflict(_)), "{e}");
+    assert!(
+        matches!(e, CommandError::Conflict(ref m) if m == "That would match $200.00 against a bill that pays $100.00."),
+        "{e}"
+    );
+    let e = confirm(
+        &db.state,
+        &agent("setup"),
+        "po.match_apply",
+        json!({
+            "bill_id": bill600, "allocations": [{ "po_id": a, "amount_cents": 100 }],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(e, CommandError::Conflict(ref m) if m == "This bill is already matched for $600.00, which is all it pays."),
+        "{e}"
+    );
     db.drop().await;
 }
 

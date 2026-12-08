@@ -646,3 +646,304 @@ mod merge;
 
 #[path = "document_pages/supporting.rs"]
 mod supporting;
+
+#[tokio::test]
+async fn credit_filing_uses_visible_pages_and_void_undoes_only_its_own_filing() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let ap = person("clerk");
+    let v = vendor(&db.state, &ap, "Kite Thread Mill").await;
+    for (number, first_kind, hide_first, filed) in [
+        ("CM-1", "statement", false, true),
+        ("CM-2", "invoice", false, false),
+        ("CM-3", "invoice", true, true),
+    ] {
+        let doc = upload(&db, &ap, &pdf(2)).await;
+        commit(
+            &db.state,
+            &ap,
+            "document.submit_reading",
+            json!({
+                "document_id": doc, "reading": {"kind": first_kind, "lines": [],
+                    "credit_memos": [{"pages":[2],"credit_number":number}],
+                    "page_kinds": [{"page":1,"kind":first_kind},{"page":2,"kind":"credit_memo"}]}
+            }),
+        )
+        .await
+        .unwrap();
+        if hide_first {
+            arrange(
+                &db,
+                &ap,
+                &doc,
+                0,
+                json!([{"page":1,"hidden":true},{"page":2}]),
+            )
+            .await
+            .unwrap();
+        }
+        let result = commit(&db.state, &agent("intake"), "credit.create", json!({
+            "vendor_id":v, "credit_number":number,"credit_date":"2026-11-01","amount_cents":250,"document_id":doc
+        })).await.unwrap();
+        let credit = &result["result"]["credit"]["id"];
+        let expected = if filed { "filed" } else { "inbox" };
+        let detail = get(&db, &ap, &doc).await;
+        assert_eq!(detail["document"]["status"], expected);
+        assert_eq!(
+            detail["document"]["credit_id"],
+            if filed { credit.clone() } else { Value::Null }
+        );
+        assert_eq!(detail["document"]["recorded_credits"][0]["id"], *credit);
+        assert_eq!(
+            result["events"],
+            if filed {
+                json!(["credit.created", "document.filed"])
+            } else {
+                json!(["credit.created"])
+            }
+        );
+        let list = commit(&db.state, &ap, "document.list", json!({"status":expected}))
+            .await
+            .unwrap();
+        let row = list["result"]["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == doc)
+            .unwrap();
+        assert_eq!(
+            row["recorded_credits"],
+            detail["document"]["recorded_credits"]
+        );
+        assert_eq!(row["credit_id"], detail["document"]["credit_id"]);
+        if !filed {
+            commit(
+                &db.state,
+                &ap,
+                "bill.create",
+                json!({"vendor_id":v,"document_id":doc,
+                "invoice_number":"KT-42","invoice_date":"2026-10-31","amount_cents":1250}),
+            )
+            .await
+            .unwrap();
+        }
+        let void = common::confirm(
+            &db.state,
+            &ap,
+            "credit.void",
+            json!({"credit_id":credit,"reason":"Memo replaced"}),
+        )
+        .await
+        .unwrap();
+        let after = get(&db, &ap, &doc).await;
+        if filed {
+            assert_eq!(void["events"], json!(["credit.voided", "document.unfiled"]));
+            assert_eq!(after["document"]["status"], "inbox");
+        } else {
+            assert_eq!(void["events"], json!(["credit.voided"]));
+            assert!(after["document"]["bill_id"].is_string());
+        }
+        assert!(after["document"]["credit_id"].is_null());
+        assert!(after["document"]["recorded_credits"][0]["voided_at"].is_string());
+    }
+    db.drop().await;
+}
+
+async fn record_memo(db: &TestDb, vendor: &str, doc: &str, number: &str) -> Value {
+    commit(&db.state, &agent("intake"), "credit.create", json!({
+        "vendor_id":vendor, "credit_number":number,"credit_date":"2026-11-01","amount_cents":250,"document_id":doc
+    })).await.unwrap()
+}
+
+#[tokio::test]
+async fn file_after_all_memos_and_relink_only_when_the_filing_credit_is_voided() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let ap = person("clerk");
+    let v = vendor(&db.state, &ap, "Glass Finch").await;
+    let original = upload(&db, &ap, &pdf(3)).await;
+    let split = commit(
+        &db.state,
+        &ap,
+        "document.split",
+        json!({
+            "document_id":original,"expected_version":0,"groups":[[1,2]]
+        }),
+    )
+    .await
+    .unwrap();
+    let doc = split["result"]["documents"][0]["id"].as_str().unwrap();
+    commit(&db.state, &ap, "document.submit_reading", json!({
+        "document_id":doc,"reading":{"kind":"statement","lines":[],
+            "page_kinds":[{"page":1,"kind":"credit_memo"},{"page":2,"kind":"credit_memo"}],
+            "credit_memos":[{"pages":[1],"credit_number":"cm-001"},{"pages":[2],"credit_number":"CM 002"}]}
+    })).await.unwrap();
+    let first = record_memo(&db, &v, doc, "CM-1").await;
+    assert_eq!(first["events"], json!(["credit.created"]));
+    assert_eq!(get(&db, &ap, doc).await["document"]["status"], "inbox");
+    db.advance(1);
+    let filing = record_memo(&db, &v, doc, "CM-2").await;
+    let filing_id = filing["result"]["credit"]["id"].as_str().unwrap();
+    assert_eq!(
+        filing["events"],
+        json!(["credit.created", "document.filed"])
+    );
+    let detail = get(&db, &ap, doc).await;
+    assert_eq!(detail["document"]["credit_id"], filing_id);
+    assert_eq!(detail["pages"]["locked"], true);
+    // Filing explains the refusal even when invoice entry normally requires a saved review.
+    commit(
+        &db.state,
+        &ap,
+        "invoice_review.configure",
+        json!({"enabled":true}),
+    )
+    .await
+    .unwrap();
+    for error in [
+        arrange(&db, &ap, doc, 1, order(&[2, 1])).await.unwrap_err(),
+        commit(
+            &db.state,
+            &ap,
+            "document.unsplit",
+            json!({"document_id":doc}),
+        )
+        .await
+        .unwrap_err(),
+        commit(
+            &db.state,
+            &ap,
+            "bill.create",
+            json!({"document_id":doc,"vendor_id":v,
+            "invoice_number":"GF-1","invoice_date":"2026-11-02","amount_cents":500}),
+        )
+        .await
+        .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, CommandError::Conflict(ref message) if message.contains(&format!("filed with credit {filing_id}"))),
+            "{error}"
+        );
+    }
+    let third = record_memo(&db, &v, doc, "CM-3").await;
+    assert_eq!(third["events"], json!(["credit.created"]));
+    let fourth = record_memo(&db, &v, doc, "CM-4").await;
+    let first_id = &first["result"]["credit"]["id"];
+    for (voided, target, event) in [
+        (
+            &fourth["result"]["credit"]["id"],
+            serde_json::json!(filing_id),
+            None,
+        ),
+        (
+            &filing["result"]["credit"]["id"],
+            first_id.clone(),
+            Some("document.filed"),
+        ),
+        (
+            first_id,
+            third["result"]["credit"]["id"].clone(),
+            Some("document.filed"),
+        ),
+        (
+            &third["result"]["credit"]["id"],
+            Value::Null,
+            Some("document.unfiled"),
+        ),
+    ] {
+        let result = common::confirm(
+            &db.state,
+            &ap,
+            "credit.void",
+            json!({"credit_id":voided,"reason":"Replaced"}),
+        )
+        .await
+        .unwrap();
+        let expected: Vec<_> = std::iter::once("credit.voided").chain(event).collect();
+        assert_eq!(result["events"], json!(expected));
+        let detail = get(&db, &ap, doc).await;
+        assert_eq!(detail["document"]["credit_id"], target);
+        assert_eq!(
+            detail["document"]["status"],
+            if target.is_null() { "inbox" } else { "filed" }
+        );
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn unread_failed_and_incompletely_classified_old_readings_keep_credits_in_review() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let ap = person("clerk");
+    let v = vendor(&db.state, &ap, "Acorn Shuttle").await;
+    let doc = upload(&db, &ap, &pdf(2)).await;
+    let unread = record_memo(&db, &v, &doc, "AC-1").await;
+    assert_eq!(unread["events"], json!(["credit.created"]));
+    arrange(
+        &db,
+        &ap,
+        &doc,
+        0,
+        json!([{"page":1},{"page":2,"hidden":true}]),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &ap,
+        "document.submit_reading",
+        json!({"document_id":doc,"reading":{
+            "kind":"statement","lines":[],"page_kinds":[{"page":1,"kind":"statement"}]
+        }}),
+    )
+    .await
+    .unwrap();
+    arrange(&db, &ap, &doc, 1, order(&[1, 2])).await.unwrap();
+    let stale = record_memo(&db, &v, &doc, "AC-2").await;
+    assert_eq!(stale["events"], json!(["credit.created"]));
+    // Restore the known visible set, then fail a newer attempt. The older success would file it.
+    arrange(
+        &db,
+        &ap,
+        &doc,
+        2,
+        json!([{"page":1},{"page":2,"hidden":true}]),
+    )
+    .await
+    .unwrap();
+    db.advance(1);
+    let failed_at = *db.clock.lock().unwrap();
+    let mut tx = db.state.store.begin(ap.org_id).await.unwrap();
+    sqlx::query("INSERT INTO extractions (id,org_id,document_id,status,provider,model,error,created_at,created_by)
+        VALUES ($1,$2,$3,'failed','test','test','reading failed',$4,'reader')")
+        .bind(uuid::Uuid::new_v4()).bind(ap.org_id).bind(uuid::Uuid::parse_str(&doc).unwrap())
+        .bind(failed_at).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let failed = record_memo(&db, &v, &doc, "AC-3").await;
+    assert_eq!(failed["events"], json!(["credit.created"]));
+    assert_eq!(get(&db, &ap, &doc).await["document"]["status"], "inbox");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn credit_cannot_file_another_companys_document() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let doc = upload(&db, &person("clerk"), &pdf(1)).await;
+    let other = Actor::administrator(db.add_org().await, "clerk");
+    let v = vendor(&db.state, &other, "Juniper Shuttle Mill").await;
+    let error = commit(&db.state, &other, "credit.create", json!({
+        "vendor_id":v, "credit_number":"CM-60","credit_date":"2026-11-01","amount_cents":420,"document_id":doc
+    })).await.unwrap_err();
+    assert!(matches!(error, CommandError::NotFound("document")));
+    assert_eq!(
+        get(&db, &person("clerk"), &doc).await["document"]["status"],
+        "inbox"
+    );
+    db.drop().await;
+}

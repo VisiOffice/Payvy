@@ -25,6 +25,7 @@ import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
 import { type ReleaseContext, billStatus } from '../status';
 import { ReasonDialog } from '../inbox/ReasonDialog';
+import { matchCheckCount, matchCheckInterval, shouldCheckCreditBill } from '../credits/billMatch';
 import { ApplyCredit, CreditCard } from '../credits/BillCredits';
 import type { BillCredits } from '../credits/types';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
@@ -77,7 +78,7 @@ interface PoSuggestion {
 interface Detail extends ReleaseContext, BillCredits {
   invoice_review_pages_changed: boolean;
   invoice_review?: { id:string; version:number; document_id:string; created_by:string; summary_reason:string | null; payload:ReviewPayload } | null;
-  bill: BillT & { created_by: string; created_at: string };
+  bill: BillT & { released_at: string | null; created_by: string; created_at: string };
   lines: { description: string; amount_cents: number }[];
   progress: ({ status: string; waiting_on?: string[]; steps?: Step[] } & Record<string, unknown>) | string | null;
   approvals: { step_id: string; actor: string; at: string }[];
@@ -225,24 +226,50 @@ export function BillPage() {
   const onCopyRef = useRef<((text: string) => void) | null>(null);
   const toast = useToast();
 
-  const load = useCallback(() => {
+  const billRequest = useRef(0);
+  const [matchChecks, setMatchChecks] = useState(0);
+  const loadBill = useCallback(async (afterCredit = false) => {
     if (!id) return;
-    run<Detail>('bill.get', { bill_id: id })
-      .then((r) => {
-        setDetail(r.result);
-        setError(null);
-        const doc = r.result.documents[0];
-        if (doc) {
-          run<DocumentDetail>('document.get', { document_id: doc.id })
-            .then((d) => setRead(d.result.extractions[0]?.extraction.answer ?? null))
-            .catch(() => setRead(null));
-        }
-      })
-      .catch((e) => setError(e.message));
+    const request = ++billRequest.current;
+    try {
+      const { result } = await run<Detail>('bill.get', { bill_id: id });
+      if (request !== billRequest.current) return;
+      setDetail(result);
+      setError(null);
+      if (result.bill.state !== 'open' || result.bill.released_at ||
+          !result.purchase_orders.enabled || result.purchase_orders.allocations.length) {
+        setMatchChecks(0);
+      } else if (afterCredit) {
+        setMatchChecks(matchCheckCount);
+      }
+      return result;
+    } catch (e) {
+      if (request === billRequest.current) setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [id]);
+
+  useEffect(() => {
+    if (matchChecks <= 0) return;
+    const timer = window.setTimeout(() => {
+      setMatchChecks(left => left - 1);
+      void loadBill();
+    }, matchCheckInterval);
+    return () => window.clearTimeout(timer);
+  }, [matchChecks, loadBill]);
+
+  const load = useCallback(async (afterCredit = false) => {
+    const result = await loadBill(afterCredit);
+    if (!result) return;
+    const doc = result.documents[0];
+    if (doc) {
+      run<DocumentDetail>('document.get', { document_id: doc.id })
+        .then((d) => setRead(d.result.extractions[0]?.extraction.answer ?? null))
+        .catch(() => setRead(null));
+    }
     run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { include_retired: true, applies_to: 'bill' })
       .then((r) => setCustomDefs(r.result.custom_fields))
       .catch(() => {});
-  }, [id]);
+  }, [loadBill]);
   useEffect(() => {
     const incoming = (location.state as { pageRuleOffers?: PageRuleOfferItem[] } | null)?.pageRuleOffers;
     if (incoming && incoming.length > 0) {
@@ -254,7 +281,12 @@ export function BillPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
-  useEffect(() => { setOpen(null); load(); }, [load, access]);
+  useEffect(() => {
+    setOpen(null);
+    setMatchChecks(0);
+    void load(!!id && shouldCheckCreditBill(id));
+    return () => { billRequest.current++; };
+  }, [load, id, access]);
 
   const highlights = useMemo(() => highlightsOf(read), [read]);
 
@@ -466,7 +498,7 @@ export function BillPage() {
           documents={detail.documents} onChanged={() => void load()} />
       )}
 
-      <CreditCard key={b.id} detail={detail} onApply={() => setOpen('apply')} onChanged={load} />
+      <CreditCard key={b.id} detail={detail} onApply={() => setOpen('apply')} onChanged={() => void load(true)} />
 
       <TabList value={tab} onChange={selectTab} hasDivider role="tablist">
         <Tab value="details" label="Details" panelId="bill-details" />
@@ -493,8 +525,8 @@ export function BillPage() {
               {(detail.dispute || !!detail.credited_cents) && (
                 <>
                   <MetadataListItem label="Invoiced">{money(detail.invoiced_cents ?? b.amount_cents)}</MetadataListItem>
-                  <MetadataListItem label="Credited">{money(detail.credited_cents ?? 0)}</MetadataListItem>
-                  <MetadataListItem label="Withheld">{money(detail.disputed_cents ?? 0)}</MetadataListItem>
+                  {!!detail.credited_cents && <MetadataListItem label="Credited">{money(detail.credited_cents)}</MetadataListItem>}
+                  {!!detail.disputed_cents && <MetadataListItem label="Withheld">{money(detail.disputed_cents)}</MetadataListItem>}
                   <MetadataListItem label="Payable">{money(detail.payable_cents ?? b.amount_cents)}</MetadataListItem>
                 </>
               )}
@@ -737,7 +769,7 @@ export function BillPage() {
       {(open === 'apply' || params.has('applyCredit')) && can('credit.apply') && detail.vendor_unapplied_credit_cents != null && (
         <ApplyCredit key={b.id} billId={b.id} vendorId={b.vendor_id} payable={detail.payable_cents ?? b.amount_cents}
           suggested={detail.suggested_credits} creditedDispute={detail.dispute?.outcome === 'credited'}
-          onClose={closeApply} onDone={() => { closeApply(); load(); }} />
+          onClose={closeApply} onDone={() => { closeApply(); void load(true); }} />
       )}
       {open === 'release' && (
         <ReleaseDialog
@@ -935,7 +967,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
   copiedText: string | null;
   onClearCopied: () => void;
   onRegisterCopyTarget: (fn: ((text: string) => void) | null) => void;
-  onChange: () => void;
+  onChange: () => Promise<void>;
 }) {
   const [preview, setPreview] = useState<PoPreview | null>(null);
   const [amounts, setAmounts] = useState<Record<string, string>>({});
@@ -969,20 +1001,36 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
     return () => onRegisterCopyTarget(null);
   }, [taggingPo, activeField, onRegisterCopyTarget]);
 
-  const loadPreview = useCallback(() => {
-    run<{ result: PoPreview }>('po.match_preview', { bill_id: billId })
-      .then((r) => {
-        setPreview(r.result as unknown as PoPreview);
-        const next: Record<string, string> = {};
-        for (const c of (r.result as unknown as PoPreview).candidates) {
-          if (c.proposed_cents > 0) next[c.po_id] = dollars(c.proposed_cents);
-        }
-        setAmounts(next);
-        setCustomAmounts(new Set());
-      })
-      .catch(() => setPreview(null));
+  const previewRequest = useRef(0);
+  const loadPreview = useCallback(async () => {
+    const request = ++previewRequest.current;
+    try {
+      const { result } = await run<PoPreview>('po.match_preview', { bill_id: billId });
+      if (request !== previewRequest.current) return;
+      setPreview(result);
+      const next: Record<string, string> = {};
+      for (const c of result.candidates) {
+        if (c.proposed_cents > 0) next[c.po_id] = dollars(c.proposed_cents);
+      }
+      setAmounts(next);
+      setCustomAmounts(new Set());
+    } catch {
+      if (request === previewRequest.current) setPreview(null);
+    }
   }, [billId]);
-  useEffect(loadPreview, [loadPreview]);
+  useEffect(() => {
+    void loadPreview();
+    return () => { previewRequest.current++; };
+  }, [loadPreview, po.uncovered_cents]);
+
+  async function refreshMatch() {
+    await Promise.all([onChange(), loadPreview()]);
+  }
+
+  async function showMatchError(error: unknown) {
+    await refreshMatch();
+    toast({ body: error instanceof Error ? error.message : String(error), type: 'error' });
+  }
 
   // The override form permits the first exception still standing.
   const firstUnpermitted = po.exceptions.find((e) => !e.overridden);
@@ -1003,10 +1051,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       } else {
         toast({ body: diagnosisMessage(r.result.diagnosis) });
       }
-      onChange();
-      loadPreview();
+      await refreshMatch();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     } finally {
       setRetrying(false);
     }
@@ -1026,10 +1073,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         setEvidence((prev) => ({ ...prev, [activeField]: copiedText }));
         onClearCopied();
       }
-      onChange();
-      loadPreview();
+      await refreshMatch();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     }
   }
 
@@ -1041,10 +1087,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       const p = await previewCommand('po.match_apply', input);
       await run('po.match_apply', input, p.confirm_token);
       toast({ body: `Reserved ${money(reserveAll.total)} against ${reserveAll.allocations.length} purchase orders` });
-      onChange();
-      loadPreview();
+      await refreshMatch();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     }
   }
 
@@ -1067,8 +1112,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
         problems[field] = tagProblem(field, evidence[field].trim(), e, taggingPo ? candidateById(taggingPo.po_id) : undefined);
       }
     }
-    if (saved > 0) onChange();
     const left = Object.keys(problems).length;
+    if (left) await refreshMatch();
+    else if (saved) await onChange();
     if (left === 0) {
       toast({ body: 'Saved matching example for this vendor' });
       closeTag();
@@ -1100,7 +1146,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       await run('po.allocation_accept', { allocation_id: allocationId });
       onChange();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     }
   }
 
@@ -1117,7 +1163,7 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       setShowOverride(false);
       onChange();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     }
   }
 
@@ -1129,10 +1175,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       await run('po.suggestion_accept', input, p.confirm_token);
       toast({ body: 'Accepted PO suggestion and reserved bill' });
       setChoosingOther(false);
-      onChange();
-      loadPreview();
+      await refreshMatch();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     } finally {
       setSuggestionBusy(false);
     }
@@ -1149,10 +1194,9 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
       await run('po.suggestion_reject', input, p.confirm_token);
       toast({ body: chosenPoId ? 'Reserved against chosen purchase order' : 'Dismissed PO suggestion' });
       setChoosingOther(false);
-      onChange();
-      loadPreview();
+      await refreshMatch();
     } catch (e) {
-      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+      await showMatchError(e);
     } finally {
       setSuggestionBusy(false);
     }
@@ -1747,10 +1791,12 @@ function PoPanel({ billId, po, copiedText, onClearCopied, onRegisterCopyTarget, 
           isRequired
           onClose={() => setReverseId(null)}
           onSubmit={async (r) => {
-            await run('po.allocation_reverse', { allocation_id: reverseId, reason: r });
-            setReverseId(null);
-            onChange();
-            loadPreview();
+            try {
+              await run('po.allocation_reverse', { allocation_id: reverseId, reason: r });
+              setReverseId(null);
+            } finally {
+              await refreshMatch();
+            }
           }}
         />
       )}

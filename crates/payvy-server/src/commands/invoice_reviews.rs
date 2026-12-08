@@ -529,9 +529,12 @@ pub async fn for_bill(
     doc: Uuid,
     review_id: Option<Uuid>,
 ) -> Result<Option<InvoiceReview>, CommandError> {
-    store::get_document(&mut cx.tx, doc)
+    let document = store::get_document(&mut cx.tx, doc)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
+    if document.credit_id.is_some() {
+        return Err(CommandError::Conflict(documents::where_is(&document)));
+    }
     let history = store::invoice_review_history(&mut cx.tx, doc).await?;
     let required = store::invoice_review_enabled(&mut cx.tx).await?
         || store::invoice_review_enrolled(&mut cx.tx, doc).await?;

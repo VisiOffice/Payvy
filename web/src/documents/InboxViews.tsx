@@ -144,9 +144,11 @@ function filenameBreaks(name: string) {
 /** The filename, and for a split part, where it came from with Undo. The board card is itself the link, so it shows the name as text. */
 function FileCell({ d, undoSplit, linked = true }: { d: Row; undoSplit: (d: Row) => void; linked?: boolean }) {
   const name = filenameBreaks(d.filename);
+  const filingCredit = d.credit_id && d.recorded_credits.find(c => c.id === d.credit_id);
   return (
     <span className="payvy-inbox-file" title={d.filename}>
       {linked ? <Link href={`/inbox/${d.id}`}>{name}</Link> : name}
+      {filingCredit && <small>Recorded as credit {filingCredit.credit_number}</small>}
       {d.status === 'supporting' && <small>Supporting document</small>}
       {d.split_from && (
         <span className="payvy-split-from">
@@ -371,7 +373,7 @@ export function InboxBoard({ docs, filed, undoSplit }: { docs: Row[]; filed: Row
       <Lane title="Reading" hint="Being read; they move on by themselves." docs={by.reading}>{cards(by.reading)}</Lane>
       <Lane title="Needs you" hint="A new vendor, a split, or a check to look at." docs={by.needs}>{cards(by.needs)}</Lane>
       <Lane title="Ready to create" hint="Every check passed." docs={by.ready}>{cards(by.ready)}</Lane>
-      <Lane title="Filed" hint="Filed with a bill, latest first." docs={filed ?? []}>{filed ? cards(filed) : <p className="payvy-inbox-lane-empty">Loading…</p>}</Lane>
+      <Lane title="Filed" hint="Filed with a bill or credit, latest first." docs={filed ?? []}>{filed ? cards(filed) : <p className="payvy-inbox-lane-empty">Loading…</p>}</Lane>
     </div>
   );
 }

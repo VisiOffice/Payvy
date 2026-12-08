@@ -898,6 +898,25 @@ fn dollars(c: Cents) -> String {
     format!("{sign}${}.{:02}", c.abs() / 100, c.abs() % 100)
 }
 
+/// A classified page decides for itself. For unclassified pages, fall back to
+/// the reading's invoice groups or its document kind (older, single-invoice readings).
+pub fn has_visible_invoice(read: &Read, visible: &[u32], kinds: &[PageClassification]) -> bool {
+    if visible.is_empty() {
+        return read.kind == Kind::Invoice;
+    }
+    visible.iter().any(|page| {
+        if let Some(classification) = kinds.iter().find(|c| c.page == *page) {
+            return classification.kind == PageKind::Invoice;
+        }
+        read.kind == Kind::Invoice
+            || read
+                .invoices
+                .iter()
+                .flatten()
+                .any(|g| g.pages.contains(&i64::from(*page)))
+    })
+}
+
 /// Turns the model's answer into a draft and checks it against the visible arrangement.
 pub fn interpret(read: &Read, pages: &[u32]) -> (Draft, Vec<Check>) {
     let (mut draft, mut checks) = interpret_invoice(read);
@@ -912,6 +931,12 @@ pub fn interpret(read: &Read, pages: &[u32]) -> (Draft, Vec<Check>) {
             pages: group.pages,
         })
         .collect();
+    let kinds = page_kinds(read, pages).unwrap_or_default();
+    let invoice_note = if has_visible_invoice(read, pages, &kinds) {
+        ", not as part of this invoice"
+    } else {
+        ""
+    };
     let details: Vec<_> = credit_pages
         .into_iter()
         .map(|page| {
@@ -924,19 +949,13 @@ pub fn interpret(read: &Read, pages: &[u32]) -> (Draft, Vec<Check>) {
                 .and_then(|g| g.amount_cents)
                 .map(|c| format!(" for {}", dollars(c)))
                 .unwrap_or_default();
-            format!("page {page} is a credit memo{number}{amount}")
+            format!(
+                "Page {page} is credit memo{number}{amount}: record it as a credit{invoice_note}."
+            )
         })
         .collect();
     if !details.is_empty() {
-        check(
-            &mut checks,
-            "credit_memo_pages",
-            false,
-            format!(
-                "{}. Record the credit separately from this invoice.",
-                details.join(", ")
-            ),
-        );
+        check(&mut checks, "credit_memo_pages", false, details.join(" "));
     }
     (draft, checks)
 }
@@ -3161,6 +3180,14 @@ mod tests {
 
         // Stored reading: still fails `is_invoice` as today, and Draft exposes the credit draft.
         let (draft, inv_checks) = interpret(&stmt_plus_credit, &[1, 2, 3]);
+        assert_eq!(
+            inv_checks
+                .iter()
+                .find(|c| c.check == "credit_memo_pages")
+                .unwrap()
+                .detail,
+            "Page 3 is credit memo CM-2041 for $75.00: record it as a credit."
+        );
         let is_inv = inv_checks.iter().find(|c| c.check == "is_invoice").unwrap();
         assert!(!is_inv.ok);
         assert_eq!(draft.credit_drafts.len(), 1);
@@ -3258,7 +3285,7 @@ mod tests {
         assert!(
             checks
                 .iter()
-                .any(|c| c.check == "credit_memo_pages" && !c.ok && c.detail.contains("page 2"))
+                .any(|c| c.check == "credit_memo_pages" && !c.ok && c.detail.contains("Page 2"))
         );
         mixed.credit_memos = Some(vec![ReadCreditMemo {
             pages: vec![2],
@@ -3272,9 +3299,10 @@ mod tests {
         let failed: Vec<_> = checks.iter().filter(|c| !c.ok).collect();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].check, "credit_memo_pages");
-        for detail in ["page 2", "CM-1108", "$35.00"] {
-            assert!(failed[0].detail.contains(detail), "{failed:?}");
-        }
+        assert_eq!(
+            failed[0].detail,
+            "Page 2 is credit memo CM-1108 for $35.00: record it as a credit, not as part of this invoice."
+        );
 
         // 5. Credit memo group validation rejects empty, out-of-range, and duplicate pages.
         let mut bad_cm = stmt_plus_credit.clone();

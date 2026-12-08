@@ -120,16 +120,21 @@ fn already_here(existing: &store::Document) -> CommandError {
 
 /// "document X (name.pdf), filed with bill Y"
 pub(super) fn where_is(existing: &store::Document) -> String {
-    let place = match (existing.status.as_str(), existing.bill_id) {
-        ("filed", Some(bill)) => format!("filed with bill {bill}"),
-        ("split", _) => "split into other documents".to_owned(),
-        ("supporting", _) => "filed as a supporting document".to_owned(),
-        ("vendor_document", _) => "filed as a vendor document".to_owned(),
-        ("merged", _) => format!(
+    let place = match (
+        existing.status.as_str(),
+        existing.bill_id,
+        existing.credit_id,
+    ) {
+        ("filed", Some(bill), _) => format!("filed with bill {bill}"),
+        ("filed", _, Some(credit)) => format!("filed with credit {credit}"),
+        ("split", _, _) => "split into other documents".to_owned(),
+        ("supporting", _, _) => "filed as a supporting document".to_owned(),
+        ("vendor_document", _, _) => "filed as a vendor document".to_owned(),
+        ("merged", _, _) => format!(
             "merged into document {}",
             existing.merged_into.expect("merged document has a target")
         ),
-        (status, _) => format!("in {status}"),
+        (status, _, _) => format!("in {status}"),
     };
     format!("document {} ({}), {place}", existing.id, existing.filename)
 }
@@ -153,12 +158,14 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
     let sources: Vec<Uuid> = docs.iter().filter_map(|d| d.derived_from).collect();
     let names = store::document_filenames(&mut cx.tx, &sources).await?;
     let ids: Vec<Uuid> = docs.iter().map(|d| d.id).collect();
+    let credits = store::credits::for_documents(&mut cx.tx, &ids).await?;
     let readings = store::latest_extractions(&mut cx.tx, &ids).await?;
     let arrangements = store::latest_arrangements(&mut cx.tx, &ids).await?;
     let documents: Vec<Value> = docs
         .iter()
         .map(|d| {
             let mut v = json!(d);
+            v["recorded_credits"] = json!(credits.iter().filter(|c| c.document_id == d.id).collect::<Vec<_>>());
             let arrangement = arrangements.iter().find(|a| a.document_id == d.id);
             v["version"] = json!(arrangement.map_or(0, |a| a.version));
             v["split_from"] = split_from(d, &names);
@@ -261,8 +268,11 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
         "rule_hidden": rule_hidden,
     });
     let bill_batch = super::bill_batches::latest(cx, doc.id).await?;
+    let mut document = json!(&doc);
+    document["recorded_credits"] =
+        json!(store::credits::for_documents(&mut cx.tx, &[doc.id]).await?);
     Ok(
-        json!({ "document": doc, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "download_url": url, "download_url_expires_in_seconds": 900,
+        json!({ "document": document, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "download_url": url, "download_url_expires_in_seconds": 900,
                "pages": pages, "extractions": extractions, "history": history,
                "split_from": split_from(&doc, &names), "split_into": split_into,
                "can_unmerge":can_unmerge,"bill_batch": bill_batch }),
@@ -429,6 +439,9 @@ pub(super) async fn lock(
     cx: &mut Cx<'_>,
     doc: &store::Document,
 ) -> Result<Option<String>, CommandError> {
+    if let Some(credit) = doc.credit_id {
+        return Ok(Some(format!("This document is filed with credit {credit}")));
+    }
     if let Some(target) = doc.merged_into {
         return Ok(Some(format!(
             "Its pages were merged into document {target}"
@@ -890,6 +903,11 @@ pub async fn unsplit(cx: &mut Cx<'_>, input: Unsplit) -> Result<Value, CommandEr
         return Err(CommandError::Conflict(
             "Undo the merge before undoing this split".into(),
         ));
+    }
+    if let Some(credit) = doc.credit_id {
+        return Err(CommandError::Conflict(format!(
+            "this document is filed with credit {credit}, so its pages stay with it"
+        )));
     }
     match (doc.status.as_str(), doc.bill_id) {
         (_, Some(bill)) => {

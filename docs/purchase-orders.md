@@ -157,6 +157,12 @@ and every exception are unchanged, and `po.allocation_reverse` undoes it.
 It is recorded as `po.match_applied` by Payvy's `workflow` agent, with
 `automatic`, the `rule` and the caller in `triggered_by`.
 
+If a match or reservation is refused on the bill page, the page refreshes the
+bill, its funding status and the available purchase orders before showing the
+reason. If another reservation already covers the payable amount, the message
+shows how much is matched. If a proposed match would exceed the payable
+amount, the message shows both the proposed total and what the bill pays.
+
 Bills from before this change kept no PO number or address, so they are
 matched by a person as before.
 

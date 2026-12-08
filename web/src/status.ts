@@ -74,6 +74,7 @@ const EVENT: Record<string, string> = {
   'request_notification.delivery': 'Email delivery updated',
   'bill.created': 'Bill entered',
   'document.filed': 'Invoice filed',
+  'document.unfiled': 'Returned to inbox',
   'po.match_applied': 'Purchase order matched',
   'po.allocation_accepted': 'PO allocation accepted',
   'bill.invoice_received': 'Invoice received again',
@@ -93,7 +94,8 @@ const EVENT: Record<string, string> = {
 };
 
 /** An event kind like `bill.created` as words. */
-export function eventLabel(kind: string): string {
+export function eventLabel(kind: string, payload?: { credit_id?: string; credit_number?: string }): string {
+  if (kind === 'document.filed' && payload?.credit_id) return `Filed with credit ${payload.credit_number ?? payload.credit_id}`;
   return EVENT[kind] ?? sentence(kind.split('.').pop() ?? kind);
 }
 
