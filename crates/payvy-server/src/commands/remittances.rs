@@ -503,7 +503,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
     // (an account or card number typed there must never reach a
     // vendor); the bank's and the charge's own ids are never loaded
     // for the mail at all.
-    let (on, method, card_last_four, reference) = match r.kind.as_str() {
+    let (on, method, card_last_four, reference, paid_cents) = match r.kind.as_str() {
         "bank" if group.is_some() => {
             let g = group.as_ref().unwrap();
             (
@@ -511,6 +511,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
                 g.method.clone(),
                 None,
                 None,
+                g.amount_cents,
             )
         }
         "bank" => {
@@ -522,6 +523,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
                 bill.paid_method.clone().unwrap_or(p.method),
                 None,
                 None,
+                p.amount_cents,
             )
         }
         "card" => {
@@ -535,6 +537,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
                 "card".to_string(),
                 Some(c.last_four),
                 None,
+                c.amount_cents,
             )
         }
         _ => (
@@ -542,53 +545,28 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             bill.paid_method.clone().unwrap_or_else(|| "other".into()),
             None,
             bill.paid_reference.as_deref().map(redact_reference),
-        ),
-    };
-    let paid_cents = match (&group, r.kind.as_str()) {
-        (Some(g), "bank") => g.amount_cents,
-        (_, "bank") => store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
-            .await?
-            .map_or(bill.amount_cents, |p| p.amount_cents),
-        _ => {
             super::bills::payable(cx, bill.id, bill.amount_cents)
                 .await?
-                .payable_cents
-        }
+                .payable_cents,
+        ),
     };
-    // For a group: every invoice in it, with what was paid of it.
-    let mut group_lines: Vec<(
-        String,
-        chrono::NaiveDate,
-        payvy_domain::Cents,
-        payvy_domain::Cents,
-    )> = Vec::new();
-    if let Some(g) = &group {
-        for member in store::payment_group_members(&mut cx.tx, g.id).await? {
-            let b = store::get_bill(&mut cx.tx, member.bill_id)
+    let mut other_invoices = Vec::new();
+    let invoice_paid = if let Some(g) = &group {
+        let members = store::payment_group_members(&mut cx.tx, g.id).await?;
+        let anchor = members
+            .iter()
+            .find(|m| m.bill_id == bill.id)
+            .ok_or(CommandError::NotFound("payment group member"))?;
+        for member in members.iter().filter(|m| m.bill_id != bill.id) {
+            let b = store::get_bill_read(&mut cx.tx, member.bill_id)
                 .await?
                 .ok_or(CommandError::NotFound("bill"))?;
-            group_lines.push((
-                b.invoice_number.clone(),
-                b.invoice_date,
-                member.amount_cents,
-                b.amount_cents,
-            ));
+            other_invoices.push(invoice_line(cx, &b, member.amount_cents).await?);
         }
-    }
-    let group_invoices: Vec<crate::emails::GroupInvoice<'_>> = group_lines
-        .iter()
-        .map(
-            |(number, date, paid, invoiced)| crate::emails::GroupInvoice {
-                number: number.as_str(),
-                date: *date,
-                paid_cents: *paid,
-                invoiced_cents: *invoiced,
-            },
-        )
-        .collect();
-    let dispute = store::counting_for_bill(&mut cx.tx, bill.id)
-        .await?
-        .map(|d| (bill.amount_cents, d.disputed_cents, d.reason));
+        anchor.amount_cents
+    } else {
+        paid_cents
+    };
     let mail = crate::emails::remittance(&crate::emails::Remittance {
         to: &r.email,
         reply_to: settings.reply_to.as_deref(),
@@ -598,24 +576,12 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         amount_cents: paid_cents,
         method: &method,
         on,
-        invoice_number: &bill.invoice_number,
-        invoice_date: bill.invoice_date,
+        invoice: invoice_line(cx, &bill, invoice_paid).await?,
+        other_invoices,
         bill_memo: bill.memo.as_deref(),
         bank_memo: r.bank_memo.as_deref(),
         card_last_four: card_last_four.as_deref(),
         reference: reference.as_deref(),
-        dispute: if group.is_some() {
-            None
-        } else {
-            dispute
-                .as_ref()
-                .map(|(inv, withheld, reason)| (*inv, *withheld, reason.as_str()))
-        },
-        invoices: if group.is_some() {
-            Some(group_invoices.as_slice())
-        } else {
-            None
-        },
     });
     if cx.preview {
         return Ok(json!({ "remittance": r, "subject": mail.subject, "would_send": true }));
@@ -660,6 +626,32 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         Err(DeliveryFailure::Uncertain) => ("unknown", Some("provider_uncertain"), None),
     };
     finish(cx, &current, status, reason, retry).await
+}
+
+async fn invoice_line(
+    cx: &mut Cx<'_>,
+    bill: &Bill,
+    paid_cents: i64,
+) -> Result<crate::emails::Invoice, CommandError> {
+    let mut invoice = crate::emails::Invoice {
+        number: bill.invoice_number.clone(),
+        date: bill.invoice_date,
+        paid_cents,
+        invoiced_cents: bill.amount_cents,
+        credits: Vec::new(),
+        dispute: None,
+    };
+    if paid_cents < bill.amount_cents {
+        invoice.credits = store::credits::applied_to_bill(&mut cx.tx, bill.id)
+            .await?
+            .into_iter()
+            .map(|c| (c.credit_number, c.amount_cents))
+            .collect();
+        invoice.dispute = store::counting_for_bill(&mut cx.tx, bill.id)
+            .await?
+            .map(|d| (d.disputed_cents, d.reason));
+    }
+    Ok(invoice)
 }
 
 #[cfg(test)]

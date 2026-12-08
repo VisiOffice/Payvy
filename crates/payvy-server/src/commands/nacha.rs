@@ -1252,6 +1252,7 @@ pub async fn payment_return(cx: &mut Cx<'_>, input: PaymentReturn) -> Result<Val
         store::mark_remittance_payment_later(&mut cx.tx, row.id, "returned").await?;
         if bill.state == State::Paid {
             store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+            super::ledger::on_payment_returned(cx, bill.id).await?;
         }
     } else {
         store::unrelease_bill(&mut cx.tx, bill.id).await?;

@@ -248,6 +248,18 @@ impl VisiBooks {
 }
 
 impl Ledger for VisiBooks {
+    fn post_credit_adjustment<'a>(
+        &'a self,
+        _body: &'a crate::CreditAdjustment,
+    ) -> Call<'a, Posted> {
+        Box::pin(async {
+            Err(LedgerError::new(
+                Code::Unsupported,
+                "Vendor credit adjustments are not supported by this ledger",
+            ))
+        })
+    }
+
     fn post_bill<'a>(&'a self, body: &'a BillBody) -> Call<'a, Posted> {
         Box::pin(async move {
             self.check_entity(&body.subsidiary_id)?;
@@ -352,6 +364,15 @@ impl Ledger for VisiBooks {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn void_credit_adjustment<'a>(&'a self, _external_id: &'a str) -> Call<'a, ()> {
+        Box::pin(async {
+            Err(LedgerError::new(
+                Code::Unsupported,
+                "Vendor credit adjustments are not supported by this ledger",
+            ))
         })
     }
 

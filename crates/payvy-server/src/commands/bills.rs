@@ -385,6 +385,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
     let mut out = json!({
         "dispute": dispute, "invoiced_cents": bill.amount_cents,
         "disputed_cents": disputed_cents, "credited_cents": credited_cents, "payable_cents": payable_cents,
+        "credits": store::credits::applied_to_bill(&mut cx.tx, bill.id).await?,
         "arrivals": arrivals,
         "received_count": received_count,
         "pending_revision": pending_revision,
@@ -415,6 +416,19 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "arrangement": arrangement,
         "history": history,
     });
+    if bill.state == State::Open && bill.released_at.is_none() {
+        let available = store::credits::available(&mut cx.tx, bill.vendor_id).await?;
+        out["vendor_unapplied_credit_cents"] = json!(store::credits::total(&available)?);
+        out["suggested_credits"] = json!(
+            available
+                .iter()
+                .filter(|credit| credit
+                    .names_invoice_number
+                    .as_ref()
+                    .is_some_and(|n| rules::invoice_key(n) == bill.invoice_key))
+                .collect::<Vec<_>>()
+        );
+    }
     super::custom_fields::attach_read_fields(
         &mut out,
         &cf_defs,
@@ -868,6 +882,12 @@ async fn list_rows(
             .into_iter()
             .map(|s| s.bill_id)
             .collect();
+    let vendors: Vec<_> = bills
+        .iter()
+        .filter(|b| b.state == State::Open && b.released_at.is_none())
+        .map(|b| b.vendor_id)
+        .collect();
+    let vendors_with_credit = store::credits::vendors_with_credit(&mut cx.tx, &vendors).await?;
     let builtin = Workflow::builtin_default();
     let grouped_ids: std::collections::HashSet<Uuid> =
         store::grouped_bill_ids(&mut cx.tx, &all_ids)
@@ -956,6 +976,7 @@ async fn list_rows(
             "can_release": releaseable, "overridden_by": overridden_by,
             "received_count": received_count,
             "pending_revision_amount_cents": pending_amount,
+            "vendor_has_unapplied_credit": bill.state == State::Open && bill.released_at.is_none() && vendors_with_credit.contains(&bill.vendor_id),
             "has_po_suggestion": po_suggestion_bills.contains(&bill.id),
             "grouped": grouped_ids.contains(&bill.id),
             "outside_payment": outside_payment });
@@ -1685,6 +1706,30 @@ async fn bank_target(
     Ok(Some((c, payee)))
 }
 
+async fn credit_warnings(cx: &mut Cx<'_>, vendor: Uuid) -> Result<Vec<Value>, CommandError> {
+    let available = store::credits::available(&mut cx.tx, vendor).await?;
+    if available.is_empty() {
+        return Ok(Vec::new());
+    }
+    let warning = |amount: i64, numbers: Vec<&str>| {
+        json!({
+            "kind": "unapplied_vendor_credit", "amount_cents": amount, "credit_numbers": numbers
+        })
+    };
+    match store::credits::total(&available) {
+        Ok(total) => Ok(vec![warning(
+            total,
+            available.iter().map(|c| c.credit_number.as_str()).collect(),
+        )]),
+        // Each individual memo fits in cents. Even an unrepresentable vendor
+        // total must not prevent someone from previewing and releasing a bill.
+        Err(_) => Ok(available
+            .iter()
+            .map(|c| warning(c.remaining_cents, vec![&c.credit_number]))
+            .collect()),
+    }
+}
+
 pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandError> {
     // Acquire the outside-payment advisory lock before locking the bill row
     // so lock order is always: outside_payments lock -> declaration/PO -> bill.
@@ -1818,6 +1863,9 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         super::cards::settle_bill(cx, bill.id).await?;
     }
     let mut out = detail(cx, bill.id).await?;
+    if cx.preview {
+        out["warnings"] = json!(credit_warnings(cx, bill.vendor_id).await?);
+    }
     out["payment_plan"] = json!(plan);
     out["card_plan"] = json!(card_plan);
     out["outside_declaration_plan"] = json!(outside_plan);
@@ -1995,6 +2043,7 @@ pub async fn release_together(
             "payment": plan,
             "bills": summaries,
             "group": null,
+            "warnings": credit_warnings(cx, vendor_id).await?,
             "next": "one payment for the total; the bank is asked once, on commit",
         }));
     }
@@ -2091,8 +2140,15 @@ pub(super) async fn settle_by_declaration(
         }),
     )
     .await?;
-    super::ledger::on_outside_payment(cx, &bill, bill_method, paid_on, decl.reference.as_deref())
-        .await?;
+    super::ledger::on_outside_payment(
+        cx,
+        &bill,
+        bill.id,
+        bill_method,
+        paid_on,
+        decl.reference.as_deref(),
+    )
+    .await?;
     super::remittances::enqueue(cx, &bill, "outside", decl.id, None, None, suppressed_by).await?;
     Ok(true)
 }
@@ -2157,18 +2213,29 @@ pub(super) async fn settle_by_card(
         payable_cents,
         ..
     } = payable(cx, bill.id, bill.amount_cents).await?;
-    cx.emit_as(
-        super::cards::MATCHER,
-        "bill.paid",
-        bill.id,
-        json!({ "bill_id": bill.id, "amount_cents": payable_cents, "invoiced_cents": bill.amount_cents,
-                "disputed_cents": disputed_cents, "credited_cents": credited_cents, "paid_on": paid_on,
-                "method": "card", "reference": charge.transaction_id, "via": "card",
-                "charge_id": charge.id, "card": format!("••{}", charge.last_four) }),
+    let mut paid = json!({ "bill_id": bill.id, "amount_cents": payable_cents, "invoiced_cents": bill.amount_cents,
+            "disputed_cents": disputed_cents, "credited_cents": credited_cents, "paid_on": paid_on,
+            "method": "card", "reference": charge.transaction_id, "via": "card",
+            "charge_id": charge.id, "card": format!("••{}", charge.last_four) });
+    // A corrected charge can settle this bill again, even on the same date.
+    let ledger_payment_id = if credited_cents > 0 {
+        let id = Uuid::new_v4();
+        paid["ledger_payment_id"] = json!(id);
+        id
+    } else {
+        bill.id
+    };
+    cx.emit_as(super::cards::MATCHER, "bill.paid", bill.id, paid)
+        .await?;
+    super::ledger::on_outside_payment(
+        cx,
+        &bill,
+        ledger_payment_id,
+        "card",
+        paid_on,
+        Some(&charge.transaction_id),
     )
     .await?;
-    super::ledger::on_outside_payment(cx, &bill, "card", paid_on, Some(&charge.transaction_id))
-        .await?;
     let suppressed =
         match store::cards::charge_remittance_suppression(&mut cx.tx, charge.id).await? {
             Some(by) => Some(by),
@@ -2420,6 +2487,7 @@ pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, Comman
     super::ledger::on_outside_payment(
         cx,
         &bill,
+        bill.id,
         &input.method,
         input.paid_on,
         reference.as_deref(),

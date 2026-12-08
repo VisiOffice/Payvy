@@ -626,6 +626,10 @@ export interface CreditApplyInput {
   credit_id: string;
   bill_id: string;
   amount_cents: number;
+  /**
+   * Company-wide request ID. An exact retry returns the live application, including after release. A changed credit, bill or amount, or a removed application, conflicts.
+   */
+  request_id?: string;
 }
 
 export interface CreditUnapplyInput {

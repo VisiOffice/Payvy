@@ -870,6 +870,8 @@ pub struct Bill {
     pub vendor_name: String,
     pub workflow_id: Option<Uuid>,
     pub invoice_number: String,
+    #[serde(skip)]
+    pub invoice_key: String,
     pub invoice_date: NaiveDate,
     pub due_date: Option<NaiveDate>,
     pub amount_cents: Cents,
@@ -904,7 +906,7 @@ pub struct Bill {
 
 macro_rules! bill_cols {
     () => {
-        "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_date,
+        "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_key, b.invoice_date,
     b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
     b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
     b.po_reference, b.service_address, b.custom"
@@ -919,6 +921,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
         vendor_name: r.get("vendor_name"),
         workflow_id: r.get("workflow_id"),
         invoice_number: r.get("invoice_number"),
+        invoice_key: r.get("invoice_key"),
         invoice_date: r.get("invoice_date"),
         due_date: r.get("due_date"),
         amount_cents: r.get("amount_cents"),
@@ -3441,7 +3444,7 @@ pub async fn vendor_payments(
     .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
-    Ok(rows
+    let mut payments: Vec<_> = rows
         .iter()
         .map(|r| VendorPayment {
             kind: r.get("kind"),
@@ -3455,7 +3458,25 @@ pub async fn vendor_payments(
             card_last_four: r.get("card_last_four"),
             link: r.get("link"),
         })
-        .collect())
+        .collect();
+    let outside: Vec<_> = payments
+        .iter()
+        .filter(|p| p.kind == "outside")
+        .map(|p| p.id)
+        .collect();
+    if !outside.is_empty() {
+        let adjusted: std::collections::HashMap<_, _> =
+            payables::adjusted_bills(tx, Some(&outside))
+                .await?
+                .into_iter()
+                .collect();
+        for payment in payments.iter_mut().filter(|p| p.kind == "outside") {
+            if let Some(amount) = adjusted.get(&payment.id) {
+                payment.amount_cents = amount.payable_cents;
+            }
+        }
+    }
+    Ok(payments)
 }
 
 /// Payments to ask the bank about: those still going, and sent ones young

@@ -17,6 +17,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod common;
+#[path = "common/ledger.rs"]
+mod ledger_fixture;
 use common::{TestDb, agent, commit, confirm, person, set_workflow, vendor};
 
 const NACHA_KEY: &str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
@@ -1473,6 +1475,42 @@ async fn nacha_pre_and_post_settlement_returns_and_cancel_double_pay_guard() {
     let b1 = create_bill(&db, &v, "RET-1", 10_000).await;
     let b2 = create_bill(&db, &v, "RET-2", 20_000).await;
     let b3 = create_bill(&db, &v, "RET-3", 30_000).await;
+    let books = payvy_ledger::FakeLedger::new();
+    db.state = db.state.clone().with_ledger(books.clone());
+    ledger_fixture::connect(&db, &db.state, v.parse().unwrap(), "payment").await;
+    let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    let bank = payvy_store::live_paying_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    tx.rollback().await.unwrap();
+    confirm(
+        &db.state,
+        &ann,
+        "ledger.configure",
+        json!({"bank_account_map":{bank.to_string():"900"}}),
+    )
+    .await
+    .unwrap();
+    let memo = commit(
+        &db.state,
+        &ann,
+        "credit.create",
+        json!({"vendor_id":v, "credit_number":"N-1",
+        "credit_date":"2026-12-01","amount_cents":1000}),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &bob,
+        "credit.apply",
+        json!({"credit_id":memo["result"]["credit"]["id"],
+        "bill_id":b3,"amount_cents":1000}),
+    )
+    .await
+    .unwrap();
     let created = confirm(
         &db.state,
         &ann,
@@ -1543,9 +1581,20 @@ async fn nacha_pre_and_post_settlement_returns_and_cancel_double_pay_guard() {
     .await
     .unwrap();
     assert_eq!(paid["result"]["settled_count"], 2);
-    assert_eq!(paid["result"]["settled_cents"], 50_000);
+    assert_eq!(paid["result"]["settled_cents"], 49_000);
     assert_eq!(paid["result"]["batch"]["status"], "partially_returned");
 
+    for _ in 0..2 {
+        payvy_server::ledger_worker::tick(&db.state).await.unwrap();
+    }
+    assert_eq!(
+        books
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("post_credit_adjustment "))
+            .count(),
+        1
+    );
     // Post-settlement return on sent payment p2 -> reopens b2, batch stays `partially_returned`.
     let ret2 = confirm(
         &db.state,
@@ -1573,6 +1622,15 @@ async fn nacha_pre_and_post_settlement_returns_and_cancel_double_pay_guard() {
     .unwrap();
     assert_eq!(ret3["result"]["batch"]["status"], "all_returned");
 
+    payvy_server::ledger_worker::tick(&db.state).await.unwrap();
+    assert_eq!(
+        books
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("void_credit_adjustment "))
+            .count(),
+        1
+    );
     // 2. Cancel without download: succeeds without `confirmed_not_uploaded` and reopens bills.
     let c1 = create_bill(&db, &v, "CAN-1", 15_000).await;
     let batch_undownloaded = confirm(

@@ -33,6 +33,13 @@ live memo numbered `CM 42` conflicts with `CM-00042` and the error identifies th
 existing memo. A voided number can be reused. A named invoice and an attached
 document are references. Applying the credit always requires a separate command.
 
+A `request_id` is a UUID reserved for one application within the company.
+Retrying the same credit, bill and amount returns the live application and the
+current credit without another event, even after release or payment. Changing
+any of those fields returns a conflict naming the difference. Removing the
+application retires its request ID permanently. Use a new ID to apply the memo
+again. Omitting the ID makes each call a separate application.
+
 Writes return the updated credit and record `credit.created`, `credit.applied`,
 `credit.unapplied` or `credit.voided` in the same transaction. The bill history also records `bill.credit_applied` and
 `bill.credit_removed`, with the memo ID and number, the application amount and the new payable.
@@ -42,7 +49,15 @@ as `bill_rejected` or `bill_voided`. A paid bill keeps the credit it used.
 If a failed or reversed payment returns a bill to open and unreleased, its
 applications stay in place and a person can remove them again.
 `bill.get` and `bill.list` expose `credited_cents` beside disputed and payable cents.
-`vendor.get` reports the total available as `unapplied_credit_cents`.
+`bill.get.credits` lists each live application with its `credit_id`, `credit_number`
+and applied `amount_cents`, including after payment. An open, unreleased bill also
+returns `vendor_unapplied_credit_cents` and `suggested_credits`. A suggestion
+has a positive `remaining_cents` and names this invoice under its normalized key.
+The vendor's other available memos count toward the total.
+`bill.list` and the bills in `inbox.get` flag these open, unreleased bills with
+`vendor_has_unapplied_credit`. `vendor.get` reports the total available as
+`unapplied_credit_cents`. Vendor owners retain their existing scoped vendor
+and credit reads. Company bill reads require a company read role.
 
 ## Payment and purchase orders
 
@@ -60,12 +75,23 @@ an applied memo. The payment command checks live applications again under the
 payment gate before it can send an automatic transfer. A person can release the
 bill for its payable amount through the usual workflow.
 
+The previews for `bill.release` and `bill.release_together` include a `warnings`
+array. A warning of kind `unapplied_vendor_credit` gives the available
+`amount_cents` and `credit_numbers`. A person can confirm the release as
+previewed, including when the vendor's unused balance has since changed.
+
+Vendor payment history calculates each outside-paid amount from the dispute and
+live credits when the list is read, and each remittance itemizes those details
+as they stand at delivery time.
+
+When a paid bill posts to the ledger, a separate job posts its applied memos as
+a non-cash bill adjustment. A payment return reverses the posted adjustment,
+and repayment posts the credits then applied under a fresh key.
+See [Remittance emails](notifications.md#remittance-emails-to-vendors) and
+[Posting to the ledger](ledger.md#vendor-credit-adjustments).
+
 ## Not done
 
-Issue #178 tracks the following three limitations.
-
-- Remittance emails show a short payment without the credit memo number. When both a dispute and a credit reduce the bill, the lines in the email do not add up to the amount paid.
-- The ledger posts the bill at the invoiced amount and the payment at the payable amount. No entry posts the credit memo, so the books show an open balance for the credited amount.
-- `credit.apply` is not idempotent. Repeating the same call creates another application when the memo and bill balances allow it.
-
-Outside-paid rows in the vendor payments list still display the invoiced amount. The payment itself uses the payable amount.
+The remote ledger needs a receipted bill-adjustment operation. Until it supports
+one, the credited amount stays open there and the bill history reports the refusal.
+The required contract is in [Posting to the ledger](ledger.md#not-done).

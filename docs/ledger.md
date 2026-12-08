@@ -103,7 +103,41 @@ call, including the document-link follow-up after a post. The manual
 commands remain the by-hand path and run at once: `ledger.post_bill`,
 `ledger.post_payment`, `ledger.void`.
 
-## What is not posted yet
+## Vendor credit adjustments
+
+Once a paid bill has a posted bill link, each applied memo and its amount goes
+on a single non-cash adjustment against that bill. A bill posted at approval
+gets this adjustment when its payment is recorded. A $100 invoice with $20 in
+credits closes with an $80 payment and a $20 adjustment. If another $7 was
+withheld in dispute, the payment is $73 and $7 remains open. Closing a dispute
+as `credited` or `written_off` still leaves that dispute balance for the
+bookkeeper to settle.
+
+The `post_credit_adjustment` job uses a separate ledger link and a key containing
+the bill ID and its `bill.paid` event ID. An identical retry returns the stored
+receipt. A ledger void reverses the bill's posted adjustment. A bank return
+(including a grouped payment), NACHA return or reversed card charge queues a
+reversal for that settlement. In the local books the worker reverses its posted
+payment and credit adjustment, leaving the invoice open at its original date.
+Repayment posts the applications then in force under a fresh key, even on the
+same day. A memo removed before repayment stays available for another bill.
+
+The remote adapter records `not_supported` on the adjustment link and one
+`ledger.credit_adjustment_not_supported` event in bill history. The job
+finishes on that attempt. Replaying the bill on that connection keeps the
+refusal and queues no adjustment. Replacing the connection gives the new books
+their own link and posting attempt. Bill and payment postings keep their own
+receipts.
+
+## Not done
+
+- The remote ledger needs an entity-scoped operation to reduce the open AP on
+  an existing posted bill without moving cash. It must accept the bill's ledger
+  ID, the effective date and applied memo lines with source IDs, numbers and
+  positive integer cents. It must atomically record the adjustment and a receipt
+  for its external key, return the same ID on identical retries, refuse a
+  changed body under that key, and reverse the adjustment on a payment return or bill void. Until then, settle the credit in the remote books manually.
+
 
 - The catalog is read when someone syncs, not on a schedule; sync again
   after adding vendors or accounts in VisiBooks. Confirming bank-feed

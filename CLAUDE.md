@@ -60,7 +60,8 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **A vendor credit pays down only bills of its own vendor.** Agents may record a memo.
   A person applies or removes it under the payment gate. Live applications reduce the
   derived payable and PO cover, leave at least one cent payable, and require a person
-  to release the bill. The memo's unused balance is derived. See `docs/credits.md`.
+  to release the bill. The memo's unused balance is derived. Unused memos warn on release.
+  Applied memos appear on the remittance and post as a non-cash ledger adjustment. See `docs/credits.md`.
 - **Where a bill stands is derived, never stored.** `workflow::evaluate` over approvals, signals,
   PO period ends (`wait_until` with `what: "po_period_end"` and `days_after` 0–60, evaluated
   against the company date from `Cx::today` and requiring every live allocated PO to have a `period_end`)

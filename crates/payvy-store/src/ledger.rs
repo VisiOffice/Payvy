@@ -161,6 +161,21 @@ pub async fn ledger_connection_read(tx: &mut Tx) -> anyhow::Result<Option<Ledger
     Ok(row.as_ref().map(connection))
 }
 
+pub async fn ledger_connection_by_id(
+    tx: &mut Tx,
+    id: Uuid,
+) -> anyhow::Result<Option<LedgerConnection>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM ledger_connections WHERE id=$1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(connection))
+}
+
 pub async fn active_ledger_connection(tx: &mut Tx) -> anyhow::Result<Option<LedgerConnection>> {
     let row = sqlx::query(concat!(
         "SELECT ",
@@ -594,6 +609,71 @@ pub async fn enqueue_ledger_job(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Only ledger operations take this lock. A bank return can always commit while
+/// a post is in flight, and its queued reversal will see the resulting receipt.
+pub async fn lock_ledger_postings(tx: &mut Tx, bill: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ledger-postings:{bill}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub struct CreditSettlement {
+    pub event_id: i64,
+    pub payment_id: Uuid,
+    pub amount_cents: i64,
+}
+
+/// A new paid event distinguishes settlements even on the same day.
+pub async fn credit_settlement(
+    tx: &mut Tx,
+    bill: Uuid,
+) -> anyhow::Result<Option<CreditSettlement>> {
+    Ok(sqlx::query_as(
+        "SELECT id AS event_id, (payload->>'amount_cents')::bigint AS amount_cents,
+                coalesce((payload->>'payment_id')::uuid, (payload->>'ledger_payment_id')::uuid, entity_id) AS payment_id
+         FROM (SELECT id, payload, entity_id FROM events WHERE entity_id=$1 AND kind='bill.paid'
+               ORDER BY id DESC LIMIT 1) paid WHERE (payload->>'credited_cents')::bigint > 0"
+    ).bind(bill).fetch_optional(&mut **tx).await?)
+}
+
+/// Include the active books in case a post is still in flight, and the
+/// original books if the company replaced a connection after posting.
+pub async fn credit_return_connections(
+    tx: &mut Tx,
+    bill: Uuid,
+    key: &str,
+) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM ledger_connections c LEFT JOIN ledger_links l
+           ON l.connection_id=c.id AND l.entity='credit_adjustment' AND l.payvy_id=$1
+         WHERE (c.status='active' AND l.error_code IS DISTINCT FROM 'not_supported')
+            OR (l.status='posted' AND l.external_key=$2) ORDER BY c.id",
+    )
+    .bind(bill)
+    .bind(key)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+pub async fn original_bill_post_date(
+    tx: &mut Tx,
+    connection: Uuid,
+    bill: Uuid,
+) -> anyhow::Result<Option<Option<chrono::NaiveDate>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT (payload->>'post_date')::date FROM events WHERE entity_id=$1
+         AND kind='ledger.bill_posted' AND payload->>'ledger_connection_id'=$2
+         AND payload->>'replay'='false' ORDER BY id LIMIT 1",
+    )
+    .bind(bill)
+    .bind(connection.to_string())
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 /// Claim due jobs for processing: they leave as `sending` in this

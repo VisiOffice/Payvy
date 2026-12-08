@@ -5,7 +5,7 @@ use payvy_domain::bills::credit_remaining;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, sqlx::FromRow)]
 pub struct Application {
     pub id: Uuid,
     pub bill_id: Uuid,
@@ -70,22 +70,105 @@ pub async fn read(
     .await?)
 }
 
-pub async fn unapplied_total(tx: &mut Tx, vendor: Uuid) -> anyhow::Result<i64> {
-    let amounts = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT c.amount_cents,coalesce(sum(a.amount_cents),0)::bigint FROM vendor_credits c
+#[derive(Serialize, sqlx::FromRow)]
+pub struct AvailableCredit {
+    pub credit_id: Uuid,
+    pub credit_number: String,
+    pub names_invoice_number: Option<String>,
+    pub remaining_cents: i64,
+}
+
+macro_rules! available_credits {
+    () => {
+        "SELECT c.vendor_id,c.id AS credit_id,c.credit_number,c.names_invoice_number,
+                c.amount_cents-coalesce(sum(a.amount_cents),0)::bigint AS remaining_cents
+         FROM vendor_credits c
          LEFT JOIN vendor_credit_applications a ON a.credit_id=c.id AND a.removed_at IS NULL
-         WHERE c.vendor_id=$1 AND c.voided_at IS NULL GROUP BY c.id",
-    )
-    .bind(vendor)
+         WHERE c.vendor_id=ANY($1) AND c.voided_at IS NULL
+         GROUP BY c.id HAVING c.amount_cents > coalesce(sum(a.amount_cents),0)"
+    };
+}
+
+pub async fn available(tx: &mut Tx, vendor: Uuid) -> anyhow::Result<Vec<AvailableCredit>> {
+    Ok(sqlx::query_as(concat!(
+        available_credits!(),
+        " ORDER BY c.credit_date,c.id"
+    ))
+    .bind([vendor])
     .fetch_all(&mut **tx)
-    .await?;
-    amounts
-        .into_iter()
-        .try_fold(0i64, |total, (amount, applied)| {
-            total
-                .checked_add(credit_remaining(amount, [applied]))
-                .ok_or_else(|| anyhow::anyhow!("vendor credit total exceeds the supported range"))
-        })
+    .await?)
+}
+
+pub async fn vendors_with_credit(
+    tx: &mut Tx,
+    vendors: &[Uuid],
+) -> anyhow::Result<std::collections::HashSet<Uuid>> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT DISTINCT vendor_id FROM (",
+        available_credits!(),
+        ") balances"
+    ))
+    .bind(vendors)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect())
+}
+
+pub fn total(credits: &[AvailableCredit]) -> anyhow::Result<i64> {
+    credits.iter().try_fold(0i64, |sum, c| {
+        sum.checked_add(c.remaining_cents)
+            .ok_or_else(|| anyhow::anyhow!("vendor credit total exceeds the supported range"))
+    })
+}
+
+pub async fn unapplied_total(tx: &mut Tx, vendor: Uuid) -> anyhow::Result<i64> {
+    total(&available(tx, vendor).await?)
+}
+
+#[derive(Deserialize, Serialize, sqlx::FromRow)]
+pub struct AppliedCredit {
+    pub credit_id: Uuid,
+    pub credit_number: String,
+    pub amount_cents: i64,
+}
+
+macro_rules! applied_to_bill_sql {
+    () => {
+        "SELECT c.id AS credit_id,c.credit_number,a.amount_cents
+        FROM vendor_credit_applications a JOIN vendor_credits c ON c.id=a.credit_id
+        WHERE a.bill_id=$1 AND a.removed_at IS NULL ORDER BY a.applied_at,a.id"
+    };
+}
+
+pub async fn applied_to_bill(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Vec<AppliedCredit>> {
+    Ok(sqlx::query_as(applied_to_bill_sql!())
+        .bind(bill)
+        .fetch_all(&mut **tx)
+        .await?)
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PaidApplications {
+    pub settlement: i64,
+    pub paid_on: NaiveDate,
+    #[sqlx(json)]
+    pub credits: Vec<AppliedCredit>,
+}
+
+/// Take the payment date, settlement identity and memo lines from one database
+/// snapshot so a return and repayment cannot mix facts from two payments.
+pub async fn paid_applications(
+    tx: &mut Tx,
+    bill: Uuid,
+) -> anyhow::Result<Option<PaidApplications>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT paid.id AS settlement, b.paid_on,
+                (SELECT coalesce(jsonb_agg(m),'[]') FROM (", applied_to_bill_sql!(), ") m) AS credits
+         FROM bills b CROSS JOIN LATERAL (
+             SELECT id FROM events WHERE entity_id=b.id AND kind='bill.paid' ORDER BY id DESC LIMIT 1
+         ) paid WHERE b.id=$1 AND b.state='paid'"
+    )).bind(bill).fetch_optional(&mut **tx).await?)
 }
 
 #[derive(Deserialize)]
@@ -147,31 +230,59 @@ pub async fn duplicate(
     .await?)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Apply {
+    pub credit_id: Uuid,
+    pub bill_id: Uuid,
+    pub amount_cents: i64,
+    pub request_id: Option<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct RequestedApplication {
+    pub credit_id: Uuid,
+    pub removed: bool,
+    #[sqlx(flatten)]
+    pub application: Application,
+}
+
+pub async fn requested_application(
+    tx: &mut Tx,
+    request_id: Uuid,
+) -> anyhow::Result<Option<RequestedApplication>> {
+    Ok(sqlx::query_as(
+        "SELECT credit_id, removed_at IS NOT NULL AS removed, id, bill_id, amount_cents,
+                applied_by, applied_at FROM vendor_credit_applications WHERE request_id=$1",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 pub async fn apply(
     tx: &mut Tx,
     org: Uuid,
-    credit: Uuid,
-    bill: Uuid,
-    amount: i64,
+    input: &Apply,
     actor: &str,
     at: DateTime<Utc>,
-) -> anyhow::Result<Uuid> {
-    let id = Uuid::new_v4();
-    sqlx::query(
+) -> anyhow::Result<Application> {
+    Ok(sqlx::query_as(
         "INSERT INTO vendor_credit_applications
-         (id,org_id,credit_id,bill_id,amount_cents,applied_by,applied_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+         (id,org_id,credit_id,bill_id,amount_cents,applied_by,applied_at,request_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         RETURNING id,bill_id,amount_cents,applied_by,applied_at",
     )
-    .bind(id)
+    .bind(Uuid::new_v4())
     .bind(org)
-    .bind(credit)
-    .bind(bill)
-    .bind(amount)
+    .bind(input.credit_id)
+    .bind(input.bill_id)
+    .bind(input.amount_cents)
     .bind(actor)
     .bind(at)
-    .execute(&mut **tx)
-    .await?;
-    Ok(id)
+    .bind(input.request_id)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 pub async fn live_application_ids(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Vec<Uuid>> {

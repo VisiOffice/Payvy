@@ -479,7 +479,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Approve,
-        input_schema: r#"{"type":"object","required":["credit_id","bill_id","amount_cents"],"properties":{"credit_id":{"type":"string","format":"uuid"},"bill_id":{"type":"string","format":"uuid"},"amount_cents":{"type":"integer","minimum":1}}}"#,
+        input_schema: r#"{"type":"object","required":["credit_id","bill_id","amount_cents"],"properties":{"credit_id":{"type":"string","format":"uuid"},"bill_id":{"type":"string","format":"uuid"},"amount_cents":{"type":"integer","minimum":1},"request_id":{"type":"string","format":"uuid","description":"Company-wide request ID. An exact retry returns the live application, including after release. A changed credit, bill or amount, or a removed application, conflicts."}}}"#,
     },
     CommandSpec {
         name: "credit.unapply",

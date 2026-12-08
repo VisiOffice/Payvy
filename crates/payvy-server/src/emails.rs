@@ -407,8 +407,8 @@ pub struct Remittance<'a> {
     pub method: &'a str,
     /// The date it was sent, charged, or recorded paid.
     pub on: chrono::NaiveDate,
-    pub invoice_number: &'a str,
-    pub invoice_date: chrono::NaiveDate,
+    pub invoice: Invoice,
+    pub other_invoices: Vec<Invoice>,
     pub bill_memo: Option<&'a str>,
     /// What the vendor sees on the bank transaction (bank kind only).
     pub bank_memo: Option<&'a str>,
@@ -416,20 +416,15 @@ pub struct Remittance<'a> {
     pub card_last_four: Option<&'a str>,
     /// What a person typed as the payment reference (outside kind only).
     pub reference: Option<&'a str>,
-    /// A dispute on this bill: (invoiced cents, withheld cents, reason).
-    pub dispute: Option<(i64, i64, &'a str)>,
-    /// Several invoices paid as one payment: (number, date, paid cents,
-    /// invoiced cents) per invoice. The single-invoice fields name the
-    /// first invoice and are unused in the body when this is set.
-    pub invoices: Option<&'a [GroupInvoice<'a>]>,
 }
 
-/// One invoice inside a payment that paid several together.
-pub struct GroupInvoice<'a> {
-    pub number: &'a str,
+pub struct Invoice {
+    pub number: String,
     pub date: chrono::NaiveDate,
     pub paid_cents: i64,
     pub invoiced_cents: i64,
+    pub credits: Vec<(String, i64)>,
+    pub dispute: Option<(i64, String)>,
 }
 
 /// The frame for mail that carries no link at all: the wordmark, the
@@ -467,13 +462,18 @@ fn row(label: &str, value: &str) -> String {
 /// A remittance advice: what was paid, how, when, and for which invoice.
 /// No account digits, no links, no ids, nothing about approvals.
 pub fn remittance(r: &Remittance<'_>) -> Mail {
-    let subject = match (r.kind, r.invoices) {
-        ("outside", _) => format!(
+    let grouped = !r.other_invoices.is_empty();
+    let subject = match r.kind {
+        "outside" => format!(
             "Invoice {} recorded as paid by {}",
-            r.invoice_number, r.company
+            r.invoice.number, r.company
         ),
-        (_, Some(invoices)) => format!("Payment from {}: {} invoices", r.company, invoices.len()),
-        _ => format!("Payment from {}: invoice {}", r.company, r.invoice_number),
+        _ if grouped => format!(
+            "Payment from {}: {} invoices",
+            r.company,
+            1 + r.other_invoices.len()
+        ),
+        _ => format!("Payment from {}: invoice {}", r.company, r.invoice.number),
     };
     let method = method_word(r.method);
     let mut lines: Vec<String> = Vec::new();
@@ -483,11 +483,6 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
         _ => format!("{} sent a payment to {}.", r.company, r.vendor),
     };
     lines.push(format!("Amount: {}", money(r.amount_cents)));
-    if let Some((invoiced, withheld, reason)) = r.dispute {
-        lines.push(format!("Invoiced: {}", money(invoiced)));
-        lines.push(format!("Withheld as disputed: {}", money(withheld)));
-        lines.push(format!("Dispute reason: {reason}"));
-    }
     match r.kind {
         "card" => {
             if let Some(last_four) = r.card_last_four.filter(|s| !s.is_empty()) {
@@ -507,32 +502,24 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
             lines.push(format!("Date sent: {}", day(r.on)));
         }
     }
-    match r.invoices {
-        Some(invoices) => {
-            for inv in invoices {
-                if inv.paid_cents < inv.invoiced_cents {
-                    lines.push(format!(
-                        "Invoice: {} dated {}: {} (of {} invoiced)",
-                        inv.number,
-                        day(inv.date),
-                        money(inv.paid_cents),
-                        money(inv.invoiced_cents)
-                    ));
-                } else {
-                    lines.push(format!(
-                        "Invoice: {} dated {}: {}",
-                        inv.number,
-                        day(inv.date),
-                        money(inv.paid_cents)
-                    ));
-                }
-            }
+    for inv in std::iter::once(&r.invoice).chain(&r.other_invoices) {
+        let mut heading = format!("Invoice: {} dated {}", inv.number, day(inv.date));
+        let adjusted = !inv.credits.is_empty() || inv.dispute.is_some();
+        if grouped && !adjusted {
+            heading.push_str(&format!(": {}", money(inv.paid_cents)));
         }
-        None => lines.push(format!(
-            "Invoice: {} dated {}",
-            r.invoice_number,
-            day(r.invoice_date)
-        )),
+        lines.push(heading);
+        if adjusted {
+            lines.push(format!("Invoiced: {}", money(inv.invoiced_cents)));
+            for (number, cents) in &inv.credits {
+                lines.push(format!("Credit: {number}, {}", money(*cents)));
+            }
+            if let Some((withheld, reason)) = &inv.dispute {
+                lines.push(format!("Withheld as disputed: {}", money(*withheld)));
+                lines.push(format!("Dispute reason: {reason}"));
+            }
+            lines.push(format!("Amount paid: {}", money(inv.paid_cents)));
+        }
     }
     if let Some(memo) = r.bill_memo {
         lines.push(format!("Invoice memo: {memo}"));
@@ -557,7 +544,7 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
     );
     for line in &lines {
         let (label, value) = line.split_once(": ").unwrap_or((line.as_str(), ""));
-        body.push_str(&row(label, &escape(value)));
+        body.push_str(&row(&escape(label), &escape(value)));
     }
     Mail {
         to: r.to.to_owned(),
@@ -570,7 +557,7 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
                 "{} · {} · invoice {}",
                 money(r.amount_cents),
                 method,
-                r.invoice_number
+                r.invoice.number
             )),
             &body,
         )),
@@ -839,14 +826,19 @@ mod tests {
                     amount_cents: 142_000,
                     method: "ach",
                     on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
-                    invoice_number: "INV-1042",
-                    invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                    invoice: Invoice {
+                        number: "INV-1042".into(),
+                        date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                        paid_cents: 142_000,
+                        invoiced_cents: 142_000,
+                        credits: Vec::new(),
+                        dispute: None,
+                    },
+                    other_invoices: Vec::new(),
                     bill_memo: Some("Monthly hauling"),
                     bank_memo: Some("Invoice INV-1042"),
                     card_last_four: None,
                     reference: None,
-                    dispute: None,
-                    invoices: None,
                 }),
             ),
         ] {
@@ -870,14 +862,19 @@ mod remittance_tests {
             amount_cents: 142_000,
             method: "ach",
             on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
-            invoice_number: "INV-1042",
-            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            invoice: Invoice {
+                number: "INV-1042".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                paid_cents: 142_000,
+                invoiced_cents: 142_000,
+                credits: Vec::new(),
+                dispute: None,
+            },
+            other_invoices: Vec::new(),
             bill_memo: Some("Monthly hauling"),
             bank_memo: Some("Invoice INV-1042"),
             card_last_four: None,
             reference: None,
-            dispute: None,
-            invoices: None,
         })
     }
 
@@ -915,14 +912,19 @@ mod remittance_tests {
             amount_cents: 5000,
             method: "card",
             on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
-            invoice_number: "INV-9",
-            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            invoice: Invoice {
+                number: "INV-9".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                paid_cents: 5000,
+                invoiced_cents: 5000,
+                credits: Vec::new(),
+                dispute: None,
+            },
+            other_invoices: Vec::new(),
             bill_memo: None,
             bank_memo: None,
             card_last_four: Some("4242"),
             reference: None,
-            dispute: None,
-            invoices: None,
         });
         assert!(card.text.contains("charged the card on file"));
         assert!(card.text.contains("ending 4242"));
@@ -936,14 +938,19 @@ mod remittance_tests {
             amount_cents: 5000,
             method: "check",
             on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
-            invoice_number: "INV-9",
-            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            invoice: Invoice {
+                number: "INV-9".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                paid_cents: 5000,
+                invoiced_cents: 5000,
+                credits: Vec::new(),
+                dispute: None,
+            },
+            other_invoices: Vec::new(),
             bill_memo: None,
             bank_memo: None,
             card_last_four: None,
             reference: Some("CHK-77"),
-            dispute: None,
-            invoices: None,
         });
         assert!(outside.subject.contains("recorded as paid"));
         assert!(outside.text.contains("recorded this invoice as paid"));
@@ -962,14 +969,19 @@ mod remittance_tests {
             amount_cents: 100,
             method: "ach",
             on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
-            invoice_number: "INV-1",
-            invoice_date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+            invoice: Invoice {
+                number: "INV-1".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                paid_cents: 100,
+                invoiced_cents: 100,
+                credits: Vec::new(),
+                dispute: None,
+            },
+            other_invoices: Vec::new(),
             bill_memo: Some("<i>note</i>"),
             bank_memo: Some("Invoice INV-1"),
             card_last_four: None,
             reference: None,
-            dispute: None,
-            invoices: None,
         });
         let html = escaped.html.unwrap();
         assert!(!html.contains("<script>"));

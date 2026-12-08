@@ -49,6 +49,7 @@ pub enum Code {
     Timeout,
     PaymentUnmapped,
     BillNotPosted,
+    Unsupported,
 }
 
 impl Code {
@@ -66,6 +67,7 @@ impl Code {
             Self::Timeout => "timeout",
             Self::PaymentUnmapped => "payment_unmapped",
             Self::BillNotPosted => "bill_not_posted",
+            Self::Unsupported => "not_supported",
         }
     }
 }
@@ -304,6 +306,23 @@ pub struct PaymentBody {
     pub amount: String,
 }
 
+/// A non-cash reduction of one posted bill. The bill owns the adjustment:
+/// voiding the bill also reverses the adjustment in the books.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreditAdjustment {
+    pub external_key: String,
+    pub bill_external_id: String,
+    pub paid_on: NaiveDate,
+    pub credits: Vec<CreditLine>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreditLine {
+    pub credit_id: Uuid,
+    pub credit_number: String,
+    pub amount_cents: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Defaults {
     pub expense_account_id: Option<String>,
@@ -513,6 +532,16 @@ pub trait Ledger: Send + Sync {
         body: &'a PaymentBody,
     ) -> Pin<Box<dyn Future<Output = Result<Posted, LedgerError>> + Send + 'a>>;
 
+    fn post_credit_adjustment<'a>(
+        &'a self,
+        body: &'a CreditAdjustment,
+    ) -> Pin<Box<dyn Future<Output = Result<Posted, LedgerError>> + Send + 'a>>;
+
+    fn void_credit_adjustment<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LedgerError>> + Send + 'a>>;
+
     /// Repeated voids of an existing record succeed without another reversal.
     /// An unknown record is refused.
     fn void_bill<'a>(
@@ -630,6 +659,28 @@ pub async fn submit_payment(
     }
 }
 
+pub async fn submit_credit_adjustment(
+    ledger: &dyn Ledger,
+    body: &CreditAdjustment,
+    existing: Option<&LinkView>,
+) -> Result<PostedOutcome, LedgerError> {
+    let hash = body_hash(body);
+    let (posted, replay) = match gate(existing, &hash, &body.external_key)? {
+        Gate::Replay(posted) => (posted, true),
+        Gate::Ready => (
+            send_post(ledger, Post::Credit(body))
+                .await
+                .map_err(|e| e.with_hash(hash.clone()))?,
+            false,
+        ),
+    };
+    Ok(PostedOutcome {
+        posted,
+        replay,
+        hash,
+    })
+}
+
 #[derive(Debug)]
 pub struct VoidFailure {
     /// How many leading payment ids this call voided before it stopped.
@@ -639,17 +690,31 @@ pub struct VoidFailure {
 
 /// Voids each posted payment, oldest first, then the bill.
 ///
-/// A bank return does not call the ledger on its own. The caller passes every
-/// payment link that is still posted, including a payment the bank later
-/// returned, so the books do not keep it against a voided bill. Reversing a
-/// return by itself is this same void of that one payment, and it waits for
-/// a real adapter.
+/// The caller passes every still-posted payment, including a returned
+/// payment whose reversal has not reached the books.
 ///
 /// If one payment void is refused, later payments and the bill stay posted.
 /// Payments already voided in this call stay voided.
 pub async fn void_posted(
     ledger: &dyn Ledger,
     bill_external_id: &str,
+    payment_external_ids: &[&str],
+) -> Result<usize, VoidFailure> {
+    void_with_payments(ledger, Void::Bill(bill_external_id), payment_external_ids).await
+}
+
+/// Unwind a credited settlement, keeping its invoice open for repayment.
+pub async fn reverse_credit_settlement(
+    ledger: &dyn Ledger,
+    adjustment_id: &str,
+    payment_id: Option<&str>,
+) -> Result<usize, VoidFailure> {
+    void_with_payments(ledger, Void::Credit(adjustment_id), payment_id.as_slice()).await
+}
+
+async fn void_with_payments(
+    ledger: &dyn Ledger,
+    record: Void<'_>,
     payment_external_ids: &[&str],
 ) -> Result<usize, VoidFailure> {
     let mut voided = 0;
@@ -662,7 +727,7 @@ pub async fn void_posted(
         }
         voided += 1;
     }
-    if let Err(error) = send_void(ledger, Void::Bill(bill_external_id)).await {
+    if let Err(error) = send_void(ledger, record).await {
         return Err(VoidFailure {
             payments_voided: voided,
             error,
@@ -1141,10 +1206,12 @@ fn date_field(value: &Value, key: &str) -> Option<NaiveDate> {
 enum Post<'a> {
     Bill(&'a BillBody),
     Payment(&'a PaymentBody),
+    Credit(&'a CreditAdjustment),
 }
 
 #[derive(Clone, Copy)]
 enum Void<'a> {
+    Credit(&'a str),
     Bill(&'a str),
     Payment(&'a str),
 }
@@ -1155,6 +1222,7 @@ async fn send_post(ledger: &dyn Ledger, op: Post<'_>) -> Result<Posted, LedgerEr
         let pending = match op {
             Post::Bill(body) => ledger.post_bill(body),
             Post::Payment(body) => ledger.post_payment(body),
+            Post::Credit(body) => ledger.post_credit_adjustment(body),
         };
         match wait_for(pending).await {
             Ok(posted) => return Ok(posted),
@@ -1173,6 +1241,7 @@ async fn send_void(ledger: &dyn Ledger, op: Void<'_>) -> Result<(), LedgerError>
     for attempt in 1..=CONCURRENCY_ATTEMPTS {
         let pending = match op {
             Void::Bill(id) => ledger.void_bill(id),
+            Void::Credit(id) => ledger.void_credit_adjustment(id),
             Void::Payment(id) => ledger.void_payment(id),
         };
         match wait_for(pending).await {

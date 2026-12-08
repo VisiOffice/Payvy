@@ -8,12 +8,14 @@ use payvy_server::auth::Auth;
 use payvy_server::commands::CommandError;
 use payvy_server::mailer::Mailer;
 use payvy_server::{Bank, secrets::Sealer};
-use payvy_store::{self as store, DEFAULT_ORG, NewLedgerConnection, NewLedgerRecord};
+use payvy_store::{self as store, DEFAULT_ORG};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod common;
+#[path = "common/ledger.rs"]
+mod ledger_fixture;
 use common::{TestDb, agent, commit, confirm, person};
 
 fn with_fake(db: &TestDb) -> (payvy_server::AppState, FakeLedger) {
@@ -55,76 +57,7 @@ async fn connected(db: &TestDb, state: &payvy_server::AppState, post_when: &str)
         .unwrap()
         .to_owned();
     let vendor_id = Uuid::parse_str(&vendor).unwrap();
-    let now = *db.clock.lock().unwrap();
-    let connection = Uuid::new_v4();
-    let sealed = Sealer::from_hex(&"ab".repeat(32))
-        .unwrap()
-        .seal(
-            DEFAULT_ORG,
-            &payvy_ledger::seal_purpose("netsuite"),
-            "unused",
-        )
-        .unwrap();
-    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
-    store::insert_ledger_connection(
-        &mut tx,
-        DEFAULT_ORG,
-        &NewLedgerConnection {
-            id: connection,
-            origin: None,
-            provider: "netsuite",
-            environment: "production",
-            account_id: "1234567",
-            subsidiary_id: Some("1"),
-            subsidiary_name: Some("Main"),
-            currency: "USD",
-            status: "active",
-            auth_kind: "client_credentials",
-            token_sealed: &sealed,
-            post_when,
-            ap_account_id: Some("25"),
-            defaults: &json!({ "expense_account_id": "65" }),
-            bank_account_map: &json!({}),
-            created_at: now,
-            created_by: "ada",
-        },
-    )
-    .await
-    .unwrap();
-    store::put_ledger_link(
-        &mut tx,
-        DEFAULT_ORG,
-        &store::PutLedgerLink {
-            connection_id: connection,
-            entity: "vendor",
-            payvy_id: vendor_id,
-            external_id: Some("77"),
-            external_key: "vendor",
-            status: "linked",
-            error_code: None,
-            error_detail: None,
-            request_hash: None,
-            posted_at: None,
-        },
-    )
-    .await
-    .unwrap();
-    store::insert_ledger_record(
-        &mut tx,
-        DEFAULT_ORG,
-        &NewLedgerRecord {
-            connection_id: connection,
-            kind: "account",
-            external_id: "65",
-            name: "Repairs",
-            parent_external_id: None,
-            inactive: false,
-            detail: &json!({ "type": "expense" }),
-        },
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    ledger_fixture::connect(db, state, vendor_id, post_when).await;
     vendor_id
 }
 
@@ -686,5 +619,102 @@ async fn an_outage_does_not_kill_the_job() {
         "posted once the ledger returned: {:?}",
         fake.calls()
     );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_credit_closes_the_posted_bill_and_replays_once() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, fake) = with_fake(&db);
+    let vendor = connected(&db, &state, "payment").await;
+    let who = person("ada");
+    confirm(
+        &state,
+        &who,
+        "ledger.configure",
+        json!({"bank_account_map":{"ach":"900"}}),
+    )
+    .await
+    .unwrap();
+    let bill = invoice(&state, vendor, "ADJ-1").await;
+    let credit = commit(
+        &state,
+        &who,
+        "credit.create",
+        json!({"vendor_id":vendor,"credit_number":"CM-1",
+        "credit_date":"2027-01-15","amount_cents":2400}),
+    )
+    .await
+    .unwrap();
+    commit(
+        &state,
+        &who,
+        "credit.apply",
+        json!({"bill_id":bill,"credit_id":credit["result"]["credit"]["id"],"amount_cents":2000}),
+    )
+    .await
+    .unwrap();
+    confirm(&state, &who, "bill.release", json!({"bill_id":bill}))
+        .await
+        .unwrap();
+    confirm(
+        &state,
+        &who,
+        "bill.mark_paid",
+        json!({"bill_id":bill,"method":"ach","paid_on":"2027-01-20"}),
+    )
+    .await
+    .unwrap();
+
+    payvy_server::ledger_worker::tick(&state).await.unwrap();
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let connection = store::active_ledger_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let bill_link = store::ledger_link_read(&mut tx, connection.id, "bill", bill)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let external = bill_link.external_id.unwrap();
+    // Invoiced 10,000 minus the outside payment of 8,000.
+    assert_eq!(fake.open_balance_cents(&external), 2000);
+    payvy_server::ledger_worker::tick(&state).await.unwrap();
+    assert_eq!(fake.open_balance_cents(&external), 0);
+    let calls = fake.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("post_credit_adjustment "))
+    );
+    // The manual bill replay also rechecks the adjustment with the worker.
+    commit(&state, &who, "ledger.post_bill", json!({"bill_id":bill}))
+        .await
+        .unwrap();
+    payvy_server::ledger_worker::tick(&state).await.unwrap();
+    assert_eq!(fake.calls(), calls);
+    assert_eq!(fake.open_balance_cents(&external), 0);
+    // Exercise 0070's schema changes with an eligible bill present. Running
+    // the migration must leave posting entirely to the command and worker.
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    sqlx::query("DROP INDEX ledger_jobs_one_credit_adjustment")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../payvy-store/migrations/0070_ledger_credit_adjustments.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger_jobs WHERE status='pending'")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+    tx.rollback().await.unwrap();
     db.drop().await;
 }
