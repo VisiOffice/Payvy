@@ -84,6 +84,14 @@ is provided in this first version.
 ## Remittance emails to vendors
 
 A remittance tells a vendor what was paid, how, when, and for which invoice.
+For a short payment it shows the invoiced amount, each applied credit memo's
+number and amount, any amount withheld as disputed and its reason, and the
+amount paid. For a grouped payment, each invoice has its own breakdown and the
+invoice payments sum to the group total. Both the text and HTML contain the
+same figures.
+The remittance uses the dispute and live credits at delivery time, and vendor
+payment history uses them when someone reads the outside-paid amount.
+Typed values are escaped in HTML.
 It is off by default, company-wide (`remittance.configure`, person-only Admin,
 in **Settings → Notifications**, beside the workflow notices), with an optional
 **reply-to** so a vendor's reply reaches the company's AP inbox. One email goes
@@ -159,5 +167,3 @@ open bills (no newest-N cutoff), handles time-based workflow transitions, and
 sends at most 50 notices per company per pass with five concurrent provider calls.
 A large backlog or a slow sender can take multiple passes. Deploy the backend and
 migration before the frontend, verify the sender, then enable notices per company.
-
-When a bill was paid with a dispute open, the remittance adds the invoiced amount, the amount paid, the amount withheld and the dispute reason. See `docs/disputes.md`.

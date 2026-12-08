@@ -56,16 +56,16 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
         claimed_total += claimed.len();
         for job in claimed {
             let result = commands::execute_job(state, org, &job).await;
-            let mut tx = state.store.begin(org).await?;
             match result {
-                Ok(commands::JobOutcome::Done) => {
-                    store::finish_ledger_job(&mut tx, job.id, (state.clock)()).await?
-                }
+                Ok(commands::JobOutcome::Done) => {}
                 Ok(commands::JobOutcome::Defer) => {
+                    let mut tx = state.store.begin(org).await?;
                     let when = (state.clock)() + chrono::Duration::minutes(15);
-                    store::defer_ledger_job(&mut tx, job.id, when, (state.clock)()).await?
+                    store::defer_ledger_job(&mut tx, job.id, when, (state.clock)()).await?;
+                    tx.commit().await?;
                 }
                 Err(e) => {
+                    let mut tx = state.store.begin(org).await?;
                     let message = e.to_string();
                     let message: String = message.chars().take(300).collect();
                     store::fail_ledger_job(
@@ -76,9 +76,9 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
                         transient(&e),
                     )
                     .await?;
+                    tx.commit().await?;
                 }
             }
-            tx.commit().await?;
         }
     }
     Ok(claimed_total)

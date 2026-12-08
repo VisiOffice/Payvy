@@ -47,6 +47,7 @@ async fn post_bill_at(
     bill_id: Uuid,
     post_date: Option<chrono::NaiveDate>,
 ) -> Result<Value, CommandError> {
+    store::lock_ledger_postings(&mut cx.tx, bill_id).await?;
     let input = BillId { bill_id };
     let connection = connection_read(cx).await?;
     let adapter = adapter_for(cx, &connection).await?;
@@ -83,6 +84,17 @@ async fn post_bill_at(
             .map(|s| s.ledger_segment_ids)
             .unwrap_or_default(),
         None => Vec::new(),
+    };
+    let adjustment =
+        store::ledger_link_read(&mut cx.tx, connection.id, "credit_adjustment", bill.id).await?;
+    // A second settlement changes the date of its own postings. The invoice
+    // in these books retains the issue date of its original posting.
+    let post_date = if adjustment.is_some() {
+        store::original_bill_post_date(&mut cx.tx, connection.id, bill.id)
+            .await?
+            .unwrap_or(post_date)
+    } else {
+        post_date
     };
     let draft = payvy_ledger::BillDraft {
         site_segment_ids,
@@ -178,12 +190,138 @@ async fn post_bill_at(
             "external_key": outcome.posted.external_key,
             "replay": outcome.replay,
             "document_link": document_link,
+            "ledger_connection_id": connection.id,
+            "post_date": post_date,
         }),
     )
     .await?;
     let mut out = posted_json(&outcome);
     out["document_link"] = json!(document_link);
+    if bill.state == State::Paid
+        && !unsupported_adjustment(adjustment.as_ref())
+        && !store::credits::live_application_ids(&mut cx.tx, bill.id)
+            .await?
+            .is_empty()
+    {
+        enqueue(cx, "post_credit_adjustment", Some(bill.id), None, json!({})).await?;
+    }
     Ok(out)
+}
+
+fn adjustment_key(bill: Uuid, settlement: i64) -> String {
+    format!("payvy:bill-credit:{bill}:{settlement}")
+}
+
+fn unsupported_adjustment(link: Option<&store::LedgerLink>) -> bool {
+    link.is_some_and(|l| {
+        l.status == "error"
+            && l.error_code.as_deref() == Some(payvy_ledger::Code::Unsupported.as_str())
+    })
+}
+
+/// Post only the applied memo amounts. Disputes stay outstanding in the ledger.
+async fn post_credit_adjustment(
+    cx: &mut Cx<'_>,
+    bill_id: Uuid,
+) -> Result<JobOutcome, CommandError> {
+    store::lock_ledger_postings(&mut cx.tx, bill_id).await?;
+    let Some(paid) = store::credits::paid_applications(&mut cx.tx, bill_id).await? else {
+        return Ok(JobOutcome::Done);
+    };
+    if paid.credits.is_empty() {
+        return Ok(JobOutcome::Done);
+    }
+    let connection = connection_read(cx).await?;
+    let bill_link = store::ledger_link_read(&mut cx.tx, connection.id, "bill", bill_id).await?;
+    let Some(external) = bill_link
+        .filter(|link| link.status == "posted")
+        .and_then(|link| link.external_id)
+    else {
+        // The bill was voided or the company changed books. A fresh bill
+        // post on the new connection will queue its own adjustment.
+        return Ok(JobOutcome::Done);
+    };
+    let body = payvy_ledger::CreditAdjustment {
+        external_key: adjustment_key(bill_id, paid.settlement),
+        bill_external_id: external,
+        paid_on: paid.paid_on,
+        credits: paid
+            .credits
+            .into_iter()
+            .map(|c| payvy_ledger::CreditLine {
+                credit_id: c.credit_id,
+                credit_number: c.credit_number,
+                amount_cents: c.amount_cents,
+            })
+            .collect(),
+    };
+    let existing =
+        store::ledger_link_read(&mut cx.tx, connection.id, "credit_adjustment", bill_id).await?;
+    if unsupported_adjustment(existing.as_ref()) {
+        return Ok(JobOutcome::Done);
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|link| link.status == "posted" && link.external_key != body.external_key)
+    {
+        // The return job owns the old receipt, even if the bill has already been paid again.
+        return Ok(JobOutcome::Defer);
+    }
+    let view = existing
+        .as_ref()
+        .filter(|link| link.external_key == body.external_key)
+        .map(view_of)
+        .transpose()?;
+    let adapter = adapter_for(cx, &connection).await?;
+    let outcome =
+        match payvy_ledger::submit_credit_adjustment(adapter.get(), &body, view.as_ref()).await {
+            Ok(outcome) => outcome,
+            Err(error) if error.code == payvy_ledger::Code::Unsupported => {
+                record_ledger_error(
+                    cx,
+                    connection.id,
+                    "credit_adjustment",
+                    bill_id,
+                    &body.external_key,
+                    &error,
+                )
+                .await?;
+                return Ok(JobOutcome::Done);
+            }
+            Err(error) => {
+                return record_failure(
+                    cx,
+                    connection.id,
+                    "credit_adjustment",
+                    bill_id,
+                    &body.external_key,
+                    PrepareError::Ledger(error),
+                )
+                .await;
+            }
+        };
+    if !outcome.replay {
+        store::put_ledger_link(
+            &mut cx.tx,
+            cx.org,
+            &store::PutLedgerLink {
+                connection_id: connection.id,
+                entity: "credit_adjustment",
+                payvy_id: bill_id,
+                external_id: Some(&outcome.posted.external_id),
+                external_key: &body.external_key,
+                status: "posted",
+                error_code: None,
+                error_detail: None,
+                request_hash: Some(&outcome.hash),
+                posted_at: Some(cx.now),
+            },
+        )
+        .await?;
+        cx.emit("ledger.credit_adjustment_posted", bill_id,
+            json!({"bill_id":bill_id, "credits":body.credits,"external_id":outcome.posted.external_id})).await?;
+    }
+    Ok(JobOutcome::Done)
 }
 
 pub async fn post_payment(cx: &mut Cx<'_>, input: PaymentId) -> Result<Value, CommandError> {
@@ -273,6 +411,7 @@ pub async fn post_payment(cx: &mut Cx<'_>, input: PaymentId) -> Result<Value, Co
 }
 
 pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError> {
+    store::lock_ledger_postings(&mut cx.tx, input.bill_id).await?;
     let connection = connection_read(cx).await?;
     let adapter = adapter_for(cx, &connection).await?;
     let bill = store::get_bill_read(&mut cx.tx, input.bill_id)
@@ -281,9 +420,8 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
     let bill_link = store::ledger_link_read(&mut cx.tx, connection.id, "bill", bill.id).await?;
     let bill_view = bill_link.as_ref().map(view_of).transpose()?;
     let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
-    // A bank return does not call the ledger. The poller only changes the
-    // payment row. Every link that is still posted is voided here, including
-    // a payment the bank later returned. bill_payments is newest first.
+    // Include every still-posted payment, even a bank return whose
+    // reversal has not reached these books. bill_payments is newest first.
     let mut posted_payments: Vec<(Uuid, String)> = Vec::new();
     for payment in payments.iter().rev() {
         let Some(link) =
@@ -343,6 +481,23 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
                     }
                     store::mark_ledger_link_voided(&mut cx.tx, connection.id, "bill", bill.id)
                         .await?;
+                    if store::ledger_link_read(
+                        &mut cx.tx,
+                        connection.id,
+                        "credit_adjustment",
+                        bill.id,
+                    )
+                    .await?
+                    .is_some_and(|link| link.status == "posted")
+                    {
+                        store::mark_ledger_link_voided(
+                            &mut cx.tx,
+                            connection.id,
+                            "credit_adjustment",
+                            bill.id,
+                        )
+                        .await?;
+                    }
                     cx.emit(
                         "ledger.voided",
                         bill.id,
@@ -446,18 +601,30 @@ fn posted_json(outcome: &PostedOutcome) -> Value {
 
 /// Saves the refusal on the link when the post is not already settled, then
 /// returns it. The dispatcher commits that row.
-async fn record_failure(
+async fn record_failure<T>(
     cx: &mut Cx<'_>,
     connection_id: Uuid,
     entity: &str,
     payvy_id: Uuid,
     external_key: &str,
     error: PrepareError,
-) -> Result<Value, CommandError> {
+) -> Result<T, CommandError> {
     let error = match error {
         PrepareError::Invalid(message) => return Err(CommandError::Invalid(message)),
         PrepareError::Ledger(error) => error,
     };
+    record_ledger_error(cx, connection_id, entity, payvy_id, external_key, &error).await?;
+    Err(ledger_error(error))
+}
+
+async fn record_ledger_error(
+    cx: &mut Cx<'_>,
+    connection_id: Uuid,
+    entity: &str,
+    payvy_id: Uuid,
+    external_key: &str,
+    error: &LedgerError,
+) -> Result<(), CommandError> {
     if error.write_link {
         store::put_ledger_link(
             &mut cx.tx,
@@ -477,10 +644,13 @@ async fn record_failure(
         )
         .await?;
     }
-    let kind = if entity == "payment" {
-        "ledger.payment_failed"
-    } else {
-        "ledger.bill_failed"
+    let kind = match entity {
+        "payment" => "ledger.payment_failed",
+        "credit_adjustment" if error.code == payvy_ledger::Code::Unsupported => {
+            "ledger.credit_adjustment_not_supported"
+        }
+        "credit_adjustment" => "ledger.credit_adjustment_failed",
+        _ => "ledger.bill_failed",
     };
     let mut payload = json!({
         "error_code": error.code.as_str(),
@@ -491,8 +661,7 @@ async fn record_failure(
     } else {
         "bill_id"
     }] = json!(payvy_id);
-    cx.emit(kind, payvy_id, payload).await?;
-    Err(ledger_error(error))
+    cx.emit(kind, payvy_id, payload).await
 }
 
 fn prepare_error(error: PrepareError) -> CommandError {
@@ -1073,6 +1242,108 @@ pub async fn on_bill_progressed(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<(), Co
     Ok(())
 }
 
+/// Capture the settlement in the return transaction. A later payment may
+/// already be current by the time the worker gets to this reversal.
+pub async fn on_payment_returned(cx: &mut Cx<'_>, bill: Uuid) -> Result<(), CommandError> {
+    let Some(paid) = store::credit_settlement(&mut cx.tx, bill).await? else {
+        return Ok(());
+    };
+    let key = adjustment_key(bill, paid.event_id);
+    let connections = store::credit_return_connections(&mut cx.tx, bill, &key).await?;
+    if !connections.is_empty() {
+        enqueue(
+            cx,
+            "reverse_credit_adjustment",
+            Some(bill),
+            Some(paid.payment_id),
+            json!({"external_key": key, "connections": connections}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CreditReturn {
+    external_key: String,
+    connections: Vec<Uuid>,
+}
+
+async fn reverse_credit_adjustment(
+    cx: &mut Cx<'_>,
+    job: &store::LedgerJob,
+) -> Result<(), CommandError> {
+    let bill = job.bill_id.ok_or(CommandError::NotFound("job bill"))?;
+    let payment = job
+        .payment_id
+        .ok_or(CommandError::NotFound("job payment"))?;
+    let returned: CreditReturn = super::parse(&job.payload)?;
+    store::lock_ledger_postings(&mut cx.tx, bill).await?;
+    for connection_id in returned.connections {
+        let link =
+            store::ledger_link_read(&mut cx.tx, connection_id, "credit_adjustment", bill).await?;
+        if let Some(link) =
+            link.filter(|l| l.status == "posted" && l.external_key == returned.external_key)
+        {
+            reverse_posted_credit(cx, link, payment).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn reverse_posted_credit(
+    cx: &mut Cx<'_>,
+    link: store::LedgerLink,
+    payment: Uuid,
+) -> Result<(), CommandError> {
+    let bill = link.payvy_id;
+    let connection_id = link.connection_id;
+    let external = link
+        .external_id
+        .ok_or(CommandError::NotFound("posted adjustment ledger ID"))?;
+    let payment_link =
+        store::ledger_link_read(&mut cx.tx, connection_id, "payment", payment).await?;
+    let payment_external = payment_link
+        .filter(|l| l.status == "posted")
+        .and_then(|l| l.external_id);
+    let connection = store::ledger_connection_by_id(&mut cx.tx, connection_id)
+        .await?
+        .ok_or(CommandError::NotFound("ledger connection"))?;
+    let adapter = adapter_for(cx, &connection).await?;
+    let reversal = payvy_ledger::reverse_credit_settlement(
+        adapter.get(),
+        &external,
+        payment_external.as_deref(),
+    )
+    .await;
+    let payments_voided = match &reversal {
+        Ok(count) => *count,
+        Err(failure) => failure.payments_voided,
+    };
+    if payments_voided == 1 {
+        store::mark_ledger_link_voided(&mut cx.tx, connection_id, "payment", payment).await?;
+    }
+    if let Err(failure) = reversal {
+        store::note_ledger_link_error(
+            &mut cx.tx,
+            connection_id,
+            "credit_adjustment",
+            bill,
+            failure.error.code.as_str(),
+            &failure.error.detail,
+        )
+        .await?;
+        return Err(ledger_error(failure.error));
+    }
+    store::mark_ledger_link_voided(&mut cx.tx, connection_id, "credit_adjustment", bill).await?;
+    cx.emit(
+        "ledger.credit_adjustment_reversed",
+        bill,
+        json!({"bill_id":bill, "external_id":external,"external_key":link.external_key}),
+    )
+    .await
+}
+
 /// A bank payment was sent: queue the bill's post first (in both modes;
 /// at payment it carries the payment date), then the payment's.
 pub async fn on_payment_sent(
@@ -1105,11 +1376,11 @@ pub async fn on_payment_sent(
 }
 
 /// A bill was paid outside Payvy: queue its bill post, and a payment leg
-/// keyed by the bill (it has no Payvy payment row), paid on the given
-/// date by the given method.
+/// identified by the bill or by the credited card settlement that paid it.
 pub async fn on_outside_payment(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
+    payment_id: Uuid,
     method: &str,
     paid_on: chrono::NaiveDate,
     reference: Option<&str>,
@@ -1130,7 +1401,7 @@ pub async fn on_outside_payment(
         cx,
         "post_payment",
         Some(bill.id),
-        Some(bill.id),
+        Some(payment_id),
         json!({ "outside": true, "method": method, "tran_date": paid_on, "reference": reference }),
     )
     .await?;
@@ -1186,23 +1457,50 @@ async fn set_bank_reference_now(
     Ok(())
 }
 
-/// The payment leg of a bill paid outside Payvy: drawn on the ledger
-/// account the bank map names for its method ("ach", "check", …), keyed
-/// by the bill. An unmapped method is recorded on its link, not hidden.
-async fn post_outside_leg(
-    cx: &mut Cx<'_>,
-    connection: &store::LedgerConnection,
-    bill: &store::Bill,
-    method: &str,
-    tran_date: chrono::NaiveDate,
-    reference: Option<&str>,
-) -> Result<Value, CommandError> {
-    let adapter = adapter_for(cx, connection).await?;
+/// A credited card leg has its own settlement key and can be returned while
+/// the job is waiting. Other outside payments retain the bill's payment key.
+async fn post_outside_leg(cx: &mut Cx<'_>, job: &store::LedgerJob) -> Result<(), CommandError> {
+    let bill_id = job.bill_id.ok_or(CommandError::NotFound("job bill"))?;
+    let payment_id = job
+        .payment_id
+        .ok_or(CommandError::NotFound("job payment"))?;
+    if payment_id != bill_id {
+        store::lock_ledger_postings(&mut cx.tx, bill_id).await?;
+    }
+    let bill = store::get_bill_read(&mut cx.tx, bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    let payable_cents = if payment_id == bill_id {
+        super::bills::payable(cx, bill.id, bill.amount_cents)
+            .await?
+            .payable_cents
+    } else {
+        let paid = store::credit_settlement(&mut cx.tx, bill_id).await?;
+        let Some(paid) = paid.filter(|s| s.payment_id == payment_id && bill.state == State::Paid)
+        else {
+            return Ok(());
+        };
+        paid.amount_cents
+    };
+    let method = job
+        .payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("other");
+    let tran_date = job
+        .payload
+        .get("tran_date")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(cx.today());
+    let reference = job.payload.get("reference").and_then(Value::as_str);
+    let connection = connection_read(cx).await?;
+    let adapter = adapter_for(cx, &connection).await?;
     let vendor = vendor_external(
         store::ledger_link_read(&mut cx.tx, connection.id, "vendor", bill.vendor_id).await?,
     );
     let records = store::ledger_records(&mut cx.tx, connection.id).await?;
-    let books = books_for(connection, &records, &vendor);
+    let books = books_for(&connection, &records, &vendor);
     let bill_link = store::ledger_link_read(&mut cx.tx, connection.id, "bill", bill.id).await?;
     let bill_external_id = bill_link
         .filter(|link| link.status == "posted")
@@ -1214,14 +1512,8 @@ async fn post_outside_leg(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    // The books record what was paid (the payable amount); the bill
-    // itself posts at the invoiced amount, so a withheld dispute stays
-    // visible as a balance in the books until it is settled there.
-    let payable_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
-        .await?
-        .payable_cents;
     let draft = payvy_ledger::PaymentDraft {
-        payment_id: bill.id,
+        payment_id,
         amount_cents: payable_cents,
         tran_date,
         memo: method.to_owned(),
@@ -1229,15 +1521,16 @@ async fn post_outside_leg(
         bill_external_id,
         vendor_external_id: vendor,
     };
-    let existing = store::ledger_link_read(&mut cx.tx, connection.id, "payment", bill.id).await?;
+    let existing =
+        store::ledger_link_read(&mut cx.tx, connection.id, "payment", payment_id).await?;
     let view = existing.as_ref().map(view_of).transpose()?;
-    let key = payvy_ledger::payment_key(bill.id);
+    let key = payvy_ledger::payment_key(payment_id);
     let submitted =
         payvy_ledger::submit_payment(adapter.get(), &books, &draft, view.as_ref()).await;
     let outcome = match submitted {
         Ok(outcome) => outcome,
         Err(error) => {
-            return record_failure(cx, connection.id, "payment", bill.id, &key, error).await;
+            return record_failure(cx, connection.id, "payment", payment_id, &key, error).await;
         }
     };
     if !outcome.replay {
@@ -1247,7 +1540,7 @@ async fn post_outside_leg(
             &store::PutLedgerLink {
                 connection_id: connection.id,
                 entity: "payment",
-                payvy_id: bill.id,
+                payvy_id: payment_id,
                 external_id: Some(&outcome.posted.external_id),
                 external_key: &outcome.posted.external_key,
                 status: "posted",
@@ -1262,15 +1555,15 @@ async fn post_outside_leg(
     cx.emit(
         "ledger.payment_posted",
         bill.id,
-        json!({ "payment_id": bill.id, "bill_id": bill.id, "outside": true,
+        json!({ "payment_id": payment_id, "bill_id": bill.id, "outside": true,
                 "external_id": outcome.posted.external_id,
                 "external_key": outcome.posted.external_key, "replay": outcome.replay }),
     )
     .await?;
     if let Some(reference) = reference {
-        set_bank_reference_now(cx, connection, bill.id, reference).await?;
+        set_bank_reference_now(cx, &connection, payment_id, reference).await?;
     }
-    Ok(posted_json(&outcome))
+    Ok(())
 }
 
 /// What an approval-mode post job should do with its bill right now,
@@ -1326,7 +1619,8 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
 }
 
 /// Run one queued job in a fresh command transaction (the worker's
-/// entry point). The job's own outcome is the caller's to record.
+/// entry point). Commit completion with its receipts so a later bill replay
+/// can enqueue work as soon as it observes those receipts.
 pub async fn execute_job(
     state: &crate::AppState,
     org: Uuid,
@@ -1364,6 +1658,9 @@ pub async fn execute_job(
         txt_resolver: state.txt_resolver.as_ref(),
     };
     let result = run_job(&mut cx, job).await;
+    if matches!(result, Ok(JobOutcome::Done)) {
+        store::finish_ledger_job(&mut cx.tx, job.id, cx.now).await?;
+    }
     let Cx { tx, .. } = cx;
     match result {
         Ok(outcome) => {
@@ -1418,26 +1715,16 @@ async fn run_job(cx: &mut Cx<'_>, job: &store::LedgerJob) -> Result<JobOutcome, 
             post_bill_at(cx, bill_id, post_date).await?;
             Ok(JobOutcome::Done)
         }
+        "post_credit_adjustment" => {
+            post_credit_adjustment(cx, job.bill_id.ok_or(CommandError::NotFound("job bill"))?).await
+        }
+        "reverse_credit_adjustment" => {
+            reverse_credit_adjustment(cx, job).await?;
+            Ok(JobOutcome::Done)
+        }
         "post_payment" => {
             if job.payload.get("outside").and_then(Value::as_bool) == Some(true) {
-                let bill_id = job.bill_id.ok_or(CommandError::NotFound("job bill"))?;
-                let bill = store::get_bill_read(&mut cx.tx, bill_id)
-                    .await?
-                    .ok_or(CommandError::NotFound("bill"))?;
-                let connection = connection_read(cx).await?;
-                let method = job
-                    .payload
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("other");
-                let tran_date = job
-                    .payload
-                    .get("tran_date")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cx.today());
-                let reference = job.payload.get("reference").and_then(Value::as_str);
-                post_outside_leg(cx, &connection, &bill, method, tran_date, reference).await?;
+                post_outside_leg(cx, job).await?;
                 Ok(JobOutcome::Done)
             } else {
                 let payment_id = job

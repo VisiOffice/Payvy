@@ -22,14 +22,6 @@ pub struct List {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Apply {
-    credit_id: Uuid,
-    bill_id: Uuid,
-    amount_cents: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Unapply {
     application_id: Uuid,
 }
@@ -129,7 +121,36 @@ async fn editable_bill(cx: &mut Cx<'_>, id: Uuid) -> Result<store::Bill, Command
     Ok(bill)
 }
 
-pub async fn apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, CommandError> {
+pub async fn apply(cx: &mut Cx<'_>, input: db::Apply) -> Result<Value, CommandError> {
+    if let Some(request) = input.request_id
+        && let Some(previous) = db::requested_application(&mut cx.tx, request).await?
+    {
+        let application = previous.application;
+        let mut differences = Vec::new();
+        if previous.credit_id != input.credit_id {
+            differences.push("credit_id");
+        }
+        if application.bill_id != input.bill_id {
+            differences.push("bill_id");
+        }
+        if application.amount_cents != input.amount_cents {
+            differences.push("amount_cents");
+        }
+        if !differences.is_empty() {
+            return Err(CommandError::Conflict(format!(
+                "this request was already used with different {}",
+                differences.join(", ")
+            )));
+        }
+        if previous.removed {
+            return Err(CommandError::Conflict(
+                "this request was already used for an application that has since been removed"
+                    .into(),
+            ));
+        }
+        let credit = read(cx, input.credit_id).await?;
+        return Ok(json!({"credit": state(&credit), "application": application}));
+    }
     let credit = read(cx, input.credit_id).await?;
     if credit.voided_at.is_some() {
         return Err(CommandError::Conflict("this credit was voided".into()));
@@ -152,27 +173,22 @@ pub async fn apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, CommandError>
         .payable_cents;
     validate_credit_application(input.amount_cents, credit.remaining(), payable)
         .map_err(|e| CommandError::Invalid(e.into()))?;
-    let id = db::apply(
-        &mut cx.tx,
-        cx.org,
-        credit.id,
-        bill.id,
-        input.amount_cents,
-        &cx.actor.name,
-        cx.now,
-    )
-    .await?;
+    let application = db::apply(&mut cx.tx, cx.org, &input, &cx.actor.name, cx.now).await?;
     let target = bills::payable(cx, bill.id, bill.amount_cents)
         .await?
         .payable_cents;
     purchase_orders::resize_allocations(cx, &bill, target, "vendor credit applied").await?;
     let payload = json!({ "credit_id": credit.id, "credit_number": credit.credit_number,
-        "bill_id": bill.id, "application_id": id,
+        "bill_id": bill.id, "application_id": application.id,
         "amount_cents": input.amount_cents, "payable_cents": target });
     cx.emit("credit.applied", credit.id, payload.clone())
         .await?;
     cx.emit("bill.credit_applied", bill.id, payload).await?;
-    detail(cx, credit.id).await
+    let mut result = detail(cx, credit.id).await?;
+    if input.request_id.is_some() {
+        result["application"] = json!(application);
+    }
+    Ok(result)
 }
 
 pub async fn unapply(cx: &mut Cx<'_>, input: Unapply) -> Result<Value, CommandError> {

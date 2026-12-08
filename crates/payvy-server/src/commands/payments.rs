@@ -475,6 +475,7 @@ async fn apply_group(
             }
             Status::Returned if bill.state == State::Paid => {
                 store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+                super::ledger::on_payment_returned(cx, bill.id).await?;
                 cx.emit(
                     "bill.payment_returned",
                     bill.id,
@@ -710,6 +711,7 @@ async fn apply(
         }
         Status::Returned if bill.state == State::Paid => {
             store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+            super::ledger::on_payment_returned(cx, bill.id).await?;
             cx.emit(
                 "bill.payment_returned",
                 bill.id,

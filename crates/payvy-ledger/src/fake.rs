@@ -20,6 +20,9 @@ struct Remembered {
     hash: String,
     id: String,
     voided: bool,
+    bill_external_id: String,
+    cents: i128,
+    bill_adjustment: bool,
 }
 
 #[derive(Clone, Default)]
@@ -70,6 +73,16 @@ impl FakeLedger {
         self.inner.lock().expect("fake ledger").catalog = Some(catalog);
     }
 
+    pub fn open_balance_cents(&self, bill_external_id: &str) -> i128 {
+        let inner = self.inner.lock().expect("fake ledger");
+        inner
+            .ids
+            .values()
+            .filter(|row| row.bill_external_id == bill_external_id && !row.voided)
+            .map(|row| row.cents)
+            .sum()
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.inner.lock().expect("fake ledger").calls.clone()
     }
@@ -92,6 +105,9 @@ impl FakeLedger {
         &self,
         key: &str,
         hash: &str,
+        bill: Option<&str>,
+        cents: i128,
+        bill_adjustment: bool,
         mint: &mut dyn FnMut(&mut Inner) -> String,
     ) -> Result<String, LedgerError> {
         let mut inner = self.inner.lock().expect("fake ledger");
@@ -110,6 +126,17 @@ impl FakeLedger {
                 "this key was already posted with a different body",
             ));
         }
+        if bill_adjustment
+            && !inner
+                .ids
+                .values()
+                .any(|r| Some(r.id.as_str()) == bill && !r.voided)
+        {
+            return Err(LedgerError::new(
+                Code::BillNotPosted,
+                "the bill is not in the ledger",
+            ));
+        }
         let id = mint(&mut inner);
         inner.ids.insert(
             key.to_owned(),
@@ -117,6 +144,9 @@ impl FakeLedger {
                 hash: hash.to_owned(),
                 id: id.clone(),
                 voided: false,
+                bill_external_id: bill.unwrap_or(&id).to_owned(),
+                cents,
+                bill_adjustment,
             },
         );
         Ok(id)
@@ -131,14 +161,36 @@ impl FakeLedger {
             ));
         };
         found.voided = true;
+        for adjustment in inner
+            .ids
+            .values_mut()
+            .filter(|r| r.bill_adjustment && r.bill_external_id == external_id)
+        {
+            adjustment.voided = true;
+        }
         Ok(())
+    }
+
+    fn cents(amount: &str) -> Result<i128, LedgerError> {
+        let (whole, fraction) = amount
+            .split_once('.')
+            .filter(|(_, f)| f.len() == 2)
+            .ok_or_else(|| LedgerError::new(Code::MissingField, "expected a two-decimal amount"))?;
+        format!("{whole}{fraction}")
+            .parse()
+            .map_err(|_| LedgerError::new(Code::MissingField, "invalid amount"))
     }
 
     async fn do_post_bill(&self, body: &BillBody) -> Result<Posted, LedgerError> {
         self.take(format!("post_bill {}", body.external_key))?;
         let hash = body_hash(body);
         let key = body.external_key.clone();
-        let external_id = self.remember(&key, &hash, &mut |inner| {
+        let amount: i128 = body
+            .lines
+            .iter()
+            .map(|line| Self::cents(&line.amount))
+            .sum::<Result<_, _>>()?;
+        let external_id = self.remember(&key, &hash, None, amount, false, &mut |inner| {
             inner.next_bill += 1;
             format!("fake-bill-{}", inner.next_bill)
         })?;
@@ -152,10 +204,18 @@ impl FakeLedger {
         self.take(format!("post_payment {}", body.external_key))?;
         let hash = body_hash(body);
         let key = body.external_key.clone();
-        let external_id = self.remember(&key, &hash, &mut |inner| {
-            inner.next_payment += 1;
-            format!("fake-payment-{}", inner.next_payment)
-        })?;
+        let paid = Self::cents(&body.amount)?;
+        let external_id = self.remember(
+            &key,
+            &hash,
+            Some(&body.bill_external_id),
+            -paid,
+            false,
+            &mut |inner| {
+                inner.next_payment += 1;
+                format!("fake-payment-{}", inner.next_payment)
+            },
+        )?;
         Ok(Posted {
             external_id,
             external_key: key,
@@ -206,6 +266,33 @@ impl Ledger for FakeLedger {
         Box::pin(self.do_post_bill(body))
     }
 
+    fn post_credit_adjustment<'a>(
+        &'a self,
+        body: &'a super::CreditAdjustment,
+    ) -> Pin<Box<dyn Future<Output = Result<Posted, LedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.take(format!("post_credit_adjustment {}", body.external_key))?;
+            let cents: i128 = body
+                .credits
+                .iter()
+                .map(|c| i128::from(c.amount_cents))
+                .sum();
+            let key = &body.external_key;
+            let external_id = self.remember(
+                key,
+                &body_hash(body),
+                Some(&body.bill_external_id),
+                -cents,
+                true,
+                &mut |_| format!("fake-adjustment-{key}"),
+            )?;
+            Ok(Posted {
+                external_id,
+                external_key: key.clone(),
+            })
+        })
+    }
+
     fn post_payment<'a>(
         &'a self,
         body: &'a PaymentBody,
@@ -234,6 +321,16 @@ impl Ledger for FakeLedger {
                 "set_bank_reference {payment_external_key} {reference}"
             ))?;
             Ok(())
+        })
+    }
+
+    fn void_credit_adjustment<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LedgerError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.take(format!("void_credit_adjustment {external_id}"))?;
+            self.mark_voided(external_id)
         })
     }
 

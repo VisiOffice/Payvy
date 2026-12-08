@@ -1019,6 +1019,7 @@ async fn unpair(
         } else {
             store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
         }
+        super::ledger::on_payment_returned(cx, bill.id).await?;
         cx.emit(
             "bill.payment_returned",
             bill.id,

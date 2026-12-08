@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod common;
+#[path = "common/ledger.rs"]
+mod ledger_fixture;
 use common::{TestDb, commit, confirm, person};
 
 #[derive(Clone, Default)]
@@ -376,6 +378,17 @@ async fn a_failed_payment_leg_retries_only_the_payment_and_sends_its_reference()
     )
     .await;
     let bill = invoice(&fx, "VB-4").await;
+    let memo = commit(&fx.state,&person("ada"),"credit.create",
+        json!({"vendor_id":fx.vendor,"credit_number":"CM-R","credit_date":"2027-01-15","amount_cents":110})).await.unwrap();
+    commit(
+        &fx.state,
+        &person("ada"),
+        "credit.apply",
+        json!({"bill_id":bill,
+        "credit_id":memo["result"]["credit"]["id"],"amount_cents":100}),
+    )
+    .await
+    .unwrap();
     confirm(
         &fx.state,
         &person("ada"),
@@ -412,6 +425,91 @@ async fn a_failed_payment_leg_retries_only_the_payment_and_sends_its_reference()
     // And a second drain with nothing changed sends nothing more.
     payvy_server::ledger_worker::tick(&fx.state).await.unwrap();
     assert_eq!(kinds(&fx).len(), 5);
+    commit(
+        &fx.state,
+        &person("ada"),
+        "ledger.post_bill",
+        json!({"bill_id":bill}),
+    )
+    .await
+    .unwrap();
+    force_due(&fx).await;
+    assert_eq!(
+        payvy_server::ledger_worker::tick(&fx.state).await.unwrap(),
+        0
+    );
+    let read = commit(
+        &fx.state,
+        &person("ada"),
+        "bill.get",
+        json!({"bill_id":bill}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["result"]["bill"]["state"], "paid");
+    let history = read["result"]["history"].as_array().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e["kind"] == "ledger.credit_adjustment_not_supported")
+            .count(),
+        1
+    );
+    let failure = history
+        .iter()
+        .find(|e| e["kind"] == "ledger.credit_adjustment_not_supported")
+        .unwrap();
+    assert_eq!(failure["payload"]["error_code"], "not_supported");
+    assert!(
+        failure["payload"]["error_detail"]
+            .as_str()
+            .unwrap()
+            .contains("not supported by this ledger")
+    );
+    let mut tx = fx.state.store.begin(DEFAULT_ORG).await.unwrap();
+    let jobs: Vec<(String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT status, attempts, last_error FROM ledger_jobs WHERE bill_id=$1 AND kind='post_credit_adjustment'"
+    ).bind(bill).fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(jobs, vec![("done".to_owned(), 1, None)]);
+    let connection = store::active_ledger_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let payment = store::ledger_link_read(&mut tx, connection.id, "payment", bill)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(payment.status, "posted");
+    let adjustment = store::ledger_link_read(&mut tx, connection.id, "credit_adjustment", bill)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(adjustment.error_code.as_deref(), Some("not_supported"));
+    store::disable_ledger_connection(&mut tx, connection.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let state = fx
+        .state
+        .clone()
+        .with_ledger(payvy_ledger::FakeLedger::new());
+    let replacement = ledger_fixture::connect(&fx.db, &state, fx.vendor, "payment").await;
+    commit(
+        &state,
+        &person("ada"),
+        "ledger.post_bill",
+        json!({"bill_id":bill}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(payvy_server::ledger_worker::tick(&state).await.unwrap(), 1);
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let link = store::ledger_link_read(&mut tx, replacement, "credit_adjustment", bill)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.status, "posted");
+    tx.rollback().await.unwrap();
     task.abort();
     fx.db.drop().await;
 }

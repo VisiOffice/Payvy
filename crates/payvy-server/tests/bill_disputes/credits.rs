@@ -1,4 +1,53 @@
 use super::*;
+#[path = "../common/ledger.rs"]
+mod ledger_fixture;
+
+async fn connect_books(db: &mut TestDb, vendor: &str) -> payvy_ledger::FakeLedger {
+    let books = payvy_ledger::FakeLedger::new();
+    db.state = db.state.clone().with_ledger(books.clone());
+    ledger_fixture::connect(db, &db.state, vendor.parse().unwrap(), "payment").await;
+    let mut tx = db
+        .state
+        .store
+        .begin(payvy_store::DEFAULT_ORG)
+        .await
+        .unwrap();
+    let bank = payvy_store::live_paying_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    tx.rollback().await.unwrap();
+    confirm(
+        &db.state,
+        &person("admin"),
+        "ledger.configure",
+        json!({"bank_account_map":{bank.to_string():"900", "card":"900"}}),
+    )
+    .await
+    .unwrap();
+    books
+}
+
+async fn drain_ledger(db: &TestDb) {
+    for _ in 0..5 {
+        if payvy_server::ledger_worker::tick(&db.state).await.unwrap() == 0 {
+            break;
+        }
+    }
+    let mut tx = db
+        .state
+        .store
+        .begin(payvy_store::DEFAULT_ORG)
+        .await
+        .unwrap();
+    let unfinished: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT kind,status,last_error FROM ledger_jobs WHERE status <> 'done'")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+}
 
 fn memo(vendor: &str, number: &str, amount: i64) -> Value {
     json!({"vendor_id":vendor,"credit_number":number,"credit_date":"2027-01-14","amount_cents":amount})
@@ -63,12 +112,51 @@ async fn partial_application_pays_through_the_bank_and_locks_at_release() {
     connect(db).await;
     let v = acme(db).await;
     accept_payee(db, &v).await;
-    let c = create(db, &v, "CM-031", 10_000).await;
+    remit_on(db, &v).await;
+    let mut named = memo(&v, "CM<031", 10_000);
+    named["names_invoice_number"] = json!("p 0001");
+    let c = commit(&db.state, &agent("intake"), "credit.create", named)
+        .await
+        .unwrap()["result"]["credit"]
+        .clone();
     let b = bill(&db.state, &agent("intake"), &v, "P-1", 45_500).await;
-    let c = apply(db, &c, &b, 2_000).await.unwrap();
+    let request =
+        json!({"credit_id":c["id"],"bill_id":b,"amount_cents":2000,"request_id":Uuid::new_v4()});
+    let who = person("approver");
+    let (first, retry) = tokio::join!(
+        commit(&db.state, &who, "credit.apply", request.clone()),
+        commit(&db.state, &who, "credit.apply", request.clone())
+    );
+    let first = first.unwrap();
+    assert_eq!(retry.unwrap()["result"], first["result"]);
+    let c = first["result"]["credit"].clone();
+    assert_eq!(c["applications"].as_array().unwrap().len(), 1);
+    assert_eq!(first["result"]["application"], c["applications"][0]);
+    let mut replay = request.clone();
+    replay["amount_cents"] = json!(1);
+    assert!(
+        matches!(commit(&db.state, &who, "credit.apply", replay).await,
+        Err(CommandError::Conflict(detail)) if detail.contains("amount_cents"))
+    );
     assert_eq!(c["applied_cents"], 2_000);
     assert_eq!(read(db, &c).await["remaining_cents"], 8_000);
     let one = get_bill(db, &b).await;
+    assert_eq!(one["vendor_unapplied_credit_cents"], 8000);
+    assert_eq!(
+        one["credits"],
+        json!([{"credit_id":c["id"], "credit_number":"CM<031", "amount_cents":2000}])
+    );
+    let suggested = one["suggested_credits"].as_array().unwrap();
+    assert_eq!(suggested.len(), 1);
+    assert_eq!(suggested[0]["credit_id"], c["id"]);
+    assert_eq!(suggested[0]["remaining_cents"], 8000);
+    let inbox = commit(&db.state, &person("payer"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox["result"]["bills"][0]["vendor_has_unapplied_credit"],
+        true
+    );
     assert_eq!(
         (
             one["disputed_cents"].as_i64(),
@@ -86,6 +174,10 @@ async fn partial_application_pays_through_the_bank_and_locks_at_release() {
     .await
     .unwrap();
     assert_eq!(listed["result"]["bills"][0]["credited_cents"], 2000);
+    assert_eq!(
+        listed["result"]["bills"][0]["vendor_has_unapplied_credit"],
+        true
+    );
     assert_eq!(listed["result"]["bills"][0]["payable_cents"], 43_500);
     let vendor = commit(
         &db.state,
@@ -96,15 +188,52 @@ async fn partial_application_pays_through_the_bank_and_locks_at_release() {
     .await
     .unwrap();
     assert_eq!(vendor["result"]["unapplied_credit_cents"], 8000);
-    let released = confirm(
+    let preview = payvy_server::commands::run(
         &db.state,
         &person("payer"),
         "bill.release",
         json!({"bill_id":b}),
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        preview["result"]["warnings"],
+        json!([{"kind":"unapplied_vendor_credit","amount_cents":8000,"credit_numbers":["CM<031"]}])
+    );
+    // A change to the warning between preview and commit cannot invalidate the input token.
+    create(db, &v, "Extra memo", 10).await;
+    let released = payvy_server::commands::run(
+        &db.state,
+        &person("payer"),
+        "bill.release",
+        json!({"bill_id":b}),
+        payvy_server::commands::Mode::Commit {
+            confirm_token: Some(preview["confirm_token"].as_str().unwrap().into()),
+        },
     )
     .await
     .unwrap();
     assert_eq!(released["result"]["payment_plan"]["amount_cents"], 43_500);
+    assert!(released["result"].get("suggested_credits").is_none());
+    assert_eq!(
+        commit(&db.state, &who, "credit.apply", request.clone())
+            .await
+            .unwrap()["result"]["application"],
+        first["result"]["application"]
+    );
+    let rows = commit(
+        &db.state,
+        &agent("reader"),
+        "bill.list",
+        json!({"vendor_id":v}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows["result"]["bills"][0]["vendor_has_unapplied_credit"],
+        false
+    );
     assert_eq!(
         s.fake.0.lock().unwrap().transactions["txn-1"]["amount"],
         435.0
@@ -119,7 +248,30 @@ async fn partial_application_pays_through_the_bank_and_locks_at_release() {
     s.fake.set_status("txn-1", "sent");
     db.advance(1);
     payment_worker::tick(&db.state).await.unwrap();
-    assert_eq!(get_bill(db, &b).await["bill"]["state"], "paid");
+    let paid = get_bill(db, &b).await;
+    assert_eq!(paid["bill"]["state"], "paid");
+    assert_eq!(paid["credits"], one["credits"]);
+    assert!(
+        paid.get("suggested_credits").is_none()
+            && paid.get("vendor_unapplied_credit_cents").is_none()
+    );
+    assert_eq!(
+        commit(&db.state, &who, "credit.apply", request)
+            .await
+            .unwrap()["result"],
+        first["result"]
+    );
+    notification_worker::tick(&db.state).await.unwrap();
+    let sent = mails(&s);
+    assert_eq!(sent.len(), 1);
+    for part in [&sent[0].text, sent[0].html.as_ref().unwrap()] {
+        for amount in ["$455.00", "$20.00", "$435.00"] {
+            assert!(part.contains(amount), "{part}");
+        }
+    }
+    assert!(sent[0].text.contains("Credit: CM<031, $20.00"));
+    let html = sent[0].html.as_ref().unwrap();
+    assert!(html.contains("CM&lt;031, $20.00") && !html.contains("CM<031"));
     let close = json!({"bill_id":b,"reason":"Duplicate"});
     assert!(
         matches!(commit(&db.state, &person("admin"), "bill.reject", close.clone()).await,
@@ -461,6 +613,20 @@ async fn vendor_owner_reads_only_owned_credits() {
     let own = create(db, &v, "M-1", 42).await;
     let hidden = create(db, &other, "M-1", 43).await;
     let owner = Actor::person(payvy_store::DEFAULT_ORG, "fern");
+    let hidden_bill = bill(&db.state, &person("admin"), &other, "SCOPE-1", 200).await;
+    for (name, input) in [
+        ("bill.list", json!({})),
+        ("bill.get", json!({"bill_id":hidden_bill})),
+    ] {
+        assert!(matches!(
+            commit(&db.state, &owner, name, input).await,
+            Err(CommandError::Forbidden(_))
+        ));
+    }
+    let inbox = commit(&db.state, &owner, "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["result"]["bills"], json!([]));
     let listed = commit(&db.state, &owner, "credit.list", json!({}))
         .await
         .unwrap();
@@ -516,10 +682,11 @@ async fn concurrent_applications_cannot_spend_the_same_balance() {
 
 #[tokio::test]
 async fn credit_matches_the_reduced_card_charge() {
-    let Some(s) = db().await else { return };
-    let db = &s.db;
+    let Some(mut s) = db().await else { return };
+    let db = &mut s.db;
     connect(db).await;
     let v = acme(db).await;
+    let books = connect_books(db, &v).await;
     link(db, &v, CARD_A, None).await;
     let c = create(db, &v, "M-CARD", 2000).await;
     let b = bill(&db.state, &agent("intake"), &v, "P-31", 45_500).await;
@@ -538,6 +705,8 @@ async fn credit_matches_the_reduced_card_charge() {
     s.fake.charge("net-charge", CARD_A, 435.0);
     sync(db).await;
     assert_eq!(get_bill(db, &b).await["bill"]["state"], "paid");
+    drain_ledger(db).await;
+    assert_eq!(books.open_balance_cents("fake-bill-1"), 0);
     s.fake
         .0
         .lock()
@@ -555,6 +724,34 @@ async fn credit_matches_the_reduced_card_charge() {
         unapply(db, &c["applications"][0]).await.unwrap()["remaining_cents"],
         2000
     );
+    // The full charge from before the return can now settle the whole invoice.
+    sync(db).await;
+    confirm(
+        &db.state,
+        &person("payer"),
+        "bill.release",
+        json!({"bill_id":b}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_bill(db, &b).await["bill"]["state"], "paid");
+    drain_ledger(db).await;
+    let calls = books.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("void_credit_adjustment "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("post_credit_adjustment "))
+            .count(),
+        1
+    );
+    assert_eq!(books.open_balance_cents("fake-bill-1"), 0);
     s.db.drop().await;
 }
 
@@ -607,6 +804,15 @@ async fn credit_matches_po_preview_and_outside_declaration() {
     assert_eq!(got["bill"]["state"], "paid");
     assert_eq!(got["credited_cents"], 100);
     assert_eq!(got["payable_cents"], 900);
+    let payments = commit(
+        &db.state,
+        &agent("reader"),
+        "vendor.payments",
+        json!({"vendor_id":v}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(payments["result"]["payments"][0]["amount_cents"], 900);
     s.db.drop().await;
 }
 
@@ -748,5 +954,280 @@ async fn group_sends_one_net_instruction_and_failure_reopens_the_application() {
         unapply(db, &c["applications"][0]).await.unwrap()["remaining_cents"],
         125
     );
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn grouped_warning_and_remittance_explain_each_bill() {
+    let Some(mut s) = db().await else { return };
+    let db = &mut s.db;
+    connect(db).await;
+    let v = acme(db).await;
+    let books = connect_books(db, &v).await;
+    accept_payee(db, &v).await;
+    remit_on(db, &v).await;
+    let first = bill(&db.state, &agent("intake"), &v, "GROUP-A", 2300).await;
+    let other = bill(&db.state, &agent("intake"), &v, "GROUP-B", 750).await;
+    let credit = create(db, &v, "Memo-A", 125).await;
+    apply(db, &credit, &first, 125).await.unwrap();
+    dispute(db, &first, 75, "Missing part").await;
+    let voided = create(db, &v, "Retired", 54).await;
+    confirm(
+        &db.state,
+        &person("admin"),
+        "credit.void",
+        json!({"credit_id":voided["id"],"reason":"Reissued"}),
+    )
+    .await
+    .unwrap();
+    let payer = person("payer");
+    let group = json!({"bill_ids":[first, other]});
+    for (cmd, input) in [
+        ("bill.release_together", group.clone()),
+        ("bill.release", json!({"bill_id":first})),
+    ] {
+        let preview = payvy_server::commands::run(
+            &db.state,
+            &payer,
+            cmd,
+            input,
+            payvy_server::commands::Mode::Preview,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview["result"]["warnings"], json!([]));
+    }
+    create(db, &v, "Still available", 42).await;
+    let preview = payvy_server::commands::run(
+        &db.state,
+        &payer,
+        "bill.release_together",
+        group.clone(),
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        preview["result"]["warnings"],
+        json!([{"kind":"unapplied_vendor_credit","amount_cents":42,"credit_numbers":["Still available"]}])
+    );
+    confirm(&db.state, &payer, "bill.release_together", group)
+        .await
+        .unwrap();
+    s.fake.set_status("txn-1", "sent");
+    db.advance(1);
+    payment_worker::tick(&db.state).await.unwrap();
+    notification_worker::tick(&db.state).await.unwrap();
+    let sent = s.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    for part in [&sent[0].text, sent[0].html.as_ref().unwrap()] {
+        let start = part.find("GROUP-A dated").unwrap();
+        let invoice = part[start..].split("GROUP-B dated").next().unwrap();
+        for line in ["$23.00", "Memo-A, $1.25", "$0.75", "Missing part", "$21.00"] {
+            assert!(invoice.contains(line), "{part}");
+        }
+        for line in ["GROUP-B dated", "$7.50", "$28.50"] {
+            assert!(part.contains(line), "{part}");
+        }
+        assert_eq!(part.matches("Memo-A").count(), 1);
+    }
+    drain_ledger(db).await;
+    s.fake.set_status("txn-1", "reversed");
+    db.advance(1);
+    payment_worker::tick(&db.state).await.unwrap();
+    drain_ledger(db).await;
+    let calls = books.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("void_credit_adjustment "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("void_payment "))
+            .count(),
+        1
+    );
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn an_outside_remittance_itemizes_multiple_credits_and_a_dispute() {
+    let Some(s) = db().await else { return };
+    let db = &s.db;
+    let v = acme(db).await;
+    remit_on(db, &v).await;
+    let b = bill(&db.state, &agent("intake"), &v, "NET-2", 10000).await;
+    for (number, cents) in [("CM-11", 1250), ("CM-12", 750)] {
+        let memo = create(db, &v, number, cents).await;
+        apply(db, &memo, &b, cents).await.unwrap();
+    }
+    dispute(db, &b, 700, "Short <delivery>").await;
+    let payer = person("payer");
+    confirm(&db.state, &payer, "bill.release", json!({"bill_id":b}))
+        .await
+        .unwrap();
+    confirm(
+        &db.state,
+        &payer,
+        "bill.mark_paid",
+        json!({"bill_id":b,"method":"check","paid_on":"2027-01-20"}),
+    )
+    .await
+    .unwrap();
+    notification_worker::tick(&db.state).await.unwrap();
+    let sent = mails(&s);
+    assert_eq!(sent.len(), 1);
+    for part in [&sent[0].text, sent[0].html.as_ref().unwrap()] {
+        for line in [
+            "$100.00",
+            "CM-11, $12.50",
+            "CM-12, $7.50",
+            "$7.00",
+            "$73.00",
+        ] {
+            assert!(part.contains(line), "{part}");
+        }
+    }
+    assert!(sent[0].text.contains("Withheld as disputed: $7.00"));
+    assert!(sent[0].text.contains("Amount paid: $73.00"));
+    assert!(
+        sent[0]
+            .html
+            .as_ref()
+            .unwrap()
+            .contains("Short &lt;delivery&gt;")
+    );
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn returned_bank_payment_reverses_and_repayment_posts_fresh_credit() {
+    let Some(mut s) = db().await else { return };
+    let db = &mut s.db;
+    connect(db).await;
+    let v = acme(db).await;
+    accept_payee(db, &v).await;
+    let books = connect_books(db, &v).await;
+    let b = bill(&db.state, &agent("intake"), &v, "RETURN-4", 10000).await;
+    let c = create(db, &v, "CM-RETURN", 2000).await;
+    apply(db, &c, &b, 2000).await.unwrap();
+    let who = person("payer");
+    for attempt in 1..=2 {
+        confirm(&db.state, &who, "bill.release", json!({"bill_id":b}))
+            .await
+            .unwrap();
+        let txn = format!("txn-{attempt}");
+        s.fake.set_status(&txn, "sent");
+        db.advance(1);
+        payment_worker::tick(&db.state).await.unwrap();
+        assert_eq!(get_bill(db, &b).await["bill"]["state"], "paid");
+        drain_ledger(db).await;
+        assert_eq!(books.open_balance_cents("fake-bill-1"), 0);
+        if attempt == 1 {
+            s.fake.set_status(&txn, "reversed");
+            db.advance(1);
+            payment_worker::tick(&db.state).await.unwrap();
+            assert_eq!(get_bill(db, &b).await["bill"]["state"], "open");
+            drain_ledger(db).await;
+            assert_eq!(books.open_balance_cents("fake-bill-1"), 10000);
+        }
+    }
+    let keys: Vec<_> = books
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("post_credit_adjustment "))
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn application_request_is_bound_to_its_credit_bill_and_live_application() {
+    let Some(s) = db().await else { return };
+    let db = &s.db;
+    let v = acme(db).await;
+    let b = bill(&db.state, &agent("intake"), &v, "RETRY-1", 1000).await;
+    let other_bill = bill(&db.state, &agent("intake"), &v, "RETRY-2", 1000).await;
+    let c = create(db, &v, "First memo", 300).await;
+    let other = create(db, &v, "Second memo", 300).await;
+    let req =
+        json!({"request_id":Uuid::new_v4(),"bill_id":b,"credit_id":c["id"],"amount_cents":100});
+    let who = person("approver");
+    let original = commit(&db.state, &who, "credit.apply", req.clone())
+        .await
+        .unwrap();
+    for (field, value) in [
+        ("bill_id", json!(other_bill)),
+        ("credit_id", other["id"].clone()),
+    ] {
+        let mut changed = req.clone();
+        changed[field] = value;
+        assert!(
+            matches!(commit(&db.state, &who,"credit.apply",changed).await,
+            Err(CommandError::Conflict(detail)) if detail.contains(field))
+        );
+    }
+    unapply(db, &original["result"]["application"])
+        .await
+        .unwrap();
+    assert!(matches!(commit(&db.state, &who,"credit.apply",req).await,
+        Err(CommandError::Conflict(detail)) if detail.contains("application that has since been removed")));
+    assert_eq!(read(db, &c).await["remaining_cents"], 300);
+    assert_eq!(read(db, &other).await["remaining_cents"], 300);
+    s.db.drop().await;
+}
+
+#[tokio::test]
+async fn outside_payment_history_uses_the_dispute_and_live_credits_per_bill() {
+    let Some(s) = db().await else { return };
+    let db = &s.db;
+    let v = acme(db).await;
+    let c = create(db, &v, "Memo-6", 2000).await;
+    let mut expected = HashMap::new();
+    for (number, withheld, applied, paid) in [
+        ("D-1", 700, 0, 9300),
+        ("DC-2", 700, 2000, 7300),
+        ("FULL-3", 0, 0, 10000),
+    ] {
+        let b = bill(&db.state, &agent("intake"), &v, number, 10000).await;
+        if withheld > 0 {
+            dispute(db, &b, withheld, "Missing part").await;
+        }
+        if applied > 0 {
+            apply(db, &c, &b, applied).await.unwrap();
+        }
+        let who = person("payer");
+        confirm(&db.state, &who, "bill.release", json!({"bill_id":b}))
+            .await
+            .unwrap();
+        confirm(
+            &db.state,
+            &who,
+            "bill.mark_paid",
+            json!({"bill_id":b,"method":"check","paid_on":"2027-01-20"}),
+        )
+        .await
+        .unwrap();
+        expected.insert(b, paid);
+    }
+    let rows = commit(
+        &db.state,
+        &agent("reader"),
+        "vendor.payments",
+        json!({"vendor_id":v}),
+    )
+    .await
+    .unwrap();
+    for row in rows["result"]["payments"].as_array().unwrap() {
+        assert_eq!(row["kind"], "outside");
+        let amount = expected.remove(row["bill_id"].as_str().unwrap()).unwrap();
+        assert_eq!(row["amount_cents"], amount);
+    }
+    assert!(expected.is_empty());
     s.db.drop().await;
 }
