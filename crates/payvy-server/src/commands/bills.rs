@@ -78,6 +78,8 @@ async fn evaluate_with_outside(
             customer_funded,
             po_period_ends: &po_period_ends,
             auto_pay_limit,
+            today: cx.today(),
+            time_zone: cx.company.time_zone,
             now: cx.now,
         },
     ))
@@ -1396,7 +1398,7 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
             Create {
                 vendor_id: bill.vendor_id,
                 invoice_number: format!("{}-BAL", bill.invoice_number),
-                invoice_date: cx.now.date_naive(),
+                invoice_date: cx.today(),
                 due_date: None,
                 amount_cents: dispute.disputed_cents,
                 memo: Some(format!(
@@ -2137,10 +2139,8 @@ pub(super) async fn settle_by_card(
         // A transfer is going or went too: a person sorts out which paid it.
         return Ok(false);
     }
-    let paid_on = charge
-        .posted_at
-        .unwrap_or(charge.charged_at)
-        .date_naive()
+    let paid_on = cx
+        .date_of(charge.posted_at.unwrap_or(charge.charged_at))
         .max(bill.invoice_date);
     store::mark_paid(
         &mut cx.tx,
@@ -2368,7 +2368,7 @@ pub async fn mark_paid(cx: &mut Cx<'_>, input: MarkPaid) -> Result<Value, Comman
             "paid_on is before the invoice date".into(),
         ));
     }
-    if input.paid_on > cx.now.date_naive() {
+    if input.paid_on > cx.today() {
         return Err(CommandError::Invalid(
             "paid_on cannot be in the future".into(),
         ));

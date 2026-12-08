@@ -37,7 +37,9 @@ export interface Me {
   roles: import('../permissions').Role[];
   commands: CommandName[];
   person: { actor: string; name: string; email: string };
-  organization: { id: string; name: string };
+  /** YYYY-MM-DD at the server clock in this company's zone. */
+  today: string;
+  organization: { id: string; name: string; time_zone: string; created_at: string };
   /** Features the company turned on. */
   features: { purchase_orders: boolean };
   /** Every company this address can sign in to, this one included.

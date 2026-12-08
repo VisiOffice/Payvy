@@ -6,6 +6,7 @@ import { Popover } from '@astryxdesign/core/Popover';
 import { Selector } from '@astryxdesign/core/Selector';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Token } from '@astryxdesign/core/Token';
+import { useSession } from '../session';
 import { dollars, money } from '../money';
 import {
   amount,
@@ -42,6 +43,7 @@ function FilterForm({
   update: Update;
   close: () => void;
 }) {
+  const { today } = useSession().me;
   const [chosen, setChosen] = useState(view.vendors);
   const [field, setField] = useState<DateField>(view.dateField ?? 'invoice');
   const [from, setFrom] = useState(view.from ?? '');
@@ -113,7 +115,7 @@ function FilterForm({
                 size="sm"
                 variant="secondary"
                 onClick={() => {
-                  const [a, b] = presetRange(label);
+                  const [a, b] = presetRange(label, today);
                   setFrom(a);
                   setTo(b);
                 }}

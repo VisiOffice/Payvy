@@ -12,6 +12,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
+icu_time.workspace = true
 mail-parser.workspace = true
 
 [dev-dependencies]

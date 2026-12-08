@@ -412,13 +412,7 @@ async fn allocated_sites(cx: &mut Cx<'_>, bill: Uuid) -> Result<Vec<Option<Uuid>
     }
     Ok(ids)
 }
-pub fn periods(
-    s: &Site,
-    rows: &[PeriodRow],
-    today: chrono::NaiveDate,
-    grace: i32,
-    tolerance: i64,
-) -> Vec<Period> {
+fn periods(cx: &Cx<'_>, s: &Site, rows: &[PeriodRow], grace: i32, tolerance: i64) -> Vec<Period> {
     let Some(e) = &s.expectation else {
         return vec![];
     };
@@ -437,8 +431,9 @@ pub fn periods(
             po.bills.push((id, amount));
         }
     }
+    let today = cx.today();
     e.periods(
-        s.retired_at.map_or(today, |d| today.min(d.date_naive())),
+        s.retired_at.map_or(today, |d| today.min(cx.date_of(d))),
         grace,
         tolerance,
         &pos.into_values().collect::<Vec<_>>(),
@@ -456,13 +451,7 @@ async fn view(
             json!({"id":s.id,"vendor_id":s.vendor_id,"name":s.name,"service_address":s.service_address,"vendor_reference":s.vendor_reference,"retired_at":s.retired_at,"findings":[],"periods":[],"entries":[]}),
         );
     };
-    let periods = periods(
-        s,
-        rows,
-        cx.now.date_naive(),
-        settings.grace,
-        settings.tolerance,
-    );
+    let periods = periods(cx, s, rows, settings.grace, settings.tolerance);
     let mut v = json!(s);
     let next = s.expectation.as_ref().and_then(|e| {
         if s.retired_at.is_some() {
@@ -604,7 +593,7 @@ pub async fn bill_findings(
     let mut grouped: BTreeMap<&'static str, Vec<(String, String)>> = BTreeMap::new();
     for s in sites {
         let Some(e) = &s.expectation else { continue };
-        for p in periods(&s, &rows, cx.now.date_naive(), grace, tolerance) {
+        for p in periods(cx, &s, &rows, grace, tolerance) {
             if !p.bill_ids.contains(&bill.id) {
                 continue;
             }
@@ -675,13 +664,7 @@ pub async fn waiting(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
         let Some(policy) = settings.get(&site.id) else {
             continue;
         };
-        let periods = periods(
-            &site,
-            &rows,
-            cx.now.date_naive(),
-            policy.grace,
-            policy.tolerance,
-        );
+        let periods = periods(cx, &site, &rows, policy.grace, policy.tolerance);
         for p in periods
             .into_iter()
             .filter(|p| p.missing || p.extra || !p.amount_differs.is_empty())

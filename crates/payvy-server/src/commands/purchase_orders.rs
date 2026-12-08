@@ -4034,7 +4034,7 @@ pub async fn declare_paid(cx: &mut Cx<'_>, input: DeclarePaid) -> Result<Value, 
         ));
     }
     let invoice_number = text(input.invoice_number);
-    if input.paid_on > cx.now.date_naive() {
+    if input.paid_on > cx.today() {
         return Err(CommandError::Invalid(
             "paid_on cannot be in the future".into(),
         ));
@@ -4282,7 +4282,7 @@ pub async fn declare_funded(cx: &mut Cx<'_>, input: DeclareFunded) -> Result<Val
             ));
         }
     }
-    if input.funded_on > cx.now.date_naive() {
+    if input.funded_on > cx.today() {
         return Err(CommandError::Invalid(
             "funded_on cannot be in the future".into(),
         ));

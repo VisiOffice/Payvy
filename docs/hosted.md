@@ -83,6 +83,9 @@ never signs anyone in. The link is sent only when the company is created, never 
 queued, not delivered. On anything but `sent` the company still exists: the signup page tells the
 person to ask for a link on the sign-in page, and never creates the company again.
 
+`org.create` accepts an optional IANA `time_zone`, such as `Pacific/Auckland`. It defaults to UTC.
+The CLI accepts the same setting through `payvy org create --time-zone`.
+
 That first mail is a welcome, not the ordinary sign-in mail (`emails.rs`): subject
 `Welcome to Payvy: {company} is ready`, the same link with the same rules (once, 15 minutes, the
 per-address limit), then what to do first: send a bill, connect the bank that pays, add the

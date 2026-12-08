@@ -56,7 +56,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   opened the dispute doesn't release it. See `docs/disputes.md`.
 - **Where a bill stands is derived, never stored.** `workflow::evaluate` over approvals, signals,
   PO period ends (`wait_until` with `what: "po_period_end"` and `days_after` 0–60, evaluated
-  against the UTC date from `Cx::now` and requiring every live allocated PO to have a `period_end`)
+  against the company date from `Cx::today` and requiring every live allocated PO to have a `period_end`)
   and the release gives the status every time. Commands check the evaluated status before acting.
   Don't add a `status` column to shortcut this. See `docs/workflows.md`.
 - **Bills pin their workflow version.** Workflow rows are never edited, only moved
@@ -68,6 +68,9 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Row-level security**: every query runs through `Store::begin(org_id)`. New tables get
   `org_id`, `ENABLE` + `FORCE ROW LEVEL SECURITY` and the `org_isolation` policy. The dev
   database role is not a superuser, so RLS is really enforced.
+- **The company's time zone decides what day it is.** Use `Cx::today` for calendar rules and
+  `Cx::date_of` for the date of an instant. The zone defaults to UTC. An Admin changing it
+  changes every date rule immediately, including bills already waiting. NACHA uses US Eastern.
 - **The clock** is read only through `AppState::clock` (`Cx::now`), so tests can move time.
 - `payvy-domain` stays pure: no I/O, no clock.
 - **Documents live in S3-compatible storage** (`payvy-storage`: rusty-s3 signing + reqwest, no

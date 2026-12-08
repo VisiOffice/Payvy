@@ -16,6 +16,7 @@ pub struct ProvisionOrgInput<'a> {
     pub idempotency_key: &'a str,
     pub request_hash: &'a str,
     pub org_name: &'a str,
+    pub time_zone: &'a str,
     pub admin_actor: &'a str,
     pub admin_email: &'a str,
     pub admin_name: &'a str,
@@ -126,19 +127,16 @@ impl Store {
             .await?;
 
         let org_row = sqlx::query(
-            "INSERT INTO organizations (id, name, created_at) VALUES ($1, $2, $3) \
-             RETURNING id, name, created_at",
+            "INSERT INTO organizations (id, name, created_at, time_zone) VALUES ($1, $2, $3, $4) \
+             RETURNING id, name, time_zone, created_at",
         )
         .bind(org_id)
         .bind(input.org_name)
         .bind(input.now)
+        .bind(input.time_zone)
         .fetch_one(&mut *tx)
         .await?;
-        let org = Organization {
-            id: org_row.get("id"),
-            name: org_row.get("name"),
-            created_at: org_row.get("created_at"),
-        };
+        let org = super::organization_from(&org_row)?;
 
         let admin = insert_person(
             &mut tx,
@@ -178,6 +176,7 @@ impl Store {
             "operator",
             &serde_json::json!({
                 "name": org.name,
+                "time_zone": org.time_zone,
                 "admin_actor": admin.actor,
                 "admin_email": admin.email,
             }),

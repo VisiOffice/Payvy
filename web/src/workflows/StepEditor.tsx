@@ -121,7 +121,7 @@ export function StepEditor({
       {step.type === 'wait_until' && (
         <VStack gap={3}>
           <Text type="supporting">
-            Holds the bill until after the latest period end of its matched purchase orders (UTC date). Every matched
+            Holds the bill until after the latest period end of its matched purchase orders (in the company's time zone). Every matched
             purchase order must have a period end.
           </Text>
           <NumberInput

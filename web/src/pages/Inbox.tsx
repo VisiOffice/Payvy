@@ -23,7 +23,7 @@ import { METHOD, type Bill, type BillItem, type Inbox as InboxData, type PayeeCh
 import { ProposalSummary, ProposalHeadline, type RequestProposalItem } from '../requests/ProposalSummary';
 import { DueText } from '../Due';
 import { findings } from '../sites/period';
-import { date, dueLabel, money } from '../money';
+import { date, money } from '../money';
 import { describeStep, type Names } from '../workflow';
 import { loadPeople } from '../workflows/Builder';
 import { waitingOnOthers } from '../approval';
@@ -417,7 +417,7 @@ function billColumns(
       renderCell: ({ item }) => (
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Text>{item.bill.due_date ? date(item.bill.due_date) : 'No due date'}</Text>
-          {dueLabel(item.bill.due_date) && <DueText iso={item.bill.due_date} />}
+          <DueText iso={item.bill.due_date} />
         </HStack>
       ),
     },

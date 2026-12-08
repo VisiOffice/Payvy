@@ -1082,7 +1082,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     // ── Organization ────────────────────────────────────────────────────────
     CommandSpec {
         name: "org.get",
-        summary: "This organization: its id, its name as people see it in the app and sign-in emails, and when it was created.",
+        summary: "This organization: its id, its name as people see it in the app and sign-in emails, its time zone, and when it was created.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -1119,6 +1119,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: true,
         permission: Permission::Admin,
         input_schema: r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":100}}}"#,
+    },
+    CommandSpec {
+        name: "org.set_time_zone",
+        summary: "Change the company's IANA time zone. All date rules use the new zone immediately, including bills already waiting.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["time_zone"],"properties":{"time_zone":{"type":"string","description":"IANA time zone name, for example America/Los_Angeles"}}}"#,
     },
     // ── Bank and payments ───────────────────────────────────────────────────
     CommandSpec {
@@ -2026,7 +2034,7 @@ pub const OPERATOR_COMMANDS: &[OperatorCommandSpec] = &[
         name: "org.create",
         summary: "Create a company, its first Admin person, and built-in company defaults in one transaction. Idempotent on idempotency_key when parameters match.",
         tier: RiskTier::Routine,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["idempotency_key","name","admin_email","admin_name"],"properties":{"idempotency_key":{"type":"string","minLength":1,"maxLength":255,"description":"Caller-supplied idempotency key; retrying with the same key and inputs returns the created organization"},"name":{"type":"string","minLength":1,"maxLength":100,"description":"Company display name"},"admin_email":{"type":"string","format":"email","description":"Email address of the first Admin"},"admin_name":{"type":"string","minLength":1,"maxLength":200,"description":"Full name of the first Admin"},"admin_actor":{"type":"string","description":"Optional actor handle (a-z 0-9 . _ -); defaults to the normalized local part of admin_email"},"send_sign_in_link":{"type":"boolean","description":"Email the first Admin a sign-in link that opens in the new company. Sent only when the company is created, never on a replay; the result's sign_in_link says sent (queued), not_sent, not_configured or failed; the company is created either way, and the person can ask for a link on the sign-in page"},"welcome_note":{"type":"string","maxLength":500,"description":"Optional plain text for the welcome email that carries the sign-in link, as its own paragraph: what the operator wants a new company to know, such as trial or plan terms, which this server states none of. At most 500 characters after trimming (longer is refused, invalid_input); line breaks allowed, other control characters refused; never rendered as HTML or links; not stored. Used only when the company is created and send_sign_in_link is true"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["idempotency_key","name","admin_email","admin_name"],"properties":{"idempotency_key":{"type":"string","minLength":1,"maxLength":255,"description":"Caller-supplied idempotency key; retrying with the same key and inputs returns the created organization"},"name":{"type":"string","minLength":1,"maxLength":100,"description":"Company display name"},"time_zone":{"type":"string","description":"Company IANA time zone, default UTC"},"admin_email":{"type":"string","format":"email","description":"Email address of the first Admin"},"admin_name":{"type":"string","minLength":1,"maxLength":200,"description":"Full name of the first Admin"},"admin_actor":{"type":"string","description":"Optional actor handle (a-z 0-9 . _ -); defaults to the normalized local part of admin_email"},"send_sign_in_link":{"type":"boolean","description":"Email the first Admin a sign-in link that opens in the new company. Sent only when the company is created, never on a replay; the result's sign_in_link says sent (queued), not_sent, not_configured or failed; the company is created either way, and the person can ask for a link on the sign-in page"},"welcome_note":{"type":"string","maxLength":500,"description":"Optional plain text for the welcome email that carries the sign-in link, as its own paragraph: what the operator wants a new company to know, such as trial or plan terms, which this server states none of. At most 500 characters after trimming (longer is refused, invalid_input); line breaks allowed, other control characters refused; never rendered as HTML or links; not stored. Used only when the company is created and send_sign_in_link is true"}}}"#,
     },
     OperatorCommandSpec {
         name: "org.list",

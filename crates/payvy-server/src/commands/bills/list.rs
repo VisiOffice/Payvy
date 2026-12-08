@@ -249,6 +249,21 @@ async fn sql_filter(
         &cf_defs,
         payvy_domain::custom_fields::EntityKind::Bill,
     );
+    // Received is an instant. Bound it by local midnights (the end date is inclusive).
+    let (from, to, received_from, received_before) = if date_field == "received" {
+        (
+            None,
+            None,
+            input.date_from.map(|d| cx.start_of_day(d)).transpose()?,
+            input
+                .date_to
+                .and_then(|d| d.succ_opt())
+                .map(|d| cx.start_of_day(d))
+                .transpose()?,
+        )
+    } else {
+        (input.date_from, input.date_to, None, None)
+    };
     Ok(Filter {
         recorded: None,
         still_open: Vec::new(),
@@ -261,8 +276,10 @@ async fn sql_filter(
             .filter(|s| !s.is_empty())
             .map(String::from),
         date_field,
-        from: input.date_from,
-        to: input.date_to,
+        from,
+        to,
+        received_from,
+        received_before,
         min: input.min_cents,
         max: input.max_cents,
         through: match after {

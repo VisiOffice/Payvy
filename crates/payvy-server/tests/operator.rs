@@ -166,6 +166,7 @@ async fn org_create_provisions_admin_audit_events_sign_in_and_defaults() {
                 "input": {
                     "idempotency_key": "signup-acme-1",
                     "name": "  Acme Fabrication  ",
+                    "time_zone": "US/Pacific",
                     "admin_email": "  Alice+Founder@Acme.Example ",
                     "admin_name": "  Alice Smith  "
                 }
@@ -181,6 +182,7 @@ async fn org_create_provisions_admin_audit_events_sign_in_and_defaults() {
     let r = &res.body["result"];
     assert_eq!(r["created"], true);
     assert_eq!(r["organization"]["name"], "Acme Fabrication");
+    assert_eq!(r["organization"]["time_zone"], "America/Los_Angeles");
     let org_id: Uuid = r["organization"]["id"].as_str().unwrap().parse().unwrap();
     assert_ne!(org_id, store::DEFAULT_ORG);
     assert_eq!(r["admin"]["actor"], "alice");
@@ -369,6 +371,7 @@ async fn org_create_idempotency_replay_concurrency_conflict_and_preview() {
         .unwrap()
         .to_owned();
     for r in &responses {
+        assert_eq!(r.body["result"]["organization"]["time_zone"], "UTC");
         assert_eq!(r.body["result"]["organization"]["id"], org_id);
         assert_eq!(r.body["result"]["admin"]["id"], admin_id);
         if r.body["result"]["created"] == false {
@@ -399,8 +402,26 @@ async fn org_create_idempotency_replay_concurrency_conflict_and_preview() {
         2
     );
 
+    for invalid_zone in [json!("PST"), Value::Null] {
+        let invalid = call(
+            &db.state,
+            bearer_post("/operator/commands/org.create", OPERATOR_KEY, json!({"input":{
+                "idempotency_key":"invalid-zone", "name":"Example", "admin_email":"ap@example.com",
+                "admin_name":"Clerk", "time_zone":invalid_zone
+            }}))
+        ).await;
+        assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
     // 4. Reusing idempotency_key with any different parameter returns 409 Conflict.
     for bad_input in [
+        json!({
+            "idempotency_key": "idem-race-1",
+            "name": "Beta Logistics",
+            "admin_email": "bob@beta.example",
+            "admin_name": "Bob Jones",
+            "time_zone": "Pacific/Auckland"
+        }),
         json!({
             "idempotency_key": "idem-race-1",
             "name": "Different Name",
@@ -1121,6 +1142,8 @@ async fn cli_org_create_list_and_org_scoped_person_and_key_commands() {
             "create",
             "--name",
             "CLI Provisioned Co",
+            "--time-zone",
+            "Pacific/Auckland",
             "--admin-email",
             "claire@clico.example",
             "--admin-name",
@@ -1137,6 +1160,7 @@ async fn cli_org_create_list_and_org_scoped_person_and_key_commands() {
     );
     let created: Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(created["created"], true);
+    assert_eq!(created["organization"]["time_zone"], "Pacific/Auckland");
     let cli_org_id = created["organization"]["id"].as_str().unwrap().to_owned();
 
     let out2 = Command::new(bin)
@@ -1146,6 +1170,8 @@ async fn cli_org_create_list_and_org_scoped_person_and_key_commands() {
             "create",
             "--name",
             "CLI Provisioned Co",
+            "--time-zone",
+            "Pacific/Auckland",
             "--admin-email",
             "claire@clico.example",
             "--admin-name",

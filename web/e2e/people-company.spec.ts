@@ -88,7 +88,7 @@ test('renaming the company changes the shell at once', async ({ page }) => {
     await expect(page).toHaveURL(/\/settings\/company$/);
 
     const field = page.getByLabel('Company name');
-    const save = page.getByRole('button', { name: 'Save' });
+    const save = page.getByRole('button', { name: 'Save', exact: true });
     await expect(field).toHaveValue('Default');
     await expect(save).toBeDisabled();
     await field.fill('   ');
@@ -115,6 +115,28 @@ test('renaming the company changes the shell at once', async ({ page }) => {
   } finally {
     const { name } = (await agent<{ organization: { name: string } }>('org.get', {})).organization;
     if (name !== 'Default') await personCommand(page, 'org.update', { name: 'Default' });
+  }
+});
+
+test('an admin saves a searchable company time zone', async ({ page }) => {
+  const current = async () => (await agent<{ organization: { time_zone: string } }>('org.get', {})).organization.time_zone;
+  const previous = await current();
+  const next = previous === 'America/Los_Angeles' ? 'Pacific/Auckland' : 'America/Los_Angeles';
+  try {
+    await page.goto('/settings/company');
+    const zone = page.getByRole('button', { name: /^Time zone / });
+    await expect(zone).toContainText(previous);
+    await expect(page.getByRole('button', { name: 'Save time zone' })).toBeDisabled();
+    await zone.click();
+    await page.getByPlaceholder('Search time zones').fill(next);
+    await page.getByRole('option', { name: next, exact: true }).click();
+    await page.getByRole('button', { name: 'Save time zone' }).click();
+    await expect(page.getByText('Time zone saved', { exact: true }).first()).toBeVisible();
+    await page.reload();
+    await expect(zone).toContainText(next);
+    expect(await current()).toBe(next);
+  } finally {
+    if (await current() !== previous) await personCommand(page, 'org.set_time_zone', { time_zone: previous });
   }
 });
 

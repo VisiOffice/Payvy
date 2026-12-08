@@ -20,14 +20,13 @@ const NAV = [
   { href: '/purchase-orders', label: 'Purchase orders', icon: 'orders' },
 ] as const;
 
-/** Settings, grouped the way people look for them. A page is listed only
- * to someone who can change it; a group with nothing left is hidden. */
+/** Settings are grouped by task. Each command gates the corresponding page. */
 export const SETTINGS: { title: string; items: { href: string; label: string; command?: CommandName; hostedOnly?: boolean }[] }[] = [
   { title: 'Personal', items: [{ href: '/settings/preferences', label: 'Preferences' }] },
   {
     title: 'Company',
     items: [
-      { href: '/settings/company', label: 'Company', command: 'org.update' },
+      { href: '/settings/company', label: 'Company' },
       { href: '/settings/people', label: 'People', command: 'person.list' },
       { href: '/settings/agents', label: 'Agents', command: 'agent_key.create' },
       { href: '/settings/billing', label: 'Billing', command: 'billing.checkout', hostedOnly: true },

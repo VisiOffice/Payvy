@@ -530,7 +530,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
                 .ok_or(CommandError::NotFound("card charge"))?;
             (
                 c.posted_at
-                    .map(|t| t.date_naive())
+                    .map(|t| cx.date_of(t))
                     .unwrap_or(bill.paid_on.unwrap_or(bill.invoice_date)),
                 "card".to_string(),
                 Some(c.last_four),

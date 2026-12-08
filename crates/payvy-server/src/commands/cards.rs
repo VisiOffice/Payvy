@@ -484,7 +484,7 @@ async fn link_known(
             card.last_four, vendor.name
         )));
     }
-    let today = cx.now.date_naive();
+    let today = cx.today();
     let charges_from = input
         .charges_from
         .unwrap_or(today - Duration::days(DEFAULT_LOOKBACK_DAYS));
@@ -830,10 +830,14 @@ async fn fetch_feed(
         limits: HashMap::new(),
     };
     if let Some(since) = links.iter().map(|k| k.charges_from).min() {
+        let start = cx.start_of_day(since)?;
         let bank = bank::mercury(cx, &c)?;
         let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
-        feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, since).await?;
-        feed.transactions = bank.card_transactions(&ids, &since.to_string()).await?;
+        feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?;
+        // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
+        feed.transactions = bank
+            .card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
+            .await?;
         for k in links
             .iter()
             .filter(|k| observe_limits && k.funding == "per_bill")
@@ -904,7 +908,7 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
         let Some(charged_at) = timestamp(&t.created_at) else {
             continue;
         };
-        if charged_at.date_naive() < k.charges_from {
+        if cx.date_of(charged_at) < k.charges_from {
             continue;
         }
         vendors.insert(k.vendor_id);
@@ -1076,7 +1080,7 @@ async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Command
                 &cis.iter()
                     .map(|&ci| OpenCharge {
                         amount_cents: charges[ci].amount_cents,
-                        charged_on: charges[ci].charged_at.date_naive(),
+                        charged_on: cx.date_of(charges[ci].charged_at),
                     })
                     .collect::<Vec<_>>(),
                 &open_bills,
@@ -1189,7 +1193,7 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
         return Err(CommandError::Conflict(format!(
             "this bill is already paid by the {} charge of {}",
             payvy_domain::workflow::dollars(other.amount_cents),
-            other.charged_at.date_naive()
+            cx.date_of(other.charged_at)
         )));
     }
     cards::set_charge_bill(

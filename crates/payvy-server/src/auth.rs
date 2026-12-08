@@ -260,6 +260,9 @@ pub(crate) async fn email_link(
 async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
     let actor = crate::Actor::person(s.person.org_id, &s.person.actor);
     let mut tx = state.store.begin(actor.org_id).await?;
+    let organization = payvy_store::organization(&mut tx, actor.org_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("signed-in organization missing"))?;
     let roles = crate::permissions::roles(&mut tx, &actor).await?;
     let commands: Vec<_> = payvy_domain::commands::COMMANDS
         .iter()
@@ -301,7 +304,8 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
     Ok(json!({
         "roles": roles, "commands": commands,
         "person": { "actor": s.person.actor, "name": s.person.name, "email": s.person.email },
-        "organization": { "id": s.person.org_id, "name": s.org_name },
+        "today": payvy_domain::calendar::local_date((state.clock)(), organization.time_zone),
+        "organization": organization,
         "companies": companies,
         "session": {
             "auth_method": s.auth_method,
