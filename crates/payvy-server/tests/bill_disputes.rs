@@ -1118,3 +1118,6 @@ async fn dispute_refusals() {
     assert!(matches!(e, CommandError::Conflict(_)), "{e}");
     s.db.drop().await;
 }
+
+#[path = "bill_disputes/credits.rs"]
+mod credits;

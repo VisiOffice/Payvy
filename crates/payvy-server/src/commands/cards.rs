@@ -965,7 +965,10 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
         } else if amount_changed {
             if let Some(id) = charge.bill_id
                 && let Some(bill) = store::get_bill(&mut cx.tx, id).await?
-                && super::bills::payable(cx, &bill).await?.1 != charge.amount_cents
+                && super::bills::payable(cx, bill.id, bill.amount_cents)
+                    .await?
+                    .payable_cents
+                    != charge.amount_cents
             {
                 unpair(
                     cx,
@@ -1070,9 +1073,10 @@ async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Command
             for &bi in &bis {
                 // A charge pairs on what the bill will pay, not the
                 // invoiced amount.
-                let disputed = store::counting_disputed_cents(&mut cx.tx, open[bi].0).await?;
                 open_bills.push(OpenBill {
-                    amount_cents: payvy_domain::bills::payable_cents(open[bi].1, disputed),
+                    amount_cents: super::bills::payable(cx, open[bi].0, open[bi].1)
+                        .await?
+                        .payable_cents,
                     invoice_date: open[bi].2,
                 });
             }
@@ -1180,7 +1184,9 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
             bill.state.as_str()
         )));
     }
-    let payable = super::bills::payable(cx, &bill).await?.1;
+    let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     if payable != charge.amount_cents {
         return Err(CommandError::Invalid(format!(
             "the charge is {} and the bill is {}: one charge pays one whole bill. If the vendor charged \

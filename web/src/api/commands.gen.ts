@@ -603,6 +603,40 @@ export interface WorkflowDeclineInput {
   reason?: string;
 }
 
+export interface CreditCreateInput {
+  vendor_id: string;
+  credit_number: string;
+  credit_date: string;
+  amount_cents: number;
+  names_invoice_number?: string;
+  document_id?: string;
+  memo?: string;
+}
+
+export interface CreditGetInput {
+  credit_id: string;
+}
+
+export interface CreditListInput {
+  vendor_id?: string;
+  open_only?: boolean;
+}
+
+export interface CreditApplyInput {
+  credit_id: string;
+  bill_id: string;
+  amount_cents: number;
+}
+
+export interface CreditUnapplyInput {
+  application_id: string;
+}
+
+export interface CreditVoidInput {
+  credit_id: string;
+  reason: string;
+}
+
 export interface BillCreateInput {
   vendor_id: string;
   invoice_number: string;
@@ -3156,6 +3190,12 @@ export interface CommandInputs {
   "workflow.propose": WorkflowProposeInput;
   "workflow.accept": WorkflowAcceptInput;
   "workflow.decline": WorkflowDeclineInput;
+  "credit.create": CreditCreateInput;
+  "credit.get": CreditGetInput;
+  "credit.list": CreditListInput;
+  "credit.apply": CreditApplyInput;
+  "credit.unapply": CreditUnapplyInput;
+  "credit.void": CreditVoidInput;
   "bill.create": BillCreateInput;
   "bill.attach_document": BillAttachDocumentInput;
   "bill.detach_document": BillDetachDocumentInput;
@@ -3410,6 +3450,12 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "workflow.propose": { tier: "routine", personOnly: false, summary: "Propose a workflow for a vendor, or without vendor_id for the organization default. Nothing changes until a person accepts it with workflow.accept. Steps run in order and the last is the only pay step. Bills already received keep the workflow they arrived under." },
   "workflow.accept": { tier: "routine", personOnly: true, summary: "Accept a workflow proposal. It applies to bills received from now on." },
   "workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a workflow proposal." },
+  "credit.create": { tier: "routine", personOnly: false, summary: "Record a vendor credit memo. A live credit with the same normalized number is refused." },
+  "credit.get": { tier: "read", personOnly: false, summary: "Read a credit with its live applications and remaining balance." },
+  "credit.list": { tier: "read", personOnly: false, summary: "List visible vendor credits. Open credits have a remaining balance and have not been voided." },
+  "credit.apply": { tier: "routine", personOnly: true, summary: "Apply a positive amount of a vendor credit to an open bill of that vendor, leaving at least one cent payable." },
+  "credit.unapply": { tier: "routine", personOnly: true, summary: "Remove one live application before release or payment and restore the bill’s payable amount." },
+  "credit.void": { tier: "confirmed", personOnly: true, summary: "Void a credit with no live applications. Requires a reason and confirmation." },
   "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
   "bill.attach_document": { tier: "routine", personOnly: false, summary: "File an inbox document beside a bill as supporting evidence. Its pages and readings stay separate from the approved invoice. Refused for void and rejected bills." },
   "bill.detach_document": { tier: "routine", personOnly: true, summary: "Return a supporting document to the inbox and record who removed it." },

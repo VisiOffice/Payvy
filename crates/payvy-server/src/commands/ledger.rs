@@ -1217,7 +1217,9 @@ async fn post_outside_leg(
     // The books record what was paid (the payable amount); the bill
     // itself posts at the invoiced amount, so a withheld dispute stays
     // visible as a balance in the books until it is settled there.
-    let (_, payable_cents) = super::bills::payable(cx, bill).await?;
+    let payable_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     let draft = payvy_ledger::PaymentDraft {
         payment_id: bill.id,
         amount_cents: payable_cents,
@@ -1285,7 +1287,7 @@ enum Posture {
 }
 
 async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, CommandError> {
-    use payvy_domain::workflow::{self, Facts, Status, Workflow};
+    use payvy_domain::workflow::{Status, Workflow};
     if matches!(
         bill.state,
         payvy_domain::bills::State::Rejected | payvy_domain::bills::State::Void
@@ -1303,39 +1305,15 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
     let approvals: Vec<_> = approvals.into_iter().map(|(_, a)| a).collect();
     let signals: Vec<_> = signals.into_iter().map(|(_, s)| s).collect();
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
-    let customer_funded = super::purchase_orders::bill_customer_funded(cx, bill.id)
-        .await?
-        .mark;
-    let po_period_ends = if wf
-        .steps
-        .iter()
-        .any(|s| matches!(s.kind, workflow::StepKind::WaitUntil { .. }))
-    {
-        super::purchase_orders::bill_po_period_ends(cx, bill.id).await?
-    } else {
-        Vec::new()
-    };
-    let progress = workflow::evaluate(
+    let progress = super::bills::evaluate(
+        cx,
+        bill,
         &wf,
-        &Facts {
-            amount_cents: bill.amount_cents,
-            received_at: bill.received_at,
-            approvals: &approvals,
-            signals: &signals,
-            released_at: bill.released_at,
-            release_by_person: bill.release_by_person,
-            payable_by_override: false,
-            declared_paid_outside: None,
-            card_conflict: None,
-            disputed: None,
-            customer_funded,
-            po_period_ends: &po_period_ends,
-            auto_pay_limit: limits.for_vendor(bill.vendor_id),
-            today: cx.today(),
-            time_zone: cx.company.time_zone,
-            now: cx.now,
-        },
-    );
+        &approvals,
+        &signals,
+        limits.for_vendor(bill.vendor_id),
+    )
+    .await?;
     Ok(match progress.status {
         Status::AwaitingRelease { .. } | Status::ReadyToPay | Status::Released { .. } => {
             Posture::Post

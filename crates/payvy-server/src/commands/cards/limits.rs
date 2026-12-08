@@ -53,7 +53,9 @@ pub(crate) async fn release_checks(
     }
     if automatic {
         payments::within_auto_pay_limit(cx, bill).await?;
-        if bills::dispute_reason(cx, bill).await?.is_some()
+        let amounts = bills::payable(cx, bill.id, bill.amount_cents).await?;
+        if amounts.disputed_cents > 0
+            || amounts.credited_cents > 0
             || purchase_orders::payable_by_override(cx, bill).await?
         {
             return Err(CommandError::Conflict(
@@ -82,7 +84,11 @@ pub(crate) async fn release_plan(
             },
         );
         plan["funding"] = json!("per_bill");
-        plan["amount_cents"] = json!(bills::payable(cx, bill).await?.1);
+        plan["amount_cents"] = json!(
+            bills::payable(cx, bill.id, bill.amount_cents)
+                .await?
+                .payable_cents
+        );
         plan["target"] = json!(target);
     }
     Ok(plan)

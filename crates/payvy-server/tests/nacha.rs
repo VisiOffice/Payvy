@@ -822,6 +822,17 @@ async fn nacha_batch_lifecycle_preview_download_ticket_security_and_mark_paid() 
     let b1 = create_bill(&db, &v, "INV-101", 125_000).await;
     let b2 = create_bill(&db, &v, "INV-102", 75_000).await;
 
+    let memo = commit(&db.state, &ann, "credit.create",
+        json!({"vendor_id": v, "credit_number": "CM-101", "credit_date": "2026-12-01", "amount_cents": 12_345})).await.unwrap();
+    commit(
+        &db.state,
+        &ann,
+        "credit.apply",
+        json!({"bill_id": b1, "credit_id": memo["result"]["credit"]["id"], "amount_cents": 12_345}),
+    )
+    .await
+    .unwrap();
+
     // Agents cannot create or download NACHA batches.
     assert!(matches!(
         run(
@@ -848,7 +859,7 @@ async fn nacha_batch_lifecycle_preview_download_ticket_security_and_mark_paid() 
     .unwrap();
     assert_eq!(p1["result"]["effective_date"], "2026-12-03");
     assert_eq!(p1["result"]["bill_count"], 2);
-    assert_eq!(p1["result"]["total_cents"], 200_000);
+    assert_eq!(p1["result"]["total_cents"], 187_655);
     assert_eq!(p1["result"]["flagged_first_payment_count"], 2);
     assert_eq!(p1["result"]["flagged_recently_accepted_count"], 2);
     assert!(!p1.to_string().contains(SECRET_ACCOUNT));
@@ -1032,6 +1043,14 @@ async fn nacha_batch_lifecycle_preview_download_ticket_security_and_mark_paid() 
     for line in &lines {
         assert_eq!(line.len(), 94, "every NACHA line must be 94 bytes");
     }
+    // Checking-account credit entries carry ten digits of cents in positions 30–39.
+    let mut entries: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("622"))
+        .map(|l| &l[29..39])
+        .collect();
+    entries.sort_unstable();
+    assert_eq!(entries, ["0000075000", "0000112655"]);
     assert!(lines[0].starts_with("101"));
     assert!(text.contains(SECRET_ACCOUNT));
 
@@ -1086,7 +1105,7 @@ async fn nacha_batch_lifecycle_preview_download_ticket_security_and_mark_paid() 
     .unwrap();
     assert_eq!(paid["result"]["batch"]["status"], "paid");
     assert_eq!(paid["result"]["settled_count"], 2);
-    assert_eq!(paid["result"]["settled_cents"], 200_000);
+    assert_eq!(paid["result"]["settled_cents"], 187_655);
     assert!(paid["result"]["batch"]["closed_at"].is_string());
 
     let bill1 = commit(&db.state, &ann, "bill.get", json!({ "bill_id": b1 }))
@@ -1094,6 +1113,13 @@ async fn nacha_batch_lifecycle_preview_download_ticket_security_and_mark_paid() 
         .unwrap();
     assert_eq!(bill1["result"]["bill"]["state"], "paid");
     assert_eq!(bill1["result"]["payments"][0]["status"], "sent");
+    let released = bill1["result"]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "bill.released")
+        .unwrap();
+    assert_eq!(released["payload"]["amount_cents"], 112_655);
 
     // Next batch to the same vendor is no longer flagged as first_payment.
     let b3 = create_bill(&db, &v, "INV-103", 50_000).await;

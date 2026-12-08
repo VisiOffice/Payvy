@@ -1226,7 +1226,7 @@ async fn card_sync_leaves_payment_gate_free_during_bank_reads() {
 }
 
 #[tokio::test]
-async fn ordinary_bill_work_with_open_cards_does_not_wait_for_the_payment_gate() {
+async fn open_card_bill_work_takes_the_payment_gate_when_closing() {
     use payvy_server::commands::{Mode, run};
     use tokio::time::{Duration, timeout};
     let Some((db, _)) = db().await else { return };
@@ -1261,8 +1261,6 @@ async fn ordinary_bill_work_with_open_cards_does_not_wait_for_the_payment_gate()
             "bill.mark_paid",
             json!({"bill_id":id,"paid_on":"2027-01-20","method":"other"}),
         ),
-        ("bill.reject", json!({"bill_id":id,"reason":"Duplicate"})),
-        ("bill.void", json!({"bill_id":id,"reason":"Duplicate"})),
         (
             "document.create_bills",
             json!({"document_id":missing,"request_id":missing,"expected_version":1,"groups":[[1]]}),
@@ -1280,7 +1278,39 @@ async fn ordinary_bill_work_with_open_cards_does_not_wait_for_the_payment_gate()
             result.unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
-    tx.rollback().await.unwrap();
+    // A concurrent credit application may be invisible until the gate holder commits.
+    // Both close commands must wait there before either takes the bill row.
+    let close = json!({"bill_id":id, "reason":"Duplicate"});
+    let (reject, void, ()) =
+        tokio::join!(
+            run(
+                &db.state,
+                &admin,
+                "bill.reject",
+                close.clone(),
+                Mode::Preview
+            ),
+            run(&db.state, &admin, "bill.void", close, Mode::Preview),
+            async {
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                         AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+                    ).fetch_one(&mut *tx).await.unwrap();
+                        if waiting == 2 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("reject and void must both wait for the payment gate");
+                tx.rollback().await.unwrap();
+            }
+        );
+    reject.unwrap();
+    void.unwrap();
     db.drop().await;
 }
 

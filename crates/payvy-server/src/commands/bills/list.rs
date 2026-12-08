@@ -286,7 +286,7 @@ async fn sql_filter(
             Some(p) => p.through,
             None => query::list_time(&mut cx.tx).await?,
         },
-        adjustments: store::disputed_payables(&mut cx.tx).await?,
+        adjustments: store::payables::adjusted_payables(&mut cx.tx, None).await?,
         custom_text_keys,
         custom,
     })

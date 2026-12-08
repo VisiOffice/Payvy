@@ -63,7 +63,7 @@ pub async fn waiting(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<i64>> {
         return Ok(Vec::new());
     }
     let ids: Vec<_> = bills.iter().map(|(id, _)| *id).collect();
-    let (ids, payables) = crate::disputed_payables_for(tx, Some(&ids)).await?;
+    let (ids, payables) = crate::payables::adjusted_payables(tx, Some(&ids)).await?;
     let adjusted: std::collections::HashMap<_, _> = ids.into_iter().zip(payables).collect();
     Ok(bills
         .into_iter()
