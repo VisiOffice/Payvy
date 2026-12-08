@@ -53,7 +53,7 @@ A vendor's US taxpayer ID is stored in `vendor_tax_ids` (one row per vendor, for
 - **Entry and updates**: a person enters or confirms the TIN when accepting a W-9 (`vendor.accept_document`) or later with **`vendor.set_tax_id`** (`person_only`, `Permission::Prepare`). Agents are refused.
 - **Validation**: `validate_tin` accepts 9 ASCII digits (`123456789`), `XX-XXXXXXX` for `ein`, or `XXX-XX-XXXX` for `ssn` (refusing all-zeros and malformed strings). `SecretTin` and `TinError` never echo input in deserialization errors, validation errors, or `Debug` output.
 - **No leakage**: API results (`vendor.get`, `vendor.list_documents`, `vendor.accept_document`, `vendor.set_tax_id`) return only `type` (`ein` / `ssn`), `last4`, `source_document_id`, `updated_by`, and `updated_at`. Events (`vendor.tax_id_set`) record only `vendor_id`, `tin_type`, `source_document_id`, and `changed` — no digits of the TIN, not even the last four (events fan out to webhooks). Setting the exact same TIN again is a conflict error.
-- **Vendor owner scoping**: a person whose only role is `vendor_owner` can read documents and requests on vendors they own (`vendor.get`, `vendor.list_documents`), but `tax_id` is withheld (`null`) and all write commands are refused.
+- **Vendor owner scoping**: a person whose only role is `vendor_owner` can read documents and requests on vendors they own (`vendor.get`, `vendor.list_documents`), except W-9 and W-8 forms: those carry the full taxpayer ID, so they are left out of both reads and `/api/vendor-documents/{id}/file` refuses them (404). `tax_id` is withheld (`null`) and all write commands are refused.
 
 ## Web
 

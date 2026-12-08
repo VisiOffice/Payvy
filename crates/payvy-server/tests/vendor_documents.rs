@@ -1183,7 +1183,7 @@ async fn rls_isolates_vendor_documents_requests_and_tax_ids_across_companies() {
     tx.rollback().await.unwrap();
     assert_eq!((vd_count, req_count, tin_count), (0, 0, 0));
 
-    // VendorOwner role sees own vendor's documents without tax_id, and cannot mutate.
+    // VendorOwner role sees neither the W-9 filed above nor the tax_id, and cannot mutate.
     commit(
         &state,
         &org_a_user,
@@ -1210,7 +1210,7 @@ async fn rls_isolates_vendor_documents_requests_and_tax_ids_across_companies() {
     .await
     .unwrap()["result"]
         .clone();
-    assert_eq!(owner_list["documents"].as_array().unwrap().len(), 1);
+    assert!(owner_list["documents"].as_array().unwrap().is_empty());
     assert!(owner_list["tax_id"].is_null());
     assert!(matches!(
         commit(
@@ -1384,6 +1384,149 @@ async fn http_download_enforces_rls_and_removal_and_mcp_hides_person_only_comman
         assert!(
             !tool_names.contains(&hidden),
             "person-only tool {hidden} leaked to agent MCP list"
+        );
+    }
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn vendor_owner_never_sees_or_opens_tax_forms() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let state = test_sealer_state(&db);
+    let alice = person("alice");
+    let v = vendor(&state, &alice, "Harbor Logistics").await;
+
+    let mut filed = Vec::new();
+    for (kind, name) in [("w9", "w9.pdf"), ("w8", "w8.pdf"), ("coi", "coi.pdf")] {
+        let doc = upload_vendor_doc(&state, &alice, name, kind).await;
+        let vd = commit(
+            &state,
+            &alice,
+            "vendor.file_document",
+            json!({ "vendor_id": v, "document_id": doc["id"], "kind": kind }),
+        )
+        .await
+        .unwrap()["result"]["document"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        filed.push((kind, vd));
+    }
+
+    commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({ "email": "owner@a.test", "name": "Owner", "actor": "owner", "roles": ["vendor_owner"] }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &state,
+        &alice,
+        "vendor.update",
+        json!({ "vendor_id": v, "owner_actor": "owner" }),
+    )
+    .await
+    .unwrap();
+    let owner = Actor::person(payvy_store::DEFAULT_ORG, "owner");
+
+    let kinds = |docs: &Value| -> Vec<String> {
+        docs.as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // The company sees all three; the vendor owner sees only the COI, in both reads.
+    let company = commit(
+        &state,
+        &alice,
+        "vendor.list_documents",
+        json!({ "vendor_id": v }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(kinds(&company["documents"]).len(), 3);
+    let listed = commit(
+        &state,
+        &owner,
+        "vendor.list_documents",
+        json!({ "vendor_id": v }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(kinds(&listed["documents"]), vec!["coi"]);
+    let owned = commit(&state, &owner, "vendor.get", json!({ "vendor_id": v }))
+        .await
+        .unwrap()["result"]
+        .clone();
+    assert_eq!(owned["scope"], "owned");
+    assert_eq!(kinds(&owned["documents"]), vec!["coi"]);
+    let filtered = commit(
+        &state,
+        &owner,
+        "vendor.list_documents",
+        json!({ "vendor_id": v, "kind": "w9" }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert!(filtered["documents"].as_array().unwrap().is_empty());
+
+    // Opening the files: tax forms are 404 for the owner, the COI opens.
+    let (owner_key, hash) = payvy_server::new_api_key().unwrap();
+    state
+        .store
+        .insert_api_key(
+            payvy_store::DEFAULT_ORG,
+            "owner",
+            payvy_store::ActorKind::Person,
+            &hash,
+        )
+        .await
+        .unwrap();
+    for (kind, vd) in &filed {
+        let open = |key: String| {
+            let state = state.clone();
+            let vd = vd.clone();
+            async move {
+                payvy_server::router(state)
+                    .oneshot(
+                        Request::get(format!("/api/vendor-documents/{vd}/file"))
+                            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let expected = if *kind == "coi" {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(
+            open(owner_key.clone()).await,
+            expected,
+            "owner opening {kind}"
+        );
+        assert_eq!(
+            open(common::ADMIN_KEY.to_owned()).await,
+            StatusCode::OK,
+            "admin opening {kind}"
         );
     }
 

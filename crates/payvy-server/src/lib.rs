@@ -857,7 +857,9 @@ async fn company_reader(tx: &mut payvy_store::Tx, actor: &Actor) -> Result<(), C
 
 /// A file attached to a request or filed with a vendor. Whoever can read
 /// that request (`request.get`) or vendor (`vendor.get`) can open it; the
-/// commands decide, so the rule lives in one place.
+/// commands decide, so the rule lives in one place. A W-9 or W-8 filed with
+/// a vendor also needs a company-wide reader: it carries the full taxpayer
+/// ID, which a vendor owner is not shown.
 async fn vendor_document_file(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -871,6 +873,7 @@ async fn vendor_document_file(
     let doc = payvy_store::requests::get_vendor_document(&mut tx, id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
+    let company_wide = company_reader(&mut tx, &actor).await.is_ok();
     tx.rollback().await.map_err(anyhow::Error::from)?;
     if doc.removed_at.is_some() {
         return Err(CommandError::NotFound("document"));
@@ -896,6 +899,7 @@ async fn vendor_document_file(
         (Some(r), _) if readable("request.get", serde_json::json!({ "request_id": r })).await => {
             true
         }
+        (_, Some(_)) if commands::tax_form(&doc.kind) && !company_wide => false,
         (_, Some(v)) => readable("vendor.get", serde_json::json!({ "vendor_id": v })).await,
         _ => false,
     };

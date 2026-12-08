@@ -54,7 +54,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   pair). Expiry uses `Cx::today` in the company time zone (`vendor.expiring_documents`). Taxpayer IDs
   (`vendor_tax_ids`, 9-digit EIN/SSN) are sealed under `PAYVY_SECRETS_KEY` bound to `(org_id, vendor_id)`;
   results show only `type` and `last4`, events carry only the type, and the value never appears in results,
-  events, errors, or logs. See `docs/vendor-documents.md`.
+  events, errors, or logs. W-9 and W-8 files carry the full number, so a Vendor owner never sees them
+  (`commands::tax_form` filters both reads; the file route refuses them). See `docs/vendor-documents.md`.
 - **A resent invoice stacks, never pays twice.** Every copy of an invoice (vendor +
   normalized number, as `bill.create` detects) files with its bill in `bill_arrivals`
   and emits `bill.invoice_received`; same amount with the same lines is a recorded

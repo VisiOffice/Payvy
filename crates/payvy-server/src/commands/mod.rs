@@ -28,6 +28,7 @@ pub(crate) use ledger::{JobOutcome, execute_job};
 pub(crate) use nacha::batch_file_purpose as nacha_batch_file_purpose;
 pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
+pub(crate) use vendor_documents::tax_form;
 mod agents;
 pub(crate) mod connections;
 mod nacha;

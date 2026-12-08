@@ -41,6 +41,13 @@ fn tax_id_view(t: &VendorTaxId) -> Value {
     })
 }
 
+/// W-9 and W-8 forms carry the vendor's full taxpayer ID, so only
+/// company-wide callers see them; a vendor owner sees the vendor's other
+/// paperwork but not its tax forms.
+pub(crate) fn tax_form(kind: &str) -> bool {
+    DocKind::parse(kind).is_some_and(DocKind::is_tax_form)
+}
+
 fn document_view(d: &VendorDocument, today: NaiveDate, within_days: i64) -> Value {
     let (expiry_state, days_until_expiry) = match (d.status.as_str(), d.expires_on) {
         ("accepted", Some(exp)) if d.removed_at.is_none() => {
@@ -68,16 +75,19 @@ fn request_view(r: &VendorDocumentRequest, today: NaiveDate) -> Value {
 }
 
 /// Summary data attached to `vendor.get` (documents with expiry status,
-/// document requests, expiry counts, and — for company-wide callers — the
-/// masked taxpayer ID).
+/// document requests, expiry counts, and — for company-wide callers — tax
+/// forms and the masked taxpayer ID).
 pub(crate) async fn vendor_summary(
     cx: &mut Cx<'_>,
     vendor_id: Uuid,
-    include_tax_id: bool,
+    company_wide: bool,
 ) -> Result<Value, CommandError> {
     let today = cx.today();
     let within_days = DEFAULT_EXPIRING_WITHIN_DAYS;
-    let docs = st::list_for_vendor(&mut cx.tx, vendor_id, None, None, false).await?;
+    let mut docs = st::list_for_vendor(&mut cx.tx, vendor_id, None, None, false).await?;
+    if !company_wide {
+        docs.retain(|d| !tax_form(&d.kind));
+    }
     let mut expired_count = 0usize;
     let mut expiring_soon_count = 0usize;
     let doc_views: Vec<Value> = docs
@@ -98,7 +108,7 @@ pub(crate) async fn vendor_summary(
         .collect();
     let reqs = st::list_requests_for_vendor(&mut cx.tx, vendor_id).await?;
     let req_views: Vec<Value> = reqs.iter().map(|r| request_view(r, today)).collect();
-    let tax_id = if include_tax_id {
+    let tax_id = if company_wide {
         st::get_tax_id(&mut cx.tx, vendor_id)
             .await?
             .as_ref()
@@ -241,7 +251,7 @@ pub async fn list_documents(cx: &mut Cx<'_>, input: ListDocuments) -> Result<Val
     let company_wide = requests::company_wide(cx);
     let include_removed = input.include_removed && company_wide;
     let today = cx.today();
-    let docs = st::list_for_vendor(
+    let mut docs = st::list_for_vendor(
         &mut cx.tx,
         vendor.id,
         input.kind.map(DocKind::as_str),
@@ -249,6 +259,9 @@ pub async fn list_documents(cx: &mut Cx<'_>, input: ListDocuments) -> Result<Val
         include_removed,
     )
     .await?;
+    if !company_wide {
+        docs.retain(|d| !tax_form(&d.kind));
+    }
     let reqs = st::list_requests_for_vendor(&mut cx.tx, vendor.id).await?;
     let tax_id = if company_wide {
         st::get_tax_id(&mut cx.tx, vendor.id)
