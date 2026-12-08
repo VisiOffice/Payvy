@@ -369,6 +369,10 @@ pub struct Facts<'a> {
     /// credited): it never pays automatically, whatever the pay step
     /// says. The reason names the dispute.
     pub disputed: Option<String>,
+    /// A live vendor memo requires manual release and identifies the credit.
+    pub credited: Option<String>,
+    /// The amount compared with the payment limit. Approval thresholds use the invoice.
+    pub payable_cents: Cents,
     /// The customer has paid for this bill through its purchase orders
     /// (server-computed from the POs' funding rows): who recorded the
     /// latest live funding and when. Satisfies a `wait_for
@@ -749,6 +753,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                 }
                 None => {
                     status = Some(match release {
+                        Release::Auto if facts.credited.is_some() => Status::AwaitingRelease {
+                            by: by.clone(), reason: facts.credited.clone(),
+                        },
                         Release::Auto if facts.release_by_person => Status::AwaitingRelease {
                             by: by.clone(),
                             reason: None,
@@ -778,7 +785,7 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 reason: facts.disputed.clone(),
                             }
                         }
-                        Release::Auto if !facts.auto_pay_limit.allows(facts.amount_cents) => {
+                        Release::Auto if !facts.auto_pay_limit.allows(facts.payable_cents) => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
                                 reason: Some(facts.auto_pay_limit.reason()),
@@ -832,6 +839,7 @@ mod tests {
     ) -> Facts<'a> {
         Facts {
             amount_cents: amount,
+            payable_cents: amount,
             received_at: t(0),
             approvals,
             signals,
@@ -841,6 +849,7 @@ mod tests {
             declared_paid_outside: None,
             card_conflict: None,
             disputed: None,
+            credited: None,
             customer_funded: None,
             po_period_ends: &[],
             auto_pay_limit: AutoPayLimit::effective(None, None),
@@ -1114,6 +1123,7 @@ mod tests {
         fn make_facts(pos: &[PoPeriodEnd], now: DateTime<Utc>) -> Facts<'_> {
             Facts {
                 amount_cents: 10_000,
+                payable_cents: 10_000,
                 received_at: at_date(2026, 12, 1),
                 approvals: &[],
                 signals: &[],
@@ -1123,6 +1133,7 @@ mod tests {
                 declared_paid_outside: None,
                 card_conflict: None,
                 disputed: None,
+                credited: None,
                 customer_funded: None,
                 po_period_ends: pos,
                 auto_pay_limit: AutoPayLimit::effective(None, None),

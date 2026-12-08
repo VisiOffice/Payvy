@@ -393,6 +393,54 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"credit_number\",\"credit_date\",\"amount_cents\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"credit_number\":{\"type\":\"string\"},\"credit_date\":{\"type\":\"string\",\"format\":\"date\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"names_invoice_number\":{\"type\":\"string\"},\"document_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"memo\":{\"type\":\"string\"}}}",
+      "name": "credit.create",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Record a vendor credit memo. A live credit with the same normalized number is refused.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"credit_id\"],\"properties\":{\"credit_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "credit.get",
+      "permission": "request",
+      "person_only": false,
+      "summary": "Read a credit with its live applications and remaining balance.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"open_only\":{\"type\":\"boolean\"}}}",
+      "name": "credit.list",
+      "permission": "request",
+      "person_only": false,
+      "summary": "List visible vendor credits. Open credits have a remaining balance and have not been voided.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"credit_id\",\"bill_id\",\"amount_cents\"],\"properties\":{\"credit_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1}}}",
+      "name": "credit.apply",
+      "permission": "approve",
+      "person_only": true,
+      "summary": "Apply a positive amount of a vendor credit to an open bill of that vendor, leaving at least one cent payable.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"application_id\"],\"properties\":{\"application_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "credit.unapply",
+      "permission": "approve",
+      "person_only": true,
+      "summary": "Remove one live application before release or payment and restore the bill’s payable amount.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"credit_id\",\"reason\"],\"properties\":{\"credit_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
+      "name": "credit.void",
+      "permission": "approve",
+      "person_only": true,
+      "summary": "Void a credit with no live applications. Requires a reason and confirmation.",
+      "tier": "confirmed"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"invoice_number\",\"invoice_date\",\"amount_cents\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"invoice_number\":{\"type\":\"string\"},\"invoice_date\":{\"type\":\"string\",\"format\":\"date\"},\"due_date\":{\"type\":\"string\",\"format\":\"date\",\"description\":\"Defaults to invoice_date plus the vendor's terms\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"memo\":{\"type\":\"string\"},\"external_ref\":{\"type\":\"string\",\"description\":\"Your own id for this bill (a PO or order number), so other systems can signal it\"},\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"description\",\"amount_cents\"],\"properties\":{\"description\":{\"type\":\"string\"},\"amount_cents\":{\"type\":\"integer\"},\"account\":{\"type\":\"string\"},\"quantity\":{\"type\":\"string\",\"description\":\"As printed, e.g. 2.5; quantity-checked against PO lines when allocated\"},\"unit\":{\"type\":\"string\"},\"unit_price_cents\":{\"type\":\"integer\"}}},\"description\":\"If given, they must add up to amount_cents\"},\"allow_duplicate\":{\"type\":\"boolean\"},\"document_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"The inbox document this bill was read from; it is filed with the bill, which pins its current page arrangement\"},\"review_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"Current saved invoice review; required for enrolled source documents. Bill lines are derived server-side.\"},\"extraction_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"The document.extract result this bill was entered from (its bill_input carries it). The audit log records which fields were corrected.\"},\"po_number\":{\"type\":\"string\",\"description\":\"The purchase order number printed on the invoice. Left out, it is taken from the extraction, if any. With purchase orders on, a bill whose PO number names one active PO of its vendor that covers it is reserved against that PO automatically.\"},\"service_address\":{\"type\":\"string\",\"description\":\"Where the work was done, as the invoice prints it. Left out, it is taken from the extraction, if any. With no PO number, a bill whose address is that of exactly one active PO of its vendor in period that covers it is reserved against that PO automatically.\"},\"pages\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"integer\",\"minimum\":1},\"description\":\"Only these pages of document_id (page numbers of the original, in this order) are this bill: they are split into a new document filed with the bill, in the same change, and the rest stays in the inbox. Naming every visible page files the whole document.\"},\"expected_version\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"The document's pages.version you saw; refused if the pages changed since\"},\"custom\":{\"type\":\"object\",\"additionalProperties\":true,\"description\":\"Company-defined custom field values keyed by field key\"}}}",
       "name": "bill.create",
       "permission": "prepare",

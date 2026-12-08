@@ -67,12 +67,29 @@ pub(super) async fn within_auto_pay_limit(
     let (company, vendor) =
         store::auto_pay_limits_for_payment(&mut cx.tx, cx.org, bill.vendor_id).await?;
     let limit = AutoPayLimit::effective(company, vendor);
-    let (_, payable) = super::bills::payable(cx, bill).await?;
+    let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     if !limit.allows(payable) {
         return Err(CommandError::Conflict(format!(
             "{}: a person releases this bill; it isn't paid automatically",
             limit.reason()
         )));
+    }
+    Ok(())
+}
+
+fn check_automatic_adjustments(amounts: &store::payables::Payable) -> Result<(), CommandError> {
+    if let Some(number) = &amounts.credit_number {
+        return Err(CommandError::Conflict(super::bills::credit_release_reason(
+            number,
+        )));
+    }
+    if amounts.disputed_cents > 0 {
+        return Err(CommandError::Conflict(
+            "part of this bill is disputed: a person releases it; it isn't paid automatically"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -89,25 +106,13 @@ pub(super) async fn submit(
 ) -> Result<PaymentRow, CommandError> {
     // Every new payment, however it was asked for, needs the plan.
     cx.require(crate::entitlements::Need::Payments).await?;
-    // The last word before the bank is asked: an automatic payment never
-    // goes over the limit in force at this moment.
+    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let amounts = super::bills::payable(cx, bill.id, bill.amount_cents).await?;
     if authority == Authority::Workflow {
-        // A disputed bill is released by a person, never automatically:
-        // second check here, under submit's own locks, whatever the
-        // evaluated status said a moment ago.
-        if super::bills::dispute_reason(cx, bill).await?.is_some() {
-            return Err(CommandError::Conflict(
-                "part of this bill is disputed: a person releases it; it isn't paid automatically"
-                    .into(),
-            ));
-        }
+        check_automatic_adjustments(&amounts)?;
         within_auto_pay_limit(cx, bill).await?;
     }
-    // What is sent is the payable amount, re-read here.
-    let (_, payable_cents) = super::bills::payable(cx, bill).await?;
-    // Check under the advisory lock that no live outside-payment declaration
-    // concerns this bill, so a concurrent po.declare_paid cannot race past.
-    store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    let payable_cents = amounts.payable_cents;
     // Funding changes take the same advisory lock, so this re-check is
     // settled: a bill that stopped being customer funded after it was
     // evaluated (a withdrawal, or a full-to-partial correction) is not
@@ -219,7 +224,9 @@ pub(super) async fn submit_group(
                 live.id, bill.invoice_number, live.status
             )));
         }
-        let (_, payable) = super::bills::payable(cx, bill).await?;
+        let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+            .await?
+            .payable_cents;
         payables.push((bill.clone(), payable));
     }
     let anchor = &payables[0].0;
@@ -451,12 +458,14 @@ async fn apply_group(
                     member.transaction_id.as_deref(),
                 )
                 .await?;
+                let amounts = super::bills::payable(cx, bill.id, bill.amount_cents).await?;
                 cx.emit(
                     "bill.paid",
                     bill.id,
                     json!({ "bill_id": bill.id, "amount_cents": member.amount_cents,
                             "invoiced_cents": bill.amount_cents,
-                            "disputed_cents": bill.amount_cents - member.amount_cents,
+                            "disputed_cents": amounts.disputed_cents,
+                            "credited_cents": amounts.credited_cents,
                             "paid_on": paid_on,
                             "method": member.method, "reference": member.transaction_id,
                             "payment_id": member.id, "via": "bank", "group_id": group.id }),
@@ -670,12 +679,14 @@ async fn apply(
             )
             .await?;
             // What the bank sent, from the payment itself.
+            let amounts = super::bills::payable(cx, bill.id, bill.amount_cents).await?;
             cx.emit(
                 "bill.paid",
                 bill.id,
                 json!({ "bill_id": bill.id, "amount_cents": updated.amount_cents,
                         "invoiced_cents": bill.amount_cents,
-                        "disputed_cents": bill.amount_cents - updated.amount_cents,
+                        "disputed_cents": amounts.disputed_cents,
+                        "credited_cents": amounts.credited_cents,
                         "paid_on": paid_on,
                         "method": updated.method, "reference": updated.transaction_id,
                         "payment_id": row.id, "via": "bank" }),
@@ -1005,4 +1016,21 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         }
     }
     Ok(json!({ "payments": out }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_submission_refuses_an_applied_credit() {
+        let amounts = store::payables::Payable {
+            credited_cents: 200,
+            payable_cents: 800,
+            credit_number: Some("CM-17".into()),
+            ..store::payables::Payable::invoiced(1000)
+        };
+        assert!(matches!(check_automatic_adjustments(&amounts),
+            Err(CommandError::Conflict(reason)) if reason == super::super::bills::credit_release_reason("CM-17")));
+    }
 }

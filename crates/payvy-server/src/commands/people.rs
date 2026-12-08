@@ -284,7 +284,7 @@ fn validate_roles(mut roles: Vec<Role>) -> Result<Vec<Role>, CommandError> {
 async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), CommandError> {
     use payvy_domain::bills::State;
     use payvy_domain::permissions::Permission;
-    use payvy_domain::workflow::{self, Facts, Require, Status, StepKind, Workflow};
+    use payvy_domain::workflow::{Require, Status, StepKind, Workflow};
     let roles = store::actor_roles(&mut cx.tx, cx.org, actor).await?;
     if !Permission::Approve.allows(&roles) {
         return Ok(());
@@ -335,38 +335,8 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
             .filter(|(b, _)| *b == bill.id)
             .map(|(_, s)| s.clone())
             .collect();
-        let po_period_ends = if wf
-            .steps
-            .iter()
-            .any(|s| matches!(s.kind, StepKind::WaitUntil { .. }))
-        {
-            super::purchase_orders::bill_po_period_ends(cx, bill.id).await?
-        } else {
-            Vec::new()
-        };
-        let progress = workflow::evaluate(
-            wf,
-            &Facts {
-                amount_cents: bill.amount_cents,
-                received_at: bill.received_at,
-                approvals: &a,
-                signals: &s,
-                released_at: bill.released_at,
-                release_by_person: bill.release_by_person,
-                payable_by_override: false,
-                declared_paid_outside: None,
-                card_conflict: None,
-                disputed: None,
-                customer_funded: super::purchase_orders::bill_customer_funded(cx, bill.id)
-                    .await?
-                    .mark,
-                po_period_ends: &po_period_ends,
-                auto_pay_limit: limits.for_vendor(bill.vendor_id),
-                today: cx.today(),
-                time_zone: cx.company.time_zone,
-                now: cx.now,
-            },
-        );
+        let progress =
+            super::bills::evaluate(cx, bill, wf, &a, &s, limits.for_vendor(bill.vendor_id)).await?;
         let Status::AwaitingApproval {
             step_id,
             waiting_on,

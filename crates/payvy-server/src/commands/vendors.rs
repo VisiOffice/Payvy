@@ -173,6 +173,7 @@ pub struct Get {
 pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     // Another owner's vendor is "not found", so ids can't be probed.
     let v = requests::visible_vendor(cx, input.vendor_id).await?;
+    let unapplied = store::credits::unapplied_total(&mut cx.tx, v.id).await?;
     let cf_defs = super::custom_fields::load_defs(cx).await?;
     if !requests::company_wide(cx) {
         let setup = payment_setup(cx, v.id).await?;
@@ -185,7 +186,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
             &v.custom,
             false,
         );
-        let mut out = json!({ "vendor": summary, "documents": extras["documents"],
+        let mut out = json!({ "vendor": summary, "unapplied_credit_cents": unapplied, "documents": extras["documents"],
                               "requests": extras["requests"], "scope": "owned" });
         super::custom_fields::attach_read_fields(
             &mut out,
@@ -253,7 +254,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     );
     let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
                "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "card_charges": card_charges,
-               "open_disputes": open_disputes, "field_examples": field_examples, "page_rules": page_rules,
+               "open_disputes": open_disputes, "unapplied_credit_cents": unapplied, "field_examples": field_examples, "page_rules": page_rules,
                "documents": extras["documents"], "requests": extras["requests"], "scope": "company" });
     super::custom_fields::attach_read_fields(
         &mut out,

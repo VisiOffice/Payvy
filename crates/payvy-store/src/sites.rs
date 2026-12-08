@@ -92,14 +92,14 @@ pub async fn period_rows(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Period
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let (disputed, payables) = crate::disputed_payables(tx).await?;
+    let (adjusted_ids, payables) = crate::payables::adjusted_payables(tx, None).await?;
     Ok(sqlx::query_as("SELECT DISTINCT p.site_id,p.id AS po_id,p.po_number,p.period_start,p.period_end,
         b.id AS bill_id,b.invoice_number,b.state,coalesce(d.payable,b.amount_cents) AS amount_cents,b.paid_on,b.paid_method
         FROM purchase_orders p LEFT JOIN po_allocations a ON a.po_id=p.id AND a.state <> 'released'
         LEFT JOIN bills b ON b.id=a.bill_id AND b.vendor_id=p.vendor_id
         LEFT JOIN unnest($2::uuid[],$3::bigint[]) d(id,payable) ON d.id=b.id
         WHERE p.site_id=ANY($1) ORDER BY p.site_id,po_id,bill_id")
-        .bind(ids).bind(disputed).bind(payables).fetch_all(&mut **tx).await?)
+        .bind(ids).bind(adjusted_ids).bind(payables).fetch_all(&mut **tx).await?)
 }
 #[derive(sqlx::FromRow)]
 pub struct SiteSettings {

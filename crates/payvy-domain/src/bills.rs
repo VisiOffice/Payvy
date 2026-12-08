@@ -282,13 +282,32 @@ mod tests {
     }
 }
 
-/// What Payvy pays on a bill: the invoiced amount less what a dispute
-/// withholds. `disputed_cents` is the open dispute's cents, or those of
-/// a dispute closed as written_off or credited (the caller sums the
-/// disputes that still count; a withdrawn or corrected dispute counts
-/// nothing). Derived, never stored.
-pub fn payable_cents(amount_cents: Cents, disputed_cents: Cents) -> Cents {
-    amount_cents - disputed_cents
+/// The invoice less its counting dispute and live vendor credit applications.
+/// A dispute withdrawn after a short payment still counts on the original bill.
+pub fn payable_cents(amount_cents: Cents, disputed_cents: Cents, credited_cents: Cents) -> Cents {
+    amount_cents - disputed_cents - credited_cents
+}
+
+/// The unused part of a memo, given its live application amounts in cents.
+pub fn credit_remaining(amount: Cents, applications: impl IntoIterator<Item = Cents>) -> Cents {
+    amount - applications.into_iter().sum::<Cents>()
+}
+
+pub fn validate_credit_application(
+    amount: Cents,
+    remaining: Cents,
+    payable: Cents,
+) -> Result<(), &'static str> {
+    if amount <= 0 {
+        return Err("application amount must be positive");
+    }
+    if amount > remaining {
+        return Err("application exceeds the credit's remaining balance");
+    }
+    if amount >= payable {
+        return Err("the application must leave at least 1 cent payable on the bill");
+    }
+    Ok(())
 }
 
 /// A dispute is partial: it withholds some, never all, of a bill.
@@ -302,8 +321,22 @@ mod dispute_tests {
 
     #[test]
     fn payable_is_the_invoiced_amount_less_what_still_counts() {
-        assert_eq!(payable_cents(45_500, 0), 45_500);
-        assert_eq!(payable_cents(45_500, 2_000), 43_500);
+        assert_eq!(payable_cents(45_500, 0, 0), 45_500);
+        assert_eq!(payable_cents(45_500, 2_000, 0), 43_500);
+        assert_eq!(payable_cents(45_500, 0, 500), 45_000);
+        assert_eq!(payable_cents(45_500, 2_000, 500), 43_000);
+    }
+
+    #[test]
+    fn credit_applications_respect_both_balances() {
+        assert_eq!(credit_remaining(100, []), 100);
+        let remaining = credit_remaining(100, [20, 10]);
+        assert_eq!(remaining, 70);
+        assert_eq!(credit_remaining(70, [70]), 0);
+        assert!(validate_credit_application(70, remaining, 71).is_ok());
+        for (amount, payable) in [(0, 71), (-1, 71), (71, 100), (70, 70), (70, 69)] {
+            assert!(validate_credit_application(amount, remaining, payable).is_err());
+        }
     }
 
     #[test]

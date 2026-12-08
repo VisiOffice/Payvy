@@ -9,6 +9,7 @@ mod bill_batches;
 mod billing;
 mod bills;
 mod cards;
+mod credits;
 mod custom_fields;
 mod document_merge;
 mod documents;
@@ -272,10 +273,13 @@ pub async fn run(
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
     };
+    // Serialize credit balance decisions and release before locking bill rows.
     if matches!(
         name,
-        "bill.create" | "bill.dispute" | "bill.reject" | "bill.void" | "bill.mark_paid"
+        "credit.apply" | "credit.unapply" | "credit.void" | "bill.reject" | "bill.void"
     ) {
+        store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
+    } else if matches!(name, "bill.create" | "bill.dispute" | "bill.mark_paid") {
         store::cards::funding::lock_payments_if_funded(&mut cx.tx, cx.org).await?;
     }
     let result = match execute(&mut cx, spec.name, &input) {
@@ -514,6 +518,12 @@ where
         "workflow.propose" => Box::pin(workflows::propose(cx, parse(input)?)),
         "workflow.accept" => Box::pin(workflows::decide(cx, parse(input)?, true)),
         "workflow.decline" => Box::pin(workflows::decide(cx, parse(input)?, false)),
+        "credit.create" => Box::pin(credits::create(cx, parse(input)?)),
+        "credit.get" => Box::pin(credits::get(cx, parse(input)?)),
+        "credit.list" => Box::pin(credits::list(cx, parse(input)?)),
+        "credit.apply" => Box::pin(credits::apply(cx, parse(input)?)),
+        "credit.unapply" => Box::pin(credits::unapply(cx, parse(input)?)),
+        "credit.void" => Box::pin(credits::void(cx, parse(input)?)),
         "bill.create" => Box::pin(bills::create(cx, parse(input)?)),
         "bill.update" => Box::pin(bills::update(cx, parse(input)?)),
         "bill.list" => Box::pin(bills::list(cx, parse(input)?)),
