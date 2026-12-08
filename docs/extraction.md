@@ -76,8 +76,10 @@ A credit memo reduces what is owed; it is never offered as a bill to pay.
   memo number and amount when available and asks the reader to record it as a
   credit. When invoice pages are present, it also says to keep the credit
   separate from the invoice. The invoice keeps its own total.
-  Recording the memo files an inbox document whose visible pages yield no
-  invoice. Mixed files stay in the inbox for invoice entry.
+  The file stays in review until every listed memo matches a live credit from
+  that file by normalized credit number. Recording the last outstanding memo
+  files the document if its visible pages yield no invoice. Mixed files stay
+  in the inbox for invoice entry.
 - **Suggested credit (`CreditDraft`).** Built deterministically from a standalone `credit_memo`
   reading or from one accepted credit group (`credit_from_read`, `credit_from_group`,
   `credit_drafts`), with the vendor matched by the same rules as invoices, `credit_number`,

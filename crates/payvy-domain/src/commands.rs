@@ -591,7 +591,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Prepare,
-        input_schema: r#"{"type":"object","required":["vendor_id","credit_number","credit_date","amount_cents"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"credit_number":{"type":"string"},"credit_date":{"type":"string","format":"date"},"amount_cents":{"type":"integer","minimum":1},"names_invoice_number":{"type":"string"},"document_id":{"type":"string","format":"uuid","description":"Source memo. Files an inbox document when its reading shows no visible invoice."},"memo":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","credit_number","credit_date","amount_cents"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"credit_number":{"type":"string"},"credit_date":{"type":"string","format":"date"},"amount_cents":{"type":"integer","minimum":1},"names_invoice_number":{"type":"string"},"document_id":{"type":"string","format":"uuid","description":"Source memo. Files an inbox document when its reading shows no visible invoice and every listed memo has a live credit from the document."},"memo":{"type":"string"}}}"#,
     },
     CommandSpec {
         name: "credit.get",
@@ -627,7 +627,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "credit.void",
-        summary: "Void a credit with no live applications and return any document filed with it to the inbox. Requires a reason and confirmation.",
+        summary: "Void a credit with no live applications. A document filed with it moves to the earliest remaining live credit from that document, or returns to the inbox. Requires a reason and confirmation.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Approve,

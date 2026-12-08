@@ -50,6 +50,8 @@ export interface SuggestedInvoice {
 
 /** What the model read, as printed on the document. */
 export interface Read {
+  kind?: string;
+  invoices?: { pages: number[] }[] | null;
   lines?: {description:string; amount:string}[];
   vendor_name: string | null;
   invoice_number: string | null;
@@ -188,7 +190,7 @@ export interface BillBatch {
   parts: BillBatchPart[];
 }
 
-export const FIELDS: { key: Exclude<keyof Read, 'lines'>; label: string; isDate?: boolean; isAmount?: boolean }[] = [
+export const FIELDS: { key: Exclude<keyof Read, 'lines' | 'invoices'>; label: string; isDate?: boolean; isAmount?: boolean }[] = [
   { key: 'vendor_name', label: 'Vendor' },
   { key: 'invoice_number', label: 'Invoice number' },
   { key: 'invoice_date', label: 'Invoice date', isDate: true },

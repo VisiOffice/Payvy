@@ -377,14 +377,20 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
 
   const doc = detail.document;
   const x = latest?.extraction;
-  const hasInvoicePages = !!latest?.page_kinds?.some(p => p.kind === 'invoice') || !!latest?.invoices?.length;
+  const visible = visiblePages(detail);
+  const invoiceReading = x?.answer?.kind === 'invoice';
+  const hasInvoicePages = visible.length === 0 ? invoiceReading : visible.some(page => {
+    const classification = latest?.page_kinds?.find(p => p.page === page);
+    return classification ? classification.kind === 'invoice'
+      : invoiceReading || !!x?.answer?.invoices?.some(group => group.pages.includes(page));
+  });
   const standaloneCredit = x?.draft?.kind === 'credit_memo' && !hasInvoicePages;
   const creditDrafts = x?.draft?.credit_drafts?.length ? x.draft.credit_drafts : standaloneCredit ? [{
     credit_number: x.draft?.invoice_number ?? null, credit_date: x.draft?.invoice_date ?? null,
     amount_cents: x.draft?.total_cents == null ? null : Math.abs(x.draft.total_cents),
     names_invoice_number: null, pages: [],
   }] : [];
-  const creditOnly = standaloneCredit || (x?.draft?.kind === 'statement' && creditDrafts.length > 0 && !hasInvoicePages);
+  const creditOnly = standaloneCredit || (creditDrafts.length > 0 && !hasInvoicePages);
   const creditInFooter = creditOnly && doc.status === 'inbox' && can('bill.create');
   const creditSection = (doc.recorded_credits.length > 0 || creditDrafts.length > 0 || detail.extractions.some(e => e.extraction.draft?.credit_drafts?.length)) && (
     <DocumentCredits key={x?.id} documentId={doc.id} drafts={creditDrafts} vendors={vendors}
@@ -395,7 +401,6 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
       vendorId={x?.vendor_match?.result === 'matched' ? x.vendor_match.vendor_id : undefined} />
   );
   const amountCents = cents(form.amount);
-  const visible = visiblePages(detail);
   const picked = visible.filter((p) => selected.has(p));
   // Some pages, not all: they become their own document, filed with the bill.
   const partial = visible.length > 1 && picked.length > 0 && picked.length < visible.length;

@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
-import { agent, bill, vendor } from './api';
-import { PERSON } from './env';
+import { agent, bill, signedOut, state, vendor } from './api';
+import { BASE_URL, PERSON } from './env';
+import { linkAfter, logMark } from './mail';
+import { eventLabel } from '../src/status';
 import { pdfPages } from './pdf';
 
 test('record a bundled memo, apply it, review it before paying, remove it and void it', async ({ page }) => {
@@ -28,16 +30,15 @@ test('record a bundled memo, apply it, review it before paying, remove it and vo
   await expect(dialog.getByLabel(/Invoice number named/)).toHaveValue('SS-31');
   await dialog.getByRole('combobox', { name: 'Apply to a bill (optional)' }).click();
   await page.getByRole('option', { name: "Don't apply yet" }).click();
+  await dialog.getByLabel(/Invoice number named/).fill('ss 0031');
+  await expect(dialog.getByRole('combobox', { name: /Apply to a bill/ })).toContainText("Don't apply yet");
   await dialog.getByRole('button', { name: 'Record credit' }).click();
   const recorded = page.getByRole('link', { name: /CM-19/ });
   await expect(recorded).toHaveAttribute('href', `/vendors/${vendorId}#credits`);
   await page.reload();
   await expect(recorded).toBeVisible();
   await expect(page.getByRole('button', { name: /Create bill/ })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Record credit' }).click();
-  await dialog.getByRole('button', { name: 'Record and apply' }).click();
-  await expect(dialog.getByText(/this vendor already has credit CM-19/)).toBeVisible();
-  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('button', { name: 'Record credit' })).toHaveCount(0);
   await recorded.click();
   const credits = page.getByRole('region', { name: 'Credits', exact: true });
   await expect(credits).toContainText('CM-19 · Nov 5, 2026');
@@ -134,8 +135,19 @@ test('record and apply the named invoice from a document, leaving one cent payab
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('combobox', { name: 'Apply to a bill (optional)' })).toContainText('ML-17 · Oct 30, 2026 · $24.00 payable');
   await expect(dialog).toContainText('Applies $23.99 to invoice ML-17; it will pay $0.01. $6.01 stays as unused credit.');
+  // The server committed the first application, but its response never reached the dialog.
+  const attempts: object[] = [];
+  await page.route('**/api/commands/credit.apply', async route => {
+    attempts.push(route.request().postDataJSON().input);
+    if (attempts.length > 1) return route.continue();
+    expect((await route.fetch()).ok()).toBeTruthy();
+    await route.abort('connectionreset');
+  });
   await dialog.getByRole('button', { name: 'Record and apply' }).click();
   await expect(page.getByText('Recorded as credit CL-4')).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]).toHaveProperty('request_id', expect.any(String));
+  expect(attempts[1]).toEqual(attempts[0]);
   await page.goto('/inbox');
   const toReview = page.getByRole('region', { name: 'To review', exact: true });
   await expect(toReview).toBeVisible();
@@ -173,15 +185,18 @@ test('record by hand keeps the recorded memo and the server refusal when a bill 
   await expect(picker).toContainText("Don't apply yet");
   await picker.click();
   await page.getByRole('option', { name: /BA-8/ }).click();
-  await expect(dialog.getByLabel(/Invoice number named/)).toHaveValue('BA-8');
+  await expect(dialog.getByLabel(/Invoice number named/)).toHaveValue('');
   await expect(dialog.getByText('Applying a credit for the same charge would reduce this bill twice.')).toBeVisible();
   await agent('bill.create', { ...invoice, amount_cents: 4300 });
+  let calls = 0;
+  page.on('request', r => { if (r.url().endsWith('/api/commands/credit.apply')) calls++; });
   const response = page.waitForResponse(r => r.url().endsWith('/api/commands/credit.apply'));
   await dialog.getByRole('button', { name: 'Record and apply' }).click();
   const refusal = await response;
   expect(refusal.status()).toBe(409);
   await expect(dialog.getByText((await refusal.json()).error.message, { exact: true })).toBeVisible();
   await expect(dialog.getByText('Credit BA-C2 was recorded.')).toBeVisible();
+  expect(calls).toBe(1);
   await expect(dialog.getByRole('link', { name: 'Open bill' })).toHaveAttribute('href', `/bills/${billId}`);
   await expect(dialog.getByRole('button', { name: /Record/ })).toHaveCount(0);
   await dialog.getByRole('link', { name: 'Open bill' }).click();
@@ -283,4 +298,93 @@ test('the open bill picks up a later PO match and refreshes a refused reservatio
   } finally {
     if (!before.enabled) await personCommand(page, 'po.configure', { enabled: false });
   }
+});
+
+test('review shows outstanding memos until the last is recorded, ignoring a hidden invoice', async ({ page }) => {
+  const name = 'Mallow Yarn';
+  await vendor(name);
+  const doc = await agent<{ id: string }>('document.upload', {
+    filename: 'mallow-memos.pdf', content_base64: pdfPages([['Invoice MY-5'], ['Credit MY-1'], ['Credit MY-2']]).toString('base64'),
+  });
+  await agent('document.submit_reading', { document_id: doc.id, reading: {
+    kind: 'statement', vendor_name: name, lines: [],
+    page_kinds: [{ page: 1, kind: 'invoice' }, { page: 2, kind: 'credit_memo' }, { page: 3, kind: 'credit_memo' }],
+    credit_memos: [1, 2].map(i => ({ pages: [i + 1], credit_number: `MY-00${i}`, credit_date: '2026-11-05', total: '(3.00)' })),
+  } });
+  await agent('document.arrange', { document_id: doc.id, expected_version: 0, pages: [{page: 1, hidden: true}, {page: 2}, {page: 3}] });
+  await page.goto(`/inbox/${doc.id}`);
+  await expect(page.getByRole('heading', { name: 'Review credit memo' })).toBeVisible();
+  const record = page.getByRole('button', { name: 'Record credit', exact: true });
+  await expect(record).toHaveCount(2);
+  await record.first().click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Credit number').fill('my 1');
+  await dialog.getByRole('button', { name: 'Record credit' }).click();
+  await expect(page.getByText('Recorded as credit my 1')).toBeVisible();
+  await expect(record).toHaveCount(1);
+  await expect(page.getByText('To review', { exact: true })).toBeVisible();
+  await record.click();
+  await expect(dialog.getByLabel('Credit number')).toHaveValue('MY-002');
+  await dialog.getByRole('button', { name: 'Record credit' }).click();
+  await expect(page.getByText('Recorded as credit MY-002')).toBeVisible();
+  await expect(page.getByText('Filed', { exact: true })).toBeVisible();
+  await expect(record).toHaveCount(0);
+});
+
+test('two lost application responses leave the recorded memo and an uncertain outcome', async ({ page }) => {
+  const v = await vendor('Elm Felt');
+  const id = await bill({ vendor_id: v, invoice_number: 'EF-1', invoice_date: '2026-11-01', amount_cents: 1100 });
+  await page.goto(`/vendors/${v}#credits`);
+  await page.getByRole('region', { name: 'Credits', exact: true }).getByRole('button', { name: 'Record credit' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Credit number').fill('EF-C1');
+  await dialog.getByLabel('Amount').fill('1.00');
+  await dialog.getByLabel(/Invoice number named/).fill('EF-1');
+  const attempts: string[] = [];
+  await page.route('**/api/commands/credit.apply', async route => {
+    attempts.push(route.request().postDataJSON().input.request_id);
+    await route.abort('connectionreset');
+  });
+  await dialog.getByRole('button', { name: 'Record and apply' }).click();
+  await expect(dialog.getByText('Credit EF-C1 was recorded.')).toBeVisible();
+  await expect(dialog.getByText('The credit may not have been applied — open the bill to check.')).toBeVisible();
+  await expect(dialog.getByRole('link', { name: 'Open bill' })).toHaveAttribute('href', `/bills/${id}`);
+  expect(attempts).toEqual([expect.any(String), attempts[0]]);
+});
+
+test('an AP clerk records a memo without an application picker even with a matching open bill', async ({ page, browser }) => {
+  const v = await vendor('Wicker Fern');
+  await bill({ vendor_id: v, invoice_number: 'WF-9', invoice_date: '2026-11-01', amount_cents: 1500 });
+  const email = 'credit-clerk@example.com';
+  await personCommand(page, 'person.add', { email, actor: 'credit-clerk', name: 'Credit Clerk', roles: ['ap_clerk'] });
+  const ctx = await browser.newContext({ baseURL: BASE_URL, storageState: signedOut() });
+  try {
+    const clerk = await ctx.newPage();
+    const mark = logMark(state().serverLog);
+    await clerk.goto('/sign-in');
+    await clerk.getByLabel('Work email').fill(email);
+    await clerk.getByRole('button', { name: 'Email me a link' }).click();
+    await clerk.goto(await linkAfter(state().serverLog, mark, 10_000, email));
+    await expect(clerk.getByRole('heading', { name: 'Waiting on you', exact: true })).toBeVisible();
+    await clerk.goto(`/vendors/${v}#credits`);
+    const credits = clerk.getByRole('region', { name: 'Credits', exact: true });
+    await credits.getByRole('button', { name: 'Record credit' }).click();
+    const dialog = clerk.getByRole('dialog');
+    await dialog.getByLabel('Credit number').fill('WF-C1');
+    await dialog.getByLabel('Amount').fill('1.00');
+    await dialog.getByLabel(/Invoice number named/).fill('WF-9');
+    await expect(dialog.getByRole('combobox', { name: /Apply to a bill/ })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Record credit', exact: true }).click();
+    await expect(credits).toContainText('$1.00 · $0.00 applied · $1.00 remaining');
+  } finally {
+    await ctx.close();
+    await personCommand(page, 'person.remove', { actor: 'credit-clerk' });
+  }
+});
+
+test('history distinguishes bill filing, credit filing and return to the inbox', () => {
+  expect(eventLabel('document.filed')).toBe('Invoice filed');
+  expect(eventLabel('document.filed', { credit_id: 'legacy-credit' })).toBe('Filed with credit legacy-credit');
+  expect(eventLabel('document.filed', { credit_id: 'credit-id', credit_number: 'CM-4' })).toBe('Filed with credit CM-4');
+  expect(eventLabel('document.unfiled')).toBe('Returned to inbox');
 });

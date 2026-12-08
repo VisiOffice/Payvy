@@ -11,18 +11,26 @@ credit number, date, amount and any invoice number printed on the memo. A person
 with permission to apply credits sees **Apply to a bill (optional)** only when
 the vendor has an open, unreleased bill. If there are no eligible bills,
 choose **Record credit** to save the memo. A named invoice preselects a bill
-only when its normalized number matches exactly one choice. Check the amount the bill will pay, then choose **Record and apply**.
+only when its normalized number matches exactly one choice. Picking a bill leaves
+the printed invoice number as entered. Check the amount the bill will pay, then
+choose **Record and apply**.
 The application uses as much of the memo as possible while leaving at least one
 cent payable. Any excess stays available. Choose **Don't apply yet** to record
-the whole memo as unused credit. If the bill changes and the application is
-refused, the memo is already recorded. **Open bill** shows the bill for review.
+the whole memo as unused credit. That choice holds if you edit the printed
+invoice number. If the bill changes and the application is refused, the dialog
+shows the server’s reason. If the application response is lost, the dialog retries
+once with the same request ID. If the outcome is still unknown, choose **Open bill**
+to check. The memo has already been recorded in both cases.
 
-Recording the memo files its inbox document when the reading shows no visible
-invoice. **Recorded as credit** opens the memo's vendor credits. When a file
+A file stays in **To review** until every memo in its reading matches a live
+credit recorded from that file by normalized credit number. Review lists the
+recorded credits and offers **Record credit** for the remaining memos. Once
+all match, the document is filed if the reading shows no visible invoice.
+**Recorded as credit** opens the memo's vendor credits. When a file
 includes invoice pages, record the memo beside the **Credit memo pages** check.
 The file stays in **To review** so you can use **Create bill** for the invoice.
-Voiding a memo with no live applications returns a document filed with that
-memo to **To review**.
+If you void the filing memo, its document stays filed with the earliest remaining
+live credit from the file. Voiding the last live credit returns the file to **To review**.
 
 On the vendor’s overview, **Credits** shows each memo’s amount, how much has
 been applied, which bills received it and how much remains. Choose **Record

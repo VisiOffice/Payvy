@@ -26,3 +26,10 @@ export interface BillCredits {
   vendor_unapplied_credit_cents?: number;
   suggested_credits?: { credit_id: string }[];
 }
+
+// Match payvy_domain::bills::invoice_key, including zeros at the start of each digit run.
+export function invoiceKey(number: string) {
+  const key = number.replace(/[0-9]+/g, digits => digits.replace(/^0+/, ''))
+    .replace(/[^\p{Alphabetic}\p{N}]/gu, '').toUpperCase();
+  return key || (number.includes('0') ? '0' : '');
+}

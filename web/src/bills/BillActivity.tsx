@@ -12,7 +12,7 @@ export interface BillEvent {
   kind: string;
   actor: string;
   at: string;
-  payload?: { filename?: string; summary?: string; status?: string; reason?: string; remittance_id?: string; notification_id?: string };
+  payload?: { credit_id?: string; credit_number?: string; filename?: string; summary?: string; status?: string; reason?: string; remittance_id?: string; notification_id?: string };
 }
 
 interface ActivityItem {
@@ -29,7 +29,7 @@ function timeline(history: BillEvent[], mail: BillEmail[]) {
   const items: ActivityItem[] = history.map(h => {
     const item: ActivityItem = {
       key: String(h.id), at: h.at, actor: h.actor === 'workflow' ? 'Automatic workflow' : h.actor,
-      title: eventLabel(h.kind),
+      title: eventLabel(h.kind, h.payload),
     };
     if (h.kind === 'bill.pages_arranged' && h.payload?.summary) item.title += `: ${h.payload.summary}`;
     if (h.kind === 'bill.document_attached') item.title = `Attached supporting document ${h.payload?.filename ?? ''}`.trim();

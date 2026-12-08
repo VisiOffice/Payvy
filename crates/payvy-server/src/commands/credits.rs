@@ -70,7 +70,11 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
 
 /// The document row is locked by the caller. A missing or failed reading
 /// cannot establish that the file has no invoice.
-async fn should_file(cx: &mut Cx<'_>, doc: &store::Document) -> Result<bool, CommandError> {
+async fn should_file(
+    cx: &mut Cx<'_>,
+    doc: &store::Document,
+    new_key: &str,
+) -> Result<bool, CommandError> {
     if doc.status != "inbox" {
         return Ok(false);
     }
@@ -80,7 +84,10 @@ async fn should_file(cx: &mut Cx<'_>, doc: &store::Document) -> Result<bool, Com
     else {
         return Ok(false);
     };
-    let Some(answer) = row.answer else {
+    if row.status != "read" {
+        return Ok(false);
+    }
+    let (Some(answer), Some(draft)) = (row.answer, row.draft) else {
         return Ok(false);
     };
     let read: Read = serde_json::from_value(answer).map_err(anyhow::Error::from)?;
@@ -106,7 +113,24 @@ async fn should_file(cx: &mut Cx<'_>, doc: &store::Document) -> Result<bool, Com
     {
         return Ok(false);
     }
-    Ok(!extraction::has_visible_invoice(&read, &visible, &kinds))
+    if extraction::has_visible_invoice(&read, &visible, &kinds) {
+        return Ok(false);
+    }
+    let draft: extraction::Draft = serde_json::from_value(draft).map_err(anyhow::Error::from)?;
+    let mut remaining: std::collections::HashSet<_> = draft
+        .credit_drafts
+        .iter()
+        .map(|d| invoice_key(d.credit_number.as_deref().unwrap_or_default()))
+        .collect();
+    remaining.remove(new_key);
+    if !remaining.is_empty() {
+        for credit in db::for_documents(&mut cx.tx, &[doc.id]).await? {
+            if credit.voided_at.is_none() {
+                remaining.remove(&invoice_key(&credit.credit_number));
+            }
+        }
+    }
+    Ok(remaining.is_empty())
 }
 
 pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, CommandError> {
@@ -130,7 +154,7 @@ pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, Comm
         let doc = store::get_document(&mut cx.tx, id)
             .await?
             .ok_or(CommandError::NotFound("document"))?;
-        should_file(cx, &doc).await?.then_some(id)
+        should_file(cx, &doc, &key).await?.then_some(id)
     } else {
         None
     };
@@ -147,7 +171,7 @@ pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, Comm
         cx.emit(
             "document.filed",
             document,
-            json!({"document_id": document, "credit_id": id}),
+            json!({"document_id": document, "credit_id": id, "credit_number": input.credit_number}),
         )
         .await?;
     }
@@ -315,14 +339,30 @@ pub async fn void(cx: &mut Cx<'_>, input: Void) -> Result<Value, CommandError> {
     )
     .await?;
     if let Some(document) = credit.document_id
-        && db::unfile_document(&mut cx.tx, document, credit.id).await?
+        && let Some(doc) = store::get_document(&mut cx.tx, document).await?
+        && doc.credit_id == Some(credit.id)
     {
-        cx.emit(
-            "document.unfiled",
-            document,
-            json!({"document_id": document, "credit_id": credit.id}),
-        )
-        .await?;
+        // Source memos are ordered by creation time, then ID.
+        if let Some(next) = db::for_documents(&mut cx.tx, &[document])
+            .await?
+            .into_iter()
+            .find(|c| c.voided_at.is_none())
+        {
+            db::file_document(&mut cx.tx, document, next.id).await?;
+            cx.emit(
+                "document.filed",
+                document,
+                json!({"document_id": document, "credit_id": next.id, "credit_number": next.credit_number}),
+            ).await?;
+        } else {
+            db::unfile_document(&mut cx.tx, document, credit.id).await?;
+            cx.emit(
+                "document.unfiled",
+                document,
+                json!({"document_id": document, "credit_id": credit.id}),
+            )
+            .await?;
+        }
     }
     detail(cx, credit.id).await
 }

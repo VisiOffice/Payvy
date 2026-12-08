@@ -9,13 +9,13 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { run } from '../api/client';
+import { ApiError, run } from '../api/client';
 import { cents, date as formatDate, dollars, money } from '../money';
 import { useCan } from '../permissions';
 import { useSession } from '../session';
 import { expectCreditBillMatch } from './billMatch';
 import { CreditedDisputeWarning } from './BillCredits';
-import type { Credit, CreditDraft } from './types';
+import { invoiceKey, type Credit, type CreditDraft } from './types';
 
 export interface CreditVendor { id: string; name: string }
 
@@ -27,11 +27,8 @@ interface ListedBill {
   credited_dispute: boolean;
 }
 
-// Match payvy_domain::bills::invoice_key, including zeros at the start of each digit run.
-function invoiceKey(number: string) {
-  const key = number.replace(/[0-9]+/g, digits => digits.replace(/^0+/, ''))
-    .replace(/[^\p{Alphabetic}\p{N}]/gu, '').toUpperCase();
-  return key || (number.includes('0') ? '0' : '');
+function isRefusal(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408;
 }
 
 export function RecordCredit({ vendors, vendorId, documentId, draft, onClose, onRecorded }: {
@@ -100,14 +97,21 @@ export function RecordCredit({ vendors, vendorId, documentId, draft, onClose, on
         ...(documentId ? { document_id: documentId } : {}),
       });
       if (selected) {
-        try {
-          await run('credit.apply', { credit_id: result.credit.id, bill_id: selected.bill.id,
-            amount_cents: applying, request_id: crypto.randomUUID() });
-          expectCreditBillMatch(selected.bill.id);
-        } catch (e) {
-          setRefused({ credit: result.credit, bill: selected.bill.id, reason: e instanceof Error ? e.message : String(e) });
-          return;
+        const application = {
+          credit_id: result.credit.id, bill_id: selected.bill.id, amount_cents: applying, request_id: crypto.randomUUID(),
+        };
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            await run('credit.apply', application);
+            break;
+          } catch (e) {
+            if (attempt === 1 && !isRefusal(e)) continue;
+            const reason = isRefusal(e) ? e.message : 'The credit may not have been applied — open the bill to check.';
+            setRefused({ credit: result.credit, bill: selected.bill.id, reason });
+            return;
+          }
         }
+        expectCreditBillMatch(selected.bill.id);
       }
       onRecorded(result.credit);
     } catch (e) {
@@ -134,11 +138,7 @@ export function RecordCredit({ vendors, vendorId, documentId, draft, onClose, on
         <Selector label="Apply to a bill (optional)" value={selected?.bill.id ?? 'none'} isDisabled={busy}
           options={[{ value: 'none', label: "Don't apply yet" }, ...available.bills.map(({ bill, payable_cents }) => ({
             value: bill.id, label: `${bill.invoice_number} · ${formatDate(bill.invoice_date)} · ${money(payable_cents)} payable`,
-          }))]} onChange={id => {
-            setChoice(id);
-            const picked = available.bills.find(row => row.bill.id === id);
-            if (picked && !invoice.trim()) setInvoice(picked.bill.invoice_number);
-          }} />
+          }))]} onChange={setChoice} />
         {selected?.credited_dispute && <CreditedDisputeWarning />}
         {selected && selected.payable_cents <= 1 && <Text>At least one cent must remain payable.</Text>}
         {selected && value != null && applying > 0 && <Text>
@@ -146,7 +146,7 @@ export function RecordCredit({ vendors, vendorId, documentId, draft, onClose, on
           {value > applying && ` ${money(value - applying)} stays as unused credit.`}
         </Text>}
       </>}
-      <TextInput label="Invoice number named on credit (optional)" isDisabled={busy} value={invoice} onChange={v => { setInvoice(v); setChoice(undefined); }} />
+      <TextInput label="Invoice number named on credit (optional)" isDisabled={busy} value={invoice} onChange={v => { setInvoice(v); if (choice !== 'none') setChoice(undefined); }} />
       {error && <Banner status="error" title={error} />}
       <HStack gap={2} hAlign="end">
         <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={close} />

@@ -30,7 +30,9 @@ bill at any time through payment. Originals stay in storage and each bill pins i
 ## Filing a credit memo
 
 Recording a credit files its inbox document when the reading shows no invoice
-on the visible pages. Invoice pages that have been hidden or split off do not
+on the visible pages and every entry in its `credit_drafts` matches a live
+credit from that document by normalized credit number. An unmatched or
+unnumbered draft keeps the file in review. Invoice pages that have been hidden or split off do not
 keep a memo in review. A file with a visible invoice stays in the inbox so the
 invoice can still become a bill. An unread file, a failed reading, or newly
 visible pages the old reading cannot account for also stay in review.
@@ -38,13 +40,18 @@ visible pages the old reading cannot account for also stay in review.
 `document.get` and `document.list` report the filing target in `credit_id`
 and identify each memo entered from the file in `recorded_credits`, including
 memos from mixed files and voided memos. Pages filed with a credit stay together.
-Voiding the filing credit returns the file to the inbox and clears `credit_id`.
-Recording and voiding write `document.filed` and `document.unfiled` to the history.
+Voiding the filing credit links the document to the earliest remaining live
+credit from the same file. If none remain, it clears `credit_id` and returns
+the file to the inbox. Voiding a different memo preserves the existing filing.
+History records a filing or relink as `document.filed` and a return to the
+inbox as `document.unfiled`.
 
 Migration 0072 also files existing inbox documents in each company when a live
-credit refers to the file and its latest successful reading is a statement or
-credit memo with no listed invoices. If several live credits refer to the same
-file, the earliest recorded credit becomes its filing target. The migration
+credit refers to the file and its latest reading attempt succeeded at the
+current arrangement version. The reading must be a statement or credit memo
+with no listed invoices, no visible page classified as an invoice, and a live
+credit from the file for every listed memo. The earliest live credit becomes
+the filing target, with the credit ID breaking ties in recording time. The migration
 writes no event rows.
 
 ## `document.arrange`

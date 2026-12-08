@@ -761,7 +761,7 @@ export interface CreditCreateInput {
   amount_cents: number;
   names_invoice_number?: string;
   /**
-   * Source memo. Files an inbox document when its reading shows no visible invoice.
+   * Source memo. Files an inbox document when its reading shows no visible invoice and every listed memo has a live credit from the document.
    */
   document_id?: string;
   memo?: string;
@@ -3676,7 +3676,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "credit.list": { tier: "read", personOnly: false, summary: "List visible vendor credits. Open credits have a remaining balance and have not been voided." },
   "credit.apply": { tier: "routine", personOnly: true, summary: "Apply a positive amount of a vendor credit to an open bill of that vendor, leaving at least one cent payable." },
   "credit.unapply": { tier: "routine", personOnly: true, summary: "Remove one live application before release or payment and restore the bill’s payable amount." },
-  "credit.void": { tier: "confirmed", personOnly: true, summary: "Void a credit with no live applications and return any document filed with it to the inbox. Requires a reason and confirmation." },
+  "credit.void": { tier: "confirmed", personOnly: true, summary: "Void a credit with no live applications. A document filed with it moves to the earliest remaining live credit from that document, or returns to the inbox. Requires a reason and confirmation." },
   "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
   "bill.attach_document": { tier: "routine", personOnly: false, summary: "File an inbox document beside a bill as supporting evidence. Its pages and readings stay separate from the approved invoice. Refused for void and rejected bills." },
   "bill.detach_document": { tier: "routine", personOnly: true, summary: "Return a supporting document to the inbox and record who removed it." },
