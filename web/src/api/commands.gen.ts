@@ -670,6 +670,17 @@ export interface BillCreateInput {
   };
 }
 
+export interface BillAttachDocumentInput {
+  bill_id: string;
+  document_id: string;
+  note?: string;
+}
+
+export interface BillDetachDocumentInput {
+  bill_id: string;
+  document_id: string;
+}
+
 export interface BillUpdateInput {
   bill_id: string;
   /**
@@ -1770,10 +1781,14 @@ export interface DocumentUploadInput {
    * The file, base64-encoded (standard alphabet)
    */
   content_base64: string;
+  /**
+   * Upload for supporting filing. The automatic invoice reader skips this file; attach it with bill.attach_document.
+   */
+  supporting?: boolean;
 }
 
 export interface DocumentListInput {
-  status?: "inbox" | "filed" | "trashed" | "split";
+  status?: "inbox" | "filed" | "trashed" | "split" | "supporting" | "merged";
   limit?: number;
 }
 
@@ -1928,9 +1943,16 @@ export interface DocumentArrangeInput {
   pages: [
     {
       /**
-       * The page number in the original file
+       * Stable page number from pages.arrangement
        */
       page: number;
+      /**
+       * Immutable original of an imported page. May be omitted.
+       */
+      source?: {
+        document_id: string;
+        page: number;
+      };
       /**
        * Degrees clockwise; default 0
        */
@@ -1942,9 +1964,16 @@ export interface DocumentArrangeInput {
     },
     ...{
       /**
-       * The page number in the original file
+       * Stable page number from pages.arrangement
        */
       page: number;
+      /**
+       * Immutable original of an imported page. May be omitted.
+       */
+      source?: {
+        document_id: string;
+        page: number;
+      };
       /**
        * Degrees clockwise; default 0
        */
@@ -1955,6 +1984,17 @@ export interface DocumentArrangeInput {
       hidden?: boolean;
     }[]
   ];
+}
+
+export interface DocumentMergeInput {
+  document_id: string;
+  expected_version: number;
+  other_document_id: string;
+  other_expected_version: number;
+}
+
+export interface DocumentUnmergeInput {
+  document_id: string;
 }
 
 export interface DocumentSplitInput {
@@ -3117,6 +3157,8 @@ export interface CommandInputs {
   "workflow.accept": WorkflowAcceptInput;
   "workflow.decline": WorkflowDeclineInput;
   "bill.create": BillCreateInput;
+  "bill.attach_document": BillAttachDocumentInput;
+  "bill.detach_document": BillDetachDocumentInput;
   "bill.update": BillUpdateInput;
   "bill.list": BillListInput;
   "bill.get": BillGetInput;
@@ -3246,6 +3288,8 @@ export interface CommandInputs {
   "document.extract": DocumentExtractInput;
   "document.submit_reading": DocumentSubmitReadingInput;
   "document.arrange": DocumentArrangeInput;
+  "document.merge": DocumentMergeInput;
+  "document.unmerge": DocumentUnmergeInput;
   "document.split": DocumentSplitInput;
   "document.create_bills": DocumentCreateBillsInput;
   "document.unsplit": DocumentUnsplitInput;
@@ -3367,9 +3411,11 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "workflow.accept": { tier: "routine", personOnly: true, summary: "Accept a workflow proposal. It applies to bills received from now on." },
   "workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a workflow proposal." },
   "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
+  "bill.attach_document": { tier: "routine", personOnly: false, summary: "File an inbox document beside a bill as supporting evidence. Its pages and readings stay separate from the approved invoice. Refused for void and rejected bills." },
+  "bill.detach_document": { tier: "routine", personOnly: true, summary: "Return a supporting document to the inbox and record who removed it." },
   "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
   "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, waiting_until, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
-  "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
+  "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
   "bill.disputes": { tier: "read", personOnly: false, summary: "Disputes across bills, newest first: who opened each, why, and how it closed. Filter by vendor and open/closed status." },
@@ -3491,11 +3537,13 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "card.match_charge": { tier: "routine", personOnly: true, summary: "Say which bill a card charge paid, when Payvy couldn't tell (two bills for the same amount, say). Same vendor and exact amount. The bill is marked paid once it is released and the charge has posted." },
   "card.dismiss_charge": { tier: "routine", personOnly: true, summary: "Set aside a card charge that pays no bill (a fee, a mistake the vendor refunded), with the reason." },
   "document.upload": { tier: "routine", personOnly: false, summary: "Add a file to the inbox: a PDF or image (PNG, JPEG, GIF, WebP, TIFF) of a bill, up to 25 MB, as base64. Its type is read from the file itself. Refused if the same file is already here, naming the existing document." },
-  "document.list": { tier: "read", personOnly: false, summary: "Documents in the inbox (default), oldest first; or filed or trashed ones, or split ones (every page moved to other documents). A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail." },
-  "document.get": { tier: "read", personOnly: false, summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each." },
-  "document.extract": { tier: "routine", personOnly: false, summary: "Read an inbox document with the configured model: vendor, invoice number, dates, lines and total, checked against each other and matched to a vendor on file. Returns the checks, whether it is ready, and bill_input: the bill.create input it suggests, to enter as is or corrected. Nothing becomes a bill until bill.create. New documents are read automatically when the server's reader is on. Refused if the document was already read, unless again is true. The model gets the original file and, when the document is only some of its pages (split from it, or with pages hidden), is told which pages to read. When it finds several invoices in the file, the reading lists them (invoices) and fails the one_invoice check; an agent's reading then splits the file straight away into one document per invoice (split.to_read: read each next), which document.unsplit undoes. A person's reading only suggests. A document already split from another is never split again this way." },
+  "document.list": { tier: "read", personOnly: false, summary: "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail." },
+  "document.get": { tier: "read", personOnly: false, summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each." },
+  "document.extract": { tier: "routine", personOnly: false, summary: "Read an inbox document with the configured model: vendor, invoice number, dates, lines and total, checked against each other and matched to a vendor on file. Returns the checks, whether it is ready, and bill_input: the bill.create input it suggests, to enter as is or corrected. Nothing becomes a bill until bill.create. New documents are read automatically when the server's reader is on. Refused if the document was already read, unless again is true. A multi-file arrangement sends its visible source files in one request with an ordered physical-to-arrangement page map. For a single-file arrangement the model gets the original file and, when the document is only some of its pages (split from it, or with pages hidden), is told which pages to read. When it finds several invoices in the file, the reading lists them (invoices) and fails the one_invoice check; an agent's reading then splits the file straight away into one document per invoice (split.to_read: read each next), which document.unsplit undoes. A person's reading only suggests. A document already split from another is never split again this way." },
   "document.submit_reading": { tier: "routine", personOnly: false, summary: "Submit your own agent's reading of an inbox document, for companies that read invoices with their own agent and model (Payvy makes no model call, so no reader plan is needed). Read the file yourself (document.get has a download link) and report only what is printed, in the same schema Payvy's reader fills: every field, null when not printed, amounts and dates exactly as printed, as strings. Payvy converts and checks it exactly like its own reading (arithmetic, dates, vendor on file, duplicates, several invoices in one file) and keeps it as an extraction with provider agent: same answer as document.extract, with the checks, whether it is ready, and bill_input for bill.create. A file with several invoices is split as with document.extract. Refused if the document was already read, unless again is true. Nothing becomes a bill until bill.create." },
-  "document.arrange": { tier: "routine", personOnly: false, summary: "Set a document's page order, rotation and hidden pages in one change, as a new version of its arrangement; the original file never changes. List every page of this document once, by its page number in the original file, in the order to show them; at least one must stay visible. expected_version is the version from document.get: if someone changed the pages since, it is refused and you get the document again. Refused for a document set aside as not a bill, and once its bill has an approval or is no longer open (pages lock after approval). A bill still waiting for its first approval moves to the new version, and its history says so." },
+  "document.arrange": { tier: "routine", personOnly: false, summary: "Set a document's page order, rotation and hidden pages in one change, as a new version of its arrangement; the original file never changes. List every page of this document once, by its stable arrangement page number, in the order to show them; at least one must stay visible. expected_version is the version from document.get: if someone changed the pages since, it is refused and you get the document again. Refused for a document set aside as not a bill, and once its bill has an approval or is no longer open (pages lock after approval). A bill still waiting for its first approval moves to the new version, and its history says so." },
+  "document.merge": { tier: "routine", personOnly: false, summary: "Append the other inbox document’s current pages in order. Both versions must match. Original files stay in storage. The second document leaves the inbox." },
+  "document.unmerge": { tier: "routine", personOnly: false, summary: "Undo the latest merge on an inbox document. Its imported pages return to the other document. Return split-off pages first." },
   "document.split": { tier: "routine", personOnly: false, summary: "Move groups of pages into new documents, one per group, for a file holding several invoices. Each new document is a view of the same original file (nothing is copied), shows only its pages in the order given with their rotation, records which document it came from, and is in the inbox to be read and entered. The moved pages leave this document's next arrangement version; if none are left it becomes split and leaves the inbox. expected_version is pages.version from document.get. Refused for a document set aside or locked, for a stale version, for groups that overlap, name pages this document doesn't have, or would leave a new document with nothing to show. Takes effect at once; document.unsplit undoes it." },
   "document.create_bills": { tier: "routine", personOnly: true, summary: "Make a bill of each invoice in a file of several, in one request: the file is split at once (one new document per group of pages, as document.split does), and the server then reads each part and creates its bill in the background, as the person who asked. A part that reads cleanly becomes a bill; a copy of an invoice already here stacks on that bill (a resend, or a revision when the amount differs); any other part waits in To review for a person, with the reason. Pages in leftover are part of no bill and stay with this document. groups and leftover together must name every visible page once. request_id makes it safe to retry: the same request_id returns the batch already made instead of splitting again. document.get on this document shows the batch's progress (bill_batch)." },
   "document.unsplit": { tier: "routine", personOnly: false, summary: "Undo a split: a document split from another gives its pages back to it (in their original place where it can tell), and the other document comes back to the inbox if it had no pages left. The split document becomes split and leaves the inbox. Refused once the split document is filed with a bill or set aside, or when the document it came from is locked." },

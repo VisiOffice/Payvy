@@ -18,7 +18,10 @@ export interface Highlight {
 }
 
 /** One page of a document's arrangement: a page of the original, by number. */
+export type SourceFiles = Record<string, { filename: string; content_type: string; download_url?: string }>;
+
 export interface PageRef {
+  source?: { document_id: string; page: number };
   page: number;
   /** Degrees clockwise: 0, 90, 180 or 270. */
   rotation: number;
@@ -161,18 +164,34 @@ type Loaded =
   | { kind: 'error'; message: string };
 
 /** The pages of a document as they load. */
-export function useDocumentPages(documentId: string, contentType: string, attempt = 0): Loaded {
+export function useDocumentPages(documentId: string, contentType: string, arrangement?: PageRef[] | null, sources?: SourceFiles, attempt = 0): Loaded {
   const [loaded, setLoaded] = useState<Loaded>({ kind: 'loading' });
   useEffect(() => {
     let cancelled = false;
     setLoaded({ kind: 'loading' });
-    loadDocument(documentId, contentType)
+    async function load() {
+      if (!arrangement?.some(p => p.source)) return loadDocument(documentId, contentType);
+      const ids = new Set(arrangement.map(p => p.source?.document_id ?? documentId));
+      const files = new Map(await Promise.all([...ids].map(async id => {
+        const type = id === documentId ? contentType : sources?.[id]?.content_type;
+        if (!type) throw new Error('Missing original file for an arranged page');
+        return [id, await loadDocument(id, type)] as const;
+      })));
+      const pages: Page[] = [];
+      for (const p of arrangement) {
+        const page = files.get(p.source?.document_id ?? documentId)?.[(p.source?.page ?? p.page) - 1];
+        if (!page) throw new Error('An arranged page could not be found in its original file');
+        pages[p.page - 1] = page;
+      }
+      return pages;
+    }
+    load()
       .then((pages) => !cancelled && setLoaded({ kind: 'ready', pages }))
       .catch((e: Error) => !cancelled && setLoaded({ kind: 'error', message: e.message }));
     return () => {
       cancelled = true;
     };
-  }, [documentId, contentType, attempt]);
+  }, [documentId, contentType, arrangement, sources, attempt]);
   return loaded;
 }
 
@@ -247,6 +266,7 @@ function keyIsTaken(e: KeyboardEvent): boolean {
 export function DocumentViewer({
   documentId,
   contentType,
+  sources,
   highlights = [],
   focus,
   arrangement,
@@ -258,11 +278,12 @@ export function DocumentViewer({
   highlights?: Highlight[];
   focus?: string | null;
   arrangement?: PageRef[] | null;
+  sources?: SourceFiles;
   paging?: Paging;
   copy?: Copying;
 }) {
   const [attempt, setAttempt] = useState(0);
-  const loaded = useDocumentPages(documentId, contentType, attempt);
+  const loaded = useDocumentPages(documentId, contentType, arrangement, sources, attempt);
   const [scale, setScale] = useState<number | 'fit' | 'page'>('page');
   const [pageScale, setPageScale] = useState(1);
   const [fitScale, setFitScale] = useState(1);
@@ -270,9 +291,7 @@ export function DocumentViewer({
 
   const shown = useMemo<Shown[]>(() => {
     if (loaded.kind !== 'ready') return [];
-    const refs = arrangement?.length
-      ? arrangement
-      : loaded.pages.map((_, i) => ({ page: i + 1, rotation: 0, hidden: false }));
+    const refs = arrangement ?? loaded.pages.map((_, i) => ({ page: i + 1, rotation: 0, hidden: false }));
     return refs.flatMap((ref) => {
       const page = loaded.pages[ref.page - 1];
       return page && !ref.hidden ? [{ ref, page }] : [];

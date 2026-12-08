@@ -37,7 +37,8 @@ export interface Glance {
 export type Row = Doc & {
   split_from: SplitFrom | null;
   reading: Glance | null;
-  cover: { page: number; rotation: number };
+  version: number;
+  cover: { document_id: string; page: number; rotation: number };
 };
 
 export type View = 'table' | 'board' | 'side';
@@ -85,7 +86,7 @@ export function Cover({ doc }: { doc: Row }) {
   const [failed, setFailed] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
   const pdf = doc.content_type === 'application/pdf';
-  const url = `/api/documents/${doc.id}/cover${pdf ? `?page=${doc.cover.page}` : ''}`;
+  const url = `/api/documents/${doc.cover.document_id}/cover?page=${doc.cover.page}`;
   useEffect(() => {
     if (doc.page_count === 0 || !box.current) return;
     const abort = new AbortController();
@@ -146,6 +147,7 @@ function FileCell({ d, undoSplit, linked = true }: { d: Row; undoSplit: (d: Row)
   return (
     <span className="payvy-inbox-file" title={d.filename}>
       {linked ? <Link href={`/inbox/${d.id}`}>{name}</Link> : name}
+      {d.status === 'supporting' && <small>Supporting document</small>}
       {d.split_from && (
         <span className="payvy-split-from">
           <span>Split from {d.split_from.filename ?? 'another document'}</span>
@@ -369,7 +371,7 @@ export function InboxBoard({ docs, filed, undoSplit }: { docs: Row[]; filed: Row
       <Lane title="Reading" hint="Being read; they move on by themselves." docs={by.reading}>{cards(by.reading)}</Lane>
       <Lane title="Needs you" hint="A new vendor, a split, or a check to look at." docs={by.needs}>{cards(by.needs)}</Lane>
       <Lane title="Ready to create" hint="Every check passed." docs={by.ready}>{cards(by.ready)}</Lane>
-      <Lane title="Became bills" hint="Filed with a bill, latest first." docs={filed ?? []}>{filed ? cards(filed) : <p className="payvy-inbox-lane-empty">Loading…</p>}</Lane>
+      <Lane title="Filed" hint="Filed with a bill, latest first." docs={filed ?? []}>{filed ? cards(filed) : <p className="payvy-inbox-lane-empty">Loading…</p>}</Lane>
     </div>
   );
 }

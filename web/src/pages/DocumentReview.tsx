@@ -605,6 +605,8 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         <span className="payvy-document-status">
           {doc.status === 'filed'
             ? 'Filed'
+            : doc.status === 'merged' ? 'Merged'
+            : doc.status === 'supporting' ? 'Supporting document'
             : doc.status === 'trashed'
               ? 'Not a bill'
               : doc.status === 'split'
@@ -625,6 +627,15 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             <p>Compare these details with the original before creating a bill.</p>
           </div>
 
+          {doc.merged_into && <Banner status="info" title="Pages merged into another document" description={<Link href={`/inbox/${doc.merged_into}`}>Open merged document</Link>} />}
+          {detail.can_unmerge && can('document.unmerge') && <Button label="Undo merge" variant="secondary" onClick={async () => {
+            try {
+              const r = await run<DocumentDetail>('document.unmerge', { document_id: doc.id });
+              arranged(r.result);
+            } catch (e) { toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }); void refresh(); }
+          }} />}
+          {Object.entries(detail.pages.sources ?? {}).map(([id, source]) => <Link key={id} href={source.download_url}>Download original {source.filename}</Link>)}
+          {detail.supports_bill_id && <Banner status="info" title="Supporting document" description={<Link href={`/bills/${detail.supports_bill_id}`}>Open the bill this supports</Link>} />}
           {doc.status === 'filed' && doc.bill_id && (
             <Banner
               status="success"
@@ -700,7 +711,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               endContent={readerLocked ? <ReaderLocked /> : <Allowed command="document.extract"><Button label="Read it" size="sm" clickAction={readAgain} /></Allowed>}
             />
           )}
-          {x?.status === 'failed' && !reading && (
+          {x?.status === 'failed' && !reading && doc.status === 'inbox' && (
             <Banner
               status="error"
               title="Reading it failed"
@@ -1010,6 +1021,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             contentType={doc.content_type}
             highlights={highlights}
             focus={focus}
+            sources={detail.pages.sources}
             arrangement={detail.pages.arrangement}
             copy={{ onCopy: copying.onCopy, onHasText: copying.onHasText }}
             paging={{

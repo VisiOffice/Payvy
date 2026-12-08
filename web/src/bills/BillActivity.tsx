@@ -12,7 +12,7 @@ export interface BillEvent {
   kind: string;
   actor: string;
   at: string;
-  payload?: { summary?: string; status?: string; reason?: string; remittance_id?: string; notification_id?: string };
+  payload?: { filename?: string; summary?: string; status?: string; reason?: string; remittance_id?: string; notification_id?: string };
 }
 
 interface ActivityItem {
@@ -32,6 +32,8 @@ function timeline(history: BillEvent[], mail: BillEmail[]) {
       title: eventLabel(h.kind),
     };
     if (h.kind === 'bill.pages_arranged' && h.payload?.summary) item.title += `: ${h.payload.summary}`;
+    if (h.kind === 'bill.document_attached') item.title = `Attached supporting document ${h.payload?.filename ?? ''}`.trim();
+    if (h.kind === 'bill.document_detached') item.title = `Returned supporting document ${h.payload?.filename ?? ''} to the inbox`.trim();
     const source = h.kind === 'remittance.delivery' ? 'remittance' : h.kind === 'notification.delivery' ? 'notification' : undefined;
     const status = h.payload?.status;
     if (source && isDeliveryProblem(status)) {

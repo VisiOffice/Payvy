@@ -39,6 +39,9 @@ Conventions follow Visirent (`~/Code/visirent`).
   automatically clears `required` without blocking sign-in or `sso.disable`. See `docs/sso.md`.
 - **Confirmed tier** (release, mark paid, void): preview → single-use token bound to the input →
   commit. A preview runs the real command and rolls back.
+- **A supporting document sits beside a bill, never inside what was approved.** Attach and detach
+  record both sides of the filing in the same transaction. Only a person can detach. The supporting
+  file keeps its own arrangement and never enters the invoice stack, workflow, or payment calculation.
 - **A resent invoice stacks, never pays twice.** Every copy of an invoice (vendor +
   normalized number, as `bill.create` detects) files with its bill in `bill_arrivals`
   and emits `bill.invoice_received`; same amount with the same lines is a recorded

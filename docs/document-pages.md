@@ -1,10 +1,8 @@
 # Document pages
 
 A document's pages can be put in order, turned and hidden, and every change is on its history.
-The file that arrived is never touched: an arrangement sits on top of it. Step 1 of the Document
-Pages spec is reorder, rotate and hide, with history and a lock after approval. Step 2 is splitting:
-a bill from some of a file's pages, the reader's suggested invoice boundaries, and agents splitting
-straight away (below). Merging and assembling a new PDF on the server come later.
+Two inbox documents can also be merged before entry. Supporting documents can be filed beside a
+bill at any time through payment. Originals stay in storage and each bill pins its source arrangement.
 
 ## The model
 
@@ -13,7 +11,7 @@ straight away (below). Merging and assembling a new PDF on the server come later
   viewer's file are always the original.
 - **An arrangement is a list of the document's pages**, in the order to show them, each
   `{ "page": 3, "rotation": 90, "hidden": false }`. `page` is the page number in the original
-  file, so it means the same page whatever the order, and in whichever document it now is.
+  file for a single-file arrangement. Imported pages also carry a source, described below.
   Rotation is clockwise: 0, 90, 180 or 270. A fresh upload's pages are every page of the file; a
   document split from it, or one that had pages split off, has fewer (see Splitting).
 - **Arrangements are versioned, never edited** (`document_arrangements`, migration 0016). Each
@@ -46,7 +44,7 @@ Routine tier, for people and agents alike. An agent's change is recorded under i
   one is an error, as any write that changes nothing is.
 - Refused for a document set aside as not a bill, and for a **locked** document (below).
 - It writes the new version and a `document.arranged` event whose payload has `changes` and a
-  `summary` in words. `changes` lists, with the original's page numbers:
+  `summary` in words. `changes` lists, with stable arrangement page numbers:
   `{change: "moved", page, to, of}` (one page moved to place `to` of `of`),
   `{change: "reordered", order}` (several moved at once), `{change: "rotated", page, from, to}`,
   `{change: "hidden", page}` and `{change: "restored", page}`. When two neighbours swap, the page
@@ -66,6 +64,62 @@ without one. A trashed document is locked too.
 Rearranging pages doesn't count as entering or uploading a bill for the separation-of-duties rule
 (`duties.rs` is unchanged).
 
+## Supporting documents
+
+`bill.attach_document` files an inbox document beside a bill, with an optional note of up to 240
+characters. People and agents use Prepare. Approval, release and payment allow filing, while void
+and rejection close it. The file appears in Filed and in the bill’s Supporting documents section,
+with its filename, page count, who added it, when and their note. The bill and document both record
+the event. Only a person can return the file to the inbox with `bill.detach_document`. Its
+`bill_supporting_documents` row keeps the removal actor and time.
+
+Supporting pages remain arrangeable because the bill never pinned them. Split or undo a split
+after detaching. The invoice’s arrangements, approval, readings, resend stack, payable amount
+and duties depend only on the invoice sources. `document.get.supports_bill_id` identifies the
+supported bill. Uploading from the section calls `document.upload` with `supporting: true` before
+attaching. The automatic reader skips that upload, including between the two commands and after
+detach. A person or agent can still request a reading explicitly once it is back in the inbox.
+The same file hash cannot be attached twice at once, even via two split parts.
+
+## Merging before entry
+
+Select the first document and the file to append in the inbox, or call
+`document.merge { document_id, expected_version, other_document_id, other_expected_version }`.
+People and agents use Prepare. The two documents must be different, in the same company and in
+the inbox. Both versions are checked under row locks. The first keeps its current pages and
+appends all of the second’s arranged pages, including their rotation and hidden flags. The second
+gets an empty arrangement and `status: "merged"` with `merged_into` pointing to the first.
+Both histories record `document.merged` under the caller’s name.
+
+**Page identity.** In `{ "page": 4, "source": { "document_id": "…", "page": 1 }, "rotation": 90,
+"hidden": false }`, 4 is the stable page ID used in arrange, split, reader output and evidence.
+The source identifies physical page 1 of the named document’s immutable file. An omitted
+`source` means the same numbered page in this document’s file, including in historical
+arrangements and version-zero bill pins. There is no backfill. A merge allocates numbers above
+every number previously used on the receiving document, even across undo. Reordering carries
+the source forward. Supplying a different source for an existing page is refused. A split part
+inherits its page IDs and sources. Merging again preserves the underlying physical references.
+The receiving document keeps the vendor rule that hid an imported page. A page a person chose
+to restore stays visible when a rule would otherwise hide it again.
+
+`document.get.pages.sources` lists filenames, types and individual original download links.
+The top-level download link still returns the first document’s original bytes. The viewer and
+thumbnail strip resolve each page against its own original and display it with the saved rotation.
+The bill viewer resolves the pages of the pinned version. The reader sends each visible source
+file once in a single model request with the ordered page mapping. Classifications and citations
+use arrangement IDs. Local text/OCR evidence is taken from the mapped physical page. Under the
+submitter rule, uploaders of imported invoice pages count alongside the first document’s uploader.
+The actor who merely merged the files gains no uploader duty from that action. A reading from
+before the merge is out of date. No combined PDF is created.
+
+**Undo merge** on the first document calls `document.unmerge { document_id }`. The latest merge
+is undone first. Its imported pages must all still be present and the first document must be in
+the inbox. Return any split-off imported pages first. The first keeps its other pages as currently
+arranged. If undo would leave them all hidden, their pre-merge visibility is restored. If all its
+visible pages were split away, it returns to the usual split-source state. The second returns to the
+inbox with its complete pre-merge arrangement. Both get new versions and events. Once filed,
+set aside, or merged into another document, the receiver cannot undo the merge from that state.
+
 ## What reads return
 
 `document.get` adds:
@@ -82,10 +136,9 @@ Rearranging pages doesn't count as entering or uploading a bill for the separati
 ## Reading (extraction)
 
 A reading made before the latest arrangement is flagged out of date; it isn't read again on its
-own, because each reading costs a model call. The model still receives the original file (server-side
-assembly is step 4), but when the document is only some of its pages (split from it, or with pages
+own, because each reading costs a model call. For a single-file document, the model receives the original file, but when the document is only some of its pages (split from it, or with pages
 hidden or reordered) the prompt names them: "Read only pages 4, 5 of this file, in that order; the
-other pages belong to other documents." Rotation doesn't reach the model, and a model can ignore
+other pages belong to other documents." On that single-file path rotation doesn't reach the model, and a model can ignore
 the instruction, which is why the checks still decide (a part that reads as two invoices fails
 `one_invoice`). "Read again" reads with the current pages.
 
@@ -136,19 +189,17 @@ Bill.com shows a multi-page PDF as "Pending Pages" with a checkbox per page: you
 of one bill and Enter Bill, and the rest stay in the inbox. Payvy does the same, with a command
 under it.
 
-### The model: a split document is a view of the same original
+### Split documents share their originals
 
 - **Nothing is copied.** A document split from another is a new `documents` row with the same
   `storage_key`, `sha256`, size, type, source, email and received time, and `derived_from`
   pointing at the document it came from (migration 0018). Lineage stays within one organization:
   the foreign key is `(org_id, derived_from)`.
-- **Its pages are its own arrangement**, which lists only its pages, by their numbers in the
-  original file. Its version 1 is written at the split (by whoever split it), so a split document
+- **Its pages are its own arrangement**, which lists its stable page IDs and carries forward imported source references. Its version 1 is written at the split (by whoever split it), so a split document
   never has a version 0; every other page of the file is outside it. `document.arrange` accepts only
-  a reordering of those pages, the viewer and page strip load the shared original and draw only
+  a reordering of those pages, the viewer and page strip load the shared originals and draw only
   them, and the reader is told to read only them.
-- **Page numbers stay the original's** everywhere: "page 5" means the fifth page of the file in the
-  source, in the part, in events and in the reader's answer. That is why rejoining on undo can put
+- **Page IDs stay stable** in the source, the part, events and the reader’s answer. That is why rejoining on undo can put
   pages back where they were, and why a suggested boundary can be checked against any document's
   pages without translating.
 - **`pages.count` stays the file's page count** (a fact about the bytes, as in step 1); the number
@@ -191,7 +242,6 @@ it moves no money and can be undone) and is recorded under its name.
 - It returns the source as `document.get` does, plus `documents`: the new ones.
 - `document.get` shows `split_from` (`{id, filename}`) and `split_into` (each part's id, filename,
   status, bill and pages); `document.list` gives each row `split_from`, and takes `status: "split"`.
-- `merged_into` isn't added: step 3 (merge) can add it with its own migration.
 
 ### Undo: `document.unsplit`
 
@@ -205,7 +255,7 @@ pages 5–6 back to …").
 
 ### A bill from some pages: `bill.create` with `pages`
 
-`bill.create` takes `pages` (page numbers of the original, in order) and `expected_version` with
+`bill.create` takes `pages` (stable arrangement page IDs, in order) and `expected_version` with
 `document_id`. When `pages` leaves out some of the visible pages, the same transaction splits them
 into a new document (as `document.split`) and files that with the bill, which pins its arrangement
 (version 1). A refused bill (a duplicate invoice number, a stale version, a page the document
@@ -254,8 +304,7 @@ be the source document's reading; corrections are recorded against it. `bill.cre
 
 ## Web
 
-- **Document review** shows a strip of page thumbnails above the original, drawn with pdf.js from
-  the original file. Each page can move earlier or later, turn a quarter clockwise, or be hidden;
+- **Document review** shows a strip of page thumbnails above the original, drawn from the source files. PDFs use pdf.js. Each page can move earlier or later, turn a quarter clockwise, or be hidden;
   hidden pages show greyed with Restore. Every control is a labelled button ("Move page 3
   earlier"), so it works from the keyboard, and focus stays on the control after the save. Pages
   can also be dragged on desktop. Each change saves straight away through `document.arrange`; if
@@ -322,8 +371,5 @@ and touch sugar over the viewer (`CopyLayer` in `web/src/viewer/DocumentViewer.t
 
 ## Later steps
 
-3. `document.merge` (with `merged_into`, and refusing a document already merged), and
-   `bill.add_pages` for supporting pages after approval. An explicit Split button on document
-   review, for statements, can call `document.split` (agents already can).
-4. Server-side PDF assembly for downloads, the viewer's file and the reader, so a split document's
-   download is only its pages and rotation reaches the model.
+An explicit Split button on document review could call `document.split` for statements.
+A download limited to the arranged pages would require server-side file assembly.

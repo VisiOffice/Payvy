@@ -59,7 +59,7 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 /// usage attempts as unknown in `usage.summary`.
 pub const REQUEST_TIMEOUT_SECS: i64 = 300;
 /// Claude's limit is 32 MB per request; base64 adds a third.
-const MAX_ENCODED: usize = 30 * 1024 * 1024;
+pub const MAX_ENCODED: usize = 30 * 1024 * 1024;
 const PROMPT: &str = "Read this document.";
 
 /// What the model is asked, with the pages to read when the document is
@@ -352,7 +352,8 @@ impl Extractor {
         kind: Kind,
         pages: Option<&[u32]>,
     ) -> ExtractAttempt {
-        self.read_mode(bytes, kind, pages, false).await
+        self.send_read(request_pages(&self.config, bytes, kind, pages), false)
+            .await
     }
 
     pub async fn read_pages_v2(
@@ -379,17 +380,27 @@ impl Extractor {
                 telemetry: AttemptTelemetry::default(),
             };
         }
-        self.read_mode(bytes, kind, Some(pages), true).await
+        self.send_read(request_pages(&self.config, bytes, kind, Some(pages)), true)
+            .await
     }
 
-    async fn read_mode(
+    /// One model call with the original files and a manifest of the visible pages.
+    pub async fn read_files_tracked(
         &self,
-        bytes: &[u8],
-        kind: Kind,
-        pages: Option<&[u32]>,
+        files: &[(Vec<u8>, Kind)],
+        manifest: &str,
         v2: bool,
     ) -> ExtractAttempt {
-        let mut body = match request_pages(&self.config, bytes, kind, pages) {
+        let body = request_files(
+            &self.config,
+            files.iter().map(|(bytes, kind)| (bytes.as_slice(), *kind)),
+            manifest,
+        );
+        self.send_read(body, v2).await
+    }
+
+    async fn send_read(&self, body: Result<Value, ExtractError>, v2: bool) -> ExtractAttempt {
+        let mut body = match body {
             Ok(body) => body,
             Err(err) => {
                 return ExtractAttempt {
@@ -571,10 +582,28 @@ impl Extractor {
         &self,
         bytes: &[u8],
         kind: Kind,
-        pages: Option<&[u32]>,
+        _pages: Option<&[u32]>,
         context: &str,
     ) -> LocateAttempt {
-        let mut body = match request_pages(&self.config, bytes, kind, pages) {
+        self.send_locator(request_files(&self.config, [(bytes, kind)], context))
+            .await
+    }
+
+    pub async fn locate_files_tracked(
+        &self,
+        files: &[(Vec<u8>, Kind)],
+        context: &str,
+    ) -> LocateAttempt {
+        self.send_locator(request_files(
+            &self.config,
+            files.iter().map(|(bytes, k)| (bytes.as_slice(), *k)),
+            context,
+        ))
+        .await
+    }
+
+    async fn send_locator(&self, request: Result<Value, ExtractError>) -> LocateAttempt {
+        let mut body = match request {
             Ok(body) => body,
             Err(err) => {
                 return LocateAttempt {
@@ -589,12 +618,10 @@ impl Extractor {
         match self.config.provider {
             Provider::Anthropic => {
                 body["system"] = json!(instructions);
-                body["messages"][0]["content"][1]["text"] = json!(context);
                 body["output_config"]["format"]["schema"] = schema;
             }
             Provider::OpenAiCompatible => {
                 body["messages"][0]["content"] = json!(instructions);
-                body["messages"][1]["content"][1]["text"] = json!(context);
                 body["response_format"]["json_schema"]["name"] = json!("po_locations");
                 body["response_format"]["json_schema"]["schema"] = schema;
             }
@@ -853,31 +880,58 @@ pub fn request_pages(
     kind: Kind,
     pages: Option<&[u32]>,
 ) -> Result<Value, ExtractError> {
-    let prompt = prompt(pages);
-    if kind == Kind::Tiff {
-        return Err(ExtractError::Unsupported(
-            "TIFF scans can't be read automatically yet; convert it to PDF".into(),
-        ));
+    request_files(config, [(bytes, kind)], &prompt(pages))
+}
+
+fn request_files<'a>(
+    config: &Config,
+    files: impl IntoIterator<Item = (&'a [u8], Kind)>,
+    prompt: &str,
+) -> Result<Value, ExtractError> {
+    let mut content = Vec::new();
+    let mut size = 0;
+    for (bytes, kind) in files {
+        if kind == Kind::Tiff {
+            return Err(ExtractError::Unsupported(
+                "TIFF scans can't be read automatically yet; convert it to PDF".into(),
+            ));
+        }
+        size += bytes.len().div_ceil(3) * 4;
+        if size > MAX_ENCODED {
+            return Err(ExtractError::Unsupported(
+                "this file is too large to read automatically".into(),
+            ));
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let part = match config.provider {
+            Provider::Anthropic => {
+                let ty = if kind == Kind::Pdf {
+                    "document"
+                } else {
+                    "image"
+                };
+                json!({"type":ty,"source":{"type":"base64","media_type":kind.content_type(),"data":data}})
+            }
+            Provider::OpenAiCompatible => {
+                let url = format!("data:{};base64,{data}", kind.content_type());
+                if kind == Kind::Pdf {
+                    json!({"type":"file","file":{"filename":"document.pdf","file_data":url}})
+                } else {
+                    json!({"type":"image_url","image_url":{"url":url}})
+                }
+            }
+        };
+        content.push(part);
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    if data.len() > MAX_ENCODED {
-        return Err(ExtractError::Unsupported(
-            "this file is too large to read automatically".into(),
-        ));
-    }
+    content.push(json!({"type":"text","text":prompt}));
     let schema = extraction::schema();
     Ok(match config.provider {
         Provider::Anthropic => {
-            let block = if kind == Kind::Pdf {
-                json!({ "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": data } })
-            } else {
-                json!({ "type": "image", "source": { "type": "base64", "media_type": kind.content_type(), "data": data } })
-            };
             let mut body = json!({
                 "model": config.model,
                 "max_tokens": 16000,
                 "system": extraction::INSTRUCTIONS,
-                "messages": [{ "role": "user", "content": [block, { "type": "text", "text": prompt }] }],
+                "messages": [{ "role": "user", "content": content }],
                 "output_config": { "format": { "type": "json_schema", "schema": schema } },
             });
             if claude_fallback(&config.model) {
@@ -886,17 +940,11 @@ pub fn request_pages(
             body
         }
         Provider::OpenAiCompatible => {
-            let url = format!("data:{};base64,{data}", kind.content_type());
-            let part = if kind == Kind::Pdf {
-                json!({ "type": "file", "file": { "filename": "document.pdf", "file_data": url } })
-            } else {
-                json!({ "type": "image_url", "image_url": { "url": url } })
-            };
             json!({
                 "model": config.model,
                 "messages": [
                     { "role": "system", "content": extraction::INSTRUCTIONS },
-                    { "role": "user", "content": [part, { "type": "text", "text": prompt }] },
+                    { "role": "user", "content": content },
                 ],
                 "response_format": {
                     "type": "json_schema",

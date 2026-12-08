@@ -10,6 +10,7 @@ mod billing;
 mod bills;
 mod cards;
 mod custom_fields;
+mod document_merge;
 mod documents;
 mod email;
 pub(crate) mod events;
@@ -18,6 +19,7 @@ mod inbox;
 mod invoice_reviews;
 mod ledger;
 mod reading;
+mod reading_files;
 mod sites;
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
@@ -515,6 +517,8 @@ where
         "bill.create" => Box::pin(bills::create(cx, parse(input)?)),
         "bill.update" => Box::pin(bills::update(cx, parse(input)?)),
         "bill.list" => Box::pin(bills::list(cx, parse(input)?)),
+        "bill.attach_document" => Box::pin(bills::attach_document(cx, parse(input)?)),
+        "bill.detach_document" => Box::pin(bills::detach_document(cx, parse(input)?)),
         "bill.get" => Box::pin(bills::get(cx, parse(input)?)),
         "bill.revision_accept" => Box::pin(bills::revision_accept(cx, parse(input)?)),
         "bill.dispute" => Box::pin(bills::dispute(cx, parse(input)?)),
@@ -536,6 +540,8 @@ where
         "document.extract" => Box::pin(extract::extract(cx, parse(input)?)),
         "document.submit_reading" => Box::pin(reading::submit(cx, parse(input)?)),
         "document.arrange" => Box::pin(documents::arrange(cx, parse(input)?)),
+        "document.merge" => Box::pin(document_merge::merge(cx, parse(input)?)),
+        "document.unmerge" => Box::pin(document_merge::unmerge(cx, parse(input)?)),
         "document.split" => Box::pin(documents::split(cx, parse(input)?)),
         "document.create_bills" => Box::pin(bill_batches::create(cx, parse(input)?)),
         "document.unsplit" => Box::pin(documents::unsplit(cx, parse(input)?)),

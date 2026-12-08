@@ -394,6 +394,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "purchase_orders": purchase_orders,
         "approvals": approvals,
         "signals": signals,
+        "supporting_documents": store::supporting_documents::list(&mut cx.tx, bill.id).await?,
         "documents": documents,
         "arrangement": arrangement,
         "history": history,
@@ -2562,4 +2563,108 @@ pub(super) async fn notification_targets(
         }
     }
     Ok((bill, step, action.to_owned(), recipients))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachDocument {
+    bill_id: Uuid,
+    document_id: Uuid,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetachDocument {
+    bill_id: Uuid,
+    document_id: Uuid,
+}
+
+pub async fn attach_document(
+    cx: &mut Cx<'_>,
+    input: AttachDocument,
+) -> Result<Value, CommandError> {
+    let note = super::text(input.note);
+    if note.as_ref().is_some_and(|n| n.chars().count() > 240) {
+        return Err(CommandError::Invalid(
+            "The note can contain up to 240 characters".into(),
+        ));
+    }
+    let doc = store::get_document(&mut cx.tx, input.document_id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+    if doc.status != "inbox" {
+        return Err(CommandError::Conflict(format!(
+            "This document is {}, so it cannot be attached from the inbox",
+            doc.status
+        )));
+    }
+    let bill = store::get_bill(&mut cx.tx, input.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if matches!(bill.state, State::Void | State::Rejected) {
+        return Err(CommandError::Conflict(format!(
+            "This bill is {}",
+            bill.state.as_str()
+        )));
+    }
+    if !store::supporting_documents::attach(
+        &mut cx.tx,
+        cx.org,
+        bill.id,
+        &doc,
+        &cx.actor.name,
+        cx.now,
+        note.as_deref(),
+    )
+    .await?
+    {
+        return Err(CommandError::Conflict(
+            "This file is already attached to this bill".into(),
+        ));
+    }
+    if doc.page_count.is_none() {
+        documents::page_count(cx, &doc).await?;
+    }
+    let event = json!({"document_id":doc.id,"bill_id":bill.id,"filename":doc.filename,"note":note});
+    cx.emit("bill.document_attached", bill.id, event).await?;
+    // bill.get already includes the bill-side event. The document's own
+    // event names the relationship without duplicating it in the bill history.
+    cx.emit(
+        "document.attached",
+        doc.id,
+        json!({"document_id":doc.id,"supporting_bill_id":bill.id,"filename":doc.filename}),
+    )
+    .await?;
+    detail(cx, bill.id).await
+}
+
+pub async fn detach_document(
+    cx: &mut Cx<'_>,
+    input: DetachDocument,
+) -> Result<Value, CommandError> {
+    let doc = store::get_document(&mut cx.tx, input.document_id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+    let bill = store::get_bill(&mut cx.tx, input.bill_id)
+        .await?
+        .ok_or(CommandError::NotFound("bill"))?;
+    if !store::supporting_documents::detach(&mut cx.tx, bill.id, doc.id, &cx.actor.name, cx.now)
+        .await?
+    {
+        return Err(CommandError::Conflict(
+            "This document is not attached to this bill".into(),
+        ));
+    }
+    let event = json!({"document_id":doc.id,"bill_id":bill.id,"filename":doc.filename});
+    cx.emit("bill.document_detached", bill.id, event).await?;
+    // bill.get already includes the bill-side event. The document's own
+    // event names the relationship without duplicating it in the bill history.
+    cx.emit(
+        "document.detached",
+        doc.id,
+        json!({"document_id":doc.id,"supporting_bill_id":bill.id,"filename":doc.filename}),
+    )
+    .await?;
+    detail(cx, bill.id).await
 }
