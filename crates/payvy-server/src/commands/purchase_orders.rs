@@ -1477,27 +1477,40 @@ struct OrderIdentifiers {
     number: String,
     address: Option<String>,
     references: Vec<String>,
+    can_teach: bool,
 }
 
 impl OrderIdentifiers {
-    fn new(po: &po_store::PurchaseOrder, site_reference: Option<&str>) -> Self {
+    fn new(po: &po_store::PurchaseOrder, site: Option<&store::sites::Site>) -> Self {
         Self {
             number: reference_key(&po.po_number),
             address: po.service_address.as_deref().and_then(street_key),
-            references: [po.vendor_reference.as_deref(), site_reference]
-                .into_iter()
-                .flatten()
-                .map(reference_key)
-                .filter(|key| !key.is_empty())
-                .collect(),
+            can_teach: site.is_some_and(|s| s.reference_key.is_none()),
+            references: [
+                po.vendor_reference.as_deref(),
+                site.and_then(|s| s.vendor_reference.as_deref()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(reference_key)
+            .filter(|key| !key.is_empty())
+            .collect(),
         }
     }
 
-    fn checks(&self, number: &str, address: &str, reference: &str) -> EvidenceChecks {
-        EvidenceChecks {
-            po_reference: !self.number.is_empty() && reference_key(number) == self.number,
-            service_address: self.address.is_some() && street_key(address) == self.address,
-            vendor_reference: self.references.contains(&reference_key(reference)),
+    fn evidence(&self, field: &str, key: &str) -> EvidenceFit {
+        if key.is_empty() {
+            return EvidenceFit::Differs;
+        }
+        match field {
+            "service_address" if self.address.as_deref() == Some(key) => EvidenceFit::Matches,
+            "po_reference" | "vendor_reference"
+                if self.number == key || self.references.iter().any(|r| r == key) =>
+            {
+                EvidenceFit::Matches
+            }
+            "vendor_reference" if self.can_teach => EvidenceFit::Teaches,
+            _ => EvidenceFit::Differs,
         }
     }
 
@@ -1533,13 +1546,14 @@ impl<'a> InvoiceTextKeys<'a> {
                 if let Some(key) = street_key(value) {
                     keys.streets.insert(key, value);
                 }
-                keys.references.insert(reference_key(value), value);
             }
-            for word in line.split_whitespace() {
-                keys.references.entry(reference_key(word)).or_insert(word);
+            for word in line.split(|c: char| c.is_whitespace() || ":;,=()[]{}".contains(c)) {
+                let key = reference_key(word);
+                if key.chars().count() >= 5 {
+                    keys.references.entry(key).or_insert(word);
+                }
             }
         }
-        keys.references.remove("");
         keys
     }
 
@@ -1550,6 +1564,22 @@ impl<'a> InvoiceTextKeys<'a> {
         let mut matches = keys.into_iter().filter_map(|key| index.get(&key).copied());
         let first = matches.next()?;
         matches.all(|quote| quote == first).then_some(first)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EvidenceFit {
+    Differs,
+    Teaches,
+    Matches,
+}
+
+fn evidence_key(field: &str, value: &str) -> String {
+    if field == "service_address" {
+        street_key(value).unwrap_or_default()
+    } else {
+        reference_key(value)
     }
 }
 
@@ -1580,13 +1610,22 @@ pub async fn match_evidence(cx: &mut Cx<'_>, input: MatchEvidence) -> Result<Val
             .filter(|s| s.retired_at.is_none()),
         None => None,
     };
-    let identifiers = OrderIdentifiers::new(
-        &po,
-        site.as_ref().and_then(|s| s.vendor_reference.as_deref()),
-    );
-    Ok(json!({
-        "matches": identifiers.checks(&input.po_reference, &input.service_address, &input.vendor_reference),
-    }))
+    let identifiers = OrderIdentifiers::new(&po, site.as_ref());
+    let fields = [
+        ("po_reference", input.po_reference),
+        ("service_address", input.service_address),
+        ("vendor_reference", input.vendor_reference),
+    ];
+    let matches: BTreeMap<_, _> = fields
+        .into_iter()
+        .map(|(field, value)| {
+            (
+                field,
+                identifiers.evidence(field, &evidence_key(field, &value)),
+            )
+        })
+        .collect();
+    Ok(json!({ "matches": matches }))
 }
 
 #[derive(Deserialize)]
@@ -1660,22 +1699,25 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
                     ),
             )
         });
-    let reference = hint("vendor_reference")
-        .or_else(|| {
-            InvoiceTextKeys::unique_quote(
-                &invoice_text.references,
-                active
-                    .iter()
-                    .filter_map(|p| p.vendor_reference.as_deref().map(reference_key))
-                    .chain(
-                        sites
-                            .iter()
-                            .filter(|s| s.retired_at.is_none())
-                            .filter_map(|s| s.reference_key.clone()),
-                    ),
-            )
-        })
-        .or(number);
+    let account = hint("account_number");
+    let vendor_reference = hint("vendor_reference");
+    let reference = vendor_reference.or(account).or(number).or_else(|| {
+        InvoiceTextKeys::unique_quote(
+            &invoice_text.references,
+            active
+                .iter()
+                .flat_map(|p| {
+                    std::iter::once(p.po_number.as_str()).chain(p.vendor_reference.as_deref())
+                })
+                .map(reference_key)
+                .chain(
+                    sites
+                        .iter()
+                        .filter(|s| s.retired_at.is_none())
+                        .filter_map(|s| s.reference_key.clone()),
+                ),
+        )
+    });
     let printed_reference_key = reference.map(reference_key).filter(|key| !key.is_empty());
     let printed_street = address.and_then(street_key);
     let address_site = super::sites::plain_site(&sites, address, None);
@@ -1695,30 +1737,26 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
         let site = sites
             .iter()
             .find(|s| Some(s.id) == po.site_id && s.retired_at.is_none());
-        let site_reference = site.and_then(|s| s.vendor_reference.as_deref());
-        let identifiers = OrderIdentifiers::new(&po, site_reference);
-        let mut printed = identifiers.checks(
-            number.unwrap_or_default(),
-            address.unwrap_or_default(),
-            reference.unwrap_or_default(),
-        );
-        let same_address = printed.service_address;
-        let same_reference = printed_reference_key.as_ref().is_some_and(|key| {
-            *key == identifiers.number
-                || po
-                    .vendor_reference
-                    .as_ref()
-                    .is_some_and(|r| reference_key(r) == *key)
-                || reference_site.is_some_and(|s| Some(s.id) == po.site_id)
-        });
+        let identifiers = OrderIdentifiers::new(&po, site);
+        let same_address = printed_street.is_some() && printed_street == identifiers.address;
+        let mut printed = identifiers.printed_in(&invoice_text);
+        printed.service_address |= same_address;
+        for key in [number, account, vendor_reference]
+            .into_iter()
+            .flatten()
+            .map(reference_key)
+            .filter(|k| !k.is_empty())
+        {
+            printed.po_reference |= key == identifiers.number;
+            printed.vendor_reference |= identifiers.references.contains(&key);
+        }
+        let matches_warning_reference = printed_reference_key
+            .as_ref()
+            .is_some_and(|key| identifiers.evidence("po_reference", key) == EvidenceFit::Matches);
+        let same_reference = printed.po_reference || printed.vendor_reference;
         let reference_conflict = printed_reference_key.is_some()
             && !identifiers.references.is_empty()
-            && !printed.vendor_reference
             && !same_reference;
-        let found = identifiers.printed_in(&invoice_text);
-        printed.service_address |= found.service_address;
-        printed.po_reference |= found.po_reference;
-        printed.vendor_reference |= found.vendor_reference;
         let over_period = payvy_domain::purchase_orders::allocation_outside(
             po.period_start,
             po.period_end,
@@ -1738,9 +1776,11 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
             "final_period": po.final_period,
             "final_match": final_match,
             "printed": printed,
+            "can_teach_reference": identifiers.can_teach,
             "same_site": hinted_site.is_some_and(|s| Some(s.id) == po.site_id),
             "same_address": same_address,
             "same_reference": same_reference,
+            "matches_warning_reference":matches_warning_reference,
             "address_conflict": printed_street.is_some() && identifiers.address.is_some() && !same_address,
             "reference_conflict": reference_conflict,
             "in_period": (po.period_start.is_some() || po.period_end.is_some()) && !payvy_domain::purchase_orders::outside_period(po.period_start, po.period_end, bill.invoice_date),
@@ -1817,6 +1857,9 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
             ));
         }
         *by_po.entry(a.po_id).or_default() += a.amount_cents;
+    }
+    if !input.evidence.is_empty() {
+        po_store::lock_outside_payments(&mut cx.tx, cx.org).await?;
     }
     let ids: Vec<Uuid> = by_po.keys().copied().collect();
     let locked = po_store::lock_pos(&mut cx.tx, &ids).await?;
@@ -1898,7 +1941,11 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
         )
         .await?;
     }
-    let examples = save_evidence_tags(cx, &bill, &locked, &input.evidence).await?;
+    let tags = save_evidence_tags(cx, &bill, &locked, &input.evidence).await?;
+    if let Some(error) = tags.first_error {
+        return Err(error);
+    }
+    let examples = tags.examples;
     po_store::supersede_open_po_match_suggestion(&mut cx.tx, bill.id).await?;
     let mut out = json!({ "bill_id": bill.id, "bill_amount_cents": bill.amount_cents,
         "allocated_cents": existing + total, "uncovered_cents": payable_cents - existing - total,
@@ -5362,14 +5409,30 @@ pub async fn match_retry(cx: &mut Cx<'_>, input: MatchRetry) -> Result<Value, Co
     Ok(json!({ "bill_id": fresh.id, "matched": null, "diagnosis": diag }))
 }
 
+#[derive(Default)]
+struct EvidenceTags {
+    examples: Vec<po_store::VendorFieldExample>,
+    outcomes: Vec<Value>,
+    first_error: Option<CommandError>,
+}
+
+impl EvidenceTags {
+    fn refuse(&mut self, field: &str, reason: &str, error: CommandError) {
+        self.outcomes
+            .push(json!({"field":field,"status":"refused","reason":reason}));
+        self.first_error.get_or_insert(error);
+    }
+}
+
 async fn save_evidence_tags(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
     allocated_pos: &[po_store::PurchaseOrder],
     evidence: &[EvidenceIn],
-) -> Result<Vec<po_store::VendorFieldExample>, CommandError> {
+) -> Result<EvidenceTags, CommandError> {
+    let mut tags = EvidenceTags::default();
     if evidence.is_empty() {
-        return Ok(Vec::new());
+        return Ok(tags);
     }
     if cx.actor.kind != store::ActorKind::Person {
         return Err(CommandError::PersonOnly("po.match_tag"));
@@ -5381,8 +5444,8 @@ async fn save_evidence_tags(
         .and_then(|a| serde_json::from_value(a["source_pages"].clone()).ok())
         .unwrap_or_default();
 
-    let mut saved = Vec::with_capacity(evidence.len());
-    let mut seen = std::collections::HashSet::new();
+    let mut sites = store::sites::list(&mut cx.tx, bill.vendor_id).await?;
+
     let mut fill_po: Option<String> = None;
     let mut fill_addr: Option<String> = None;
     let mut learned_site = false;
@@ -5405,141 +5468,80 @@ async fn save_evidence_tags(
             return Err(CommandError::Invalid("page must be >= 1".into()));
         }
 
-        let (matched_po, normalized_value) = match field {
-            "po_reference" | "vendor_reference" => {
-                let key = payvy_domain::purchase_orders::reference_key(&quote);
-                if key.is_empty() {
-                    return Err(CommandError::Invalid(
-                        "quote contains no alphanumeric characters to match a PO identifier".into(),
-                    ));
-                }
-                let found = allocated_pos.iter().find(|po| {
-                    payvy_domain::purchase_orders::reference_key(&po.po_number) == key
-                        || po
-                            .vendor_reference
-                            .as_deref()
-                            .map(payvy_domain::purchase_orders::reference_key)
-                            .as_deref()
-                            == Some(key.as_str())
-                });
-                // The PO's site keeps the vendor's own reference for the
-                // location. A quote equal to it is that identifier; when the
-                // site has none yet, a person's grounded "vendor reference"
-                // quote teaches it.
-                let mut via_site = None;
-                let mut site_notes = Vec::new();
-                if found.is_none() {
-                    for po in allocated_pos {
-                        let Some(site_id) = po.site_id else { continue };
-                        let Some(site) = store::sites::get(&mut cx.tx, site_id).await? else {
-                            continue;
-                        };
-                        if site.retired_at.is_some() {
-                            continue;
-                        }
-                        match &site.reference_key {
-                            Some(k) if *k == key => {
-                                via_site = Some(po);
-                                break;
-                            }
-                            Some(_) => site_notes.push(format!(
-                                "site {} has reference {}; change it with site.update if that is wrong",
-                                site.name,
-                                site.vendor_reference.as_deref().unwrap_or_default()
-                            )),
-                            None if field == "vendor_reference" => {
-                                if !payvy_domain::invoice_evidence::quote_located(
-                                    &quote,
-                                    item.page,
-                                    &source_pages,
-                                ) {
-                                    return Err(CommandError::Invalid(format!(
-                                        "quote {quote:?} was not found in the invoice text, so it cannot become {}'s reference",
-                                        site.name
-                                    )));
-                                }
-                                super::sites::learn_reference(cx, site.id, &quote, bill.id).await?;
-                                learned_site = true;
-                                via_site = Some(po);
-                                break;
-                            }
-                            None => site_notes.push(format!(
-                                "site {} has no reference yet; tag this as the vendor's own reference to save it there",
-                                site.name
-                            )),
-                        }
-                    }
-                }
-                match found.or(via_site) {
-                    Some(po) => (po, key),
-                    None => {
-                        let mut available: Vec<String> = allocated_pos
-                            .iter()
-                            .map(|po| match &po.vendor_reference {
-                                Some(vr) => format!("{} (vendor ref {})", po.po_number, vr),
-                                None => po.po_number.clone(),
-                            })
-                            .collect();
-                        available.extend(site_notes);
-                        return Err(CommandError::Invalid(format!(
-                            "quote {quote:?} does not match the allocated PO's number or vendor reference (allocated PO has: {})",
-                            available.join(", ")
-                        )));
-                    }
-                }
+        let normalized_value = evidence_key(field, &quote);
+        let mut best = EvidenceFit::Differs;
+        let mut matched = None;
+        for po in allocated_pos {
+            let site = sites
+                .iter()
+                .find(|s| Some(s.id) == po.site_id && s.retired_at.is_none());
+            let fit = OrderIdentifiers::new(po, site).evidence(field, &normalized_value);
+            if fit > best {
+                best = fit;
+                matched = Some(po);
             }
-            "service_address" => {
-                let Some(key) = payvy_domain::purchase_orders::street_key(&quote) else {
-                    return Err(CommandError::Invalid(format!(
-                        "quote {quote:?} is not a street address with a house number"
-                    )));
-                };
-                let found = allocated_pos.iter().find(|po| {
-                    po.service_address
-                        .as_deref()
-                        .and_then(payvy_domain::purchase_orders::street_key)
-                        .as_deref()
-                        == Some(key.as_str())
-                });
-                match found {
-                    Some(po) => (po, key),
-                    None => {
-                        let available: Vec<String> = allocated_pos
-                            .iter()
-                            .map(|po| {
-                                format!(
-                                    "{}: {}",
-                                    po.po_number,
-                                    po.service_address.as_deref().unwrap_or("(no address)")
-                                )
-                            })
-                            .collect();
-                        return Err(CommandError::Invalid(format!(
-                            "quote {quote:?} does not match the allocated PO's service address (allocated PO has: {})",
-                            available.join(", ")
-                        )));
-                    }
-                }
+            if fit == EvidenceFit::Matches {
+                break;
             }
-            _ => unreachable!(),
-        };
-
-        if !seen.insert((field.to_owned(), normalized_value.clone()))
-            || po_store::has_live_vendor_field_example_on_bill(
-                &mut cx.tx,
-                bill.id,
-                field,
-                &normalized_value,
-            )
-            .await?
-        {
-            return Err(CommandError::Conflict(format!(
-                "a live {field} example with value {normalized_value:?} already exists on this bill"
-            )));
         }
-
+        let Some(matched_po) = matched else {
+            let available: Vec<_> = allocated_pos
+                .iter()
+                .map(|po| {
+                    if field == "service_address" {
+                        format!(
+                            "{}: {}",
+                            po.po_number,
+                            po.service_address.as_deref().unwrap_or("(no address)")
+                        )
+                    } else {
+                        let site = sites
+                            .iter()
+                            .find(|s| Some(s.id) == po.site_id && s.retired_at.is_none());
+                        std::iter::once(po.po_number.as_str())
+                            .chain(po.vendor_reference.as_deref())
+                            .chain(site.and_then(|s| s.vendor_reference.as_deref()))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    }
+                })
+                .collect();
+            tags.refuse(field, "differs", CommandError::Invalid(format!(
+                "{field} {quote:?} does not match the allocated purchase order (allocated PO has: {})",
+                available.join(", ")
+            )));
+            continue;
+        };
+        if po_store::has_live_vendor_field_example_on_bill(
+            &mut cx.tx,
+            bill.id,
+            field,
+            &normalized_value,
+        )
+        .await?
+        {
+            let error = CommandError::Conflict(format!(
+                "a live {field} example with value {normalized_value:?} already exists on this bill"
+            ));
+            tags.refuse(field, "already_saved", error);
+            continue;
+        }
         let grounded =
             payvy_domain::invoice_evidence::quote_located(&quote, item.page, &source_pages);
+        if best == EvidenceFit::Teaches {
+            if !grounded {
+                tags.refuse(field, "not_in_document", CommandError::ReferenceNotPrinted);
+                continue;
+            }
+            let site = sites
+                .iter_mut()
+                .find(|s| Some(s.id) == matched_po.site_id)
+                .expect("teaching requires a live site");
+            super::sites::learn_reference(cx, site.id, &quote, bill.id).await?;
+            site.vendor_reference = Some(quote.clone());
+            site.reference_key = Some(normalized_value.clone());
+            learned_site = true;
+        }
         let example = po_store::insert_vendor_field_example(
             &mut cx.tx,
             cx.org,
@@ -5583,7 +5585,8 @@ async fn save_evidence_tags(
         {
             fill_addr = Some(quote);
         }
-        saved.push(example);
+        tags.examples.push(example);
+        tags.outcomes.push(json!({"field":field,"status":"saved"}));
     }
 
     if fill_po.is_some() || fill_addr.is_some() {
@@ -5619,13 +5622,14 @@ async fn save_evidence_tags(
         // waiting bills get another try, by the same plain rule.
         Box::pin(auto_match_vendor(cx, bill.vendor_id)).await?;
     }
-    Ok(saved)
+    Ok(tags)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MatchTag {
     bill_id: Uuid,
+    po_id: Option<Uuid>,
     evidence: Vec<EvidenceIn>,
 }
 
@@ -5634,6 +5638,7 @@ pub async fn match_tag(cx: &mut Cx<'_>, input: MatchTag) -> Result<Value, Comman
     if input.evidence.is_empty() {
         return Err(CommandError::Invalid("evidence must not be empty".into()));
     }
+    po_store::lock_outside_payments(&mut cx.tx, cx.org).await?;
     let bill = store::get_bill(&mut cx.tx, input.bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
@@ -5644,6 +5649,14 @@ pub async fn match_tag(cx: &mut Cx<'_>, input: MatchTag) -> Result<Value, Comman
         ));
     }
     let mut po_ids: Vec<Uuid> = allocs.iter().map(|a| a.po_id).collect();
+    if let Some(id) = input.po_id {
+        if !po_ids.contains(&id) {
+            return Err(CommandError::Conflict(
+                "This bill has no allocation on the selected purchase order".into(),
+            ));
+        }
+        po_ids = vec![id];
+    }
     po_ids.sort();
     po_ids.dedup();
     let mut pos = Vec::with_capacity(po_ids.len());
@@ -5652,8 +5665,13 @@ pub async fn match_tag(cx: &mut Cx<'_>, input: MatchTag) -> Result<Value, Comman
             pos.push(po);
         }
     }
-    let examples = save_evidence_tags(cx, &bill, &pos, &input.evidence).await?;
-    Ok(json!({ "bill_id": bill.id, "examples": examples }))
+    let tags = save_evidence_tags(cx, &bill, &pos, &input.evidence).await?;
+    if tags.examples.is_empty()
+        && let Some(error) = tags.first_error
+    {
+        return Err(error);
+    }
+    Ok(json!({ "bill_id": bill.id, "examples": tags.examples, "outcomes":tags.outcomes }))
 }
 
 #[derive(Deserialize)]

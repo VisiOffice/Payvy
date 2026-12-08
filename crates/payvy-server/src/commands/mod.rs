@@ -70,6 +70,8 @@ pub enum CommandError {
     Unknown(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("vendor reference was not found in the invoice text")]
+    ReferenceNotPrinted,
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error("{0}")]
@@ -108,6 +110,7 @@ impl CommandError {
         match self {
             CommandError::Unknown(_) => "unknown_command",
             CommandError::Invalid(_) => "invalid_input",
+            CommandError::ReferenceNotPrinted => "reference_not_printed",
             CommandError::NotFound(_) => "not_found",
             CommandError::Conflict(_) => "conflict",
             CommandError::NeedsConfirmation(_) => "needs_confirmation",
@@ -131,7 +134,9 @@ impl CommandError {
     pub fn status(&self) -> StatusCode {
         match self {
             CommandError::Unknown(_) | CommandError::NotFound(_) => StatusCode::NOT_FOUND,
-            CommandError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            CommandError::Invalid(_) | CommandError::ReferenceNotPrinted => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             CommandError::Conflict(_)
             | CommandError::NeedsConfirmation(_)
             | CommandError::BadToken(_) => StatusCode::CONFLICT,

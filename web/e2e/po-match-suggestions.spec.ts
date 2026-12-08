@@ -74,11 +74,17 @@ test('suggestion card accepts a verified suggestion and lets a person choose ano
     ]);
     await agent('po.match_suggest', { bill_id: bill1 });
 
+    const previewPath = '**/api/commands/po.match_preview';
+    await page.route(previewPath, route => route.fulfill({status:503,json:{error:{message:'Preview unavailable'}}}));
     await page.goto(`/bills/${bill1}`);
     await page.getByRole('tab', { name: /^Purchase orders/ }).click();
     const card1 = page.getByRole('region', { name: 'PO match suggestion' });
     await expect(card1).toBeVisible();
     await expect(card1).toContainText("Suggested: PO PO-4471, because the invoice prints '120 Main St'");
+    await expect(page.getByText('Preview unavailable')).toBeVisible();
+    await expect(card1.getByRole('button', {name:'Accept',exact:true})).toBeDisabled();
+    await page.unroute(previewPath);
+    await page.getByRole('button', {name:'Retry',exact:true}).click();
     await card1.getByRole('button', { name: 'Accept', exact: true }).click();
     await expect(card1).toBeHidden();
     await expect(page.getByRole('main')).toContainText('Covered in full');

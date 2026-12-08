@@ -21,7 +21,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
-import { preview as previewCommand, run } from '../api/client';
+import { ApiError, preview as previewCommand, run } from '../api/client';
 import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
 import { type ReleaseContext, billStatus } from '../status';
@@ -826,6 +826,17 @@ function periodText(start?: string | null, end?: string | null): string | null {
 
 type EvidenceField = 'po_reference' | 'service_address' | 'vendor_reference';
 type EvidenceChecks = Record<EvidenceField, boolean>;
+type EvidenceFits = Record<EvidenceField, 'matches' | 'teaches' | 'differs'>;
+const evidenceLabels = {po_reference: 'PO number', service_address: 'Service address', vendor_reference: 'Vendor reference'};
+type EvidenceOutcome = {field: EvidenceField; status: 'saved' | 'refused'; reason?: 'not_in_document' | 'differs' | 'already_saved'};
+function tagOutcome(outcome: EvidenceOutcome) {
+  const field = evidenceLabels[outcome.field];
+  if (outcome.status === 'saved') return `${field} saved.`;
+  if (outcome.reason === 'already_saved') return `${field} was already saved.`;
+  if (outcome.reason === 'not_in_document') return `${field} wasn't saved because the invoice text doesn't contain that value.`;
+  return `${field} wasn't saved because it differs from the purchase order.`;
+}
+
 interface PoLocation {
   service_address?: string | null;
   period_start?: string | null;
@@ -846,6 +857,8 @@ interface PoCandidate extends PoLocation {
   address_conflict: boolean;
   reference_conflict: boolean;
   printed: EvidenceChecks;
+  can_teach_reference: boolean;
+  matches_warning_reference: boolean;
 }
 interface PoPreview {
   candidates: PoCandidate[];
@@ -986,6 +999,7 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
   onChange: () => Promise<void>;
 }) {
   const [preview, setPreview] = useState<PoPreview | null>(null);
+  const [previewError, setPreviewError] = useState('');
   const [amounts, setAmounts] = useState<Record<string, string>>({});
   const [customAmounts, setCustomAmounts] = useState<Set<string>>(() => new Set());
   const [showAllCandidates, setShowAllCandidates] = useState(false);
@@ -999,21 +1013,24 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
     service_address: '',
     vendor_reference: '',
   });
-  const [validation, setValidation] = useState<{po: PoCandidate; values: typeof evidence; matches: EvidenceChecks} | null>(null);
+  const [validation, setValidation] = useState<{po: PoCandidate; values: typeof evidence; matches: EvidenceFits} | null>(null);
   const [tagError, setTagError] = useState('');
   const [confirming, setConfirming] = useState(false);
+  const [alternateAmount, setAlternateAmount] = useState('');
   const [warning, setWarning] = useState<{
-    printed: string; other: PoCandidate; partialAmount?: number; reserve: () => Promise<void>; useOther: () => Promise<void>;
+    printed: string; chosen: PoCandidate; other: PoCandidate; requested?: number; reserve: () => Promise<void>; useOther: (amount?: number) => Promise<void>;
   } | null>(null);
   const validated = validation?.values === evidence && validation.po === taggingPo ? validation.matches : null;
-  const latestPrinted = preview?.candidates.find(c => c.po_id === taggingPo?.po_id)?.printed ?? taggingPo?.printed;
-  const showExample = taggingPo && Object.values(latestPrinted ?? {}).some(Boolean);
-  const showNumber = latestPrinted?.po_reference;
+  const latestOrder = preview?.candidates.find(c => c.po_id === taggingPo?.po_id) ?? taggingPo;
+  const showExample = taggingPo && latestOrder && (latestOrder.can_teach_reference || Object.values(latestOrder.printed).some(Boolean));
+  const alternateCents = toCents(alternateAmount);
+  const needsAmount = warning?.requested !== undefined && warning.requested > warning.other.available_cents;
+  const validAmount = warning && alternateCents !== null && alternateCents > 0 && alternateCents <= warning.other.available_cents;
   useEffect(() => {
     if (!taggingPo || !Object.values(evidence).some(v => v.trim())) return;
     let live = true;
     const timer = setTimeout(() => {
-      run<{matches: EvidenceChecks}>('po.match_evidence', {po_id: taggingPo.po_id, ...evidence})
+      run<{matches: EvidenceFits}>('po.match_evidence', {po_id: taggingPo.po_id, ...evidence})
         .then(({result}) => { if (live) setValidation({po: taggingPo, values: evidence, matches: result.matches}); })
         .catch(e => { if (live) setTagError(e.message); });
     }, 150);
@@ -1039,6 +1056,7 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
   const previewRequest = useRef(0);
   const loadPreview = useCallback(async () => {
     const request = ++previewRequest.current;
+    setPreviewError('');
     try {
       const { result } = await run<PoPreview>('po.match_preview', { bill_id: billId, ...(invoiceText && {invoice_text: invoiceText}) });
       if (request !== previewRequest.current) return;
@@ -1049,8 +1067,11 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
       }
       setAmounts(next);
       setCustomAmounts(new Set());
-    } catch {
-      if (request === previewRequest.current) setPreview(null);
+    } catch (error) {
+      if (request === previewRequest.current) {
+        setPreview(null);
+        setPreviewError(error instanceof Error ? error.message : String(error));
+      }
     }
   }, [billId, invoiceText]);
   useEffect(() => {
@@ -1102,7 +1123,7 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
       await run('po.match_apply', input, p.confirm_token);
       toast({ body: allocations.length === 1 ? 'Reserved against the purchase order' :
         `Reserved ${money(allocations.reduce((sum, a) => sum + a.amount_cents, 0))} against ${allocations.length} purchase orders` });
-      if (example && !disagreement(example)) {
+      if (example) {
         setTaggingPo(example);
         if (copiedText) setEvidence(prev => ({ ...prev, service_address: copiedText }));
       }
@@ -1115,15 +1136,16 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
   function disagreement(c: PoCandidate) {
     for (const other of sortedCandidates) {
       if (c.address_conflict && other.same_address && preview?.invoice_address)
-        return {printed: preview.invoice_address, other};
-      if (c.reference_conflict && other.same_reference && preview?.invoice_reference)
-        return {printed: preview.invoice_reference, other};
+        return {printed: preview.invoice_address, chosen: c, other};
+      if (c.reference_conflict && other.matches_warning_reference && preview?.invoice_reference)
+        return {printed: preview.invoice_reference, chosen: c, other};
     }
     return null;
   }
 
-  async function reserve(allocations: PoMatchApplyInput['allocations']) {
+  async function reserve(allocations: PoMatchApplyInput['allocations'], reviewed = new Set<string>()) {
     for (const a of allocations) {
+      if (reviewed.has(a.po_id)) continue;
       const candidate = candidateById(a.po_id);
       const conflict = candidate && disagreement(candidate);
       if (conflict) {
@@ -1131,9 +1153,14 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
         const other = conflict.other;
         const rest = allocations.filter(x => x.po_id !== a.po_id && x.po_id !== other.po_id);
         const moved = a.amount_cents + (allocations.find(x => x.po_id === other.po_id)?.amount_cents ?? 0);
-        setWarning({...conflict, partialAmount: moved > other.available_cents ? other.available_cents : undefined,
-          reserve: () => applyAllocations(allocations),
-          useOther: () => applyAllocations([{po_id: other.po_id, amount_cents: Math.min(moved, other.available_cents)}, ...rest], rest.length ? undefined : other)});
+        setAlternateAmount(dollars(Math.min(moved, other.available_cents)));
+        setWarning({
+          ...conflict, requested: moved,
+          reserve: () => reserve(allocations, new Set([...reviewed, a.po_id])),
+          useOther: (amount = moved) => reserve(
+            [{po_id: other.po_id, amount_cents: amount}, ...rest], new Set([...reviewed, other.po_id]),
+          ),
+        });
         return;
       }
     }
@@ -1142,10 +1169,10 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
 
   async function confirmReservation(action: () => Promise<void>) {
     setConfirming(true);
+    setWarning(null);
     try {
       await action();
     } finally {
-      setWarning(null);
       setConfirming(false);
     }
   }
@@ -1156,18 +1183,32 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
   }
 
   async function saveTag() {
-    if (!validated) return;
+    if (!validated || !taggingPo) return;
     const tags = (Object.keys(evidence) as EvidenceField[])
-      .filter(field => validated[field] && (field !== 'po_reference' || showNumber))
+      .filter(field => validated[field] !== 'differs' && evidence[field].trim())
       .map(field => ({field, quote: evidence[field].trim()}));
     const [first, ...rest] = tags;
     if (!first) return;
     try {
-      await run('po.match_tag', {bill_id: billId, evidence: [first, ...rest]});
-      toast({body: 'Saved matching example for this vendor'});
-      closeTag();
+      const {result} = await run<{outcomes: EvidenceOutcome[]}>('po.match_tag', {bill_id: billId, po_id: taggingPo.po_id, evidence: [first, ...rest]});
+      const partial = result.outcomes.some(o => o.status === 'refused');
+      if (partial) {
+        setTagError(result.outcomes.map(tagOutcome).join(' '));
+        setEvidence(prev => {
+          const next = {...prev};
+          for (const o of result.outcomes) if (o.status === 'saved') next[o.field] = '';
+          return next;
+        });
+      } else {
+        toast({body: 'Saved matching example for this vendor'});
+        closeTag();
+      }
       await onChange();
-    } catch (e) { setTagError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      setTagError(e instanceof ApiError && e.code === 'reference_not_printed'
+        ? tagOutcome({field:'vendor_reference',status:'refused',reason:'not_in_document'})
+        : e instanceof Error ? e.message : String(e));
+    }
   }
 
   function closeTag() {
@@ -1248,7 +1289,16 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
     const conflict = candidate && disagreement(candidate);
     if (conflict) {
       closeTag();
-      setWarning({...conflict, reserve: () => choose(poId), useOther: () => choose(conflict.other.po_id)});
+      const other = conflict.other;
+      setAlternateAmount(dollars(Math.min(po.uncovered_cents, other.available_cents)));
+      setWarning({
+        ...conflict, requested: po.uncovered_cents, reserve: () => choose(poId),
+        // Suggestion decisions reserve the whole bill. A chosen partial amount
+        // uses the usual hand reservation, which also closes the suggestion.
+        useOther: amount => amount === undefined
+          ? choose(other.po_id)
+          : applyAllocations([{po_id: other.po_id, amount_cents: amount}], other),
+      });
       return;
     }
     await choose(poId);
@@ -1376,6 +1426,10 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
 
   return (
     <VStack gap={4}>
+      {previewError && <div role="alert">
+        <Banner status="error" title="Couldn’t load the purchase order preview" description={previewError} />
+        <Button label="Retry" size="sm" clickAction={loadPreview} />
+      </div>}
       {/* 1. Is this bill covered? */}
       <section className="payvy-po-section" aria-label="Coverage">
         <div className="payvy-po-status">
@@ -1617,11 +1671,17 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
         <Dialog isOpen onOpenChange={open => !open && !confirming && setWarning(null)} purpose="form">
           <DialogHeader title="Check the purchase order" />
           <VStack padding={3} gap={3}>
-            <Text>This invoice prints {warning.printed}, which matches {warning.other.po_number} ({periodText(warning.other.period_start, warning.other.period_end) ?? 'no period specified'}), not this one.</Text>
-            {warning.partialAmount !== undefined && <Text type="supporting">This order can reserve {money(warning.partialAmount)} of the requested amount.</Text>}
+            <Text>This invoice prints {warning.printed}, which matches {warning.other.po_number} ({periodText(warning.other.period_start, warning.other.period_end) ?? 'no period specified'}). You selected {warning.chosen.po_number}.</Text>
+            {needsAmount && <>
+              <Text>{warning.other.po_number} has {money(warning.other.available_cents)} available for the {money(warning.requested!)} requested. Choose the total to reserve on this order.</Text>
+              <TextInput label={`Amount for ${warning.other.po_number}`} value={alternateAmount} onChange={setAlternateAmount} />
+              {validAmount &&
+                <Text type="supporting">{money(warning.requested! - alternateCents)} of the requested amount will stay uncovered.</Text>}
+            </>}
             <HStack gap={2} wrap="wrap">
               <Button label="Reserve here anyway" variant="secondary" isDisabled={confirming} clickAction={() => confirmReservation(warning.reserve)} />
-              <Button label={`Use ${warning.other.po_number}`} isDisabled={confirming} clickAction={() => confirmReservation(warning.useOther)} />
+              <Button label={`Use ${warning.other.po_number}`} isDisabled={confirming || (needsAmount && !validAmount)}
+                clickAction={() => confirmReservation(() => warning.useOther(needsAmount ? alternateCents! : undefined))} />
             </HStack>
           </VStack>
         </Dialog>
@@ -1630,23 +1690,23 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
       {showExample && (
         <Card>
           <VStack gap={2}>
-            <Text type="supporting">Click text on the invoice that identifies this purchase order, or skip. Only what matches is saved.</Text>
+            <Text type="supporting">Click or enter invoice text to save a matching example for this vendor.</Text>
             {([
-              ['po_reference', 'PO number', 'number'],
-              ['service_address', 'Service address', 'address'],
-              ['vendor_reference', 'Vendor reference', 'reference'],
-            ] as const).filter(([field]) => field !== 'po_reference' || showNumber).map(([field, label, noun]) => (
+              ['po_reference', 'number'],
+              ['service_address', 'address'],
+              ['vendor_reference', 'reference'],
+            ] as const).map(([field, noun]) => (
               <div key={field} onFocusCapture={() => setActiveField(field)}>
-                <TextInput label={label} value={evidence[field]}
+                <TextInput label={evidenceLabels[field]} value={evidence[field]}
                   onChange={v => { setTagError(''); setEvidence(prev => ({...prev, [field]: v})); }} />
                 {evidence[field].trim() && validated && (
-                  <Text type="supporting">{validated[field] ? <span role="img" aria-label="Matches">✓</span> : `Doesn't match this order's ${noun}`}</Text>
+                  <Text type="supporting">{validated[field] === 'matches' ? <span role="img" aria-label="Matches">✓</span> : validated[field] === 'teaches' ? "Will be saved as this site's reference" : `Doesn't match this order's ${noun}`}</Text>
                 )}
               </div>
             ))}
             <HStack gap={2}>
               <Allowed command="po.match_tag">
-                <Button label="Save example" size="sm" isDisabled={!Object.values(validated ?? {}).some(Boolean)} clickAction={saveTag} />
+                <Button label="Save example" size="sm" isDisabled={!Object.values(validated ?? {}).some(fit => fit === 'matches' || fit === 'teaches')} clickAction={saveTag} />
               </Allowed>
               <Button label="Skip" variant="ghost" size="sm" onClick={closeTag} />
             </HStack>

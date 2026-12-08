@@ -20,8 +20,8 @@ import { Allowed, useCan } from '../permissions';
 import { billStatus } from '../status';
 
 interface Entry {
-  po_id: string | null;
-  po_number: string | null;
+  po_id: string;
+  po_number: string;
   period_start: string | null;
   period_end: string | null;
   bill_id: string | null;
@@ -230,7 +230,6 @@ export function SitePage() {
   const entries = site?.entries ?? [];
   const periods = site?.periods ?? [];
   const covered = new Set(periods.flatMap((p) => p.po_ids));
-  const counted = new Set(periods.flatMap((p) => p.bill_ids));
   function table(rows: Entry[]) {
     return (
       rows.length > 0 && (
@@ -247,7 +246,7 @@ export function SitePage() {
             <tbody>
               {rows.map((r) => (
                 <tr key={r.po_id + '-' + r.bill_id}>
-                  <td>{r.po_number ?? 'Unallocated'}</td>
+                  <td>{r.po_number}</td>
                   <td>
                     {r.bill_id ? <Link href={`/bills/${r.bill_id}`}>{r.invoice_number}</Link> : '—'}
                     {r.outcome && <small>{billStatus(r.outcome.status).label}</small>}
@@ -285,18 +284,18 @@ export function SitePage() {
             <>
               <Heading level={2}>Periods</Heading>
               {periods.map((p) => (
-                <section className="payvy-site-period" key={p.start + p.end}>
+                <section className="payvy-site-period" key={p.start}>
                   <header>
                     <strong>
                       {date(p.start)} – {date(p.end)}
                     </strong>
                     {findings(p) && <Badge variant="warning" label={findings(p)} />}
                   </header>
-                  {table(entries.filter((r) => r.po_id ? p.po_ids.includes(r.po_id) : r.bill_id && p.bill_ids.includes(r.bill_id)))}
+                  {table(entries.filter((r) => p.po_ids.includes(r.po_id)))}
                   {p.po_ids.length === 0 && <p>No purchase order for this period.</p>}
                 </section>
               ))}
-              {table(entries.filter((r) => r.po_id ? !covered.has(r.po_id) : r.bill_id && !counted.has(r.bill_id)))}
+              {table(entries.filter((r) => !covered.has(r.po_id)))}
               {!periods.length && !entries.length && <p>No periods or purchase orders yet.</p>}
             </>
           )}

@@ -41,7 +41,14 @@ test('three cards show their scopes and a row menu changes only its card', async
 
     await page.goto(`/vendors/${v}?tab=payment`);
     for (const [cardLabel, poNumber] of [['••4242', 'PO-SCA'], ['••1111', 'PO-SCB']] as const) {
+      const scopeRead = cardLabel === '••4242' ? 'site.list' : 'po.list';
+      const path = `**/api/commands/${scopeRead}`;
+      await page.route(path, route => route.fulfill({status:503,json:{error:{message:'Scope list unavailable'}}}));
       await page.getByRole('button', { name: 'Link a card…' }).click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog.getByText('Scope list unavailable')).toBeVisible();
+      await page.unroute(path);
+      await dialog.getByRole('button',{name:'Retry'}).click();
       await page.getByRole('combobox', { name: 'Card at the bank' }).click();
       await page.getByRole('option', { name: new RegExp(cardLabel.replace('•', '\\•')) }).click();
       await expect(page.getByRole('button', {name:'Link card',exact:true})).toBeDisabled();

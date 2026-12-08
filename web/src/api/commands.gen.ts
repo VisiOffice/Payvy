@@ -1436,6 +1436,10 @@ export interface PoMatchRetryInput {
 export interface PoMatchTagInput {
   bill_id: string;
   /**
+   * Limit the examples to this allocated purchase order.
+   */
+  po_id?: string;
+  /**
    * @minItems 1
    */
   evidence: [
@@ -3741,10 +3745,10 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.confirm_paid": { tier: "routine", personOnly: true, summary: "Confirm a paid-outside declaration on a purchase order (person only, Pay permission). Refused for the person who declared it. Once confirmed, a paired bill that is already released is marked paid at once." },
   "po.withdraw_paid": { tier: "routine", personOnly: true, summary: "Withdraw a paid-outside declaration on a purchase order (person only, Pay permission), with a reason. Allowed only while no bill has been marked paid by it." },
   "po.match_preview": { tier: "read", personOnly: false, summary: "Which of a bill's vendor's active POs it could go against: available amounts, a proposed allocation and any exception (no PO, over available). Writes and reserves nothing." },
-  "po.match_evidence": { tier: "read", personOnly: false, summary: "Check proposed invoice example fields against one purchase order's identifiers without saving anything." },
+  "po.match_evidence": { tier: "read", personOnly: false, summary: "Classify each proposed invoice example field as matches, teaches a missing site reference, or differs." },
   "po.match_apply": { tier: "confirmed", personOnly: false, summary: "Reserve bill amounts against purchase orders. Atomic across every PO in the call: all affected POs are locked in a consistent order, the whole set is validated (active, vendor, available plus the revision's pinned allowance, total not over the bill), then everything reserves together or nothing does. Reserving is preparation, not approval. Optional evidence tags what on the invoice tied it to the PO." },
   "po.match_retry": { tier: "routine", personOnly: false, summary: "Fill any missing PO number or service address on an open, unmatched bill from its stored reading, then retry the plain automatic-matching rule. Always returns a structured diagnosis explaining why the bill matched or did not match." },
-  "po.match_tag": { tier: "routine", personOnly: true, summary: "Record what on an invoice tied an already-allocated bill to its purchase order (person only). Each quote must normalize to the allocated PO's number, vendor reference, or service address; fills missing hints on the bill and saves a vendor field example." },
+  "po.match_tag": { tier: "routine", personOnly: true, summary: "Record what on an invoice tied an already-allocated bill to its purchase order (person only). Save matching examples and fill missing bill hints. A grounded vendor reference can teach the site its first reference. Reports saved and refused fields." },
   "po.example_retire": { tier: "routine", personOnly: true, summary: "Retire a learned vendor field example with a reason (person only, Admin)." },
   "po.match_suggest": { tier: "routine", personOnly: false, summary: "Try deterministic PO matching first; if that does not match and the vendor's matching policy allows a model, ask the model to locate printed PO references or service addresses on the invoice, ground each quote against the document, and run the plain rule. Under suggest, records an open suggestion for a person; under auto, reserves verified matches as workflow (rule model_located) and records unverified ones as suggestions." },
   "po.suggestion_accept": { tier: "confirmed", personOnly: true, summary: "Accept an open PO match suggestion (person only, confirmed): reserves the bill against the suggested PO through the same path as po.match_apply and saves grounded matching quotes as vendor field examples." },

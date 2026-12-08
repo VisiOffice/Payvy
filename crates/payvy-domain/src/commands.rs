@@ -1054,7 +1054,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "po.match_evidence",
-        summary: "Check proposed invoice example fields against one purchase order's identifiers without saving anything.",
+        summary: "Classify each proposed invoice example field as matches, teaches a missing site reference, or differs.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -1078,11 +1078,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "po.match_tag",
-        summary: "Record what on an invoice tied an already-allocated bill to its purchase order (person only). Each quote must normalize to the allocated PO's number, vendor reference, or service address; fills missing hints on the bill and saves a vendor field example.",
+        summary: "Record what on an invoice tied an already-allocated bill to its purchase order (person only). Save matching examples and fill missing bill hints. A grounded vendor reference can teach the site its first reference. Reports saved and refused fields.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Prepare,
-        input_schema: r#"{"type":"object","required":["bill_id","evidence"],"properties":{"bill_id":{"type":"string","format":"uuid"},"evidence":{"type":"array","minItems":1,"items":{"type":"object","required":["field","quote"],"properties":{"field":{"type":"string","enum":["po_reference","service_address","vendor_reference"]},"quote":{"type":"string"},"page":{"type":"integer","minimum":1}}}}}}"#,
+        input_schema: r#"{"type":"object","required":["bill_id","evidence"],"properties":{"bill_id":{"type":"string","format":"uuid"},"po_id":{"type":"string","format":"uuid","description":"Limit the examples to this allocated purchase order."},"evidence":{"type":"array","minItems":1,"items":{"type":"object","required":["field","quote"],"properties":{"field":{"type":"string","enum":["po_reference","service_address","vendor_reference"]},"quote":{"type":"string"},"page":{"type":"integer","minimum":1}}}}}}"#,
     },
     CommandSpec {
         name: "po.example_retire",

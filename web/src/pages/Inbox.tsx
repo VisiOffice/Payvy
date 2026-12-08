@@ -251,7 +251,7 @@ export function Inbox() {
         <VStack gap={2}>
           <Heading level={2}>Site invoices</Heading>
           {data.site_notices.map(n => (
-            <Card key={n.site_id + n.period.start + n.period.end}>
+            <Card key={n.site_id + n.period.start}>
               <Link href={`/vendors/${n.vendor_id}/sites/${n.site_id}`}>{n.name}</Link>
               <Text>{date(n.period.start)} – {date(n.period.end)} · {findings(n.period)}</Text>
             </Card>

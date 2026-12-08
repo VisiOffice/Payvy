@@ -244,6 +244,7 @@ export function VendorCardOnFile({
           <DialogHeader title={pendingIssue ? 'Recover issued card' : 'Link a card'} />
           <VStack gap={2} padding={3}>
             {error && <Banner status="error" title={error} />}
+            {!cards && error && <Button label="Retry" size="sm" clickAction={openChooser} />}
             {!cards && !error && <Text type="supporting">Asking the bank for your cards…</Text>}
             {cards && usable.length === 0 && <Text>No other active card is free to link. A card can be on file with one vendor only.</Text>}
             {usable.length > 0 && (
