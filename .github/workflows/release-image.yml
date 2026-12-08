@@ -304,7 +304,9 @@ jobs:
             "${IMAGE}@${amd64_digest}" \
             "${IMAGE}@${arm64_digest}"
 
-          digest="$(jq -r '.["containerimage.digest"]' "$meta_file")"
+          # buildx writes the index digest under the descriptor; older versions
+          # also wrote it at the top level.
+          digest="$(jq -r '.["containerimage.digest"] // .["containerimage.descriptor"].digest' "$meta_file")"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::Unexpected multi-arch manifest digest: '${digest}'"
             cat "$meta_file"
