@@ -1,0 +1,16 @@
+{
+  "kind": "statement",
+  "vendor_name": "Canyon Hardware Supply",
+  "account_number": "CH-4820",
+  "credit_drafts": [
+    {
+      "credit_number": "CM-2041",
+      "credit_date": "2026-11-24",
+      "amount_cents": 7500,
+      "names_invoice_number": "CH-7745",
+      "pages": [
+        3
+      ]
+    }
+  ]
+}

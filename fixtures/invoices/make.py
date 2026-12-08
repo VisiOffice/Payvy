@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes the sample documents in this directory: plain one-page PDFs with
-known answers in <name>.expected.json. Standard library only, so anyone can
-rebuild them: python3 fixtures/invoices/make.py
+"""Writes the sample documents in this directory: plain PDFs with known answers
+in <name>.expected.json. Standard library only, so anyone can rebuild them:
+python3 fixtures/invoices/make.py
 
 The businesses are made up. To add a case, add a document below and its
 expected answer; field names are those of payvy_domain::extraction::Draft,
@@ -13,23 +13,16 @@ import pathlib
 HERE = pathlib.Path(__file__).parent
 
 
-def pdf(rows):
-    """rows: (x, y, size, bold, text) in points from the bottom left."""
+def _page_stream(rows):
     def esc(s):
         return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
     ops = []
     for x, y, size, bold, text in rows:
         ops.append(f"BT /{'F2' if bold else 'F1'} {size} Tf {x} {y} Td ({esc(text)}) Tj ET")
-    stream = "\n".join(ops).encode("latin-1")
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
-        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
-    ]
+    return "\n".join(ops).encode("latin-1")
+
+
+def _assemble_pdf(objects):
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
     for i, body in enumerate(objects, 1):
@@ -43,7 +36,48 @@ def pdf(rows):
     return bytes(out)
 
 
-def document(head, meta, lines, totals, foot=()):
+def pdf(rows):
+    """rows: (x, y, size, bold, text) in points from the bottom left."""
+    stream = _page_stream(rows)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+    ]
+    return _assemble_pdf(objects)
+
+
+def multipage_pdf(pages_rows):
+    """pages_rows: sequence of per-page row lists."""
+    kids = []
+    page_objects = []
+    for idx, rows in enumerate(pages_rows):
+        p_obj = 5 + idx * 2
+        c_obj = p_obj + 1
+        kids.append(f"{p_obj} 0 R".encode("ascii"))
+        stream = _page_stream(rows)
+        page_objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>" % c_obj
+        )
+        page_objects.append(
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream"
+        )
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [" + b" ".join(kids) + b"] /Count %d >>" % len(pages_rows),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+        *page_objects,
+    ]
+    return _assemble_pdf(objects)
+
+
+def document_rows(head, meta, lines, totals, foot=()):
     """A typical layout: letterhead, a details block, a table, totals."""
     rows = []
     y = 740
@@ -72,7 +106,11 @@ def document(head, meta, lines, totals, foot=()):
     for text in foot:
         rows.append((50, y, 9, False, text))
         y -= 12
-    return pdf(rows)
+    return rows
+
+
+def document(head, meta, lines, totals, foot=()):
+    return pdf(document_rows(head, meta, lines, totals, foot))
 
 
 CASES = {
@@ -167,6 +205,57 @@ CASES = {
          "previous_balance_cents": 44436, "payments_received_cents": -44436,
          "total_cents": 11109, "amount_due_cents": 11109, "line_count": 1,
          "lines": [{"description": "Monthly service, Jan 2027", "amount_cents": 11109}]},
+    ),
+    "canyon-hardware-statement-credit": (
+        multipage_pdf([
+            document_rows(
+                ["Canyon Hardware Supply", "210 Copper Ave, Flagstaff, AZ 86001", "ar@canyonhardware.example"],
+                [("STATEMENT", ""), ("Statement date", "11/30/2026"), ("Account", "CH-4820"), ("Page", "1 of 2")],
+                [("Inv CH-7710  11/02/2026", "410.00"),
+                 ("Inv CH-7745  11/10/2026", "285.50"),
+                 ("Inv CH-7790  11/16/2026", "190.00")],
+                [],
+                ["Statement continues on page 2. This is a statement, not an invoice."],
+            ),
+            document_rows(
+                ["Canyon Hardware Supply", "Statement of Account (Continued)"],
+                [("STATEMENT", ""), ("Statement date", "11/30/2026"), ("Account", "CH-4820"), ("Page", "2 of 2")],
+                [("Inv CH-7812  11/20/2026", "145.00"),
+                 ("Credit Memo CM-2041  11/24/2026 (Ref Inv CH-7745)", "(75.00)")],
+                [("Balance due", "955.50")],
+                ["This is a statement, not an invoice. Please pay from your invoices."],
+            ),
+            document_rows(
+                ["Canyon Hardware Supply", "210 Copper Ave, Flagstaff, AZ 86001", "ar@canyonhardware.example"],
+                [("CREDIT MEMO", ""), ("Credit #", "CM-2041"), ("Date", "11/24/2026"),
+                 ("Account", "CH-4820"), ("Applies to invoice", "CH-7745")],
+                [("Returned 3/4 in copper fittings (box of 25)", "-75.00")],
+                [("Credit total", "($75.00)")],
+                ["Credit applied to your account against invoice CH-7745."],
+            ),
+        ]),
+        {"kind": "statement", "vendor_name": "Canyon Hardware Supply", "account_number": "CH-4820",
+         "credit_drafts": [
+             {"credit_number": "CM-2041", "credit_date": "2026-11-24", "amount_cents": 7500,
+              "names_invoice_number": "CH-7745", "pages": [3]}
+         ]},
+    ),
+    "redrock-glass-credit-1108": (
+        document(
+            ["Redrock Glass & Glazing", "540 N Granite St, Prescott, AZ 86301", "billing@redrockglass.example"],
+            [("CREDIT MEMO", ""), ("Credit #", "CM-1108"), ("Date", "11/15/2026"),
+             ("Applies to invoice", "RG-6042")],
+            [("Pricing adjustment on tempered pane", "-35.00")],
+            [("Credit total", "(35.00)")],
+            ["Please deduct from your next remittance."],
+        ),
+        {"kind": "credit_memo", "vendor_name": "Redrock Glass & Glazing", "invoice_number": "CM-1108",
+         "invoice_date": "2026-11-15", "total_cents": -3500, "line_count": 1,
+         "lines": [{"description": "Pricing adjustment on tempered pane", "amount_cents": -3500}],
+         "credit_drafts": [
+             {"credit_number": "CM-1108", "credit_date": "2026-11-15", "amount_cents": 3500,
+              "names_invoice_number": "RG-6042", "pages": [1]}
+         ]},
     ),
 }
 

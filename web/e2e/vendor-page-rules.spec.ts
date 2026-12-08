@@ -103,3 +103,25 @@ test('vendor page rules: hide + Read again offer, untick offer, auto-hide with S
     page.getByText('You left out 2 statement pages. Future files from Untick Box Storage can arrive with them already hidden.', { exact: false }),
   ).toHaveCount(0);
 });
+
+test('a credit memo is labelled and leaving it out offers no vendor page rule', async ({ page }) => {
+  const name = 'Amber Thistle Supply';
+  await vendor(name);
+  const pdf = pdfPages([['Invoice AT-1', 'Total $90.00'], ['Credit memo CM-5', 'Credit $5.00']]);
+  const doc = await agent<{ id: string }>('document.upload', {
+    filename: 'invoice-and-credit.pdf', content_base64: pdf.toString('base64'),
+  });
+  await agent('document.submit_reading', { document_id: doc.id, again: true, reading: {
+    kind: 'invoice', vendor_name: name, invoice_number: 'AT-1', invoice_date: '2026-11-12',
+    currency: 'USD', total: '90.00', lines: [{ description: 'Parts', amount: '90.00' }],
+    page_kinds: [{ page: 1, kind: 'invoice' }, { page: 2, kind: 'credit_memo' }],
+    credit_memos: [{ pages: [2], credit_number: 'CM-5', total: '(5.00)' }],
+  } });
+
+  await page.goto(`/inbox/${doc.id}`);
+  await expect(strip(page).getByText('Page 2 · Credit memo', { exact: true })).toBeVisible();
+  await strip(page).getByRole('checkbox', { name: 'Include page 2 in bill' }).uncheck();
+  await page.getByRole('button', { name: 'Create bill from 1 page' }).click();
+  await expect(page).toHaveURL(/\/bills\//);
+  await expect(page.getByRole('button', { name: 'Always hide' })).toHaveCount(0);
+});

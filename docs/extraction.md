@@ -9,9 +9,10 @@ with it.
 
 1. **The model reads the page.** It fills in one fixed schema and copies amounts exactly as
    printed ("1,234.56"), with no arithmetic. The same schema goes to every provider. For each page
-   it reads, it also reports `page_kinds` (`invoice`, `statement`, `remittance`, `terms`, `cover`
-   or `other`), used by per-vendor page rules (`docs/document-pages.md`) and to keep non-invoice
-   pages out of `invoices` groups.
+   it reads, it also reports `page_kinds` (`invoice`, `credit_memo`, `statement`, `remittance`,
+   `terms`, `cover` or `other`), used by per-vendor page rules (`docs/document-pages.md`) and to
+   keep non-invoice pages out of `invoices` groups. Any credit memos in the file are listed in the
+   separate `credit_memos` array.
 2. **Payvy checks it.** Amounts become cents, or the field fails if they can't be read exactly. The
    lines must add up to the total, with or without the tax. Subtotal plus tax must equal the total.
    The due date can't be before the invoice date. The document must be an invoice, not a statement,
@@ -58,6 +59,42 @@ an advisory notice on read (on both the draft and the created bill) comparing it
 vendor's other open bills dated before this invoice. It names up to three open bills when the
 totals match, or reports the difference when they do not. The notice blocks nothing.
 
+## Credit memos
+
+A credit memo reduces what is owed; it is never offered as a bill to pay.
+
+- **Page kind and credit list.** `page_kinds` includes `credit_memo` (vendor page rules refuse it
+  just like `invoice` and `other`). Parallel to `invoices`, the schema has a separate
+  `credit_memos` array where the model lists every credit memo found in the file — whether
+  standalone or bundled with a statement or invoices — with its `pages`, `credit_number`,
+  `credit_date` (`YYYY-MM-DD`), `total` as printed, and `names_invoice_number` when printed.
+  `extraction::invoices` never lets `credit_memo` pages enter an invoice group and drops any group
+  made solely of credit memo pages. `extraction::credit_memos` validates credit memo page groups
+  against the visible arrangement and keeps only pages classified as `credit_memo`. A standalone
+  credit memo with no invoice groups can use its top-level fields when classifications are missing.
+  On an invoice, the failed `credit_memo_pages` check names each credit page and its printed credit
+  number and amount when available. The invoice keeps its own total.
+- **Suggested credit (`CreditDraft`).** Built deterministically from a standalone `credit_memo`
+  reading or from one accepted credit group (`credit_from_read`, `credit_from_group`,
+  `credit_drafts`), with the vendor matched by the same rules as invoices, `credit_number`,
+  `credit_date`, positive magnitude `amount_cents`, `names_invoice_number`, and `pages`. Credits
+  printed as `-20.00`, `(20.00)`, `($20.00)`, `20.00-`, or `20.00 CR` (or an unsigned positive
+  figure on a credit memo) become the positive magnitude in cents; invoices keep refusing negative
+  totals as bill amounts.
+- **Checks for a credit reading** (same `{ check, ok, detail }` shape as invoice checks):
+  - `is_credit_memo`: the reading or group is a credit memo;
+  - `total`: printed, readable, and non-zero (a zero total fails);
+  - `credit_number`: present and non-empty after normalization;
+  - `credit_date`: present and a valid `YYYY-MM-DD` date;
+  - `vendor`: plain match to one vendor on file (same matching as invoices);
+  - `lines_add_up`: included when lines are printed, verifying the lines (with or without tax)
+    agree with the credit total magnitude.
+- **Stored readings.** Statement-only readings keep failing `is_invoice` as before. When a file also
+  holds credit memo pages (such as a statement with a credit memo page attached) or is a standalone
+  credit memo, the stored `Draft` exposes the parsed credit drafts in its additive `credit_drafts`
+  field (omitted when empty), leaving all existing fields unchanged so older stored readings still
+  deserialize.
+
 ## Your own agent's reading
 
 A company can read with its own agent and model instead, as on the hosted plan without Payvy's
@@ -100,8 +137,8 @@ aren't ready, not more wrong bills.
 ## Measuring a model
 
 `fixtures/invoices` holds sample documents with known answers. They include an invoice with tax, one
-without, one with a discount line, a statement and a credit memo. Score the configured model
-against them:
+without, one with a discount line, a statement, a statement bundled with a credit memo, and
+standalone credit memos. Score the configured model against them:
 
 ```bash
 PAYVY_EXTRACT_PROVIDER=anthropic PAYVY_EXTRACT_API_KEY=... cargo run -- extract-eval fixtures/invoices

@@ -1850,6 +1850,31 @@ export interface DocumentSubmitReadingInput {
      */
     amount_due: string | null;
     /**
+     * Every credit memo found in the file (standalone or bundled with a statement or invoices): its pages (credit_memo pages only), credit number, date, total as printed, and the invoice number it names when printed. Empty when the file holds no credit memos
+     */
+    credit_memos: {
+      /**
+       * YYYY-MM-DD, if printed
+       */
+      credit_date: string | null;
+      /**
+       * The credit memo number, as printed
+       */
+      credit_number: string | null;
+      /**
+       * The invoice number this credit memo names or applies to, as printed, or null when not printed
+       */
+      names_invoice_number: string | null;
+      /**
+       * Page numbers of the file, the first page is 1
+       */
+      pages: number[];
+      /**
+       * Credit total, exactly as printed (sign, parentheses or CR included)
+       */
+      total: string | null;
+    }[];
+    /**
      * ISO 4217 code, e.g. USD
      */
     currency: string | null;
@@ -1866,7 +1891,7 @@ export interface DocumentSubmitReadingInput {
      */
     invoice_number: string | null;
     /**
-     * Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never statement, remittance, terms or cover pages). Empty otherwise
+     * Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never credit_memo, statement, remittance, terms or cover pages). Empty otherwise
      */
     invoices: {
       invoice_number: string | null;
@@ -1898,7 +1923,7 @@ export interface DocumentSubmitReadingInput {
      * One entry per page read: the page number in the file (first page is 1) and what kind of page it is
      */
     page_kinds: {
-      kind: "invoice" | "statement" | "remittance" | "terms" | "cover" | "other";
+      kind: "invoice" | "credit_memo" | "statement" | "remittance" | "terms" | "cover" | "other";
       /**
        * Page number of the file, the first page is 1
        */
@@ -3425,7 +3450,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.create": { tier: "routine", personOnly: false, summary: "Create a vendor." },
   "vendor.link_external": { tier: "routine", personOnly: true, summary: "Link a vendor to its id in another system, once per source. The same link again changes nothing. A different id for this vendor, or this id already on another vendor, is refused. An admin does this once, by hand." },
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email, payment terms, owner or custom fields. Send null to clear a field; leave a field out to keep it. Only a person can change name, email or owner, since they decide which invoices match the vendor and where payment-detail invitations go." },
-  "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
+  "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice, credit_memo or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
   "vendor.page_rule_retire": { tier: "routine", personOnly: true, summary: "Retire an active vendor page rule so future readings stop hiding that kind of page for the vendor. Person-only. Already-hidden pages on existing documents stay as they are." },
   "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person. Supports text search (q) and up to 3 exact-match custom field filters." },
   "vendor.get": { tier: "read", personOnly: false, summary: "A vendor with its account numbers, the workflow its bills follow and any open workflow proposals." },

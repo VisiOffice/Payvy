@@ -314,7 +314,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                 matched,
                 invoices,
                 page_kinds,
-            } = check_reading(cx, &doc, &out.read, &doc_pages, extra).await?;
+            } = check_reading(cx, &doc, &out.read, &doc_pages, &selected_pages, extra).await?;
             found = invoices;
             let invoices_json = (!found.is_empty()).then(|| json!(found));
             let page_kinds_json = (!page_kinds.is_empty()).then(|| json!(page_kinds));
@@ -416,9 +416,12 @@ pub(super) async fn check_reading(
     doc: &store::Document,
     read: &rules::Read,
     doc_pages: &[u32],
+    // Credit drafts are kept only for pages a person can see: a hidden or
+    // nonexistent page never leaves a stored credit.
+    visible_pages: &[u32],
     extra: Vec<Check>,
 ) -> Result<Checked, CommandError> {
-    let (draft, mut checks) = rules::interpret(read);
+    let (draft, mut checks) = rules::interpret(read, visible_pages);
     checks.extend(extra);
     let sender = match doc.email_id {
         Some(id) => store::get_email(&mut cx.tx, id)

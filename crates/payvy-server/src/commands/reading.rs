@@ -85,7 +85,8 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
     let arrangement_version = super::documents::current_arrangement(cx, doc.id)
         .await?
         .map_or(0, |a| a.version);
-    let (doc_pages, _) = super::documents::pages_to_read(cx, &doc).await?;
+    let (doc_pages, hint) = super::documents::pages_to_read(cx, &doc).await?;
+    let visible_pages: Vec<u32> = hint.unwrap_or_else(|| doc_pages.clone());
 
     let Checked {
         draft,
@@ -93,7 +94,7 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
         matched,
         invoices,
         page_kinds,
-    } = check_reading(cx, &doc, &reading, &doc_pages, Vec::new()).await?;
+    } = check_reading(cx, &doc, &reading, &doc_pages, &visible_pages, Vec::new()).await?;
     let invoices_json = (!invoices.is_empty()).then(|| json!(invoices));
     let page_kinds_json = (!page_kinds.is_empty()).then(|| json!(page_kinds));
     let answer = json!(reading);
