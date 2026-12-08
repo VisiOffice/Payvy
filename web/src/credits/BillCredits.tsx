@@ -63,6 +63,11 @@ export function CreditCard({ detail, onApply, onChanged }: {
   </>;
 }
 
+export function CreditedDisputeWarning() {
+  return <Banner status="warning" title="A dispute on this bill was closed as credited"
+        description="Applying a credit for the same charge would reduce this bill twice." />;
+}
+
 export function ApplyCredit({ billId, vendorId, payable, suggested, creditedDispute, onClose, onDone }: {
   billId: string; vendorId: string; payable: number; suggested: BillCredits['suggested_credits']; creditedDispute: boolean;
   onClose: () => void; onDone: () => void;
@@ -103,8 +108,7 @@ export function ApplyCredit({ billId, vendorId, payable, suggested, creditedDisp
   return <Dialog isOpen width={480} purpose="form" onOpenChange={open => !open && onClose()}>
     <DialogHeader title="Apply credit" onOpenChange={open => !open && onClose()} />
     <VStack gap={3} padding={4}>
-      {creditedDispute && <Banner status="warning" title="A dispute on this bill was closed as credited"
-        description="Applying a credit for the same charge would reduce this bill twice." />}
+      {creditedDispute && <CreditedDisputeWarning />}
       {!credits && !error && <Spinner label="Loading credits" />}
       {credits?.length === 0 && <Text>No unused credit remains.</Text>}
       {!!credits?.length && <>

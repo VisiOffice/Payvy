@@ -591,7 +591,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Prepare,
-        input_schema: r#"{"type":"object","required":["vendor_id","credit_number","credit_date","amount_cents"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"credit_number":{"type":"string"},"credit_date":{"type":"string","format":"date"},"amount_cents":{"type":"integer","minimum":1},"names_invoice_number":{"type":"string"},"document_id":{"type":"string","format":"uuid"},"memo":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","credit_number","credit_date","amount_cents"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"credit_number":{"type":"string"},"credit_date":{"type":"string","format":"date"},"amount_cents":{"type":"integer","minimum":1},"names_invoice_number":{"type":"string"},"document_id":{"type":"string","format":"uuid","description":"Source memo. Files an inbox document when its reading shows no visible invoice."},"memo":{"type":"string"}}}"#,
     },
     CommandSpec {
         name: "credit.get",
@@ -627,7 +627,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "credit.void",
-        summary: "Void a credit with no live applications. Requires a reason and confirmation.",
+        summary: "Void a credit with no live applications and return any document filed with it to the inbox. Requires a reason and confirmation.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Approve,
@@ -1662,7 +1662,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "document.list",
-        summary: "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail.",
+        summary: "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. A filing with a credit has credit_id. Each document lists its recorded_credits. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -1670,7 +1670,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "document.get",
-        summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each.",
+        summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,

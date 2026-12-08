@@ -292,6 +292,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     try {
       const d = await run<DocumentDetail>('document.get', { document_id: id });
       setDetail(d.result);
+      return d.result;
     } catch (e) {
       toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
     }
@@ -385,8 +386,12 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   }] : [];
   const creditOnly = standaloneCredit || (x?.draft?.kind === 'statement' && creditDrafts.length > 0 && !hasInvoicePages);
   const creditInFooter = creditOnly && doc.status === 'inbox' && can('bill.create');
-  const creditSection = (creditDrafts.length > 0 || detail.extractions.some(e => e.extraction.draft?.credit_drafts?.length)) && (
+  const creditSection = (doc.recorded_credits.length > 0 || creditDrafts.length > 0 || detail.extractions.some(e => e.extraction.draft?.credit_drafts?.length)) && (
     <DocumentCredits key={x?.id} documentId={doc.id} drafts={creditDrafts} vendors={vendors}
+      recorded={doc.recorded_credits} onRecorded={async () => {
+        const updated = await refresh();
+        if (embedded && updated?.document.status === 'filed') onDone?.();
+      }}
       vendorId={x?.vendor_match?.result === 'matched' ? x.vendor_match.vendor_id : undefined} />
   );
   const amountCents = cents(form.amount);

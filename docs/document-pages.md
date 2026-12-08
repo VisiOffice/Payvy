@@ -27,6 +27,26 @@ bill at any time through payment. Originals stay in storage and each bill pins i
 - **A bill pins the arrangement** it was entered from (`bills.arrangement_id`; NULL is version 0),
   as it pins its workflow version.
 
+## Filing a credit memo
+
+Recording a credit files its inbox document when the reading shows no invoice
+on the visible pages. Invoice pages that have been hidden or split off do not
+keep a memo in review. A file with a visible invoice stays in the inbox so the
+invoice can still become a bill. An unread file, a failed reading, or newly
+visible pages the old reading cannot account for also stay in review.
+
+`document.get` and `document.list` report the filing target in `credit_id`
+and identify each memo entered from the file in `recorded_credits`, including
+memos from mixed files and voided memos. Pages filed with a credit stay together.
+Voiding the filing credit returns the file to the inbox and clears `credit_id`.
+Recording and voiding write `document.filed` and `document.unfiled` to the history.
+
+Migration 0072 also files existing inbox documents in each company when a live
+credit refers to the file and its latest successful reading is a statement or
+credit memo with no listed invoices. If several live credits refer to the same
+file, the earliest recorded credit becomes its filing target. The migration
+writes no event rows.
+
 ## `document.arrange`
 
 Routine tier, for people and agents alike. An agent's change is recorded under its name.
@@ -157,8 +177,9 @@ person teach it per vendor.
   from invoice groups and drops any group composed solely of non-invoice pages so a statement or
   credit memo is never split off as a fake bill. `extraction::credit_memos` validates the parallel
   `credit_memos` list against the visible arrangement. Only pages classified as credit memos remain
-  in a group. The invoice check `credit_memo_pages` identifies these pages even if the reader omitted
-  the group.
+  in a group. The `credit_memo_pages` check identifies these pages even if the reader omitted
+  the group. It asks the reader to record each memo as a credit and mentions keeping it
+  separate from the invoice only when the file has invoice pages.
 - **Per-vendor rules (`vendor_page_rules`).** Person-only (`vendor.page_rule_add`,
   `vendor.page_rule_retire`, `Permission::Prepare`; agents can read rules on `vendor.get` and
   cannot add or retire them). Allowed kinds are `statement`, `remittance`, `terms` and `cover` —

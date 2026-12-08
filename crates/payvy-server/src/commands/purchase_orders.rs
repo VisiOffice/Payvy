@@ -1577,10 +1577,12 @@ pub struct AllocIn {
 /// Atomic across POs: lock in sorted order, validate the whole set, then
 /// reserve everything or nothing (the transaction rolls back on any error).
 pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, CommandError> {
+    use payvy_domain::workflow::dollars;
+
     ensure_enabled(cx).await?;
     if input.allocations.is_empty() {
         return Err(CommandError::Invalid(
-            "allocations must not be empty".into(),
+            "Choose at least one purchase order to match.".into(),
         ));
     }
     let bill = store::get_bill(&mut cx.tx, input.bill_id)
@@ -1590,7 +1592,7 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
     for a in &input.allocations {
         if a.amount_cents <= 0 {
             return Err(CommandError::Invalid(
-                "allocation amounts must be over 0".into(),
+                "Enter a positive amount for each purchase order.".into(),
             ));
         }
         *by_po.entry(a.po_id).or_default() += a.amount_cents;
@@ -1609,11 +1611,17 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
     let payable_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
         .await?
         .payable_cents;
+    if existing == payable_cents {
+        return Err(CommandError::Conflict(format!(
+            "This bill is already matched for {}, which is all it pays.",
+            dollars(existing)
+        )));
+    }
     if existing + total > payable_cents {
         return Err(CommandError::Conflict(format!(
-            "allocations total {} over what this bill will pay ({})",
-            existing + total,
-            payable_cents
+            "That would match {} against a bill that pays {}.",
+            dollars(existing + total),
+            dollars(payable_cents)
         )));
     }
     // Validate everything before reserving anything.
@@ -1621,23 +1629,23 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
     for po in &locked {
         if po.status != "active" {
             return Err(CommandError::Conflict(format!(
-                "PO {} is {}; only active POs take allocations",
+                "Purchase order {} is {}. Choose an active purchase order.",
                 po.po_number, po.status
             )));
         }
         if po.vendor_id != bill.vendor_id {
             return Err(CommandError::Conflict(format!(
-                "PO {} belongs to a different vendor than the bill",
+                "Purchase order {} belongs to a different vendor than this bill.",
                 po.po_number
             )));
         }
         let amounts = po_store::amounts(&mut cx.tx, po).await?;
         if !amounts.can_reserve(by_po[&po.id]) {
             return Err(CommandError::Conflict(format!(
-                "PO {} has {} available; {} would exceed its authorized amount plus pinned allowance",
+                "Purchase order {} has {} available. It cannot cover {}.",
                 po.po_number,
-                amounts.available_cents(),
-                by_po[&po.id]
+                dollars(amounts.available_cents()),
+                dollars(by_po[&po.id])
             )));
         }
         amounts_by_po.insert(po.id, amounts);

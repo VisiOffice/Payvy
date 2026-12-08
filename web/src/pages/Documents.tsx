@@ -156,7 +156,7 @@ export function Documents() {
   }, [status]);
   useEffect(() => { load(); return () => { request.current++; }; }, [load]);
   const roomy = useRoomy();
-  // The board's last column: what became bills, latest first.
+  // The board's last column: documents filed with bills or credits, latest first.
   const board = view === 'board';
   const side = view === 'side';
   const loadFiled = useCallback(() => {
@@ -254,7 +254,7 @@ export function Documents() {
     {visible && board && <InboxBoard docs={visible} filed={filed} undoSplit={undoSplit} />}
     {visible && !board && <section className="payvy-document-list" aria-label={LABEL[status]}>
       <div className="payvy-document-list-heading"><h2>{LABEL[status]}</h2><span>{visible.length} {visible.length === 1 ? 'document' : 'documents'}{docs!.length === 200 ? ' · latest 200 loaded' : ''}</span></div>
-      {visible.length === 0 ? <EmptyState title={search ? 'No matching documents' : status === 'inbox' ? 'You’re all caught up' : 'Nothing here yet'} description={search ? 'Try another vendor, invoice number or filename.' : status === 'filed' ? 'Documents appear here after you create a bill.' : status === 'trashed' ? 'Documents you set aside stay here.' : 'Upload an invoice or email one to your email-in address.'} /> :
+      {visible.length === 0 ? <EmptyState title={search ? 'No matching documents' : status === 'inbox' ? 'You’re all caught up' : 'Nothing here yet'} description={search ? 'Try another vendor, invoice number or filename.' : status === 'filed' ? 'Documents appear here after filing with a bill or credit.' : status === 'trashed' ? 'Documents you set aside stay here.' : 'Upload an invoice or email one to your email-in address.'} /> :
         side && roomy ? <InboxSide docs={visible} onDone={(offers) => { if (offers?.length) setPageRuleOffers(offers); load(true); loadFiled(); }} /> : <InboxTable docs={visible} undoSplit={undoSplit} />}
     </section>}
   </Page>;

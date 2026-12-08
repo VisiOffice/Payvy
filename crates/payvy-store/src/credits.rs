@@ -46,6 +46,48 @@ impl Credit {
     }
 }
 
+/// Every memo entered from one of these documents, including mixed files and voided memos.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct DocumentCredit {
+    pub document_id: Uuid,
+    pub id: Uuid,
+    pub vendor_id: Uuid,
+    pub credit_number: String,
+    pub voided_at: Option<DateTime<Utc>>,
+}
+
+pub async fn for_documents(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<DocumentCredit>> {
+    Ok(sqlx::query_as(
+        "SELECT document_id, id, vendor_id, credit_number, voided_at FROM vendor_credits
+         WHERE document_id = ANY($1) ORDER BY document_id, created_at, id",
+    )
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+pub async fn file_document(tx: &mut Tx, document: Uuid, credit: Uuid) -> anyhow::Result<()> {
+    sqlx::query("UPDATE documents SET status = 'filed', credit_id = $2 WHERE id = $1")
+        .bind(document)
+        .bind(credit)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A mixed file may since have been filed with its invoice. Only undo this memo's filing.
+pub async fn unfile_document(tx: &mut Tx, document: Uuid, credit: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE documents SET status = 'inbox', credit_id = NULL WHERE id = $1 AND credit_id = $2",
+    )
+    .bind(document)
+    .bind(credit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 pub async fn read(
     tx: &mut Tx,
     id: Option<Uuid>,

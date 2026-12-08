@@ -1,6 +1,7 @@
 //! A person applies a vendor's memo under the same payment gate as release.
-use super::{CommandError, Cx, bills, payments, purchase_orders, requests, text};
+use super::{CommandError, Cx, bills, documents, payments, purchase_orders, requests, text};
 use payvy_domain::bills::{State, invoice_key, validate_credit_application};
+use payvy_domain::extraction::{self, PageClassification, Read};
 use payvy_store::{self as store, credits as db};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -67,6 +68,47 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
     Ok(json!({ "credits": rows }))
 }
 
+/// The document row is locked by the caller. A missing or failed reading
+/// cannot establish that the file has no invoice.
+async fn should_file(cx: &mut Cx<'_>, doc: &store::Document) -> Result<bool, CommandError> {
+    if doc.status != "inbox" {
+        return Ok(false);
+    }
+    let Some(row) = store::latest_extractions(&mut cx.tx, &[doc.id])
+        .await?
+        .pop()
+    else {
+        return Ok(false);
+    };
+    let Some(answer) = row.answer else {
+        return Ok(false);
+    };
+    let read: Read = serde_json::from_value(answer).map_err(anyhow::Error::from)?;
+    let kinds: Vec<PageClassification> = row
+        .page_kinds
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(anyhow::Error::from)?
+        .unwrap_or_default();
+    let arrangement = documents::current_arrangement(cx, doc.id).await?;
+    let count = documents::page_count(cx, doc).await?;
+    let visible: Vec<_> = documents::arranged(arrangement.as_ref(), count)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !p.hidden)
+        .map(|p| p.page)
+        .collect();
+    // After a merge or restore, the old reading may never have seen a visible page.
+    if arrangement.as_ref().map_or(0, |a| a.version) != row.arrangement_version
+        && visible
+            .iter()
+            .any(|page| !kinds.iter().any(|k| k.page == *page))
+    {
+        return Ok(false);
+    }
+    Ok(!extraction::has_visible_invoice(&read, &visible, &kinds))
+}
+
 pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, CommandError> {
     let key = invoice_key(&input.credit_number);
     if key.is_empty() || input.amount_cents <= 0 {
@@ -84,11 +126,14 @@ pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, Comm
             "this vendor already has credit {number} ({id})"
         )));
     }
-    if let Some(id) = input.document_id {
-        store::get_document(&mut cx.tx, id)
+    let filing = if let Some(id) = input.document_id {
+        let doc = store::get_document(&mut cx.tx, id)
             .await?
             .ok_or(CommandError::NotFound("document"))?;
-    }
+        should_file(cx, &doc).await?.then_some(id)
+    } else {
+        None
+    };
     let id = db::insert(&mut cx.tx, cx.org, &input, &key, &cx.actor.name, cx.now).await?;
     cx.emit(
         "credit.created",
@@ -97,6 +142,15 @@ pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, Comm
                 "credit_number": input.credit_number, "amount_cents": input.amount_cents }),
     )
     .await?;
+    if let Some(document) = filing {
+        db::file_document(&mut cx.tx, document, id).await?;
+        cx.emit(
+            "document.filed",
+            document,
+            json!({"document_id": document, "credit_id": id}),
+        )
+        .await?;
+    }
     detail(cx, id).await
 }
 
@@ -260,5 +314,15 @@ pub async fn void(cx: &mut Cx<'_>, input: Void) -> Result<Value, CommandError> {
         json!({"credit_id":credit.id,"reason":reason}),
     )
     .await?;
+    if let Some(document) = credit.document_id
+        && db::unfile_document(&mut cx.tx, document, credit.id).await?
+    {
+        cx.emit(
+            "document.unfiled",
+            document,
+            json!({"document_id": document, "credit_id": credit.id}),
+        )
+        .await?;
+    }
     detail(cx, credit.id).await
 }

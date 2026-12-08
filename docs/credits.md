@@ -7,15 +7,27 @@ each. An application belongs to one bill and one credit from the same vendor.
 ## In the app
 
 In **Inbox**, open the document and choose **Record credit**. Check the vendor,
-credit number, date, amount and any invoice number printed on the memo. When a
-file includes invoices, record the memo beside the **Credit memo pages** check.
-Use **Create bill** for the invoice pages. Recording a credit leaves the document
-in **To review**. Its **Recorded as** link opens the vendor’s credits.
+credit number, date, amount and any invoice number printed on the memo. A person
+with permission to apply credits sees **Apply to a bill (optional)** only when
+the vendor has an open, unreleased bill. If there are no eligible bills,
+choose **Record credit** to save the memo. A named invoice preselects a bill
+only when its normalized number matches exactly one choice. Check the amount the bill will pay, then choose **Record and apply**.
+The application uses as much of the memo as possible while leaving at least one
+cent payable. Any excess stays available. Choose **Don't apply yet** to record
+the whole memo as unused credit. If the bill changes and the application is
+refused, the memo is already recorded. **Open bill** shows the bill for review.
+
+Recording the memo files its inbox document when the reading shows no visible
+invoice. **Recorded as credit** opens the memo's vendor credits. When a file
+includes invoice pages, record the memo beside the **Credit memo pages** check.
+The file stays in **To review** so you can use **Create bill** for the invoice.
+Voiding a memo with no live applications returns a document filed with that
+memo to **To review**.
 
 On the vendor’s overview, **Credits** shows each memo’s amount, how much has
 been applied, which bills received it and how much remains. Choose **Record
-credit** to enter a memo by hand. You can also open **Record a credit** from the
-command menu.
+credit** to enter a memo by hand and optionally apply it in the same dialog.
+You can also open **Record a credit** from the command menu.
 
 Look for **Credit available** on All bills or Waiting on you. Open the bill and
 choose **Apply credit**. Memos naming this invoice appear first. Check the
@@ -56,8 +68,8 @@ balance or status.
 
 The credit number uses invoice-number normalization. For the same vendor, a second
 live memo numbered `CM 42` conflicts with `CM-00042` and the error identifies the
-existing memo. A voided number can be reused. A named invoice and an attached
-document are references. Applying the credit always requires a separate command.
+existing memo. A voided number can be reused. A named invoice and a source
+document can be supplied independently of an application. Applying the credit always requires a separate command.
 
 A `request_id` is a UUID reserved for one application within the company.
 Retrying the same credit, bill and amount returns the live application and the
@@ -93,6 +105,12 @@ A payment's ledger leg records the amount paid. PO cover, matching, diagnoses an
 outside-payment pairing use the same amount.
 
 Applying or removing a credit resizes live PO allocations as a dispute does.
+The bill page refreshes the payable amount, PO matches and funding status after
+each change. On an open, unreleased bill without a PO allocation, it checks
+again at five-second intervals for up to 15 seconds so a background reservation
+can appear while the bill is open. The checks stop when a match appears or
+you leave the bill.
+
 A single PO can take a restored amount only if it has room. If resizing fails, both
 the credit application and allocations keep their previous values.
 

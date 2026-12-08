@@ -1389,6 +1389,7 @@ pub struct Document {
     pub source: String,
     pub status: String,
     pub bill_id: Option<Uuid>,
+    pub credit_id: Option<Uuid>,
     pub email_id: Option<Uuid>,
     pub trashed_reason: Option<String>,
     pub received_at: DateTime<Utc>,
@@ -1403,7 +1404,7 @@ pub struct Document {
 
 macro_rules! document_cols {
     () => {
-        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into"
+        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into"
     };
 }
 
@@ -1418,6 +1419,7 @@ fn document(r: &PgRow) -> Document {
         source: r.get("source"),
         status: r.get("status"),
         bill_id: r.get("bill_id"),
+        credit_id: r.get("credit_id"),
         email_id: r.get("email_id"),
         trashed_reason: r.get("trashed_reason"),
         received_at: r.get("received_at"),

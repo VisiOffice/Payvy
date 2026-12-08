@@ -646,3 +646,124 @@ mod merge;
 
 #[path = "document_pages/supporting.rs"]
 mod supporting;
+
+#[tokio::test]
+async fn credit_filing_uses_visible_pages_and_void_undoes_only_its_own_filing() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let ap = person("clerk");
+    let v = vendor(&db.state, &ap, "Kite Thread Mill").await;
+    for (number, first_kind, hide_first, filed) in [
+        ("CM-1", "statement", false, true),
+        ("CM-2", "invoice", false, false),
+        ("CM-3", "invoice", true, true),
+    ] {
+        let doc = upload(&db, &ap, &pdf(2)).await;
+        commit(
+            &db.state,
+            &ap,
+            "document.submit_reading",
+            json!({
+                "document_id": doc, "reading": {"kind": first_kind, "lines": [],
+                    "page_kinds": [{"page":1,"kind":first_kind},{"page":2,"kind":"credit_memo"}]}
+            }),
+        )
+        .await
+        .unwrap();
+        if hide_first {
+            arrange(
+                &db,
+                &ap,
+                &doc,
+                0,
+                json!([{"page":1,"hidden":true},{"page":2}]),
+            )
+            .await
+            .unwrap();
+        }
+        let result = commit(&db.state, &agent("intake"), "credit.create", json!({
+            "vendor_id":v, "credit_number":number,"credit_date":"2026-11-01","amount_cents":250,"document_id":doc
+        })).await.unwrap();
+        let credit = &result["result"]["credit"]["id"];
+        let expected = if filed { "filed" } else { "inbox" };
+        let detail = get(&db, &ap, &doc).await;
+        assert_eq!(detail["document"]["status"], expected);
+        assert_eq!(
+            detail["document"]["credit_id"],
+            if filed { credit.clone() } else { Value::Null }
+        );
+        assert_eq!(detail["document"]["recorded_credits"][0]["id"], *credit);
+        assert_eq!(
+            result["events"],
+            if filed {
+                json!(["credit.created", "document.filed"])
+            } else {
+                json!(["credit.created"])
+            }
+        );
+        let list = commit(&db.state, &ap, "document.list", json!({"status":expected}))
+            .await
+            .unwrap();
+        let row = list["result"]["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == doc)
+            .unwrap();
+        assert_eq!(
+            row["recorded_credits"],
+            detail["document"]["recorded_credits"]
+        );
+        assert_eq!(row["credit_id"], detail["document"]["credit_id"]);
+        if !filed {
+            commit(
+                &db.state,
+                &ap,
+                "bill.create",
+                json!({"vendor_id":v,"document_id":doc,
+                "invoice_number":"KT-42","invoice_date":"2026-10-31","amount_cents":1250}),
+            )
+            .await
+            .unwrap();
+        }
+        let void = common::confirm(
+            &db.state,
+            &ap,
+            "credit.void",
+            json!({"credit_id":credit,"reason":"Memo replaced"}),
+        )
+        .await
+        .unwrap();
+        let after = get(&db, &ap, &doc).await;
+        if filed {
+            assert_eq!(void["events"], json!(["credit.voided", "document.unfiled"]));
+            assert_eq!(after["document"]["status"], "inbox");
+        } else {
+            assert_eq!(void["events"], json!(["credit.voided"]));
+            assert!(after["document"]["bill_id"].is_string());
+        }
+        assert!(after["document"]["credit_id"].is_null());
+        assert!(after["document"]["recorded_credits"][0]["voided_at"].is_string());
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn credit_cannot_file_another_companys_document() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let doc = upload(&db, &person("clerk"), &pdf(1)).await;
+    let other = Actor::administrator(db.add_org().await, "clerk");
+    let v = vendor(&db.state, &other, "Juniper Shuttle Mill").await;
+    let error = commit(&db.state, &other, "credit.create", json!({
+        "vendor_id":v, "credit_number":"CM-60","credit_date":"2026-11-01","amount_cents":420,"document_id":doc
+    })).await.unwrap_err();
+    assert!(matches!(error, CommandError::NotFound("document")));
+    assert_eq!(
+        get(&db, &person("clerk"), &doc).await["document"]["status"],
+        "inbox"
+    );
+    db.drop().await;
+}
