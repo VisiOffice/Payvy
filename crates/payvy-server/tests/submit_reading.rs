@@ -77,6 +77,51 @@ async fn submit(db: &TestDb, input: Value) -> Result<Value, CommandError> {
 }
 
 #[tokio::test]
+async fn credit_groups_outside_the_visible_pages_leave_no_stored_draft() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    for (count, claimed) in [(1, 99), (2, 2)] {
+        let doc = document(&db, count).await;
+        if count == 2 {
+            commit(
+                &db.state,
+                &person("reviewer"),
+                "document.arrange",
+                json!({
+                    "document_id": doc, "expected_version": 0,
+                    "pages": [{"page":1},{"page":2,"hidden":true}]
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        submit(
+            &db,
+            json!({"document_id": doc, "reading": {
+                "kind":"credit_memo", "lines":[], "total":"(35.00)",
+                "page_kinds":[{"page":claimed,"kind":"credit_memo"}],
+                "credit_memos":[{"pages":[claimed], "total":"(5.00)"}]
+            }}),
+        )
+        .await
+        .unwrap();
+        let stored = commit(
+            &db.state,
+            &person("reviewer"),
+            "document.get",
+            json!({"document_id": doc}),
+        )
+        .await
+        .unwrap();
+        let draft = &stored["result"]["extractions"][0]["extraction"]["draft"];
+        assert_eq!(draft["kind"], "credit_memo", "{stored:#}");
+        assert!(draft.get("credit_drafts").is_none(), "{draft:#}");
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn on_a_plan_without_the_reader_the_agents_reading_is_checked_and_becomes_the_bill() {
     let Some(mut db) = TestDb::new().await else {
         return;

@@ -1,0 +1,114 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 960 >>
+stream
+BT /F2 18 Tf 50 740 Td (Canyon Hardware Supply) Tj ET
+BT /F1 10 Tf 50 718 Td (210 Copper Ave, Flagstaff, AZ 86001) Tj ET
+BT /F1 10 Tf 50 704 Td (ar@canyonhardware.example) Tj ET
+BT /F2 10 Tf 360 640 Td (STATEMENT) Tj ET
+BT /F1 10 Tf 470 640 Td () Tj ET
+BT /F2 10 Tf 360 626 Td (Statement date) Tj ET
+BT /F1 10 Tf 470 626 Td (11/30/2026) Tj ET
+BT /F2 10 Tf 360 612 Td (Account) Tj ET
+BT /F1 10 Tf 470 612 Td (CH-4820) Tj ET
+BT /F2 10 Tf 360 598 Td (Page) Tj ET
+BT /F1 10 Tf 470 598 Td (1 of 2) Tj ET
+BT /F2 10 Tf 50 564 Td (Description) Tj ET
+BT /F2 10 Tf 470 564 Td (Amount) Tj ET
+BT /F1 10 Tf 50 546 Td (Inv CH-7710  11/02/2026) Tj ET
+BT /F1 10 Tf 470 546 Td (410.00) Tj ET
+BT /F1 10 Tf 50 532 Td (Inv CH-7745  11/10/2026) Tj ET
+BT /F1 10 Tf 470 532 Td (285.50) Tj ET
+BT /F1 10 Tf 50 518 Td (Inv CH-7790  11/16/2026) Tj ET
+BT /F1 10 Tf 470 518 Td (190.00) Tj ET
+BT /F1 9 Tf 50 474 Td (Statement continues on page 2. This is a statement, not an invoice.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 922 >>
+stream
+BT /F2 18 Tf 50 740 Td (Canyon Hardware Supply) Tj ET
+BT /F1 10 Tf 50 718 Td (Statement of Account \(Continued\)) Tj ET
+BT /F2 10 Tf 360 640 Td (STATEMENT) Tj ET
+BT /F1 10 Tf 470 640 Td () Tj ET
+BT /F2 10 Tf 360 626 Td (Statement date) Tj ET
+BT /F1 10 Tf 470 626 Td (11/30/2026) Tj ET
+BT /F2 10 Tf 360 612 Td (Account) Tj ET
+BT /F1 10 Tf 470 612 Td (CH-4820) Tj ET
+BT /F2 10 Tf 360 598 Td (Page) Tj ET
+BT /F1 10 Tf 470 598 Td (2 of 2) Tj ET
+BT /F2 10 Tf 50 564 Td (Description) Tj ET
+BT /F2 10 Tf 470 564 Td (Amount) Tj ET
+BT /F1 10 Tf 50 546 Td (Inv CH-7812  11/20/2026) Tj ET
+BT /F1 10 Tf 470 546 Td (145.00) Tj ET
+BT /F1 10 Tf 50 532 Td (Credit Memo CM-2041  11/24/2026 \(Ref Inv CH-7745\)) Tj ET
+BT /F1 10 Tf 470 532 Td (\(75.00\)) Tj ET
+BT /F2 10 Tf 360 508 Td (Balance due) Tj ET
+BT /F2 10 Tf 470 508 Td (955.50) Tj ET
+BT /F1 9 Tf 50 474 Td (This is a statement, not an invoice. Please pay from your invoices.) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
+endobj
+10 0 obj
+<< /Length 958 >>
+stream
+BT /F2 18 Tf 50 740 Td (Canyon Hardware Supply) Tj ET
+BT /F1 10 Tf 50 718 Td (210 Copper Ave, Flagstaff, AZ 86001) Tj ET
+BT /F1 10 Tf 50 704 Td (ar@canyonhardware.example) Tj ET
+BT /F2 10 Tf 360 640 Td (CREDIT MEMO) Tj ET
+BT /F1 10 Tf 470 640 Td () Tj ET
+BT /F2 10 Tf 360 626 Td (Credit #) Tj ET
+BT /F1 10 Tf 470 626 Td (CM-2041) Tj ET
+BT /F2 10 Tf 360 612 Td (Date) Tj ET
+BT /F1 10 Tf 470 612 Td (11/24/2026) Tj ET
+BT /F2 10 Tf 360 598 Td (Account) Tj ET
+BT /F1 10 Tf 470 598 Td (CH-4820) Tj ET
+BT /F2 10 Tf 360 584 Td (Applies to invoice) Tj ET
+BT /F1 10 Tf 470 584 Td (CH-7745) Tj ET
+BT /F2 10 Tf 50 550 Td (Description) Tj ET
+BT /F2 10 Tf 470 550 Td (Amount) Tj ET
+BT /F1 10 Tf 50 532 Td (Returned 3/4 in copper fittings \(box of 25\)) Tj ET
+BT /F1 10 Tf 470 532 Td (-75.00) Tj ET
+BT /F2 10 Tf 360 508 Td (Credit total) Tj ET
+BT /F1 10 Tf 470 508 Td (\($75.00\)) Tj ET
+BT /F1 9 Tf 50 474 Td (Credit applied to your account against invoice CH-7745.) Tj ET
+endstream
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000197 00000 n 
+0000000272 00000 n 
+0000000408 00000 n 
+0000001419 00000 n 
+0000001555 00000 n 
+0000002528 00000 n 
+0000002665 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+3675
+%%EOF

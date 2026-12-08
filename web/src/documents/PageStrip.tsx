@@ -131,6 +131,7 @@ export function PageStrip({
   const locked = pages.locked;
   const hidden = arrangement.filter((p) => p.hidden).length;
   const ruleHiddenByPage = new Map((pages.rule_hidden ?? []).map((r) => [r.page, r]));
+  const creditPages = new Set(pages.page_kinds?.filter((c) => c.kind === 'credit_memo').map((c) => c.page));
   const ruleHiddenCount = arrangement.filter((p) => p.hidden && ruleHiddenByPage.has(p.page)).length;
   const visible = arrangement.length - hidden;
 
@@ -219,7 +220,7 @@ export function PageStrip({
       <ol ref={strip} id={`payvy-pages-${documentId}`} className="payvy-pages-strip">
         {arrangement.map((p, i) => {
           const page = loaded.kind === 'ready' ? loaded.pages[p.page - 1] : undefined;
-          const label = `Page ${p.page}`;
+          const label = creditPages.has(p.page) ? `Page ${p.page} · Credit memo` : `Page ${p.page}`;
           const ruleHidden = p.hidden ? ruleHiddenByPage.get(p.page) : undefined;
           return (
             <li

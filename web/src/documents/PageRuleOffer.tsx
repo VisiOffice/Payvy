@@ -63,7 +63,7 @@ export function rememberOfferDismissed(vendorId: string, pageKind: PageRuleKind)
  * bill having left pages out (by hiding or by unticking).
  *
  * Returns nothing if any left-out page has no known kind or a disallowed kind
- * (`invoice`, `other`). Filters out kinds that already have an active rule on
+ * (`invoice`, `credit_memo`, `other`). Filters out kinds that already have an active rule on
  * the vendor or were dismissed with "Not now".
  */
 export function buildPageRuleOffers({

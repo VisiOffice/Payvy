@@ -1,0 +1,25 @@
+{
+  "kind": "credit_memo",
+  "vendor_name": "Redrock Glass & Glazing",
+  "invoice_number": "CM-1108",
+  "invoice_date": "2026-11-15",
+  "total_cents": -3500,
+  "line_count": 1,
+  "lines": [
+    {
+      "description": "Pricing adjustment on tempered pane",
+      "amount_cents": -3500
+    }
+  ],
+  "credit_drafts": [
+    {
+      "credit_number": "CM-1108",
+      "credit_date": "2026-11-15",
+      "amount_cents": 3500,
+      "names_invoice_number": "RG-6042",
+      "pages": [
+        1
+      ]
+    }
+  ]
+}

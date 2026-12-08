@@ -726,8 +726,8 @@ async fn command_db_constraints_permissions_and_rls() {
     };
     let vid = vendor(&db.state, &person("robert"), "Rule Guard Vendor").await;
 
-    // invoice and other are refused at the command.
-    for bad in ["invoice", "other", "unknown"] {
+    // invoice, credit_memo and other are refused at the command.
+    for bad in ["invoice", "credit_memo", "other", "unknown"] {
         let err = commit(
             &db.state,
             &person("robert"),
@@ -739,8 +739,8 @@ async fn command_db_constraints_permissions_and_rls() {
         assert!(matches!(err, CommandError::Invalid(_)), "{bad}: {err:?}");
     }
 
-    // invoice and other are also refused at the database CHECK constraint.
-    for bad in ["invoice", "other"] {
+    // invoice, credit_memo and other are also refused at the database CHECK constraint.
+    for bad in ["invoice", "credit_memo", "other"] {
         let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
         let db_res = sqlx::query(
             "INSERT INTO vendor_page_rules (id, org_id, vendor_id, page_kind, status, created_by, created_at)

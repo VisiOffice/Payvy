@@ -104,8 +104,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   corrected. When the prompt or schema changes, run `payvy extract-eval fixtures/invoices`.
 - **Vendor page rules hide non-invoice pages only with a person's say-so** (`vendor_page_rules`,
   `vendor.page_rule_add`/`vendor.page_rule_retire`, person-only `Prepare`). Each reading classifies
-  pages in `page_kinds` (`invoice`, `statement`, `remittance`, `terms`, `cover`, `other`); rules
-  allow only `statement`, `remittance`, `terms` and `cover` (never `invoice` or `other`, enforced
+  pages in `page_kinds` (`invoice`, `credit_memo`, `statement`, `remittance`, `terms`, `cover`, `other`); rules
+  allow only `statement`, `remittance`, `terms` and `cover` (never `invoice`, `credit_memo` or `other`, enforced
   at command and DB CHECK). `extraction::invoices` drops groups made solely of non-invoice pages.
   On a plain single-vendor match, `extraction::pages_to_hide_by_rules` hides matching visible pages
   as agent `workflow` only when at least one visible `invoice` page remains, no candidate is in a

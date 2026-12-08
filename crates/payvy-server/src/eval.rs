@@ -123,7 +123,11 @@ pub async fn run(extractor: &Extractor, dir: &Path) -> anyhow::Result<Score> {
                 continue;
             }
         };
-        let (draft, checks) = extraction::interpret(&out.read);
+        let count = crate::page_count::count(bytes, kind)
+            .await
+            .unwrap_or_default();
+        let pages: Vec<_> = (1..=count).collect();
+        let (draft, checks) = extraction::interpret(&out.read, &pages);
         let draft = json!(draft);
         let mut wrong = Vec::new();
         for (field, want) in expected.as_object().into_iter().flatten() {

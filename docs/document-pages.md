@@ -149,17 +149,21 @@ cover sheet) to every invoice file. Instead of guessing which pages to hide glob
 person teach it per vendor.
 
 - **Page kinds.** Every reading classifies the pages it read in `page_kinds`: `invoice`,
-  `statement` (including continuation pages with totals or aging, even with a payment stub),
-  `remittance` (only a payment slip belonging to no statement), `terms`, `cover`, or `other`.
-  `extraction::page_kinds` accepts the list only when every page belongs to the document and no
-  page is listed twice; invalid lists are ignored and omitted pages have no kind. `extraction::invoices`
-  also drops any group composed solely of non-invoice pages so a statement is never split off as a
-  fake bill.
+  `credit_memo` (a page that reduces what is owed or credits a prior charge/invoice), `statement`
+  (including continuation pages with totals or aging, even with a payment stub), `remittance` (only
+  a payment slip belonging to no statement), `terms`, `cover`, or `other`. `extraction::page_kinds`
+  accepts the list only when every page is visible and no page is listed twice; invalid
+  lists are ignored and omitted pages have no kind. `extraction::invoices` strips `credit_memo` pages
+  from invoice groups and drops any group composed solely of non-invoice pages so a statement or
+  credit memo is never split off as a fake bill. `extraction::credit_memos` validates the parallel
+  `credit_memos` list against the visible arrangement. Only pages classified as credit memos remain
+  in a group. The invoice check `credit_memo_pages` identifies these pages even if the reader omitted
+  the group.
 - **Per-vendor rules (`vendor_page_rules`).** Person-only (`vendor.page_rule_add`,
   `vendor.page_rule_retire`, `Permission::Prepare`; agents can read rules on `vendor.get` and
   cannot add or retire them). Allowed kinds are `statement`, `remittance`, `terms` and `cover` —
-  never `invoice` and never `other` (enforced at both the command and the database CHECK). Managed
-  on `/vendors/:id?tab=rules`.
+  never `invoice`, `credit_memo` and never `other` (enforced at both the command and the database
+  CHECK). Managed on `/vendors/:id?tab=rules`.
 - **When a rule applies.** When a reading is recorded (`document.extract` or
   `document.submit_reading`), in the same transaction, `extraction::pages_to_hide_by_rules` hides
   matching visible pages as the agent `workflow` (`document.arranged`, `by_rule = true`) only when
@@ -268,10 +272,13 @@ be the source document's reading; corrections are recorded against it. `bill.cre
 
 - The schema has `invoices`: when the file holds more than one invoice, one entry each with the
   `pages` of the file it is printed on, its `invoice_number` and `total` as printed; empty for one.
-  The instructions add two sentences; the other fields are filled from the first invoice, so a
-  single invoice reads exactly as before. Answers without the field (older ones, fakes) still parse.
+  Parallel to it, `credit_memos` lists any credit memos found in the file (even a single credit
+  memo bundled with a statement) with `pages`, `credit_number`, `credit_date`, `total` as printed,
+  and `names_invoice_number` when printed. Credit memo pages never enter `invoices`. The
+  instructions add these rules; the other fields are filled from the first invoice, so a single
+  invoice reads exactly as before. Answers without the fields (older ones, fakes) still parse.
 - `extraction::invoices` (pure, tested) accepts a suggestion of two or more groups only when every
-  group has pages, each page is one of the document's current pages, and no page is in two groups;
+  group has pages, each page is one of the document's visible pages, and no page is in two groups;
   pages are put in the document's order. Accepted groups are stored on the reading
   (`extractions.invoices`) and shown as `invoices` on each reading. Two or more invoices, or a
   suggestion that doesn't check out, fail a `one_invoice` check: such a reading isn't ready to be

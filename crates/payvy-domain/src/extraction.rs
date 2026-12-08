@@ -34,11 +34,17 @@ in `notes`. \
 If the file holds more than one invoice, fill in the fields from the first one and list every \
 invoice in `invoices`: the page numbers of the file it is printed on (the first page is 1), and \
 its invoice number and total as printed. For a single invoice, leave `invoices` empty. Only \
-`invoice` pages belong in `invoices`; never list a `statement`, `remittance`, `terms` or `cover` \
-page there. \
+`invoice` pages belong in `invoices`; never list a `credit_memo`, `statement`, `remittance`, \
+`terms` or `cover` page there. \
+If the file holds any credit memo (standalone, or alongside a statement or invoices), list every \
+credit memo in `credit_memos`: the page numbers of the file it is printed on (the first page is \
+1), its credit number, date (YYYY-MM-DD), total exactly as printed (sign, parentheses or CR \
+included), and the invoice number it names when printed. Leave `credit_memos` empty when the \
+file holds no credit memos. \
 For each page you read, add an entry to `page_kinds` with its page number in the file (first page \
 is 1) and `kind`: an `invoice` page carries this invoice's charges (an invoice with a tear-off \
-payment stub at the bottom is `invoice`); a `statement` page lists several invoices or an account \
+payment stub at the bottom is `invoice`); a `credit_memo` page reduces what is owed or credits a \
+previous charge or invoice; a `statement` page lists several invoices or an account \
 balance, including its continuation pages (e.g. \"Page 2 of 2\" with only totals or an aging \
 strip, even with a payment stub at the top, is `statement`, not `remittance`); a `remittance` \
 page is only a payment slip that belongs to no statement; `terms` are printed conditions; `cover` \
@@ -92,6 +98,11 @@ pub struct Read {
     /// empty for one invoice (older answers don't have it).
     #[serde(default)]
     pub invoices: Option<Vec<ReadInvoice>>,
+    /// Credit memos found in the file (standalone, or alongside a statement or
+    /// invoices). Absent or empty when the file holds none (older answers don't
+    /// have it).
+    #[serde(default)]
+    pub credit_memos: Option<Vec<ReadCreditMemo>>,
     /// What kind each page of the file is, as the reader saw it. Absent or
     /// empty in older answers and fakes.
     #[serde(default)]
@@ -103,6 +114,7 @@ pub struct Read {
 #[serde(rename_all = "snake_case")]
 pub enum PageKind {
     Invoice,
+    CreditMemo,
     Statement,
     Remittance,
     Terms,
@@ -114,6 +126,7 @@ impl PageKind {
     pub fn as_str(self) -> &'static str {
         match self {
             PageKind::Invoice => "invoice",
+            PageKind::CreditMemo => "credit_memo",
             PageKind::Statement => "statement",
             PageKind::Remittance => "remittance",
             PageKind::Terms => "terms",
@@ -122,8 +135,8 @@ impl PageKind {
         }
     }
 
-    /// Kinds a vendor page rule is allowed to hide. Never `invoice`, never
-    /// `other`.
+    /// Kinds a vendor page rule is allowed to hide. Never `invoice`,
+    /// `credit_memo` or `other`.
     pub fn is_rule_kind(self) -> bool {
         matches!(
             self,
@@ -131,15 +144,15 @@ impl PageKind {
         )
     }
 
-    /// Parses a vendor page rule kind. Refuses `invoice`, `other` and anything
-    /// unknown.
+    /// Parses a vendor page rule kind. Refuses `invoice`, `credit_memo`,
+    /// `other` and anything unknown.
     pub fn parse_rule_kind(s: &str) -> Result<Self, String> {
         match s.trim() {
             "statement" => Ok(PageKind::Statement),
             "remittance" => Ok(PageKind::Remittance),
             "terms" => Ok(PageKind::Terms),
             "cover" => Ok(PageKind::Cover),
-            "invoice" | "other" => Err(format!(
+            "invoice" | "credit_memo" | "other" => Err(format!(
                 "page rules can't hide {s} pages; allowed kinds are statement, remittance, terms or cover"
             )),
             other => Err(format!(
@@ -214,7 +227,7 @@ pub struct PageRuleDecision {
 /// - none of the pages to hide is in a suggested invoice group, and
 /// - hiding them leaves at least one visible page of kind `invoice`.
 ///
-/// Never hides `invoice` or `other` pages even if passed in `rules`.
+/// Never hides `invoice`, `credit_memo` or `other` pages even if passed in `rules`.
 pub fn pages_to_hide_by_rules(
     arrangement: &[crate::pages::PageRef],
     kinds: &[PageClassification],
@@ -286,15 +299,108 @@ pub struct Suggested {
     pub total_cents: Option<Cents>,
 }
 
+/// One credit memo found in a file, as the model saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCreditMemo {
+    /// Page numbers of the file, from 1. Signed so a wild answer is
+    /// refused by validation rather than failing the whole reading.
+    pub pages: Vec<i64>,
+    pub credit_number: Option<String>,
+    /// YYYY-MM-DD as printed.
+    pub credit_date: Option<String>,
+    /// As printed, e.g. "-20.00", "(20.00)", "($20.00)" or "20.00 CR".
+    pub total: Option<String>,
+    /// Invoice number this credit memo names or applies to, when printed.
+    pub names_invoice_number: Option<String>,
+}
+
+/// A credit memo boundary Payvy accepted from a reading: distinct pages that
+/// exist in the document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedCredit {
+    /// Page numbers of the original, in the document's order.
+    pub pages: Vec<u32>,
+    pub credit_number: Option<String>,
+    /// YYYY-MM-DD as printed.
+    pub credit_date: Option<String>,
+    /// As printed.
+    pub total: Option<String>,
+    /// Positive credit magnitude in cents when `total` parses and is non-zero.
+    pub amount_cents: Option<Cents>,
+    /// Invoice number this credit memo names, when printed.
+    pub names_invoice_number: Option<String>,
+}
+
+/// The credit memos a reading says the file holds, checked against the
+/// document's pages (`pages`: the original's page numbers, in the order the
+/// document shows them). Returns one entry per credit memo (including a single
+/// credit memo bundled with a statement or standalone). Refused, with the
+/// reason, unless every group is non-empty, names only the document's pages,
+/// and no page is in two groups.
+///
+/// Keep only positively classified credit memo pages, dropping emptied groups.
+pub fn credit_memos(read: &Read, pages: &[u32]) -> Result<Vec<SuggestedCredit>, String> {
+    validated_credit_groups(read, pages, &credit_pages(read, pages))
+}
+
+fn validated_credit_groups(
+    read: &Read,
+    pages: &[u32],
+    credit_pages: &[u32],
+) -> Result<Vec<SuggestedCredit>, String> {
+    let groups = read.credit_memos.as_deref().unwrap_or_default();
+    let mut seen: Vec<u32> = Vec::new();
+    let mut out = Vec::with_capacity(groups.len());
+    for (i, g) in groups.iter().enumerate() {
+        if g.pages.is_empty() {
+            return Err(format!("credit memo {} has no pages", i + 1));
+        }
+        let mut mine: Vec<u32> = Vec::with_capacity(g.pages.len());
+        for &p in &g.pages {
+            let page = u32::try_from(p)
+                .ok()
+                .filter(|p| pages.contains(p))
+                .ok_or_else(|| format!("page {p} isn't one of this document's pages"))?;
+            if seen.contains(&page) {
+                return Err(format!("page {page} is in more than one credit memo"));
+            }
+            seen.push(page);
+            if credit_pages.contains(&page) {
+                mine.push(page);
+            }
+        }
+        if mine.is_empty() {
+            continue;
+        }
+        mine.sort_by_key(|p| pages.iter().position(|q| q == p));
+        let total = clean(&g.total);
+        let amount_cents = total
+            .as_deref()
+            .and_then(|t| parse_credit_amount(t).ok())
+            .filter(|&c| c > 0);
+        out.push(SuggestedCredit {
+            pages: mine,
+            credit_number: clean(&g.credit_number),
+            credit_date: clean(&g.credit_date),
+            total,
+            amount_cents,
+            names_invoice_number: clean(&g.names_invoice_number),
+        });
+    }
+    Ok(out)
+}
+
 /// The invoices a reading says the file holds, checked against the
 /// document's pages (`pages`: the original's page numbers, in the order the
 /// document shows them). Empty for one invoice or none. Refused, with the
 /// reason, unless every group is non-empty, names only the document's
 /// pages, and no page is in two groups.
 ///
-/// Any group made solely of pages whose accepted `page_kinds` classification
-/// is not `invoice` (for example a statement listed alongside an invoice) is
-/// dropped before deciding whether more than one invoice is present.
+/// Pages classified as `credit_memo` never enter an invoice group, and any
+/// group made solely of pages whose accepted `page_kinds` classification is
+/// not `invoice` (for example a statement or credit memo listed alongside an
+/// invoice) is dropped before deciding whether more than one invoice is
+/// present.
 pub fn invoices(read: &Read, pages: &[u32]) -> Result<Vec<Suggested>, String> {
     let groups = read.invoices.as_deref().unwrap_or_default();
     if groups.len() < 2 {
@@ -325,11 +431,15 @@ pub fn invoices(read: &Read, pages: &[u32]) -> Result<Vec<Suggested>, String> {
             seen.push(page);
             mine.push(page);
         }
-        // Drop groups made solely of pages classified as non-invoice so a
-        // statement or remittance page is never split off as a fake invoice.
-        if mine
-            .iter()
-            .all(|&p| kind_of(p).is_some_and(|k| k != PageKind::Invoice))
+        // Credit memo pages never enter an invoice group.
+        mine.retain(|&p| kind_of(p) != Some(PageKind::CreditMemo));
+        // Drop empty groups or groups made solely of pages classified as
+        // non-invoice so a statement, remittance or credit memo page is never
+        // split off as a fake invoice.
+        if mine.is_empty()
+            || mine
+                .iter()
+                .all(|&p| kind_of(p).is_some_and(|k| k != PageKind::Invoice))
         {
             continue;
         }
@@ -511,7 +621,7 @@ pub fn schema() -> Value {
         "invoices".into(),
         json!({
             "type": "array",
-            "description": "Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never statement, remittance, terms or cover pages). Empty otherwise",
+            "description": "Only when the file holds more than one invoice: each one, with its pages (invoice pages only; never credit_memo, statement, remittance, terms or cover pages). Empty otherwise",
             "items": {
                 "type": "object",
                 "properties": {
@@ -525,6 +635,25 @@ pub fn schema() -> Value {
         }),
     );
     properties.insert(
+        "credit_memos".into(),
+        json!({
+            "type": "array",
+            "description": "Every credit memo found in the file (standalone or bundled with a statement or invoices): its pages (credit_memo pages only), credit number, date, total as printed, and the invoice number it names when printed. Empty when the file holds no credit memos",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pages": { "type": "array", "items": { "type": "integer" }, "description": "Page numbers of the file, the first page is 1" },
+                    "credit_number": { "anyOf": [{ "type": "string" }, { "type": "null" }], "description": "The credit memo number, as printed" },
+                    "credit_date": { "anyOf": [{ "type": "string" }, { "type": "null" }], "description": "YYYY-MM-DD, if printed" },
+                    "total": { "anyOf": [{ "type": "string" }, { "type": "null" }], "description": "Credit total, exactly as printed (sign, parentheses or CR included)" },
+                    "names_invoice_number": { "anyOf": [{ "type": "string" }, { "type": "null" }], "description": "The invoice number this credit memo names or applies to, as printed, or null when not printed" }
+                },
+                "required": ["pages", "credit_number", "credit_date", "total", "names_invoice_number"],
+                "additionalProperties": false
+            }
+        }),
+    );
+    properties.insert(
         "page_kinds".into(),
         json!({
             "type": "array",
@@ -533,7 +662,7 @@ pub fn schema() -> Value {
                 "type": "object",
                 "properties": {
                     "page": { "type": "integer", "description": "Page number of the file, the first page is 1" },
-                    "kind": { "type": "string", "enum": ["invoice", "statement", "remittance", "terms", "cover", "other"] }
+                    "kind": { "type": "string", "enum": ["invoice", "credit_memo", "statement", "remittance", "terms", "cover", "other"] }
                 },
                 "required": ["page", "kind"],
                 "additionalProperties": false
@@ -549,30 +678,66 @@ pub fn schema() -> Value {
     })
 }
 
-/// "1,234.56", "$1,234.56", "-12.00", "12.00-", "(12.00)" or "12" to cents.
-/// Refuses more than two decimals and anything that isn't plainly a number,
-/// rather than guessing.
+fn strip_cr_suffix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"cr") {
+        Some(s[..s.len() - 2].trim())
+    } else {
+        None
+    }
+}
+
+/// "1,234.56", "$1,234.56", "-12.00", "12.00-", "(12.00)", "($12.00)",
+/// "12.00 CR" or "12" to cents. Refuses more than two decimals and anything
+/// that isn't plainly a number, rather than guessing.
 pub fn parse_money(s: &str) -> Result<Cents, String> {
     let original = s;
-    let mut s = s.trim();
-    let mut negative = false;
+    let bad = || format!("\"{original}\" isn't an amount Payvy can read");
+    let s = s.trim();
+    // Consume USD once. CR can be printed on either side of it.
+    let (s, outer_usd) = match s.strip_suffix("USD") {
+        Some(rest) => (rest.trim(), true),
+        None => (s, false),
+    };
+    let cr_amount = strip_cr_suffix(s).or_else(|| {
+        s.get(..2)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("CR"))
+            .map(|_| s[2..].trim())
+    });
+    let mut negative = cr_amount.is_some();
+    let mut s = cr_amount.unwrap_or(s);
+    // Currency can precede an accounting sign, as in $(20.00) or $-20.00.
+    let outer_currency = s
+        .strip_prefix(['$', '€', '£'])
+        .map(str::trim)
+        .filter(|rest| rest.starts_with(['(', '-']));
+    if let Some(rest) = outer_currency {
+        s = rest;
+    }
     if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        if negative {
+            return Err(bad());
+        }
         negative = true;
         s = inner.trim();
     }
     if let Some(rest) = s.strip_prefix('-') {
-        negative = !negative;
+        if negative {
+            return Err(bad());
+        }
+        negative = true;
         s = rest.trim();
     }
-    let s = s.trim_start_matches(['$', '€', '£']).trim();
-    let s = s.strip_suffix("USD").unwrap_or(s).trim();
-    let s = if !negative && let Some(rest) = s.strip_suffix('-') {
+    if outer_currency.is_none() {
+        s = s.trim_start_matches(['$', '€', '£']).trim();
+    }
+    if !outer_usd {
+        s = s.strip_suffix("USD").unwrap_or(s).trim();
+    }
+    if !negative && let Some(rest) = s.strip_suffix('-') {
         negative = true;
-        rest.trim()
-    } else {
-        s
-    };
-    let bad = || format!("\"{original}\" isn't an amount Payvy can read");
+        s = rest.trim();
+    }
     if s.is_empty() {
         return Err(bad());
     }
@@ -600,6 +765,63 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
         .and_then(|w| w.checked_add(frac))
         .ok_or_else(bad)?;
     Ok(if negative { -cents } else { cents })
+}
+
+/// Parses a credit memo amount as printed (`-20.00`, `(20.00)`, `($20.00)`,
+/// `20.00-`, `20.00 CR`, or an unsigned `20.00` on a credit memo) into its
+/// non-negative magnitude in cents. Returns `Ok(0)` for a zero total so checks
+/// can distinguish zero from unreadable text.
+pub fn parse_credit_amount(s: &str) -> Result<Cents, String> {
+    parse_money(s).and_then(|c| {
+        c.checked_abs()
+            .ok_or_else(|| format!("\"{s}\" isn't an amount Payvy can read"))
+    })
+}
+
+/// Unmatched credit draft stored on [`Draft`] when a reading contains credit
+/// memo pages (standalone or bundled with a statement or invoices). Pair with
+/// vendor matching (`with_vendor`, or [`credit_drafts`]) to build a
+/// [`CreditDraft`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftCredit {
+    pub credit_number: Option<String>,
+    pub credit_date: Option<NaiveDate>,
+    /// Positive credit magnitude in cents.
+    pub amount_cents: Option<Cents>,
+    /// Invoice number the credit memo names, when printed.
+    pub names_invoice_number: Option<String>,
+    /// Page numbers of the original file.
+    #[serde(default)]
+    pub pages: Vec<u32>,
+}
+
+impl DraftCredit {
+    pub fn with_vendor<Id>(self, vendor: VendorMatch<Id>) -> CreditDraft<Id> {
+        CreditDraft {
+            vendor,
+            credit_number: self.credit_number,
+            credit_date: self.credit_date,
+            amount_cents: self.amount_cents,
+            names_invoice_number: self.names_invoice_number,
+            pages: self.pages,
+        }
+    }
+}
+
+/// A suggested vendor credit built from a credit memo reading or one credit
+/// group in a multi-page file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditDraft<Id> {
+    pub vendor: VendorMatch<Id>,
+    pub credit_number: Option<String>,
+    pub credit_date: Option<NaiveDate>,
+    /// Positive credit magnitude in cents.
+    pub amount_cents: Option<Cents>,
+    /// Invoice number the credit memo names, when printed.
+    pub names_invoice_number: Option<String>,
+    /// Page numbers of the original file, in the document's order.
+    #[serde(default)]
+    pub pages: Vec<u32>,
 }
 
 /// Payvy's reading of [`Read`]: amounts in cents, dates parsed.
@@ -630,6 +852,12 @@ pub struct Draft {
     pub amount_due_cents: Option<Cents>,
     pub lines: Vec<Line>,
     pub notes: Option<String>,
+    /// Credit memos drafted from this reading (a standalone credit memo or
+    /// credit memo pages bundled with a statement or invoices). Empty for
+    /// plain invoices and statement-only files; older stored drafts don't have
+    /// it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credit_drafts: Vec<DraftCredit>,
 }
 
 /// One thing checked about a draft. A draft with every check passing can
@@ -670,8 +898,50 @@ fn dollars(c: Cents) -> String {
     format!("{sign}${}.{:02}", c.abs() / 100, c.abs() % 100)
 }
 
-/// Turns the model's answer into a draft and checks it.
-pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
+/// Turns the model's answer into a draft and checks it against the visible arrangement.
+pub fn interpret(read: &Read, pages: &[u32]) -> (Draft, Vec<Check>) {
+    let (mut draft, mut checks) = interpret_invoice(read);
+    let credit_pages = credit_pages(read, pages);
+    draft.credit_drafts = credit_groups_for_drafts(read, pages, &credit_pages)
+        .into_iter()
+        .map(|group| DraftCredit {
+            credit_number: group.credit_number,
+            credit_date: date(&group.credit_date).ok().flatten(),
+            amount_cents: group.amount_cents,
+            names_invoice_number: group.names_invoice_number,
+            pages: group.pages,
+        })
+        .collect();
+    let details: Vec<_> = credit_pages
+        .into_iter()
+        .map(|page| {
+            let credit = draft.credit_drafts.iter().find(|g| g.pages.contains(&page));
+            let number = credit
+                .and_then(|g| g.credit_number.as_ref())
+                .map(|n| format!(" {n}"))
+                .unwrap_or_default();
+            let amount = credit
+                .and_then(|g| g.amount_cents)
+                .map(|c| format!(" for {}", dollars(c)))
+                .unwrap_or_default();
+            format!("page {page} is a credit memo{number}{amount}")
+        })
+        .collect();
+    if !details.is_empty() {
+        check(
+            &mut checks,
+            "credit_memo_pages",
+            false,
+            format!(
+                "{}. Record the credit separately from this invoice.",
+                details.join(", ")
+            ),
+        );
+    }
+    (draft, checks)
+}
+
+fn interpret_invoice(read: &Read) -> (Draft, Vec<Check>) {
     let mut checks = Vec::new();
     fn money(name: &str, s: &Option<String>, checks: &mut Vec<Check>) -> Option<Cents> {
         let v = clean(s)?;
@@ -744,6 +1014,7 @@ pub fn interpret(read: &Read) -> (Draft, Vec<Check>) {
         amount_due_cents: amount_due,
         lines,
         notes: clean(&read.notes),
+        credit_drafts: Vec::new(),
     };
 
     let kind_name = serde_json::to_value(draft.kind)
@@ -1227,6 +1498,421 @@ pub fn match_vendor<Id: Clone + PartialEq>(
     }
 }
 
+// ── Credit memos ────────────────────────────────────────────────────────────
+
+fn standalone_credit(read: &Read) -> bool {
+    read.kind == Kind::CreditMemo && read.invoices.as_deref().unwrap_or_default().is_empty()
+}
+
+fn credit_pages(read: &Read, pages: &[u32]) -> Vec<u32> {
+    page_kinds(read, pages)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.kind == PageKind::CreditMemo)
+        .map(|c| c.page)
+        .collect()
+}
+
+fn credit_groups_for_drafts(
+    read: &Read,
+    pages: &[u32],
+    credit_pages: &[u32],
+) -> Vec<SuggestedCredit> {
+    let Ok(mut groups) = validated_credit_groups(read, pages, credit_pages) else {
+        return Vec::new();
+    };
+    let standalone = standalone_credit(read);
+    if groups.is_empty() {
+        let draft_pages = if credit_pages.is_empty() {
+            if !standalone || !read.page_kinds.as_deref().unwrap_or_default().is_empty() {
+                return groups;
+            }
+            pages
+        } else {
+            credit_pages
+        };
+        groups.push(SuggestedCredit {
+            pages: draft_pages.to_vec(),
+            credit_number: None,
+            credit_date: None,
+            total: None,
+            amount_cents: None,
+            names_invoice_number: None,
+        });
+    }
+    if standalone && let [group] = &mut groups[..] {
+        group.credit_number = group
+            .credit_number
+            .take()
+            .or_else(|| clean(&read.invoice_number));
+        group.credit_date = group
+            .credit_date
+            .take()
+            .or_else(|| clean(&read.invoice_date));
+        if group.total.is_none() {
+            group.total = clean(&read.total);
+            group.amount_cents = group
+                .total
+                .as_deref()
+                .and_then(|t| parse_credit_amount(t).ok())
+                .filter(|&c| c > 0);
+        }
+    }
+    groups
+}
+
+fn vendor_check<Id>(vendor_name: Option<&str>, matched: &VendorMatch<Id>) -> Check {
+    let (ok, detail) = match matched {
+        VendorMatch::Matched { reasons, .. } => (true, reasons.join("; ")),
+        VendorMatch::Ambiguous { vendor_ids } => (
+            false,
+            format!(
+                "{} vendors on file fit equally well; pick one",
+                vendor_ids.len()
+            ),
+        ),
+        VendorMatch::NoMatch => (
+            false,
+            match vendor_name {
+                Some(n) => format!("no vendor on file matches {n}; create it with vendor.create"),
+                None => "no vendor name found".into(),
+            },
+        ),
+    };
+    Check {
+        check: "vendor".into(),
+        ok,
+        detail,
+    }
+}
+
+fn credit_lines_check(read: &Read, parsed_total: Option<Cents>) -> Option<Check> {
+    if read.lines.is_empty() {
+        return None;
+    }
+    let mut sum: Cents = 0;
+    for (i, l) in read.lines.iter().enumerate() {
+        match parse_money(&l.amount) {
+            Ok(c) => {
+                sum = match sum.checked_add(c) {
+                    Some(next) => next,
+                    None => {
+                        return Some(Check {
+                            check: "lines_add_up".into(),
+                            ok: false,
+                            detail: format!("line {}: amount overflow", i + 1),
+                        });
+                    }
+                };
+            }
+            Err(e) => {
+                return Some(Check {
+                    check: "lines_add_up".into(),
+                    ok: false,
+                    detail: format!("line {}: {e}", i + 1),
+                });
+            }
+        }
+    }
+    let m = parsed_total?;
+    let tax = clean(&read.tax)
+        .and_then(|t| parse_money(&t).ok())
+        .unwrap_or(0);
+    let neg_m = -m;
+    let matches_direct = sum == m || sum == neg_m;
+    let matches_with_tax = tax != 0
+        && (sum.checked_add(tax) == Some(m)
+            || sum.checked_add(tax) == Some(neg_m)
+            || (sum < 0 && tax > 0 && sum.checked_sub(tax) == Some(neg_m))
+            || (sum > 0 && tax < 0 && sum.checked_sub(tax) == Some(m)));
+    if matches_direct || matches_with_tax {
+        Some(Check {
+            check: "lines_add_up".into(),
+            ok: true,
+            detail: format!("lines {}", dollars(sum.abs())),
+        })
+    } else {
+        let with_tax = if tax != 0 {
+            format!(" plus {} tax", dollars(tax))
+        } else {
+            String::new()
+        };
+        Some(Check {
+            check: "lines_add_up".into(),
+            ok: false,
+            detail: format!(
+                "the lines add up to {}{with_tax}, but the credit total is {}",
+                dollars(sum),
+                dollars(m)
+            ),
+        })
+    }
+}
+
+struct CreditInput<'a> {
+    read: &'a Read,
+    is_credit_memo: bool,
+    is_credit_detail: String,
+    credit_number: Option<String>,
+    credit_date_raw: Option<String>,
+    total_raw: Option<String>,
+    names_invoice_number: Option<String>,
+    pages: Vec<u32>,
+    check_lines: bool,
+}
+
+fn build_credit_draft<Id>(
+    input: CreditInput<'_>,
+    vendor: VendorMatch<Id>,
+) -> (CreditDraft<Id>, Vec<Check>) {
+    let mut checks = Vec::new();
+    check(
+        &mut checks,
+        "is_credit_memo",
+        input.is_credit_memo,
+        input.is_credit_detail,
+    );
+
+    let mut parsed_total: Option<Cents> = None;
+    let amount_cents = match input.total_raw.as_deref() {
+        None => {
+            check(&mut checks, "total", false, "no credit total found");
+            None
+        }
+        Some(raw) => match parse_credit_amount(raw) {
+            Ok(c) if c > 0 => {
+                parsed_total = Some(c);
+                check(&mut checks, "total", true, dollars(c));
+                Some(c)
+            }
+            Ok(_) => {
+                parsed_total = Some(0);
+                check(&mut checks, "total", false, "the total is $0.00");
+                None
+            }
+            Err(e) => {
+                check(&mut checks, "total", false, e);
+                None
+            }
+        },
+    };
+
+    check(
+        &mut checks,
+        "credit_number",
+        input
+            .credit_number
+            .as_deref()
+            .is_some_and(|n| !invoice_key(n).is_empty()),
+        input
+            .credit_number
+            .clone()
+            .unwrap_or_else(|| "no credit number found".into()),
+    );
+
+    let credit_date = match date(&input.credit_date_raw) {
+        Ok(Some(d)) => {
+            check(&mut checks, "credit_date", true, d.to_string());
+            Some(d)
+        }
+        Ok(None) => {
+            check(&mut checks, "credit_date", false, "no credit date found");
+            None
+        }
+        Err(e) => {
+            check(&mut checks, "credit_date", false, e);
+            None
+        }
+    };
+
+    checks.push(vendor_check(
+        clean(&input.read.vendor_name).as_deref(),
+        &vendor,
+    ));
+
+    if let Some(c) = clean(&input.read.currency).map(|c| c.to_uppercase())
+        && c != "USD"
+    {
+        check(
+            &mut checks,
+            "currency",
+            false,
+            format!("in {c}; Payvy handles US dollars only so far"),
+        );
+    }
+
+    if input.check_lines
+        && let Some(line_check) = credit_lines_check(input.read, parsed_total)
+    {
+        checks.push(line_check);
+    }
+
+    let draft = CreditDraft {
+        vendor,
+        credit_number: input.credit_number,
+        credit_date,
+        amount_cents,
+        names_invoice_number: input.names_invoice_number,
+        pages: input.pages,
+    };
+    (draft, checks)
+}
+
+/// Builds a [`CreditDraft`] and its checks from a standalone reading whose
+/// `kind` is `credit_memo`, matching the vendor identically to invoices.
+pub fn credit_from_read<Id: Clone + PartialEq>(
+    read: &Read,
+    pages: &[u32],
+    sender: Option<&str>,
+    candidates: &[Candidate<Id>],
+) -> (CreditDraft<Id>, Vec<Check>) {
+    let (draft, _) = interpret_invoice(read);
+    let vendor = match_vendor(&draft, sender, candidates);
+    credit_from_read_with_vendor(read, pages, vendor)
+}
+
+/// Builds a [`CreditDraft`] and its checks from a reading whose `kind` is
+/// `credit_memo`, using an already-computed [`VendorMatch`].
+pub fn credit_from_read_with_vendor<Id: Clone + PartialEq>(
+    read: &Read,
+    pages: &[u32],
+    vendor: VendorMatch<Id>,
+) -> (CreditDraft<Id>, Vec<Check>) {
+    let groups = credit_groups_for_drafts(read, pages, &credit_pages(read, pages));
+    let group = match groups.as_slice() {
+        [group] => Some(group),
+        _ => None,
+    };
+    let kind_name = serde_json::to_value(read.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let is_credit_detail = match read.kind {
+        Kind::CreditMemo if group.is_none() || !standalone_credit(read) => {
+            "this reading does not identify one standalone credit memo".to_owned()
+        }
+        Kind::CreditMemo => "a credit memo".to_owned(),
+        Kind::Other => "this doesn't read as a credit memo".to_owned(),
+        _ => format!(
+            "this reads as a {}, not a credit memo",
+            kind_name.replace('_', " ")
+        ),
+    };
+    build_credit_draft(
+        CreditInput {
+            read,
+            is_credit_memo: standalone_credit(read) && group.is_some(),
+            is_credit_detail,
+            credit_number: group
+                .and_then(|g| g.credit_number.clone())
+                .or_else(|| clean(&read.invoice_number)),
+            credit_date_raw: group
+                .and_then(|g| g.credit_date.clone())
+                .or_else(|| clean(&read.invoice_date)),
+            total_raw: group
+                .and_then(|g| g.total.clone())
+                .or_else(|| clean(&read.total)),
+            names_invoice_number: group.and_then(|g| g.names_invoice_number.clone()),
+            pages: group.map(|g| g.pages.clone()).unwrap_or_default(),
+            check_lines: true,
+        },
+        vendor,
+    )
+}
+
+/// Builds a [`CreditDraft`] and its checks from one accepted credit memo
+/// group (`SuggestedCredit`), matching the vendor identically to invoices.
+pub fn credit_from_group<Id: Clone + PartialEq>(
+    read: &Read,
+    group: &SuggestedCredit,
+    sender: Option<&str>,
+    candidates: &[Candidate<Id>],
+) -> (CreditDraft<Id>, Vec<Check>) {
+    let (draft, _) = interpret_invoice(read);
+    let vendor = match_vendor(&draft, sender, candidates);
+    credit_from_group_with_vendor(read, group, vendor)
+}
+
+/// Builds a [`CreditDraft`] and its checks from one accepted credit memo
+/// group (`SuggestedCredit`), using an already-computed [`VendorMatch`].
+pub fn credit_from_group_with_vendor<Id: Clone + PartialEq>(
+    read: &Read,
+    group: &SuggestedCredit,
+    vendor: VendorMatch<Id>,
+) -> (CreditDraft<Id>, Vec<Check>) {
+    let sole_standalone =
+        standalone_credit(read) && read.credit_memos.as_deref().map_or(0, |g| g.len()) <= 1;
+    let is_credit_detail = if group.pages.is_empty() {
+        "a credit memo".to_owned()
+    } else {
+        format!(
+            "credit memo on {}",
+            crate::pages::describe_pages(&group.pages)
+        )
+    };
+    build_credit_draft(
+        CreditInput {
+            read,
+            is_credit_memo: true,
+            is_credit_detail,
+            credit_number: if sole_standalone {
+                group
+                    .credit_number
+                    .clone()
+                    .or_else(|| clean(&read.invoice_number))
+            } else {
+                group.credit_number.clone()
+            },
+            credit_date_raw: if sole_standalone {
+                group
+                    .credit_date
+                    .clone()
+                    .or_else(|| clean(&read.invoice_date))
+            } else {
+                group.credit_date.clone()
+            },
+            total_raw: if sole_standalone {
+                group.total.clone().or_else(|| clean(&read.total))
+            } else {
+                group.total.clone()
+            },
+            names_invoice_number: group.names_invoice_number.clone(),
+            pages: group.pages.clone(),
+            check_lines: sole_standalone,
+        },
+        vendor,
+    )
+}
+
+/// Builds every suggested [`CreditDraft`] and its checks from a reading:
+/// - when `credit_memos(read, pages)` finds accepted groups, one per group;
+/// - for a standalone credit memo without page kinds, one from its top-level fields;
+/// - else when `page_kinds` tags `credit_memo` pages without a group, one
+///   incomplete draft for those pages so the credit is not missed;
+/// - otherwise (plain invoice or statement-only file), empty.
+pub fn credit_drafts<Id: Clone + PartialEq>(
+    read: &Read,
+    pages: &[u32],
+    sender: Option<&str>,
+    candidates: &[Candidate<Id>],
+) -> Vec<(CreditDraft<Id>, Vec<Check>)> {
+    let (draft, _) = interpret_invoice(read);
+    let vendor = match_vendor(&draft, sender, candidates);
+    credit_drafts_with_vendor(read, pages, &vendor)
+}
+
+/// Same as [`credit_drafts`], using an already-computed [`VendorMatch`].
+pub fn credit_drafts_with_vendor<Id: Clone + PartialEq>(
+    read: &Read,
+    pages: &[u32],
+    vendor: &VendorMatch<Id>,
+) -> Vec<(CreditDraft<Id>, Vec<Check>)> {
+    credit_groups_for_drafts(read, pages, &credit_pages(read, pages))
+        .iter()
+        .map(|g| credit_from_group_with_vendor(read, g, vendor.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,7 +1974,7 @@ mod tests {
     fn the_service_address_is_carried_and_old_answers_lack_it() {
         let mut read = invoice();
         read.service_address = s("  8932 Beverlywood St  ");
-        let (draft, _) = interpret(&read);
+        let (draft, _) = interpret(&read, &[1]);
         assert_eq!(
             draft.service_address.as_deref(),
             Some("8932 Beverlywood St")
@@ -1311,7 +1997,7 @@ mod tests {
 
     #[test]
     fn a_clean_invoice_passes_every_check() {
-        let (draft, checks) = interpret(&invoice());
+        let (draft, checks) = interpret(&invoice(), &[1]);
         assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
         assert_eq!(draft.total_cents, Some(45_900));
         assert_eq!(draft.vendor_email.as_deref(), Some("ar@kingenv.com"));
@@ -1327,7 +2013,7 @@ mod tests {
         r.total = s("495.00");
         r.due_date = s("2026-10-01");
         r.kind = Kind::Statement;
-        let (draft, checks) = interpret(&r);
+        let (draft, checks) = interpret(&r, &[1]);
         let failed: Vec<&str> = checks
             .iter()
             .filter(|c| !c.ok)
@@ -1348,7 +2034,7 @@ mod tests {
         r.total = s("about $460");
         r.invoice_number = None;
         r.lines[0].amount = "3OO.00".into();
-        let (_, checks) = interpret(&r);
+        let (_, checks) = interpret(&r, &[1]);
         let failed: Vec<&str> = checks
             .iter()
             .filter(|c| !c.ok)
@@ -1371,7 +2057,7 @@ mod tests {
             description: "Loyalty discount".into(),
             amount: "-25.00".into(),
         });
-        let (draft, checks) = interpret(&r);
+        let (draft, checks) = interpret(&r, &[1]);
         assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
         assert_eq!(bill_lines(&draft), None);
     }
@@ -1535,7 +2221,7 @@ mod tests {
 
     #[test]
     fn vendors_match_by_account_then_domain_then_name() {
-        let (mut draft, _) = interpret(&invoice());
+        let (mut draft, _) = interpret(&invoice(), &[1]);
         // Account number 004417 is Acme's; the email domain is King's. Both
         // are strong, so the account number decides.
         match match_vendor(&draft, None, &vendors()) {
@@ -1608,7 +2294,7 @@ mod tests {
 
     #[test]
     fn carried_balance_adds_up_and_drafts_this_invoices_charges() {
-        let (draft, checks) = interpret(&monthly_invoice());
+        let (draft, checks) = interpret(&monthly_invoice(), &[1]);
         assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
         assert_eq!(draft.total_cents, Some(11_109));
         assert_eq!(draft.previous_balance_cents, Some(11_109));
@@ -1634,7 +2320,7 @@ mod tests {
             r.payments_received = s(payment);
             r.total = s("$111.09");
             r.amount_due = s("$111.09");
-            let (draft, checks) = interpret(&r);
+            let (draft, checks) = interpret(&r, &[1]);
             assert!(checks.iter().all(|c| c.ok), "{payment}: {checks:#?}");
             assert_eq!(draft.total_cents, Some(11_109));
             assert_eq!(carried_balance_cents(&draft), Some(0));
@@ -1656,7 +2342,7 @@ mod tests {
     fn carried_balance_amounts_that_do_not_add_up_fail_and_name_them() {
         let mut r = monthly_invoice();
         r.amount_due = s("$300.00");
-        let (_, checks) = interpret(&r);
+        let (_, checks) = interpret(&r, &[1]);
         let bal = checks
             .iter()
             .find(|c| c.check == "balance_adds_up")
@@ -1672,7 +2358,7 @@ mod tests {
         r2.payments_received = s("100.00");
         r2.total = s("111.09");
         r2.amount_due = s("655.45");
-        let (_, checks2) = interpret(&r2);
+        let (_, checks2) = interpret(&r2, &[1]);
         let bal2 = checks2
             .iter()
             .find(|c| c.check == "balance_adds_up")
@@ -1687,7 +2373,7 @@ mod tests {
     fn model_putting_amount_due_in_total_fails_lines_check() {
         let mut r = monthly_invoice();
         r.total = s("$222.18");
-        let (draft, checks) = interpret(&r);
+        let (draft, checks) = interpret(&r, &[1]);
         // Payvy never silently swaps total and amount_due.
         assert_eq!(draft.total_cents, Some(22_218));
         let lines = checks
@@ -1705,7 +2391,7 @@ mod tests {
         r.payments_received = None;
         r.total = s("$111.09");
         r.amount_due = s("$222.18");
-        let (_, checks) = interpret(&r);
+        let (_, checks) = interpret(&r, &[1]);
         let bal = checks
             .iter()
             .find(|c| c.check == "balance_adds_up")
@@ -1742,8 +2428,8 @@ mod tests {
         assert_eq!(old.previous_balance, None);
         assert_eq!(old.payments_received, None);
         assert_eq!(old.amount_due, None);
-        let (old_draft, old_checks) = interpret(&old);
-        let (cur_draft, cur_checks) = interpret(&invoice());
+        let (old_draft, old_checks) = interpret(&old, &[1]);
+        let (cur_draft, cur_checks) = interpret(&invoice(), &[1]);
         assert_eq!(old_draft, cur_draft);
         assert_eq!(old_checks, cur_checks);
         assert!(!old_checks.iter().any(|c| c.check == "balance_adds_up"));
@@ -1772,7 +2458,7 @@ mod tests {
 
     #[test]
     fn carried_balance_notice_explains_or_flags_open_bills() {
-        let (mut draft, _) = interpret(&monthly_invoice());
+        let (mut draft, _) = interpret(&monthly_invoice(), &[1]);
         let b = |n: &str, c: i64| OpenBillRef {
             id: n.into(),
             invoice_number: n.into(),
@@ -1815,7 +2501,7 @@ mod tests {
         r.payments_received = s("105.00");
         r.total = s("111.09");
         r.amount_due = s("106.09");
-        let (draft, checks) = interpret(&r);
+        let (draft, checks) = interpret(&r, &[1]);
         assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
         assert_eq!(draft.total_cents, Some(11_109));
         assert_eq!(carried_balance_cents(&draft), Some(-500));
@@ -2104,5 +2790,637 @@ mod tests {
             decision.by_page,
             vec![k(1, PageKind::Statement), k(4, PageKind::Cover)]
         );
+    }
+
+    fn credit_memo_read() -> Read {
+        Read {
+            kind: Kind::CreditMemo,
+            vendor_name: s("Amber Thistle Supply"),
+            vendor_email: s("accounts@amber-thistle.example"),
+            account_number: s("004417"),
+            invoice_number: s("CM-4410"),
+            invoice_date: s("2026-11-03"),
+            currency: s("USD"),
+            total: s("(35.00)"),
+            lines: vec![ReadLine {
+                details: None,
+                description: "Pricing adjustment".into(),
+                amount: "-35.00".into(),
+            }],
+            page_kinds: Some(vec![ReadPageKind {
+                page: 1,
+                kind: PageKind::CreditMemo,
+            }]),
+            credit_memos: Some(vec![ReadCreditMemo {
+                pages: vec![1],
+                credit_number: s("CM-4410"),
+                credit_date: s("2026-11-03"),
+                total: s("(35.00)"),
+                names_invoice_number: s("INV-9921"),
+            }]),
+            ..Read::default()
+        }
+    }
+
+    #[test]
+    fn credit_amount_parsing_handles_all_credit_forms_and_invoices_still_refuse_negatives() {
+        for form in [
+            "-20.00",
+            "-$20.00",
+            "$-20.00",
+            "20.00-",
+            "$20.00-",
+            "(20.00)",
+            "($20.00)",
+            "$(20.00)",
+            "20.00 CR",
+            "$20.00 CR",
+            "20.00CR",
+            "20.00 cr",
+            "20.00 USD CR",
+            "20.00 CR USD",
+        ] {
+            assert_eq!(parse_money(form), Ok(-2_000), "parse_money({form:?})");
+            assert_eq!(
+                parse_credit_amount(form),
+                Ok(2_000),
+                "parse_credit_amount({form:?})"
+            );
+            // Invoices still refuse negative totals as a bill amount.
+            let mut inv = invoice();
+            inv.total = s(form);
+            let (draft, checks) = interpret(&inv, &[1]);
+            assert_eq!(draft.total_cents, Some(-2_000), "{form}");
+            let total_check = checks.iter().find(|c| c.check == "total").unwrap();
+            assert!(!total_check.ok, "invoice must refuse {form:?}: {checks:#?}");
+        }
+
+        // Unsigned positive figure on a credit memo is taken as its magnitude.
+        assert_eq!(parse_credit_amount("20.00"), Ok(2_000));
+        assert_eq!(parse_credit_amount("$20.00"), Ok(2_000));
+        assert_eq!(parse_credit_amount("1,234.56 CR"), Ok(123_456));
+
+        // Zero forms parse to 0 so the total check can fail cleanly.
+        for zero in ["0.00", "-0.00", "(0.00)", "($0.00)", "0.00 CR"] {
+            assert_eq!(parse_credit_amount(zero), Ok(0), "{zero}");
+        }
+
+        // Reject double markers and garbage.
+        for bad in ["-20.00 CR", "(20.00) CR", "(-20.00)", "CR", "about 20", ""] {
+            assert!(parse_money(bad).is_err(), "parse_money({bad:?})");
+            assert!(
+                parse_credit_amount(bad).is_err(),
+                "parse_credit_amount({bad:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn printed_money_preserves_invoice_formats_and_refuses_conflicting_signs() {
+        for (printed, cents) in [
+            ("$$12", Some(1200)),
+            ("12.00 USD USD", None),
+            ("(-12.00)", None),
+            ("$($12.00)", None),
+            ("CR 20.00", Some(-2000)),
+            ("(12.00) USD", Some(-1200)),
+        ] {
+            assert_eq!(parse_money(printed).ok(), cents, "{printed}");
+        }
+    }
+
+    #[test]
+    fn a_credit_group_cannot_claim_an_unclassified_invoice() {
+        let mut read: Read = serde_json::from_value(json!({
+            "kind": "invoice", "lines": [], "total": "50.00",
+            "invoices": [{"pages":[1]}, {"pages":[2]}],
+            "credit_memos": [{"pages":[2], "total":"(5.00)"}]
+        }))
+        .unwrap();
+        for kinds in [
+            None,
+            Some(vec![ReadPageKind {
+                page: 1,
+                kind: PageKind::Invoice,
+            }]),
+            Some(vec![
+                ReadPageKind {
+                    page: 2,
+                    kind: PageKind::CreditMemo,
+                },
+                ReadPageKind {
+                    page: 99,
+                    kind: PageKind::CreditMemo,
+                },
+            ]),
+        ] {
+            read.page_kinds = kinds;
+            let found = invoices(&read, &[1, 2]);
+            let groups = found.as_ref().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].pages, [1]);
+            assert_eq!(groups[1].pages, [2]);
+            let check = invoices_check(&found).unwrap();
+            assert_eq!(check.check, "one_invoice");
+            assert!(!check.ok);
+            assert!(credit_memos(&read, &[1, 2]).unwrap().is_empty());
+            let (draft, checks) = interpret(&read, &[1, 2]);
+            assert!(draft.credit_drafts.is_empty());
+            assert!(!checks.iter().any(|c| c.check == "credit_memo_pages"));
+        }
+        read.kind = Kind::CreditMemo;
+        read.page_kinds = None;
+        assert!(interpret(&read, &[1, 2]).0.credit_drafts.is_empty());
+        read.invoices = None;
+        let (draft, _) = interpret(&read, &[1, 2]);
+        assert_eq!(draft.credit_drafts.len(), 1);
+        assert_eq!(draft.credit_drafts[0].amount_cents, Some(5000));
+    }
+
+    #[test]
+    fn a_credit_group_keeps_only_its_classified_credit_pages_in_visible_order() {
+        let read: Read = serde_json::from_value(json!({
+            "kind": "invoice", "lines": [],
+            "page_kinds": [{"page":1,"kind":"invoice"},{"page":3,"kind":"credit_memo"},
+                           {"page":4,"kind":"terms"},{"page":5,"kind":"credit_memo"}],
+            "credit_memos": [{"pages":[1,2,3,4,5],"credit_number":"CM-7","total":"(5.00)"}]
+        }))
+        .unwrap();
+        let pages = [5, 4, 3, 2, 1];
+        let groups = credit_memos(&read, &pages).unwrap();
+        assert_eq!(groups[0].pages, [5, 3]);
+        let (draft, _) = interpret(&read, &pages);
+        assert_eq!(draft.credit_drafts[0].pages, [5, 3]);
+    }
+
+    #[test]
+    fn standalone_credit_memo_builds_draft_and_runs_all_checks() {
+        let r = credit_memo_read();
+        let (draft, checks) = credit_from_read(&r, &[1], None, &vendors());
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        let names: Vec<&str> = checks.iter().map(|c| c.check.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "is_credit_memo",
+                "total",
+                "credit_number",
+                "credit_date",
+                "vendor",
+                "lines_add_up",
+            ]
+        );
+        assert_eq!(draft.credit_number.as_deref(), Some("CM-4410"));
+        assert_eq!(draft.credit_date, NaiveDate::from_ymd_opt(2026, 11, 3));
+        assert_eq!(draft.amount_cents, Some(3_500));
+        assert_eq!(draft.names_invoice_number.as_deref(), Some("INV-9921"));
+        assert_eq!(draft.pages, vec![1]);
+        // Account number 004417 matches Acme (id 2), same as for invoices.
+        assert!(matches!(
+            draft.vendor,
+            VendorMatch::Matched {
+                vendor_id: 2,
+                confidence: Confidence::High,
+                ..
+            }
+        ));
+
+        // Unsigned total on a credit memo is taken as its positive magnitude.
+        let mut unsigned = credit_memo_read();
+        unsigned.total = s("35.00");
+        unsigned.credit_memos = None;
+        unsigned.lines = vec![ReadLine {
+            details: None,
+            description: "Pricing adjustment".into(),
+            amount: "35.00".into(),
+        }];
+        let (draft, checks) = credit_from_read(&unsigned, &[1], None, &vendors());
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert_eq!(draft.amount_cents, Some(3_500));
+        assert_eq!(draft.names_invoice_number, None);
+        assert_eq!(draft.pages, vec![1]);
+
+        // Without lines printed, lines_add_up is omitted.
+        let mut no_lines = credit_memo_read();
+        no_lines.lines.clear();
+        let (_, checks) = credit_from_read(&no_lines, &[1], None, &vendors());
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert!(!checks.iter().any(|c| c.check == "lines_add_up"));
+
+        // Tax + lines matching total passes.
+        let mut with_tax = credit_memo_read();
+        with_tax.total = s("($108.00)");
+        with_tax.tax = s("-8.00");
+        with_tax.credit_memos = None;
+        with_tax.lines = vec![ReadLine {
+            details: None,
+            description: "Returned unit".into(),
+            amount: "-100.00".into(),
+        }];
+        let (draft, checks) = credit_from_read(&with_tax, &[1], None, &vendors());
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert_eq!(draft.amount_cents, Some(10_800));
+    }
+
+    #[test]
+    fn credit_checks_catch_zero_missing_unreadable_and_mismatched_fields() {
+        // Zero total fails the total check and yields amount_cents = None.
+        for zero in ["0.00", "-0.00", "(0.00)", "0.00 CR"] {
+            let mut r = credit_memo_read();
+            r.total = s(zero);
+            r.credit_memos = None;
+            r.lines.clear();
+            let (draft, checks) = credit_from_read(&r, &[1], None, &vendors());
+            assert_eq!(draft.amount_cents, None, "{zero}");
+            let total = checks.iter().find(|c| c.check == "total").unwrap();
+            assert!(!total.ok, "{zero}: {total:?}");
+        }
+
+        // Wrong kind, missing number, bad date, unmatched vendor, disagreeing lines.
+        let mut bad = credit_memo_read();
+        bad.kind = Kind::Invoice;
+        bad.account_number = None;
+        bad.vendor_email = None;
+        bad.vendor_name = s("Unknown Co");
+        bad.invoice_number = None;
+        bad.invoice_date = s("11/03/2026");
+        bad.total = s("20.00 CR");
+        bad.credit_memos = None;
+        bad.lines = vec![ReadLine {
+            details: None,
+            description: "Item".into(),
+            amount: "-15.00".into(),
+        }];
+        let (draft, checks) = credit_from_read(&bad, &[1], None, &vendors());
+        assert_eq!(draft.amount_cents, Some(2_000));
+        assert_eq!(draft.credit_date, None);
+        assert_eq!(draft.vendor, VendorMatch::NoMatch);
+        let failed: Vec<&str> = checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.check.as_str())
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                "is_credit_memo",
+                "credit_number",
+                "credit_date",
+                "vendor",
+                "lines_add_up",
+            ]
+        );
+    }
+
+    #[test]
+    fn credit_pages_never_enter_invoice_groups_and_statement_plus_credit_yields_zero_invoices_and_one_credit()
+     {
+        // 1. Statement (pages 1–2) + Credit memo (page 3).
+        let stmt_plus_credit = Read {
+            kind: Kind::Statement,
+            vendor_name: s("Amber Thistle Supply"),
+            vendor_email: s("accounts@amber-thistle.example"),
+            account_number: s("004417"),
+            invoice_date: s("2026-11-30"),
+            total: s("955.50"),
+            lines: vec![
+                ReadLine {
+                    details: None,
+                    description: "Inv 7710".into(),
+                    amount: "410.00".into(),
+                },
+                ReadLine {
+                    details: None,
+                    description: "Credit Memo CM-2041".into(),
+                    amount: "(75.00)".into(),
+                },
+            ],
+            page_kinds: Some(vec![
+                ReadPageKind {
+                    page: 1,
+                    kind: PageKind::Statement,
+                },
+                ReadPageKind {
+                    page: 2,
+                    kind: PageKind::Statement,
+                },
+                ReadPageKind {
+                    page: 3,
+                    kind: PageKind::CreditMemo,
+                },
+            ]),
+            // Even if a model mistakenly proposes statement and credit memo in `invoices`:
+            invoices: Some(vec![
+                ReadInvoice {
+                    pages: vec![1, 2],
+                    invoice_number: None,
+                    total: s("955.50"),
+                },
+                ReadInvoice {
+                    pages: vec![3],
+                    invoice_number: s("CM-2041"),
+                    total: s("($75.00)"),
+                },
+            ]),
+            credit_memos: Some(vec![ReadCreditMemo {
+                pages: vec![3],
+                credit_number: s("CM-2041"),
+                credit_date: s("2026-11-24"),
+                total: s("($75.00)"),
+                names_invoice_number: s("CH-7745"),
+            }]),
+            ..Read::default()
+        };
+
+        // Zero invoices offered.
+        assert_eq!(invoices(&stmt_plus_credit, &[1, 2, 3]), Ok(vec![]));
+        assert_eq!(
+            invoices_check(&invoices(&stmt_plus_credit, &[1, 2, 3])),
+            None
+        );
+
+        // One credit group accepted.
+        let groups = credit_memos(&stmt_plus_credit, &[1, 2, 3]).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].pages, vec![3]);
+        assert_eq!(groups[0].credit_number.as_deref(), Some("CM-2041"));
+        assert_eq!(groups[0].amount_cents, Some(7_500));
+        assert_eq!(groups[0].names_invoice_number.as_deref(), Some("CH-7745"));
+
+        // One CreditDraft, all checks pass (statement lines are not checked as credit lines).
+        let drafts = credit_drafts(&stmt_plus_credit, &[1, 2, 3], None, &vendors());
+        assert_eq!(drafts.len(), 1);
+        let (cd, checks) = &drafts[0];
+        assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+        assert!(!checks.iter().any(|c| c.check == "lines_add_up"));
+        assert_eq!(cd.credit_number.as_deref(), Some("CM-2041"));
+        assert_eq!(cd.credit_date, NaiveDate::from_ymd_opt(2026, 11, 24));
+        assert_eq!(cd.amount_cents, Some(7_500));
+        assert_eq!(cd.names_invoice_number.as_deref(), Some("CH-7745"));
+        assert_eq!(cd.pages, vec![3]);
+
+        // Stored reading: still fails `is_invoice` as today, and Draft exposes the credit draft.
+        let (draft, inv_checks) = interpret(&stmt_plus_credit, &[1, 2, 3]);
+        let is_inv = inv_checks.iter().find(|c| c.check == "is_invoice").unwrap();
+        assert!(!is_inv.ok);
+        assert_eq!(draft.credit_drafts.len(), 1);
+        assert_eq!(draft.credit_drafts[0].amount_cents, Some(7_500));
+        assert_eq!(
+            draft.credit_drafts[0].names_invoice_number.as_deref(),
+            Some("CH-7745")
+        );
+        assert_eq!(draft.credit_drafts[0].pages, vec![3]);
+
+        // 2. Statement-only reading keeps failing `is_invoice` and has no credit drafts.
+        let stmt_only = Read {
+            kind: Kind::Statement,
+            vendor_name: s("Acme Supply"),
+            page_kinds: Some(vec![
+                ReadPageKind {
+                    page: 1,
+                    kind: PageKind::Statement,
+                },
+                ReadPageKind {
+                    page: 2,
+                    kind: PageKind::Statement,
+                },
+            ]),
+            ..Read::default()
+        };
+        let (draft, inv_checks) = interpret(&stmt_only, &[1, 2]);
+        assert!(
+            !inv_checks
+                .iter()
+                .find(|c| c.check == "is_invoice")
+                .unwrap()
+                .ok
+        );
+        assert!(draft.credit_drafts.is_empty());
+        assert!(
+            serde_json::to_value(&draft)
+                .unwrap()
+                .get("credit_drafts")
+                .is_none()
+        );
+        assert!(credit_drafts(&stmt_only, &[1, 2], None, &vendors()).is_empty());
+
+        // 3. A credit memo page mixed into an invoice group is stripped so it never enters an invoice group.
+        let mut mixed = invoice();
+        mixed.page_kinds = Some(vec![
+            ReadPageKind {
+                page: 1,
+                kind: PageKind::Invoice,
+            },
+            ReadPageKind {
+                page: 2,
+                kind: PageKind::CreditMemo,
+            },
+            ReadPageKind {
+                page: 3,
+                kind: PageKind::Invoice,
+            },
+        ]);
+        mixed.invoices = Some(vec![
+            ReadInvoice {
+                pages: vec![1, 2],
+                invoice_number: s("INV-1"),
+                total: s("200.00"),
+            },
+            ReadInvoice {
+                pages: vec![3],
+                invoice_number: s("INV-2"),
+                total: s("300.00"),
+            },
+        ]);
+        let found = invoices(&mixed, &[1, 2, 3]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].pages, vec![1]);
+        assert_eq!(found[1].pages, vec![3]);
+
+        // 4. A group made only of credit memo pages is dropped even alongside one real invoice.
+        mixed.invoices = Some(vec![
+            ReadInvoice {
+                pages: vec![1],
+                invoice_number: s("INV-1"),
+                total: s("200.00"),
+            },
+            ReadInvoice {
+                pages: vec![2],
+                invoice_number: s("CM-1"),
+                total: s("(20.00)"),
+            },
+        ]);
+        assert_eq!(invoices(&mixed, &[1, 2, 3]), Ok(vec![]));
+
+        mixed.page_kinds.as_mut().unwrap().pop();
+        // A classification alone must flag the page, even without a usable group.
+        let (_, checks) = interpret(&mixed, &[1, 2]);
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.check == "credit_memo_pages" && !c.ok && c.detail.contains("page 2"))
+        );
+        mixed.credit_memos = Some(vec![ReadCreditMemo {
+            pages: vec![2],
+            credit_number: s("CM-1108"),
+            credit_date: None,
+            total: s("(35.00)"),
+            names_invoice_number: None,
+        }]);
+        let (draft, checks) = interpret(&mixed, &[1, 2]);
+        assert_eq!(draft.total_cents, Some(45_900));
+        let failed: Vec<_> = checks.iter().filter(|c| !c.ok).collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].check, "credit_memo_pages");
+        for detail in ["page 2", "CM-1108", "$35.00"] {
+            assert!(failed[0].detail.contains(detail), "{failed:?}");
+        }
+
+        // 5. Credit memo group validation rejects empty, out-of-range, and duplicate pages.
+        let mut bad_cm = stmt_plus_credit.clone();
+        bad_cm.credit_memos = Some(vec![ReadCreditMemo {
+            pages: vec![],
+            credit_number: s("CM-1"),
+            credit_date: None,
+            total: s("(10.00)"),
+            names_invoice_number: None,
+        }]);
+        assert!(credit_memos(&bad_cm, &[1, 2, 3]).is_err());
+
+        bad_cm.credit_memos = Some(vec![ReadCreditMemo {
+            pages: vec![9],
+            credit_number: s("CM-1"),
+            credit_date: None,
+            total: s("(10.00)"),
+            names_invoice_number: None,
+        }]);
+        assert!(credit_memos(&bad_cm, &[1, 2, 3]).is_err());
+
+        bad_cm.credit_memos = Some(vec![
+            ReadCreditMemo {
+                pages: vec![3],
+                credit_number: s("CM-1"),
+                credit_date: None,
+                total: s("(10.00)"),
+                names_invoice_number: None,
+            },
+            ReadCreditMemo {
+                pages: vec![3],
+                credit_number: s("CM-2"),
+                credit_date: None,
+                total: s("(20.00)"),
+                names_invoice_number: None,
+            },
+        ]);
+        assert!(credit_memos(&bad_cm, &[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn page_rules_refuse_credit_memo_like_invoice_and_other() {
+        assert!(!PageKind::CreditMemo.is_rule_kind());
+        let err = PageKind::parse_rule_kind("credit_memo").unwrap_err();
+        assert!(
+            err.contains("page rules can't hide credit_memo pages"),
+            "{err}"
+        );
+
+        use crate::pages::PageRef;
+        let arr = vec![
+            PageRef {
+                source: None,
+                page: 1,
+                rotation: 0,
+                hidden: false,
+            },
+            PageRef {
+                source: None,
+                page: 2,
+                rotation: 0,
+                hidden: false,
+            },
+        ];
+        let kinds = vec![
+            PageClassification {
+                page: 1,
+                kind: PageKind::Invoice,
+            },
+            PageClassification {
+                page: 2,
+                kind: PageKind::CreditMemo,
+            },
+        ];
+        assert_eq!(
+            pages_to_hide_by_rules(&arr, &kinds, &[PageKind::CreditMemo], &[], &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn old_stored_answers_and_drafts_without_credit_fields_still_parse() {
+        let old_read: Read = serde_json::from_value(json!({
+            "kind": "invoice",
+            "vendor_name": "Amber Thistle Supply",
+            "vendor_email": "accounts@amber-thistle.example",
+            "vendor_address": null,
+            "account_number": "004417",
+            "invoice_number": "189727",
+            "invoice_date": "2026-11-01",
+            "due_date": "2026-12-01",
+            "terms": null,
+            "currency": "USD",
+            "po_number": null,
+            "subtotal": "425.00",
+            "tax": "34.00",
+            "total": "$459.00",
+            "lines": [],
+            "notes": null
+        }))
+        .unwrap();
+        assert_eq!(old_read.credit_memos, None);
+        assert_eq!(old_read.page_kinds, None);
+
+        let old_draft: Draft = serde_json::from_value(json!({
+            "kind": "statement",
+            "vendor_name": "Acme Supply",
+            "vendor_email": null,
+            "account_number": "A-7781",
+            "invoice_number": null,
+            "invoice_date": null,
+            "due_date": null,
+            "currency": null,
+            "po_number": null,
+            "subtotal_cents": null,
+            "tax_cents": null,
+            "total_cents": 8725,
+            "lines": [],
+            "notes": null
+        }))
+        .unwrap();
+        assert!(old_draft.credit_drafts.is_empty());
+
+        // Both v1 and v2 schemas include credit_memo in page_kinds and strict credit_memos.
+        for (label, s) in [("v1", schema()), ("v2", schema_v2())] {
+            let pk_enum = s["properties"]["page_kinds"]["items"]["properties"]["kind"]["enum"]
+                .as_array()
+                .unwrap();
+            assert!(
+                pk_enum.contains(&json!("credit_memo")),
+                "{label} page_kinds missing credit_memo"
+            );
+            let cm = &s["properties"]["credit_memos"]["items"];
+            assert_eq!(cm["additionalProperties"], false, "{label}");
+            assert_eq!(
+                cm["required"].as_array().unwrap().len(),
+                cm["properties"].as_object().unwrap().len(),
+                "{label}"
+            );
+            assert!(
+                s["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("credit_memos")),
+                "{label} missing credit_memos in required"
+            );
+        }
     }
 }

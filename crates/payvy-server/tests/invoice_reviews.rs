@@ -341,7 +341,7 @@ async fn changed_pages_and_removed_source_rows_cannot_sneak_through() {
     let who = person("reviewer");
     let raw = json!({"kind":"invoice","vendor_name":"Review vendor","invoice_number":"R-1","invoice_date":"2026-11-11","currency":"USD","total":"90.00","lines":[{"description":"Service","amount":"100.00"},{"description":"Discount","amount":"-10.00"}]});
     let read: payvy_domain::extraction::Read = serde_json::from_value(raw.clone()).unwrap();
-    let (draft, checks) = payvy_domain::extraction::interpret(&read);
+    let (draft, checks) = payvy_domain::extraction::interpret(&read, &[1]);
     let mut tx = db.state.store.begin(who.org_id).await.unwrap();
     let ex = payvy_store::insert_extraction(
         &mut tx,
