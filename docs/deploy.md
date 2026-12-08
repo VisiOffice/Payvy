@@ -104,6 +104,12 @@ and uses no repository secrets.
   fake model and banks. On failure the HTML report, traces and
   the server log are uploaded as the `playwright-report` artifact.
 
+`.github/workflows/release-image.yml` builds and publishes multi-arch (`linux/amd64`,
+`linux/arm64`) release images to `ghcr.io/visioffice/payvy` on pushed `v*.*.*` tags or manual
+`workflow_dispatch`, using only `GITHUB_TOKEN` (no repository secrets). Pull requests touching
+`Dockerfile`, `.dockerignore` or the workflow itself run a `linux/amd64` build check without
+pushing.
+
 ## How the API runs
 
 - **App:** the `app` target of the `Dockerfile`, read-only with no capabilities. It applies
@@ -175,3 +181,36 @@ and uses no repository secrets.
 7. Paying through Mercury: in direct mode, add 5.78.94.150 to the token's IP allowlist; request
    mode needs none. `PAYVY_OUTBOUND_IP` in `config/deploy.yml` shows that address in
    Settings → Bank; keep the two in step if the host moves. Connect with `bank.connect` (see `docs/payments.md`).
+
+## Self-hosting with the container image
+
+Released images are published to GitHub Container Registry for `linux/amd64` and `linux/arm64`
+from the repository's [`Dockerfile`](../Dockerfile):
+
+```bash
+docker pull ghcr.io/visioffice/payvy:X.Y.Z
+docker run --rm --env-file .env -p 127.0.0.1:7430:7430 ghcr.io/visioffice/payvy:X.Y.Z
+```
+
+- **Tags and version pinning:** stable releases publish `X.Y.Z`, `X.Y`, and `latest`; pre-releases
+  (tags with a `-` suffix) publish only their exact version and do not move `X.Y` or `latest`.
+  `latest` always points to the newest stable release. Pin an explicit `X.Y.Z` tag in production:
+  Payvy is pre-1.0 and database migrations only go forward. Back up Postgres before upgrading.
+- **Startup and migrations:** the image runs `payvy serve`, applies Postgres migrations
+  automatically at startup, serves the built web app from `/usr/share/payvy/web`, and listens on
+  `0.0.0.0:7430` (`PAYVY_BIND` and `PAYVY_WEB_DIR` are already set in the image). Put a TLS
+  reverse proxy in front of port `7430`. One-off CLI commands run directly against the image
+  (for example, `docker exec <container> payvy person add --email you@example.com --name You --actor you --roles admin`).
+- **Environment variables:** `DATABASE_URL` and `PAYVY_API_KEY` are required to start. Use a
+  non-superuser Postgres role (such as `deploy/postgres-init/01-app-role.sh` creates) so row-level
+  security is enforced. Set `PAYVY_PUBLIC_URL` for web sign-in and `PAYVY_S3_*` for document
+  storage. See [`.env.example`](../.env.example) for the complete list of variables and optional
+  integrations (mail, document reading, banks, inbound email).
+- **Compose example:** [`docs/docker-compose.self-host.yml`](docker-compose.self-host.yml) wires
+  the released image to Postgres (with the non-superuser `payvy` role) and SeaweedFS for local
+  S3-compatible storage. The root `docker-compose.yml` remains for local development.
+- **Provenance verification:** published multi-arch images include GitHub build provenance
+  attestations that can be checked with
+  `gh attestation verify oci://ghcr.io/visioffice/payvy:X.Y.Z --owner VisiOffice`.
+- **Building from source:** building locally with `docker build -t payvy .` using the repository's
+  `Dockerfile` continues to work unchanged.
