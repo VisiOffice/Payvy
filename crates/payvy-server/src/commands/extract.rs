@@ -4,7 +4,6 @@
 //! person or agent calls `bill.create`, quoting the extraction.
 
 use payvy_domain::bills::invoice_key;
-use payvy_domain::documents as doc_rules;
 use payvy_domain::extraction::{self as rules, Check, Draft, VendorMatch};
 use payvy_domain::invoice_evidence as evidence;
 use payvy_store::{self as store, ActorKind, Extraction, ExtractionRead, NewExtraction};
@@ -53,9 +52,10 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     // document's when that isn't all of them (docs/document-pages.md). The
     // reading records the arrangement it was made under, so a later change
     // marks it out of date.
-    let arrangement_version = super::documents::current_arrangement(cx, doc.id)
-        .await?
-        .map_or(0, |a| a.version);
+    let arrangement = super::documents::current_arrangement(cx, doc.id).await?;
+    let arrangement_version = arrangement.as_ref().map_or(0, |a| a.version);
+    let originals =
+        super::reading_files::ReadingFiles::capture(cx, &doc, arrangement.as_ref()).await?;
     let (doc_pages, hint) = super::documents::pages_to_read(cx, &doc).await?;
     let selected_pages: Vec<u32> = hint.clone().unwrap_or_else(|| doc_pages.clone());
     if cx.preview {
@@ -92,16 +92,15 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     let mut vendor_reference_page = None;
     let actor_kind = cx.actor.kind;
     let read: Result<_, String> = async {
-        let bytes = storage
-            .get(&doc.storage_key)
-            .await
-            .map_err(|e| format!("couldn't fetch the file: {e:#}"))?;
-        let kind = doc_rules::check(&bytes).map_err(|e| e.to_string())?;
         if v2 && (selected_pages.is_empty() || selected_pages.len() > 24) {
             return Err(
                 "Extraction v2 supports at most 24 selected pages. Split only at verified invoice boundaries; keep a single longer invoice intact for manual review. Automatic page batching is not available yet.".into(),
             );
         }
+
+        let files = originals.fetch(storage).await?;
+        let (bytes, kind) = &files[0];
+        let text = || originals.source_text(&files, &selected_pages);
 
         // Write a durable attempt row before calling the provider so usage and
         // cost survive parse/validation failures or downstream DB failures.
@@ -131,17 +130,21 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
             id
         };
 
+        let read = async {
+            if let Some(manifest) = originals.manifest() {
+                extractor.read_files_tracked(&files, &manifest, v2).await
+            } else if v2 {
+                extractor.read_pages_v2_tracked(bytes, *kind, &selected_pages).await
+            } else {
+                extractor.read_pages_tracked(bytes, *kind, hint.as_deref()).await
+            }
+        };
         let attempt = if v2 {
-            let (attempt, pages) = tokio::join!(
-                extractor.read_pages_v2_tracked(&bytes, kind, &selected_pages),
-                crate::source_text::read(&bytes, kind, &selected_pages)
-            );
+            let (attempt, pages) = tokio::join!(read, text());
             source_pages = pages;
             attempt
         } else {
-            extractor
-                .read_pages_tracked(&bytes, kind, hint.as_deref())
-                .await
+            read.await
         };
 
         let err_msg = attempt.outcome.fixed_error_message();
@@ -187,7 +190,7 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
         if !v2
             && let Some(quote) = out.read.vendor_reference.as_deref().filter(|s| !s.trim().is_empty())
         {
-            vendor_reference_page = crate::source_text::read(&bytes, kind, &selected_pages)
+            vendor_reference_page = text()
                 .await
                 .into_iter()
                 .find(|p| evidence::quote_located(quote, Some(p.page), std::slice::from_ref(p)));
@@ -217,6 +220,9 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
         "schema_hash":hex::encode(Sha256::digest(serde_json::to_vec(&if v2 {rules::schema_v2()}else{rules::schema()}).unwrap())),
         "source_sha256":doc.sha256,"selected_pages":selected_pages,"arrangement_version":arrangement_version,
         "started_at":started_at,"completed_at":(cx.clock)(),"duration_ms":timer.elapsed().as_millis(),"stale":stale});
+    if let Some(files) = originals.provenance() {
+        analysis["source_files"] = files;
+    }
     if let Some(page) = vendor_reference_page {
         analysis["vendor_reference_page"] = json!(page);
     }
@@ -593,19 +599,31 @@ pub(super) async fn apply_page_rules(
 
 /// Pages a person previously restored on this document, from its
 /// `document.arranged` history.
-async fn pages_restored_by_person(
+pub(super) async fn pages_restored_by_person(
     cx: &mut Cx<'_>,
     document_id: Uuid,
 ) -> Result<Vec<u32>, CommandError> {
     let events = store::list_events_filtered(
         &mut cx.tx,
         Some(document_id),
-        &["document.arranged".to_owned()],
+        &[
+            "document.arranged",
+            "document.merged",
+            "document.split_from",
+            "document.unsplit",
+        ]
+        .map(str::to_owned),
         500,
     )
     .await?;
     let mut restored = Vec::new();
     for ev in events {
+        if ev.kind != "document.arranged" {
+            if let Some(pages) = ev.payload["restored_pages"].as_array() {
+                restored.extend(pages.iter().filter_map(|p| u32::try_from(p.as_u64()?).ok()));
+            }
+            continue;
+        }
         let is_person = match ev.payload["actor_kind"].as_str() {
             Some("person") => true,
             Some(_) => false,

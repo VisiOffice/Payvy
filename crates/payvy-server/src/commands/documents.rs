@@ -16,6 +16,8 @@ use super::{CommandError, Cx, text};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upload {
+    #[serde(default)]
+    supporting: bool,
     filename: String,
     content_base64: String,
 }
@@ -27,7 +29,12 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
     let kind = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
     let filename = rules::clean_filename(&input.filename);
     match receive(cx, bytes, kind, &filename, None).await? {
-        Received::New(doc) => Ok(json!(doc)),
+        Received::New(doc) => {
+            if input.supporting {
+                store::mark_supporting_upload(&mut cx.tx, doc.id).await?;
+            }
+            Ok(json!(doc))
+        }
         Received::AlreadyHere(existing) => Err(already_here(&existing)),
     }
 }
@@ -105,6 +112,11 @@ pub(super) fn where_is(existing: &store::Document) -> String {
     let place = match (existing.status.as_str(), existing.bill_id) {
         ("filed", Some(bill)) => format!("filed with bill {bill}"),
         ("split", _) => "split into other documents".to_owned(),
+        ("supporting", _) => "filed as a supporting document".to_owned(),
+        ("merged", _) => format!(
+            "merged into document {}",
+            existing.merged_into.expect("merged document has a target")
+        ),
         (status, _) => format!("in {status}"),
     };
     format!("document {} ({}), {place}", existing.id, existing.filename)
@@ -119,9 +131,9 @@ pub struct List {
 
 pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
     let status = input.status.unwrap_or_else(|| "inbox".into());
-    if !["inbox", "filed", "trashed", "split"].contains(&status.as_str()) {
+    if !["inbox", "filed", "trashed", "split", "supporting", "merged"].contains(&status.as_str()) {
         return Err(CommandError::Invalid(
-            "status is inbox, filed, trashed or split".into(),
+            "status is inbox, filed, trashed, supporting, merged or split".into(),
         ));
     }
     let limit = input.limit.unwrap_or(100).clamp(1, 500);
@@ -135,23 +147,24 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         .iter()
         .map(|d| {
             let mut v = json!(d);
+            let arrangement = arrangements.iter().find(|a| a.document_id == d.id);
+            v["version"] = json!(arrangement.map_or(0, |a| a.version));
             v["split_from"] = split_from(d, &names);
             v["reading"] = readings
                 .iter()
                 .find(|r| r.document_id == d.id)
                 .map_or(Value::Null, super::extract::glance);
-            let cover = arrangements
-                .iter()
-                .find(|a| a.document_id == d.id)
+            let cover = arrangement
                 .and_then(|a| a.pages.iter().find(|p| !p.hidden).copied())
                 .unwrap_or(PageRef {
+                    source: None,
                     page: 1,
                     rotation: 0,
                     hidden: false,
                 });
             // The first page a person would see, for a thumbnail
             // (GET /api/documents/{id}/cover?page=).
-            v["cover"] = json!({ "page": cover.page, "rotation": cover.rotation });
+            v["cover"] = json!({ "page": cover.source.map_or(cover.page, |s|s.page), "document_id":cover.source.map(|s|s.document_id).unwrap_or(d.id), "rotation": cover.rotation });
             v
         })
         .collect();
@@ -183,7 +196,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
 }
 
 /// The document, its pages, every reading and its history.
-async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Value, CommandError> {
+pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Value, CommandError> {
     let url = cx.storage()?.download_url(&doc.storage_key);
     let count = page_count(cx, &doc).await?;
     let versions = store::document_arrangements(&mut cx.tx, doc.id).await?;
@@ -219,9 +232,12 @@ async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Value, CommandE
         })
         .collect();
     let current_arrangement = arranged(versions.first(), count);
+    let sources = source_files(cx, &doc, current_arrangement.as_deref(), true).await?;
+    let can_unmerge = super::document_merge::can_undo(cx, &doc, &versions, count).await?;
     let effective_page_kinds = latest_page_kinds(current_arrangement.as_deref(), &extraction_rows);
     let rule_hidden = rule_hidden_pages(current_arrangement.as_deref(), &history);
     let pages = json!({
+        "sources":sources,
         "count": count,
         "version": version,
         "arrangement_id": versions.first().map(|a| a.id),
@@ -234,11 +250,37 @@ async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Value, CommandE
     });
     let bill_batch = super::bill_batches::latest(cx, doc.id).await?;
     Ok(
-        json!({ "document": doc, "download_url": url, "download_url_expires_in_seconds": 900,
+        json!({ "document": doc, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "download_url": url, "download_url_expires_in_seconds": 900,
                "pages": pages, "extractions": extractions, "history": history,
                "split_from": split_from(&doc, &names), "split_into": split_into,
-               "bill_batch": bill_batch }),
+               "can_unmerge":can_unmerge,"bill_batch": bill_batch }),
     )
+}
+
+/// Original files named by a multi-file view. Reads use the same tenant scope as the document.
+async fn source_files(
+    cx: &mut Cx<'_>,
+    doc: &store::Document,
+    pages: Option<&[PageRef]>,
+    downloads: bool,
+) -> Result<Value, CommandError> {
+    let mut ids: Vec<_> = pages
+        .iter()
+        .flat_map(|ps| ps.iter())
+        .filter_map(|p| p.source.map(|s| s.document_id))
+        .collect();
+    let mut files = serde_json::Map::new();
+    if !ids.is_empty() {
+        ids.push(doc.id);
+        for d in store::page_sources(&mut cx.tx, &ids).await? {
+            let mut file = json!({"filename":d.filename,"content_type":d.content_type});
+            if downloads {
+                file["download_url"] = json!(cx.storage()?.download_url(&d.storage_key));
+            }
+            files.insert(d.id.to_string(), file);
+        }
+    }
+    Ok(Value::Object(files))
 }
 
 /// The pages as an arrangement shows them; the original's when there is
@@ -313,7 +355,10 @@ fn latest_page_kinds(
 }
 
 /// Currently hidden pages whose most recent hide came from a vendor page rule.
-fn rule_hidden_pages(arrangement: Option<&[PageRef]>, history: &[store::Event]) -> Vec<Value> {
+pub(super) fn rule_hidden_pages(
+    arrangement: Option<&[PageRef]>,
+    history: &[store::Event],
+) -> Vec<Value> {
     let Some(arrangement) = arrangement else {
         return Vec::new();
     };
@@ -321,7 +366,20 @@ fn rule_hidden_pages(arrangement: Option<&[PageRef]>, history: &[store::Event]) 
     for p in arrangement.iter().filter(|p| p.hidden) {
         // History is newest first; the most recent `hidden` change for this
         // page determines whether it is currently hidden by a rule or by hand.
-        for ev in history.iter().filter(|e| e.kind == "document.arranged") {
+        for ev in history {
+            if ev.kind == "document.merged"
+                && let Some(entry) = ev.payload["rule_hidden"].as_array().and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry["page"].as_u64() == Some(u64::from(p.page)))
+                })
+            {
+                out.push(entry.clone());
+                break;
+            }
+            if ev.kind != "document.arranged" {
+                continue;
+            }
             let hid_this = ev.payload["changes"].as_array().is_some_and(|changes| {
                 changes.iter().any(|c| {
                     c["change"].as_str() == Some("hidden")
@@ -359,6 +417,11 @@ pub(super) async fn lock(
     cx: &mut Cx<'_>,
     doc: &store::Document,
 ) -> Result<Option<String>, CommandError> {
+    if let Some(target) = doc.merged_into {
+        return Ok(Some(format!(
+            "Its pages were merged into document {target}"
+        )));
+    }
     if doc.status == "trashed" {
         return Ok(Some(
             "This document was set aside as not a bill, so its pages can't change".into(),
@@ -399,7 +462,7 @@ pub struct Arrange {
 
 /// Sets the order, rotation and hidden pages of a document in one change,
 /// as a new version of its arrangement. The file itself never changes.
-pub async fn arrange(cx: &mut Cx<'_>, input: Arrange) -> Result<Value, CommandError> {
+pub async fn arrange(cx: &mut Cx<'_>, mut input: Arrange) -> Result<Value, CommandError> {
     let doc = store::get_document(&mut cx.tx, input.document_id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
@@ -425,6 +488,15 @@ pub async fn arrange(cx: &mut Cx<'_>, input: Arrange) -> Result<Value, CommandEr
     let old = arranged(current, Some(count)).unwrap_or_default();
     pages::validate_within(&input.pages, &old, count)
         .map_err(|e| CommandError::Invalid(e.to_string()))?;
+    for p in &mut input.pages {
+        let source = old.iter().find(|c| c.page == p.page).and_then(|c| c.source);
+        if p.source.is_some() && p.source != source {
+            return Err(CommandError::Invalid(
+                "A page’s original file and page number cannot change".into(),
+            ));
+        }
+        p.source = source;
+    }
     let changes = pages::changes(&old, &input.pages);
     if changes.is_empty() {
         return Err(CommandError::Conflict(
@@ -610,12 +682,14 @@ pub(super) async fn pinned(
         ),
         None => None,
     };
+    let pages = arranged(row.as_ref(), count);
     Ok(json!({
+        "sources":source_files(cx,doc,pages.as_deref(),false).await?,
         "document_id": doc.id,
         "arrangement_id": arrangement_id,
         "version": row.as_ref().map_or(0, |a| a.version),
         "count": count,
-        "pages": arranged(row.as_ref(), count),
+        "pages": pages,
     }))
 }
 
@@ -655,6 +729,11 @@ pub(super) async fn split_pages(
 ) -> Result<Vec<store::Document>, CommandError> {
     if let Some(reason) = lock(cx, doc).await? {
         return Err(CommandError::Conflict(reason));
+    }
+    if doc.status == "supporting" {
+        return Err(CommandError::Conflict(
+            "Detach this supporting document before splitting its pages".into(),
+        ));
     }
     let count = page_count(cx, doc).await?.ok_or_else(|| {
         CommandError::Conflict(
@@ -709,6 +788,7 @@ pub(super) async fn split_pages(
     )
     .await?;
 
+    let restored = super::extract::pages_restored_by_person(cx, doc.id).await?;
     let mut created = Vec::with_capacity(split.parts.len());
     for (part, numbers) in split.parts.iter().zip(&moved) {
         let filename = pages::part_filename(&doc.filename, numbers);
@@ -728,7 +808,7 @@ pub(super) async fn split_pages(
             "document.split_from",
             new.id,
             json!({ "document_id": new.id, "source_id": doc.id, "source_filename": doc.filename,
-                    "pages": numbers, "arrangement_id": first.id,
+                    "pages": numbers, "restored_pages": numbers.iter().filter(|p| restored.contains(p)).collect::<Vec<_>>(), "arrangement_id": first.id,
                     "summary": format!("split this from {} ({})", doc.filename, pages::describe_pages(numbers)) }),
         )
         .await?;
@@ -792,11 +872,21 @@ pub async fn unsplit(cx: &mut Cx<'_>, input: Unsplit) -> Result<Value, CommandEr
             "this document wasn't split from another, so there is nothing to undo".into(),
         ));
     };
+    if doc.merged_into.is_some() || store::last_merge(&mut cx.tx, doc.id).await?.is_some() {
+        return Err(CommandError::Conflict(
+            "Undo the merge before undoing this split".into(),
+        ));
+    }
     match (doc.status.as_str(), doc.bill_id) {
         (_, Some(bill)) => {
             return Err(CommandError::Conflict(format!(
                 "this document is filed with bill {bill}, so its pages stay with it"
             )));
+        }
+        ("supporting", _) => {
+            return Err(CommandError::Conflict(
+                "Detach this supporting document before undoing its split".into(),
+            ));
         }
         ("trashed", _) => {
             return Err(CommandError::Conflict(
@@ -813,6 +903,11 @@ pub async fn unsplit(cx: &mut Cx<'_>, input: Unsplit) -> Result<Value, CommandEr
     let source = store::get_document(&mut cx.tx, source_id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
+    if source.status == "supporting" {
+        return Err(CommandError::Conflict(
+            "Detach the supporting document before returning pages to it".into(),
+        ));
+    }
     if source.status != "split"
         && let Some(reason) = lock(cx, &source).await?
     {
@@ -861,11 +956,12 @@ pub async fn unsplit(cx: &mut Cx<'_>, input: Unsplit) -> Result<Value, CommandEr
     if source.status == "split" {
         store::set_split(&mut cx.tx, source.id, false).await?;
     }
+    let restored = super::extract::pages_restored_by_person(cx, doc.id).await?;
     let summary = format!("took back {described} from {}", doc.filename);
     cx.emit(
         "document.unsplit",
         source.id,
-        json!({ "document_id": source.id, "from_document_id": doc.id, "pages": numbers,
+        json!({ "document_id": source.id, "from_document_id": doc.id, "pages": numbers, "restored_pages":numbers.iter().filter(|p|restored.contains(p)).collect::<Vec<_>>(),
                 "arrangement_id": row.id, "version": row.version, "previous_version": source_version,
                 "summary": summary }),
     )

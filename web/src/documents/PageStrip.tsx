@@ -89,7 +89,7 @@ export function PageStrip({
   onPick?: (page: number) => void;
 }) {
   const can = useCan();
-  const loaded = useDocumentPages(documentId, contentType);
+  const loaded = useDocumentPages(documentId, contentType, pages.arrangement, pages.sources);
   const toast = useToast();
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState<number | null>(null);
@@ -264,6 +264,9 @@ export function PageStrip({
                   />
                 )}
               </div>
+              {pages.sources?.[p.source?.document_id ?? documentId] && <small>
+                {pages.sources[p.source?.document_id ?? documentId]!.filename} · page {p.source?.page ?? p.page}
+              </small>}
               {picking && !p.hidden && visiblePages.length > 1 ? (
                 <div className="payvy-page-thumb-pick">
                   <CheckboxInput

@@ -184,3 +184,61 @@ test('pages can be arranged on a phone, inside the original document tab', async
   await expect.poll(() => shown(page)).toEqual([2, 1, 3]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test('supporting files sit beside an approved invoice and can go back to the inbox', async ({ page }) => {
+  await page.goto('/inbox');
+  const source = await threePages('approved-source');
+  await threePages('delivery-ticket');
+  const v = await approvedVendor(page, 'Supporting documents test');
+  const { bill } = await agent<{ bill: { id: string } }>('bill.create', {
+    vendor_id: v, invoice_number: 'SUPPORT', invoice_date: '2026-11-01', amount_cents: 9000, document_id: source,
+  });
+  await personCommand(page, 'bill.approve', { bill_id: bill.id });
+  await page.goto(`/bills/${bill.id}`);
+  const section = page.getByRole('region', { name: 'Supporting documents' });
+  await section.getByRole('button', { name: 'Add supporting document' }).click();
+  await section.getByRole('button', { name: /^Document from inbox/ }).click();
+  await page.getByRole('option', { name: 'acme-delivery-ticket.pdf', exact: true }).click();
+  await section.getByLabel('Note').fill('Delivered in full');
+  await section.getByRole('button', { name: 'Attach document', exact: true }).click();
+  await expect(section.getByText('Delivered in full')).toBeVisible();
+  await section.getByRole('link', { name: 'acme-delivery-ticket.pdf' }).click();
+  await expect(page.getByRole('link', { name: 'Open the bill this supports' })).toHaveAttribute('href', `/bills/${bill.id}`);
+  await page.getByRole('link', { name: 'Open the bill this supports' }).click();
+  await section.getByRole('button', { name: 'Return to inbox' }).click();
+  await expect(section.getByText('acme-delivery-ticket.pdf')).toHaveCount(0);
+  await section.getByRole('button', { name: 'Add supporting document' }).click();
+  await section.locator('input[type=file]').setInputFiles({
+    name: 'signed-ticket.pdf', mimeType: 'application/pdf', buffer: pdfPages([['Signed delivery record']]),
+  });
+  await expect(section.getByRole('link', { name: 'signed-ticket.pdf' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Activity' }).click();
+  await expect(page.getByText('Attached supporting document acme-delivery-ticket.pdf')).toBeVisible();
+  await expect(page.getByText('Returned supporting document acme-delivery-ticket.pdf to the inbox')).toBeVisible();
+});
+
+test('merge two inbox scans, read both and create one bill', async ({ page }) => {
+  await vendor('Joined Scans');
+  const upload = (filename: string, lines: string[]) => agent<{id: string}>('document.upload', {
+    filename, content_base64: pdfPages([lines]).toString('base64'),
+  });
+  const head = await upload('invoice-header.pdf', ['Joined Scans', 'MERGE-155', '2026-11-03']);
+  const tail = await upload('invoice-total.pdf', ['Service', 'Final charge 42.00']);
+  await page.goto('/inbox');
+  await page.getByRole('button', { name: 'Merge documents' }).click();
+  await page.getByRole('button', { name: /^First document/ }).click();
+  await page.getByRole('option', { name: 'invoice-header.pdf', exact: true }).click();
+  await page.getByRole('button', { name: /^Append pages from/ }).click();
+  await page.getByRole('option', { name: 'invoice-total.pdf', exact: true }).click();
+  await page.getByRole('button', { name: 'Merge pages' }).click();
+  await expect(page).toHaveURL(new RegExp(`/inbox/${head.id}$`));
+  await expect(page.getByRole('button', { name: 'Undo merge' })).toBeVisible();
+  await expect(strip(page).getByText('invoice-total.pdf · page 1')).toBeVisible();
+  await page.getByRole('button', { name: 'Read it', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: 'Amount Required', exact: true })).toHaveValue('42.00');
+  await page.getByRole('button', {name:'Create bill',exact:true}).click();
+  await expect(page).toHaveURL(/\/bills\//);
+  await expect.poll(() => shown(page)).toEqual([1, 2]);
+  const bill = await agent<{arrangement:{pages:{source?:{document_id:string}}[]}}>('bill.get', {bill_id:page.url().split('/').pop()});
+  expect(bill.arrangement.pages[1]?.source?.document_id).toBe(tail.id);
+});

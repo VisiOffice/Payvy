@@ -2003,6 +2003,7 @@ mod tests {
     fn pages_to_hide_by_rules_covers_full_decision_table() {
         use crate::pages::PageRef;
         let p = |page: u32, hidden: bool| PageRef {
+            source: None,
             page,
             rotation: 0,
             hidden,

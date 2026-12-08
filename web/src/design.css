@@ -160,7 +160,8 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-drop-overlay p { margin: 0; color: var(--color-text-secondary); font-size: 13px; }
 .payvy-documents-toolbar, .payvy-documents-search, .payvy-documents-actions { display: flex; align-items: center; gap: 12px; }
 .payvy-documents-toolbar { justify-content: space-between; flex-wrap: wrap; }
-.payvy-documents-actions { margin-left: auto; }
+.payvy-documents-actions { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+.payvy-merge-panel { flex: 1 1 100%; order: 10; }
 .payvy-documents-search { width: 280px; }
 .payvy-document-list, .payvy-document-list-loading { border: 1px solid var(--color-border); background: var(--color-background-card); border-radius: 10px; overflow: hidden; }
 .payvy-document-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px; }
@@ -307,7 +308,9 @@ body { -webkit-font-smoothing: antialiased; }
 }
 @media (max-width: 640px) {
   .payvy-documents-actions { width: 100%; margin-left: 0; }
-  .payvy-documents-search { width: auto; flex: 1; min-width: 0; }
+  .payvy-documents-search { width: auto; flex: 1 1 100%; min-width: 0; }
+  .payvy-documents-actions { justify-content: flex-start; }
+  .payvy-merge-panel .payvy-merge-fields { flex-direction: column; align-items: stretch; }
   .payvy-documents-table th:nth-child(2), .payvy-documents-table td:nth-child(2), .payvy-documents-table th:nth-child(4), .payvy-documents-table td:nth-child(4) { display: none; }
   .payvy-documents-table th:first-child { width: 72%; }
   .payvy-documents-table th:nth-child(3) { width: 28%; }

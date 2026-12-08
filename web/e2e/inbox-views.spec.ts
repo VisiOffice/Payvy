@@ -51,7 +51,7 @@ test('the inbox shows what was read, as a table or a board, switched with T and 
   await page.getByLabel('Search documents').fill('');
   await page.locator('body').click({ position: { x: 5, y: 5 } });
   await page.keyboard.press('b');
-  for (const lane of ['Reading', 'Needs you', 'Ready to create', 'Became bills']) {
+  for (const lane of ['Reading', 'Needs you', 'Ready to create', 'Filed']) {
     await expect(page.getByRole('region', { name: lane })).toBeVisible();
   }
   const card = page.getByRole('listitem').filter({ has: page.getByRole('link', { name: 'inbox-views-sr-7781.pdf', exact: true }) });

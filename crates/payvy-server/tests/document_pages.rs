@@ -640,3 +640,9 @@ async fn a_reading_from_before_the_pages_changed_is_out_of_date() {
     assert_eq!(d["extractions"][1]["out_of_date"], true);
     db.drop().await;
 }
+
+#[path = "document_pages/merge.rs"]
+mod merge;
+
+#[path = "document_pages/supporting.rs"]
+mod supporting;

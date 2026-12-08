@@ -11,7 +11,8 @@ export interface Doc {
   size_bytes: number;
   source: string;
   /** split: every page moved to other documents. */
-  status: 'inbox' | 'filed' | 'trashed' | 'split';
+  status: 'inbox' | 'filed' | 'trashed' | 'split' | 'supporting' | 'merged';
+  merged_into: string | null;
   bill_id: string | null;
   trashed_reason: string | null;
   received_at: string;
@@ -144,6 +145,8 @@ export interface ExtractionSummary {
 
 export interface DocumentDetail {
   document: Doc;
+  can_unmerge: boolean;
+  supports_bill_id: string | null;
   pages: Pages;
   /** Newest first. */
   extractions: ExtractionSummary[];

@@ -1,3 +1,4 @@
+import { MergeDocuments } from '../documents/MergeDocuments';
 import { Allowed, useCan } from '../permissions';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -12,16 +13,15 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { Page } from '../Page';
 import { run } from '../api/client';
 import { useSession } from '../session';
-import type { Doc } from '../documents/types';
 import { InboxBoard, InboxSide, InboxTable, typing, useInboxView, type Row, type View } from '../documents/InboxViews';
 import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { readWithin } from '../documents/Loading';
 import { ACCEPT, base64, chosen } from '../documents/upload';
 import { ReaderLocked } from '../documents/ReaderLocked';
 
-type Status = Doc['status'];
+type Status = 'inbox' | 'filed' | 'trashed';
 const STATUS_KEY: Record<string, Status> = { r: 'inbox', f: 'filed', n: 'trashed' };
-const LABEL: Record<Status, string> = { inbox: 'To review', filed: 'Filed', trashed: 'Not bills', split: 'Split' };
+const LABEL: Record<Status, string> = { inbox: 'To review', filed: 'Filed', trashed: 'Not bills' };
 /**
  * True while files are dragged over the window and this page will take them.
  * The listeners stay up either way: a file drag is always cancelled, so the
@@ -231,6 +231,7 @@ export function Documents() {
       </div>
       <div className="payvy-documents-actions">
         <div className="payvy-documents-search"><TextInput label="Search documents" isLabelHidden placeholder="Search vendors, invoices, files…" value={search} onChange={setSearch} /></div>
+        {status === 'inbox' && docs && <Allowed command="document.merge"><MergeDocuments docs={docs} reload={() => load(true)} /></Allowed>}
         <Allowed command="document.upload"><AddInvoices busy={!!uploading} onFiles={(files) => accept.current(files)} /></Allowed>
         <Button label="Refresh" variant="ghost" onClick={refresh} />
       </div>

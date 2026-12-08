@@ -5716,6 +5716,9 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         }));
     };
 
+    let arrangement = super::documents::current_arrangement(cx, doc.id).await?;
+    let originals =
+        super::reading_files::ReadingFiles::capture(cx, &doc, arrangement.as_ref()).await?;
     let (doc_pages, hint) = super::documents::pages_to_read(cx, &doc).await?;
     let stored_reading = super::extract::bill_reading(cx, &bill).await?;
     let reading_id = stored_reading.as_ref().map(|(_, ex)| ex.id);
@@ -5744,7 +5747,13 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         }));
     }
 
-    let context = build_locate_context(hint.as_deref(), &active_pos, &grounded_examples);
+    let context = match originals.manifest() {
+        Some(manifest) => format!(
+            "{manifest}\n\n{}",
+            build_locate_context(None, &active_pos, &grounded_examples)
+        ),
+        None => build_locate_context(hint.as_deref(), &active_pos, &grounded_examples),
+    };
     let actor_kind = cx.actor.kind;
 
     // Release DB locks before external storage/OCR/model HTTP calls.
@@ -5754,18 +5763,12 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
 
     let mut source_pages = stored_source_pages;
     let locate_res: Result<payvy_extract::LocateOutput, String> = async {
-        let bytes = storage
-            .get(&doc.storage_key)
-            .await
-            .map_err(|e| format!("couldn't fetch the file: {e:#}"))?;
-        let kind = payvy_domain::documents::check(&bytes).map_err(|e| e.to_string())?;
+        let files = originals.fetch(storage).await?;
         if source_pages.is_empty() {
-            let pages = if doc_pages.is_empty() {
-                vec![1]
-            } else {
-                doc_pages.clone()
-            };
-            source_pages = crate::source_text::read(&bytes, kind, &pages).await;
+            let pages = hint.as_deref().unwrap_or(&doc_pages);
+            source_pages = originals
+                .source_text(&files, if pages.is_empty() { &[1] } else { pages })
+                .await;
         }
         let attempt_id = {
             let mut utx = cx
@@ -5793,9 +5796,7 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
             id
         };
 
-        let attempt = extractor
-            .locate_po_hints_tracked(&bytes, kind, hint.as_deref(), &context)
-            .await;
+        let attempt = extractor.locate_files_tracked(&files, &context).await;
 
         let err_msg = attempt.outcome.fixed_error_message();
         let priced_model = attempt

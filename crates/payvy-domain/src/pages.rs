@@ -5,11 +5,22 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The immutable file and physical page behind an imported arrangement page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSource {
+    pub document_id: uuid::Uuid,
+    pub page: u32,
+}
+
 /// One page of the arrangement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageRef {
-    /// The page number in the original, from 1.
+    /// Present for pages imported from another file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PageSource>,
+    /// Stable within this arrangement lineage. Without a source this is the physical page.
     pub page: u32,
     /// Degrees clockwise: 0, 90, 180 or 270.
     #[serde(default)]
@@ -22,6 +33,7 @@ pub struct PageRef {
 pub fn original(page_count: u32) -> Vec<PageRef> {
     (1..=page_count)
         .map(|page| PageRef {
+            source: None,
             page,
             rotation: 0,
             hidden: false,
@@ -86,6 +98,12 @@ pub fn validate_within(
     current: &[PageRef],
     page_count: u32,
 ) -> Result<(), PagesError> {
+    let page_count = current
+        .iter()
+        .map(|p| p.page)
+        .max()
+        .unwrap_or(0)
+        .max(page_count);
     for p in pages {
         if p.page == 0 || p.page > page_count {
             return Err(PagesError::NoSuchPage {
@@ -366,6 +384,7 @@ mod tests {
 
     fn p(page: u32) -> PageRef {
         PageRef {
+            source: None,
             page,
             rotation: 0,
             hidden: false,
@@ -572,6 +591,7 @@ mod tests {
         assert_eq!(
             pages[1],
             PageRef {
+                source: None,
                 page: 1,
                 rotation: 180,
                 hidden: true

@@ -1,6 +1,7 @@
 import { InvoiceSiteAction, type SiteOffer } from '../sites/SiteEditor';
 import type { ReviewPayload } from '../documents/LineReview';
 import { toSystemClipboard } from '../documents/clickToCopy';
+import { SupportingDocuments, type SupportingDocument } from '../bills/SupportingDocuments';
 import { BillActivity, type BillEvent } from '../bills/BillActivity';
 import { Allowed, useAccessVersion, useCan } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -29,7 +30,7 @@ import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill as BillT } from '../inbox/types';
 import { DueText } from '../Due';
 import { date, money, cents as toCents, dollars } from '../money';
-import { DocumentViewer, type PageRef } from '../viewer/DocumentViewer';
+import { DocumentViewer, type PageRef, type SourceFiles } from '../viewer/DocumentViewer';
 import { highlightsOf, type CarriedBalanceNotice, type DocumentDetail, type Read } from '../documents/types';
 import { ReadFields } from '../documents/ReadFields';
 import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
@@ -183,9 +184,10 @@ interface Detail extends ReleaseContext {
     received_by: string;
   } | null;
   carried_balance?: CarriedBalanceNotice | null;
+  supporting_documents: SupportingDocument[];
   documents: { id: string; filename: string; content_type: string }[];
   /** The page arrangement of its document the bill pinned. */
-  arrangement: { version: number; pages: PageRef[] | null } | null;
+  arrangement: { sources?: SourceFiles; version: number; pages: PageRef[] | null } | null;
   history: BillEvent[];
   custom?: Record<string, unknown>;
   custom_fields?: ProjectedCustomField[];
@@ -582,6 +584,7 @@ export function BillPage() {
               </VStack>
             )}
 
+            <SupportingDocuments key={b.id} billId={b.id} closed={b.state === 'void' || b.state === 'rejected'} documents={detail.supporting_documents} changed={load} />
             {!doc && <Text type="supporting">No invoice is attached: this bill was entered without one.</Text>}
           </VStack>
         </div>
@@ -692,6 +695,7 @@ export function BillPage() {
               contentType={doc.content_type}
               highlights={highlights}
               focus={focus}
+              sources={detail.arrangement?.sources}
               arrangement={detail.arrangement?.pages}
               copy={{
                 onCopy: (text) => {

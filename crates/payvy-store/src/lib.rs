@@ -1379,11 +1379,12 @@ pub struct Document {
     /// The document this one was split from. It shares that document's
     /// original file (`storage_key`, `sha256`) and shows only its own pages.
     pub derived_from: Option<Uuid>,
+    pub merged_into: Option<Uuid>,
 }
 
 macro_rules! document_cols {
     () => {
-        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from"
+        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into"
     };
 }
 
@@ -1404,6 +1405,7 @@ fn document(r: &PgRow) -> Document {
         created_by: r.get("created_by"),
         page_count: r.get("page_count"),
         derived_from: r.get("derived_from"),
+        merged_into: r.get("merged_into"),
     }
 }
 
@@ -1562,7 +1564,7 @@ pub async fn list_documents(
     let rows = sqlx::query(concat!(
         "SELECT ",
         document_cols!(),
-        " FROM documents WHERE status = $1 ORDER BY received_at, id LIMIT $2"
+        " FROM documents WHERE status = $1 OR ($1 = 'filed' AND status = 'supporting') ORDER BY received_at, id LIMIT $2"
     ))
     .bind(status)
     .bind(limit)
@@ -1587,7 +1589,11 @@ pub async fn bill_documents(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Vec<Do
     let rows = sqlx::query(concat!(
         "SELECT ",
         document_cols!(),
-        " FROM documents WHERE bill_id = $1 ORDER BY received_at"
+        " FROM documents WHERE bill_id = $1
+          ORDER BY id IS DISTINCT FROM COALESCE(
+              (SELECT a.document_id FROM bills b JOIN document_arrangements a ON a.id = b.arrangement_id WHERE b.id = $1),
+              (SELECT document_id FROM bill_arrivals WHERE bill_id = $1 ORDER BY seq LIMIT 1)
+          ), received_at, id"
     ))
     .bind(bill_id)
     .fetch_all(&mut **tx)
@@ -1623,7 +1629,14 @@ pub async fn document_shared_with_other_bill(
 /// Who uploaded the documents filed with these bills: (bill, actor).
 pub async fn bill_uploaders(tx: &mut Tx, bill_ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, String)>> {
     let rows = sqlx::query(
-        "SELECT DISTINCT bill_id, created_by FROM documents WHERE bill_id = ANY($1) ORDER BY 1, 2",
+        "SELECT bill_id, created_by FROM documents WHERE bill_id = ANY($1)
+         UNION
+         SELECT b.id, source.created_by FROM bills b
+         JOIN document_arrangements a ON a.id = b.arrangement_id
+         CROSS JOIN LATERAL jsonb_array_elements(a.pages) p
+         JOIN documents source ON source.id = (p->'source'->>'document_id')::uuid
+         WHERE b.id = ANY($1)
+         ORDER BY 1, 2",
     )
     .bind(bill_ids)
     .fetch_all(&mut **tx)
@@ -1690,6 +1703,15 @@ pub async fn file_document(tx: &mut Tx, id: Uuid, bill_id: Uuid) -> anyhow::Resu
     sqlx::query("UPDATE documents SET status = 'filed', bill_id = $2 WHERE id = $1")
         .bind(id)
         .bind(bill_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A supporting upload remains available for an explicit reading if it is later used as an invoice.
+pub async fn mark_supporting_upload(tx: &mut Tx, document_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("UPDATE documents SET supporting_upload = true WHERE id = $1")
+        .bind(document_id)
         .execute(&mut **tx)
         .await?;
     Ok(())
@@ -2285,7 +2307,7 @@ pub async fn documents_to_extract(
              ORDER BY a.version DESC
              LIMIT 1
          ) a ON true
-         WHERE d.status = 'inbox'
+         WHERE d.status = 'inbox' AND NOT d.supporting_upload
            AND x.failures < $3
            AND (x.last_failed IS NULL OR x.last_failed < $1 - $2)
            AND ($5::timestamptz IS NULL OR d.received_at >= $5)
@@ -4462,6 +4484,7 @@ pub mod bill_arrivals;
 pub mod cards;
 pub mod purchase_orders;
 pub mod ramp;
+pub mod supporting_documents;
 
 /// Serialize connection changes and payee decisions, including the empty-bank case.
 pub async fn lock_bank(tx: &mut Tx, org: Uuid) -> anyhow::Result<()> {
@@ -4840,3 +4863,39 @@ pub async fn release_bill_batch_part(
     Ok(row.get("attempts"))
 }
 pub mod sites;
+
+/// Latest active merge is undone first. Its version identifies the exact imported page IDs.
+pub async fn last_merge(tx: &mut Tx, document_id: Uuid) -> anyhow::Result<Option<(Uuid, i32)>> {
+    Ok(sqlx::query_as("SELECT id, merge_version FROM documents WHERE merged_into = $1 ORDER BY merge_version DESC LIMIT 1")
+        .bind(document_id).fetch_optional(&mut **tx).await?)
+}
+
+pub async fn set_merged_into(
+    tx: &mut Tx,
+    document_id: Uuid,
+    target: Option<(Uuid, i32)>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE documents SET merged_into = $2, merge_version = $3,
+        status = CASE WHEN $2::uuid IS NULL THEN 'inbox' ELSE 'merged' END WHERE id = $1",
+    )
+    .bind(document_id)
+    .bind(target.map(|t| t.0))
+    .bind(target.map(|t| t.1))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Immutable source metadata, without taking write locks on files in the page order.
+pub async fn page_sources(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Document>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        document_cols!(),
+        " FROM documents WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(document).collect())
+}

@@ -1,5 +1,5 @@
 // A document's pages as document.get returns them, and their history in words.
-import type { PageRef } from '../viewer/DocumentViewer';
+import type { PageRef, SourceFiles } from '../viewer/DocumentViewer';
 
 export type { PageRef };
 
@@ -27,6 +27,7 @@ export interface RuleHiddenPage {
 }
 
 export interface Pages {
+  sources?: SourceFiles;
   /** Pages in the original; null when the file can't be read as a PDF. */
   count: number | null;
   /** 0 while the pages were never arranged. */
@@ -96,7 +97,7 @@ export function describePages(pages: number[]): string {
 }
 
 /** Events that change which pages a document has, or how they're shown. */
-export const PAGE_EVENTS = ['document.arranged', 'document.split', 'document.split_from', 'document.unsplit'];
+export const PAGE_EVENTS = ['document.arranged', 'document.split', 'document.split_from', 'document.unsplit', 'document.merged', 'document.unmerged'];
 
 /** Who did it and what, for the page history: "robert moved page 3 to first". */
 export function historyLine(e: DocumentEvent, nameOf: (actor: string) => string = (a) => a): string {

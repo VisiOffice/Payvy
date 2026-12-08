@@ -355,14 +355,15 @@ function pagesAsked(body: { messages?: { content?: unknown }[] }): number[] | nu
 
 /** The file's bytes, from the data URL the server sends. */
 function fileOf(body: { messages?: { content?: unknown }[] }): string {
+  const files: string[] = [];
   for (const m of body.messages ?? []) {
     if (!Array.isArray(m.content)) continue;
     for (const part of m.content as Record<string, Record<string, string>>[]) {
       const url = part.file?.file_data ?? part.image_url?.url;
-      if (url) return Buffer.from(url.slice(url.indexOf(',') + 1), 'base64').toString('latin1');
+      if (url) files.push(Buffer.from(url.slice(url.indexOf(',') + 1), 'base64').toString('latin1'));
     }
   }
-  return '';
+  return files.join('\n');
 }
 
 export function startFakeModel(port: number): Promise<http.Server> {
@@ -413,6 +414,9 @@ export function startFakeModel(port: number): Promise<http.Server> {
         : file.includes('Canyon Box') || file.includes('Untick Box')
         ? readStatementBundle(file, pagesAsked(body))
         : (READS.find(([needle]) => file.includes(needle))?.[1] ?? blank);
+      if (file.includes('MERGE-155') && file.includes('Final charge 42.00')) {
+        read = {...blank, kind:'invoice', vendor_name:'Joined Scans', invoice_number:'MERGE-155', invoice_date:'2026-11-03', currency:'USD', total:'42.00', lines:[{description:'Service',amount:'42.00'}]};
+      }
       if (file.includes('V2-UI')) {
         read = {...blank, kind:'invoice',vendor_name:'Richer review vendor',invoice_number:'V2-UI',invoice_date:'2026-11-11',currency:'USD',total:'30.86',
           lines:[{description:'Disposal',amount:'30.86',details:{quantity:'2.5',unit:'ton',unit_price:'12.345'}}]};
