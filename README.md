@@ -113,6 +113,34 @@ Requires Postgres and an S3-compatible store; `docker compose up -d` starts both
 web app in `web/` is built with Vite and served by the same server (one Docker image).
 See [`CLAUDE.md`](CLAUDE.md) for setup, configuration and tests.
 
+### Self-hosting from a released image
+
+Multi-architecture container images (`linux/amd64` and `linux/arm64`) are published to GitHub
+Container Registry on each release:
+
+```bash
+docker pull ghcr.io/visioffice/payvy:X.Y.Z
+docker run --rm --env-file .env -p 127.0.0.1:7430:7430 ghcr.io/visioffice/payvy:X.Y.Z
+```
+
+- **Pin a version (`X.Y.Z`).** `latest` follows the newest stable release (and `X.Y` follows the
+  newest patch on that minor), while pre-releases publish only their exact tag. Payvy is pre-1.0
+  and database migrations only go forward, so pin an explicit version and back up Postgres before
+  upgrading.
+- **Migrations run automatically at startup.** The image serves both the API and the built web app
+  on port `7430` (`PAYVY_BIND=0.0.0.0:7430` and `PAYVY_WEB_DIR=/usr/share/payvy/web` are set in the
+  image) and includes the local PDF/OCR tools.
+- **Configuration:** at minimum set `DATABASE_URL` (connect as a non-superuser Postgres role so
+  row-level security is enforced) and `PAYVY_API_KEY`, plus `PAYVY_PUBLIC_URL` for web sign-in and
+  `PAYVY_S3_*` for document storage. See [`.env.example`](.env.example) for the full list of
+  environment variables and optional integrations.
+- **Docker Compose example:** see
+  [`docs/docker-compose.self-host.yml`](docs/docker-compose.self-host.yml) for a minimal setup with
+  Postgres and an S3-compatible store, and [`docs/deploy.md`](docs/deploy.md#self-hosting-with-the-container-image)
+  for more details.
+- **Building from source** with the included [`Dockerfile`](Dockerfile) still works
+  (`docker build -t payvy .`).
+
 ### Self-hosting hardware
 
 For a small production installation, start with **2 vCPUs, 4 GB RAM and 40 GB SSD**
