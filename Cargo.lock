@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bryl-nacha",
  "chrono",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-extract"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-ledger"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-pay"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-storage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "payvy-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
