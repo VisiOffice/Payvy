@@ -872,6 +872,9 @@ async fn vendor_document_file(
         .await?
         .ok_or(CommandError::NotFound("document"))?;
     tx.rollback().await.map_err(anyhow::Error::from)?;
+    if doc.removed_at.is_some() {
+        return Err(CommandError::NotFound("document"));
+    }
     let readable = |name: &'static str, input: serde_json::Value| {
         let state = &state;
         let actor = &actor;

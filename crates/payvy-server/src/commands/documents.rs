@@ -18,11 +18,18 @@ use super::{CommandError, Cx, text};
 pub struct Upload {
     #[serde(default)]
     supporting: bool,
+    #[serde(default)]
+    vendor_document: bool,
     filename: String,
     content_base64: String,
 }
 
 pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandError> {
+    if input.supporting && input.vendor_document {
+        return Err(CommandError::Invalid(
+            "a file cannot be uploaded as both supporting and vendor_document".into(),
+        ));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(input.content_base64.trim())
         .map_err(|e| CommandError::Invalid(format!("content_base64 isn't valid base64: {e}")))?;
@@ -30,6 +37,10 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
     let filename = rules::clean_filename(&input.filename);
     match receive(cx, bytes, kind, &filename, None).await? {
         Received::New(doc) => {
+            if input.vendor_document {
+                let doc = store::mark_vendor_document(&mut cx.tx, doc.id).await?;
+                return Ok(json!(doc));
+            }
             if input.supporting {
                 store::mark_supporting_upload(&mut cx.tx, doc.id).await?;
             }
@@ -113,6 +124,7 @@ pub(super) fn where_is(existing: &store::Document) -> String {
         ("filed", Some(bill)) => format!("filed with bill {bill}"),
         ("split", _) => "split into other documents".to_owned(),
         ("supporting", _) => "filed as a supporting document".to_owned(),
+        ("vendor_document", _) => "filed as a vendor document".to_owned(),
         ("merged", _) => format!(
             "merged into document {}",
             existing.merged_into.expect("merged document has a target")
@@ -430,6 +442,11 @@ pub(super) async fn lock(
     if doc.status == "split" {
         return Ok(Some(
             "This document has no pages left: they were moved to other documents".into(),
+        ));
+    }
+    if doc.status == "vendor_document" {
+        return Ok(Some(
+            "This file is a vendor document, not an invoice".into(),
         ));
     }
     let Some(bill_id) = doc.bill_id else {
@@ -893,6 +910,11 @@ pub async fn unsplit(cx: &mut Cx<'_>, input: Unsplit) -> Result<Value, CommandEr
         ("split", _) => {
             return Err(CommandError::Conflict(
                 "this document has no pages left to give back".into(),
+            ));
+        }
+        ("vendor_document", _) => {
+            return Err(CommandError::Conflict(
+                "this file is a vendor document".into(),
             ));
         }
         _ => {}

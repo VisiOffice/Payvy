@@ -47,6 +47,7 @@ mod requests;
 mod sso;
 mod usage;
 mod vendor_contacts;
+mod vendor_documents;
 mod vendors;
 mod webhooks;
 mod workflows;
@@ -460,6 +461,21 @@ where
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),
         "vendor.page_rule_retire" => Box::pin(vendors::page_rule_retire(cx, parse(input)?)),
+        "vendor.file_document" => Box::pin(vendor_documents::file_document(cx, parse(input)?)),
+        "vendor.list_documents" => Box::pin(vendor_documents::list_documents(cx, parse(input)?)),
+        "vendor.accept_document" => Box::pin(vendor_documents::accept_document(cx, parse(input)?)),
+        "vendor.reject_document" => Box::pin(vendor_documents::reject_document(cx, parse(input)?)),
+        "vendor.remove_document" => Box::pin(vendor_documents::remove_document(cx, parse(input)?)),
+        "vendor.request_document" => {
+            Box::pin(vendor_documents::request_document(cx, parse(input)?))
+        }
+        "vendor.cancel_document_request" => {
+            Box::pin(vendor_documents::cancel_document_request(cx, parse(input)?))
+        }
+        "vendor.set_tax_id" => Box::pin(vendor_documents::set_tax_id(cx, parse(input)?)),
+        "vendor.expiring_documents" => {
+            Box::pin(vendor_documents::expiring_documents(cx, parse(input)?))
+        }
         "vendor.link_external" => Box::pin(vendors::link_external(cx, parse(input)?)),
         "vendor.remove_account" => Box::pin(vendors::remove_account(cx, parse(input)?)),
         "vendor.list" => Box::pin(vendors::list(cx, parse(input)?)),

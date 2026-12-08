@@ -1792,9 +1792,8 @@ pub(crate) async fn waiting_on_me(
     Ok((review, sent_back))
 }
 
-/// A vendor's documents and requests, for `vendor.get`.
+/// A vendor's onboarding/existing-vendor requests, for `vendor.get`.
 pub(crate) async fn vendor_extras(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Value, CommandError> {
-    let docs = st::vendor_documents(&mut cx.tx, vendor_id).await?;
     let mut requests = Vec::new();
     for r in st::vendor_requests(&mut cx.tx, vendor_id).await? {
         match load(cx, r.id, false).await {
@@ -1803,5 +1802,5 @@ pub(crate) async fn vendor_extras(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Va
             Err(e) => return Err(e),
         }
     }
-    Ok(json!({ "documents": docs, "requests": requests }))
+    Ok(json!({ "requests": requests }))
 }
