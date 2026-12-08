@@ -1021,7 +1021,7 @@
       "name": "org.get",
       "permission": "read",
       "person_only": false,
-      "summary": "This organization: its id, its name as people see it in the app and sign-in emails, and when it was created.",
+      "summary": "This organization: its id, its name as people see it in the app and sign-in emails, its time zone, and when it was created.",
       "tier": "read"
     },
     {
@@ -1054,6 +1054,14 @@
       "permission": "admin",
       "person_only": true,
       "summary": "Rename the organization. The name is trimmed, 1 to 100 characters, and must differ from the current one. Bills, vendors and events are unchanged.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"time_zone\"],\"properties\":{\"time_zone\":{\"type\":\"string\",\"description\":\"IANA time zone name, for example America/Los_Angeles\"}}}",
+      "name": "org.set_time_zone",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Change the company's IANA time zone. All date rules use the new zone immediately, including bills already waiting.",
       "tier": "routine"
     },
     {

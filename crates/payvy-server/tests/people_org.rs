@@ -31,6 +31,78 @@ async fn actors(db: &TestDb) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn changing_the_company_time_zone_requires_an_admin_and_records_both_zones() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let admin = person("admin");
+    let set_zone = async |who: &Actor, zone: &str| {
+        commit(
+            &db.state,
+            who,
+            "org.set_time_zone",
+            json!({"time_zone":zone}),
+        )
+        .await
+    };
+    assert!(matches!(
+        set_zone(&admin, "America/Invalid").await,
+        Err(CommandError::Invalid(_))
+    ));
+    assert!(matches!(
+        set_zone(&admin, "UTC").await,
+        Err(CommandError::Conflict(_))
+    ));
+    assert!(matches!(
+        set_zone(&agent("setup"), "Pacific/Auckland").await,
+        Err(CommandError::PersonOnly(_))
+    ));
+    commit(
+        &db.state,
+        &admin,
+        "person.add",
+        json!({"actor":"clerk","name":"Clerk","email":"clerk@example.com","roles":["ap_clerk"]}),
+    )
+    .await
+    .unwrap();
+    let clerk = Actor::person(admin.org_id, "clerk");
+    assert!(matches!(
+        set_zone(&clerk, "Pacific/Auckland").await,
+        Err(CommandError::Forbidden(_))
+    ));
+
+    let saved = set_zone(&admin, "US/Pacific").await.unwrap();
+    let got = commit(&db.state, &clerk, "org.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(got["result"], saved["result"]);
+    assert_eq!(
+        got["result"]["organization"]["time_zone"],
+        "America/Los_Angeles"
+    );
+    assert!(matches!(
+        set_zone(&admin, "America/Los_Angeles").await,
+        Err(CommandError::Conflict(_))
+    ));
+    assert_eq!(saved["events"], json!(["org.time_zone_changed"]));
+    let events = commit(
+        &db.state,
+        &clerk,
+        "event.list",
+        json!({"entity_id":admin.org_id}),
+    )
+    .await
+    .unwrap();
+    let event = &events["result"]["events"][0];
+    assert_eq!(event["kind"], "org.time_zone_changed");
+    assert_eq!(
+        event["payload"],
+        json!({"from":"UTC","to":"America/Los_Angeles"})
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn a_person_renames_the_organization_and_sign_in_shows_it() {
     let Some(db) = TestDb::new().await else {
         return;

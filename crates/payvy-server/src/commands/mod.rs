@@ -48,6 +48,7 @@ mod workflows;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use payvy_domain::calendar;
 use payvy_domain::commands::{self, RiskTier};
 use payvy_store::{self as store, ActorKind, Tx};
 use serde::de::DeserializeOwned;
@@ -236,7 +237,14 @@ pub async fn run(
             "confirm_token was already used. Preview again.".into(),
         ));
     }
+    let company = Cx::load_company(
+        &mut tx,
+        actor.org_id,
+        matches!(name, "org.update" | "org.set_time_zone"),
+    )
+    .await?;
     let mut cx = Cx {
+        company,
         tx,
         roles,
         store: &state.store,
@@ -462,6 +470,7 @@ where
         "person.set_roles" => Box::pin(people::set_roles(cx, parse(input)?)),
         "person.remove" => Box::pin(people::remove(cx, parse(input)?)),
         "org.get" => Box::pin(org::get(cx)),
+        "org.set_time_zone" => Box::pin(org::set_time_zone(cx, parse(input)?)),
         "org.update" => Box::pin(org::update(cx, parse(input)?)),
         "billing.get" => Box::pin(billing::get(cx)),
         "billing.checkout" => Box::pin(billing::checkout(cx, parse(input)?)),
@@ -664,6 +673,7 @@ pub(crate) struct Cx<'a> {
     pub org: Uuid,
     pub actor: &'a Actor,
     pub now: DateTime<Utc>,
+    company: store::Organization,
     /// Long provider calls can re-read the injected clock before scheduling retries.
     pub clock: &'a crate::Clock,
     pub events: Vec<String>,
@@ -687,6 +697,34 @@ pub(crate) struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
+    // Settings writes compare the snapshot under the organization row lock.
+    async fn load_company(
+        tx: &mut Tx,
+        org: Uuid,
+        for_update: bool,
+    ) -> Result<store::Organization, CommandError> {
+        let company = if for_update {
+            store::lock_organization(tx, org).await?
+        } else {
+            store::organization(tx, org).await?
+        };
+        company.ok_or(CommandError::NotFound("organization"))
+    }
+
+    fn today(&self) -> chrono::NaiveDate {
+        self.date_of(self.now)
+    }
+
+    fn date_of(&self, at: DateTime<Utc>) -> chrono::NaiveDate {
+        calendar::local_date(at, self.company.time_zone)
+    }
+
+    fn start_of_day(&self, date: chrono::NaiveDate) -> Result<DateTime<Utc>, CommandError> {
+        calendar::start_of_day(date, self.company.time_zone).ok_or_else(|| {
+            CommandError::Invalid(format!("date outside the supported range: {date}"))
+        })
+    }
+
     pub fn can(&self, name: &str) -> bool {
         commands::find(name)
             .is_some_and(|spec| crate::permissions::allowed(self.actor, &self.roles, spec))

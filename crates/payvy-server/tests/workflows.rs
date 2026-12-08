@@ -450,7 +450,16 @@ async fn mark_paid_refuses_tomorrow_and_accepts_today() {
     confirm(s, &who, "bill.release", json!({"bill_id":id}))
         .await
         .unwrap();
-    let today = (s.clock)().date_naive();
+    commit(
+        s,
+        &who,
+        "org.set_time_zone",
+        json!({"time_zone":"Pacific/Auckland"}),
+    )
+    .await
+    .unwrap();
+    *db.clock.lock().unwrap() = "2027-01-20T11:00:00Z".parse().unwrap();
+    let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 21).unwrap();
     let input = |date| json!({"bill_id":id, "paid_on":date, "method":"check"});
     let tomorrow = today.succ_opt().unwrap();
     let result = commands::run(s, &who, "bill.mark_paid", input(tomorrow), Mode::Preview).await;

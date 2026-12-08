@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } 
 import { Link } from '@astryxdesign/core/Link';
 import { useNavigate } from 'react-router';
 import { Allowed } from '../permissions';
+import { useSession } from '../session';
 import { date, dueLabel, money } from '../money';
 import type { PageRuleOfferItem } from './PageRuleOffer';
 import { CHECK } from './checks';
@@ -181,6 +182,7 @@ function SortHeader({ k, label, sort, setSort, className }: { k: SortKey; label:
 /** Spreadsheet-style: one row per file, with what was read from it. */
 export function InboxTable({ docs, undoSplit }: { docs: Row[]; undoSplit: (d: Row) => void }) {
   const navigate = useNavigate();
+  const { today } = useSession().me;
   const [sort, setSort] = useState<[SortKey, 1 | -1]>(['received', 1]);
   const rows = useMemo(() => [...docs].sort((a, b) => SORTS[sort[0]](a, b) * sort[1]), [docs, sort]);
   const openDocument = (d: Row) => navigate(`/inbox/${d.id}`);
@@ -199,7 +201,7 @@ export function InboxTable({ docs, undoSplit }: { docs: Row[]; undoSplit: (d: Ro
         <tbody>
           {rows.map((d, i) => {
             const r = d.reading;
-            const due = dueLabel(r?.due_date);
+            const due = dueLabel(r?.due_date, today);
             return (
               <tr
                 key={d.id}
@@ -328,7 +330,8 @@ export function InboxSide({ docs, onDone }: { docs: Row[]; onDone: (offers?: Pag
 
 function Card({ d, undoSplit }: { d: Row; undoSplit: (d: Row) => void }) {
   const r = d.reading;
-  const due = dueLabel(r?.due_date);
+  const { today } = useSession().me;
+  const due = dueLabel(r?.due_date, today);
   return (
     <li className="payvy-inbox-card">
       <Link href={`/inbox/${d.id}`} className="payvy-inbox-card-open"><span className="payvy-sr-only">{d.filename}</span></Link>

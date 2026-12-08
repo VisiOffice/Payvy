@@ -231,6 +231,14 @@ async fn expectation_pins_enforce_and_overrides_require_a_person() {
     )
     .await
     .unwrap();
+    call(
+        &db,
+        "org.set_time_zone",
+        json!({"time_zone":"America/Los_Angeles"}),
+    )
+    .await;
+    // The empty January 8–14 period has a ten-day grace through the 24th.
+    *db.clock.lock().unwrap() = "2027-01-25T07:59:59Z".parse().unwrap();
     let before = call(&db, "site.get", json!({"site_id":s})).await;
     assert!(
         !before["site"]["periods"]
@@ -239,7 +247,7 @@ async fn expectation_pins_enforce_and_overrides_require_a_person() {
             .iter()
             .any(|p| p["missing"] == true)
     );
-    db.advance(12);
+    *db.clock.lock().unwrap() = "2027-01-25T08:00:00Z".parse().unwrap();
     let after = call(&db, "site.get", json!({"site_id":s})).await;
     assert!(
         after["site"]["periods"]

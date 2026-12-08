@@ -32,6 +32,8 @@ pub struct Filter {
     pub date_field: String,
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
+    pub received_from: Option<DateTime<Utc>>,
+    pub received_before: Option<DateTime<Utc>>,
     pub min: Option<i64>,
     pub max: Option<i64>,
     pub through: DateTime<Utc>,
@@ -50,7 +52,7 @@ macro_rules! matching {
     () => { "WITH candidates AS (
         SELECT b.*,v.name AS vendor_name,coalesce(a.cents,b.amount_cents) AS payable,
            CASE $5::text WHEN 'due' THEN b.due_date WHEN 'paid' THEN b.paid_on
-           WHEN 'received' THEN (b.received_at AT TIME ZONE 'UTC')::date ELSE b.invoice_date END AS filter_date
+           ELSE b.invoice_date END AS filter_date
         FROM bills b JOIN vendors v ON v.id=b.vendor_id
         LEFT JOIN unnest($11::uuid[], $12::bigint[]) a(id,cents) ON a.id=b.id
         WHERE b.created_at <= $10
@@ -73,6 +75,8 @@ macro_rules! matching {
       ), matches AS (
         SELECT * FROM candidates WHERE ($6::date IS NULL OR filter_date >= $6)
           AND ($7::date IS NULL OR filter_date <= $7)
+          AND ($24::timestamptz IS NULL OR received_at >= $24)
+          AND ($25::timestamptz IS NULL OR received_at < $25)
           AND ($8::bigint IS NULL OR payable >= $8) AND ($9::bigint IS NULL OR payable <= $9)
       ) " };
 }
@@ -102,6 +106,8 @@ macro_rules! bind_filter {
             .bind($f.custom.vals(1))
             .bind($f.custom.key(2))
             .bind($f.custom.vals(2))
+            .bind($f.received_from)
+            .bind($f.received_before)
     };
 }
 
@@ -154,26 +160,26 @@ pub async fn page(
                 "SELECT *, (",
                 $key,
                 ")::text AS cursor_value FROM matches
-            WHERE $24::uuid IS NULL OR ((",
+            WHERE $26::uuid IS NULL OR ((",
                 $key,
                 ") ",
                 $op,
-                " $25::text::",
+                " $27::text::",
                 $type,
                 ")
             OR ((",
                 $key,
-                ") IS NULL AND $25::text IS NOT NULL)
+                ") IS NULL AND $27::text IS NOT NULL)
             OR ((",
                 $key,
-                ") IS NOT DISTINCT FROM $25::text::",
+                ") IS NOT DISTINCT FROM $27::text::",
                 $type,
-                " AND id > $24)
+                " AND id > $26)
             ORDER BY ",
                 $key,
                 " ",
                 $dir,
-                " NULLS LAST, id LIMIT $26"
+                " NULLS LAST, id LIMIT $28"
             )
         };
     }
@@ -220,8 +226,8 @@ pub async fn releases_with_prerequisites(
             matching!(),
             "SELECT m.*,m.received_at::text AS cursor_value FROM matches m
              LEFT JOIN workflows w ON w.id=m.workflow_id
-             WHERE m.released_at IS NOT NULL AND NOT m.id=ANY($24::uuid[])
-             AND coalesce(jsonb_array_length(w.definition->'steps')>1,$25)"
+             WHERE m.released_at IS NOT NULL AND NOT m.id=ANY($26::uuid[])
+             AND coalesce(jsonb_array_length(w.definition->'steps')>1,$27)"
         )),
         f,
         Some(&["open".to_owned()][..]),

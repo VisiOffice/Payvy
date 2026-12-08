@@ -321,6 +321,9 @@ enum OrgCommand {
     Create {
         #[arg(long)]
         name: String,
+        /// IANA time zone for the company calendar.
+        #[arg(long, default_value = "UTC")]
+        time_zone: String,
         #[arg(long)]
         admin_email: String,
         #[arg(long)]
@@ -700,6 +703,7 @@ async fn main() -> anyhow::Result<()> {
             let (name, input) = match command {
                 OrgCommand::Create {
                     name,
+                    time_zone,
                     admin_email,
                     admin_name,
                     admin_actor,
@@ -711,6 +715,7 @@ async fn main() -> anyhow::Result<()> {
                         serde_json::json!({
                             "idempotency_key": key,
                             "name": name,
+                            "time_zone": time_zone,
                             "admin_email": admin_email,
                             "admin_name": admin_name,
                             "admin_actor": admin_actor,

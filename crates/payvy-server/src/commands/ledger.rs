@@ -213,7 +213,7 @@ pub async fn post_payment(cx: &mut Cx<'_>, input: PaymentId) -> Result<Value, Co
     let draft = payvy_ledger::PaymentDraft {
         payment_id: payment.id,
         amount_cents: payment.amount_cents,
-        tran_date: payment.updated_at.date_naive(),
+        tran_date: cx.date_of(payment.updated_at),
         // The poller can fill transaction_id after this post. It stays out of
         // the memo so a later post is still the same payment.
         memo: payment.method.clone(),
@@ -1331,6 +1331,8 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
             customer_funded,
             po_period_ends: &po_period_ends,
             auto_pay_limit: limits.for_vendor(bill.vendor_id),
+            today: cx.today(),
+            time_zone: cx.company.time_zone,
             now: cx.now,
         },
     );
@@ -1355,7 +1357,9 @@ pub async fn execute_job(
     let actor = crate::Actor::agent(org, "ledger");
     let mut tx = state.store.begin(org).await?;
     let roles = crate::permissions::roles(&mut tx, &actor).await?;
+    let company = Cx::load_company(&mut tx, org, false).await?;
     let mut cx = Cx {
+        company,
         card_updates: Default::default(),
         mail_after_commit: Vec::new(),
         tx,
@@ -1453,7 +1457,7 @@ async fn run_job(cx: &mut Cx<'_>, job: &store::LedgerJob) -> Result<JobOutcome, 
                     .get("tran_date")
                     .and_then(Value::as_str)
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(cx.now.date_naive());
+                    .unwrap_or(cx.today());
                 let reference = job.payload.get("reference").and_then(Value::as_str);
                 post_outside_leg(cx, &connection, &bill, method, tran_date, reference).await?;
                 Ok(JobOutcome::Done)

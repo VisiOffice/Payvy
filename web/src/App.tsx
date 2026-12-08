@@ -209,7 +209,7 @@ export function App() {
           />
           <Route path="/settings/people" element={<Suspense fallback={<Spinner label="Loading" />}><PeopleSettings /></Suspense>} />
           <Route path="/settings/billing" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="billing.checkout"><BillingSettings /></Access></Suspense>} />
-          <Route path="/settings/company" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="org.update"><CompanySettings /></Access></Suspense>} />
+          <Route path="/settings/company" element={<Suspense fallback={<Spinner label="Loading" />}><CompanySettings /></Suspense>} />
           <Route path="/settings/auto-pay" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="auto_pay.raise_limit"><AutoPaySettings /></Access></Suspense>} />
           <Route path="/settings/notifications" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="notification.configure"><NotificationSettings /></Access></Suspense>} />
           <Route path="/settings/webhooks" element={<Suspense fallback={<Spinner label="Loading" />}><Access command="webhook.list"><Webhooks /></Access></Suspense>} />

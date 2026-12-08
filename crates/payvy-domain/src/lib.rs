@@ -3,6 +3,7 @@
 
 pub mod ai_usage;
 pub mod bills;
+pub mod calendar;
 pub mod cards;
 pub mod commands;
 pub mod custom_fields;

@@ -37,7 +37,8 @@ test('roles combine, restrict real sessions, and update without signing in again
     await expect(clerk.getByRole('button', { name: 'Add person', exact: true })).toHaveCount(0);
     await expect(clerk.getByRole('button', { name: /Edit roles for/ })).toHaveCount(0);
     await clerk.goto('/settings/company');
-    await expect(clerk.getByText("You don't have access to these settings")).toBeVisible();
+    await expect(clerk.getByText('Time zone', { exact: true })).toBeVisible();
+    await expect(clerk.getByRole('button', { name: 'Save time zone' })).toHaveCount(0);
     const denied = await clerk.request.post('/api/commands/person.set_roles', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: { actor: 'role-clerk', roles: ['admin'] } } });
     expect(denied.status()).toBe(403);
     await clerk.goto('/inbox');

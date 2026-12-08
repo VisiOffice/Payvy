@@ -63,7 +63,7 @@ pub enum StepKind {
         label: Option<String>,
     },
     /// Wait until a derived date has passed — currently `po_period_end`,
-    /// satisfied once the current UTC date is after the latest `period_end`
+    /// satisfied once the current company date is after the latest `period_end`
     /// of the bill's live purchase-order allocations plus `days_after` (0–60).
     WaitUntil {
         what: String,
@@ -381,6 +381,9 @@ pub struct Facts<'a> {
     /// The most an automatic pay step may pay without a person. A bill over
     /// it waits for a release, whatever its workflow says.
     pub auto_pay_limit: AutoPayLimit,
+    /// The company date at `now` and the zone in which a wait completes.
+    pub today: NaiveDate,
+    pub time_zone: crate::calendar::Tz,
     pub now: DateTime<Utc>,
 }
 
@@ -497,7 +500,7 @@ pub enum Status {
     WaitingUntil {
         step_id: String,
         what: String,
-        /// Calendar date (UTC) on which this step becomes satisfied, when
+        /// Company calendar date on which this step becomes satisfied, when
         /// known (i.e. every allocated PO has a `period_end`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<NaiveDate>,
@@ -712,12 +715,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                             .expect("non-empty allocations all have period_end");
                         let target = latest_end + Duration::days(i64::from(*days_after));
                         let ready_on = target + Duration::days(1);
-                        let today = facts.now.date_naive();
-                        if today > target {
-                            let ready_at = ready_on
-                                .and_hms_opt(0, 0, 0)
-                                .expect("valid midnight")
-                                .and_utc();
+                        if facts.today > target {
+                            let ready_at = crate::calendar::start_of_day(ready_on, facts.time_zone)
+                                .expect("a past company date has a start");
                             cursor = cursor.max(ready_at);
                             steps.push(progress(StepState::Done { at: cursor }));
                         } else {
@@ -844,6 +844,8 @@ mod tests {
             customer_funded: None,
             po_period_ends: &[],
             auto_pay_limit: AutoPayLimit::effective(None, None),
+            today: crate::calendar::local_date(t(now), chrono_tz::UTC),
+            time_zone: chrono_tz::UTC,
             now: t(now),
         }
     }
@@ -1124,6 +1126,8 @@ mod tests {
                 customer_funded: None,
                 po_period_ends: pos,
                 auto_pay_limit: AutoPayLimit::effective(None, None),
+                today: crate::calendar::local_date(now, chrono_tz::UTC),
+                time_zone: chrono_tz::UTC,
                 now,
             }
         }
@@ -1180,6 +1184,27 @@ mod tests {
         let ready = evaluate(&w0, &make_facts(&dec27, at_date(2026, 12, 28)));
         assert_eq!(ready.status, Status::ReadyToPay);
         assert!(matches!(ready.steps[0].state, StepState::Done { .. }));
+
+        // A following hold measures elapsed time from local midnight.
+        let with_hold = wf(json!({"steps": [
+            {"id":"period","type":"wait_until","what":"po_period_end"},
+            {"id":"hold","type":"hold","days":1},
+            {"id":"pay","type":"pay","release":"auto"}
+        ]}));
+        let now = "2026-12-29T02:00:00Z".parse().unwrap();
+        let time_zone = chrono_tz::America::Los_Angeles;
+        let facts = Facts {
+            time_zone,
+            today: crate::calendar::local_date(now, time_zone),
+            ..make_facts(&dec27, now)
+        };
+        assert_eq!(
+            evaluate(&with_hold, &facts).status,
+            Status::Held {
+                step_id: "hold".into(),
+                until: "2026-12-29T08:00:00Z".parse().unwrap()
+            }
+        );
 
         // 4. days_after = 5 on Dec 27 -> target Jan 1 -> still waiting on Jan 1, ready Jan 2.
         let w5 = auto_wf(5);

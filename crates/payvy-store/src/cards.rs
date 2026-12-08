@@ -391,12 +391,12 @@ pub async fn charge_versions(
     tx: &mut Tx,
     connection: Uuid,
     cards: &[String],
-    since: NaiveDate,
+    since: DateTime<Utc>,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT c.transaction_id, c.xmin::text FROM card_charges c
          JOIN vendor_cards k ON k.id=c.vendor_card_id
-         WHERE c.connection_id=$1 AND k.card_id=ANY($2) AND c.charged_at >= ($3::date::timestamp AT TIME ZONE 'UTC')",
+         WHERE c.connection_id=$1 AND k.card_id=ANY($2) AND c.charged_at >= $3",
     )
     .bind(connection)
     .bind(cards)

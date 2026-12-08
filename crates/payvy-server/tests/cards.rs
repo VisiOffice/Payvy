@@ -643,6 +643,14 @@ async fn a_reversed_charge_reopens_the_bill_it_paid() {
 async fn an_automatic_pay_step_clears_the_bill_for_the_charge_and_sends_nothing() {
     let Some((db, fake)) = db().await else { return };
     let robert = person("robert");
+    commit(
+        &db.state,
+        &robert,
+        "org.set_time_zone",
+        json!({"time_zone":"Pacific/Auckland"}),
+    )
+    .await
+    .unwrap();
     let v = vendor(&db.state, &robert, "Local Bin Rentals").await;
     set_workflow(
         &db.state,
@@ -652,18 +660,23 @@ async fn an_automatic_pay_step_clears_the_bill_for_the_charge_and_sends_nothing(
     )
     .await;
     link(&db, &v).await;
-    let b = bill(&db, &v, "AUTO-1", 75_000, "2027-01-10").await;
+    let b = bill(&db, &v, "AUTO-1", 75_000, "2027-01-01").await;
     payment_worker::auto_pay(&db.state).await.unwrap();
     let got = get_bill(&db, &b).await;
     assert!(got["payments"].as_array().unwrap().is_empty());
     assert_eq!(got["progress"]["status"], "released");
 
-    fake.charge("txn-1", CARD, -750.0, "sent", "2027-01-11");
+    // Both charges arrive in December UTC. Only the second is on or after
+    // the link's January 1 start date in Auckland.
+    fake.charge("too-early", CARD, -750.0, "sent", "2026-12-30");
+    fake.charge("txn-1", CARD, -750.0, "sent", "2026-12-31");
     assert_eq!(payment_worker::sync_cards(&db.state).await.unwrap(), 1);
-    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
+    let paid = get_bill(&db, &b).await;
+    assert_eq!(paid["bill"]["state"], "paid");
+    assert_eq!(paid["bill"]["paid_on"], "2027-01-01");
 
-    // Charges from before the card counts aren't asked for.
-    assert!(fake.0.lock().unwrap().asked[0].contains("start=2027-01-01"));
+    // Request the UTC date containing local midnight from the bank.
+    assert!(fake.0.lock().unwrap().asked[0].contains("start=2026-12-31"));
     db.drop().await;
 }
 

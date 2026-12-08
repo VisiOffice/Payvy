@@ -213,6 +213,8 @@ pub async fn run(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateOrg {
+    #[serde(default, deserialize_with = "payvy_domain::calendar::deserialize_zone")]
+    time_zone: payvy_domain::calendar::Tz,
     idempotency_key: String,
     name: String,
     admin_email: String,
@@ -251,7 +253,13 @@ async fn create_org(
         _ => derive_actor(&local),
     };
 
-    let request_hash = hash_provision_request(&org_name, &admin_email, &admin_name, &admin_actor);
+    let request_hash = hash_provision_request(
+        &org_name,
+        &admin_email,
+        &admin_name,
+        &admin_actor,
+        input.time_zone.name(),
+    );
     let now = (state.clock)();
     let provisioned = match state
         .store
@@ -260,6 +268,7 @@ async fn create_org(
                 idempotency_key: &idempotency_key,
                 request_hash: &request_hash,
                 org_name: &org_name,
+                time_zone: input.time_zone.name(),
                 admin_actor: &admin_actor,
                 admin_email: &admin_email,
                 admin_name: &admin_name,
@@ -692,11 +701,17 @@ fn hash_provision_request(
     admin_email: &str,
     admin_name: &str,
     admin_actor: &str,
+    time_zone: &str,
 ) -> String {
     let mut hasher = Sha256::new();
     for field in [org_name, admin_email, admin_name, admin_actor] {
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());
+    }
+    // Preserve provisioning replays made before the UTC default was explicit.
+    if time_zone != "UTC" {
+        hasher.update((time_zone.len() as u64).to_be_bytes());
+        hasher.update(time_zone.as_bytes());
     }
     hex::encode(hasher.finalize())
 }
@@ -736,9 +751,9 @@ mod tests {
 
     #[test]
     fn request_hash_is_collision_free_and_deterministic() {
-        let a = hash_provision_request("Acme", "a@acme.com", "Alice", "alice");
-        let b = hash_provision_request("Acme", "a@acme.com", "Alice", "alice");
-        let c = hash_provision_request("Acme", "a@acme.com", "Alice", "bob");
+        let a = hash_provision_request("Acme", "a@acme.com", "Alice", "alice", "UTC");
+        let b = hash_provision_request("Acme", "a@acme.com", "Alice", "alice", "UTC");
+        let c = hash_provision_request("Acme", "a@acme.com", "Alice", "bob", "UTC");
         assert_eq!(a, b);
         assert_ne!(a, c);
     }

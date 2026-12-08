@@ -1,6 +1,7 @@
 // Release or mark paid several selected bills: one preview and one
 // single-use token per bill, one commit per bill, exactly as from a
 // bill's own page. No batch command exists; this is N single calls.
+import { useCompanyDateInput } from '../useCompanyDateInput';
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { useNavigate } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -441,8 +442,7 @@ type Method = (typeof METHODS)[number]['value'];
 
 function BulkMarkPaidDialog({ bills: picked, onClose, onDone }: { bills: Listed[]; onClose: () => void; onDone: () => void }) {
   const [bills] = useState(picked);
-  const today = new Date().toISOString().slice(0, 10) as ISODate;
-  const [paidOn, setPaidOn] = useState<string>(today);
+  const { today, date: paidOn, setDate: setPaidOn } = useCompanyDateInput();
   const [method, setMethod] = useState<Method>('card');
   const [reference, setReference] = useState('');
   const [sendRemittance, setSendRemittance] = useState(true);

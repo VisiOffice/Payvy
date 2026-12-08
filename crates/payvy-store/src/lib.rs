@@ -3700,37 +3700,54 @@ pub async fn lock_people(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<Vec<String
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Organization {
+    pub time_zone: payvy_domain::calendar::Tz,
     pub id: Uuid,
     pub name: String,
     pub created_at: DateTime<Utc>,
 }
 
-fn organization_from(r: &PgRow) -> Organization {
-    Organization {
+fn organization_from(r: &PgRow) -> anyhow::Result<Organization> {
+    Ok(Organization {
+        time_zone: r.get::<&str, _>("time_zone").parse()?,
         id: r.get("id"),
         name: r.get("name"),
         created_at: r.get("created_at"),
-    }
+    })
 }
 
 /// The organization itself. Like people, it has no row-level security (it is
 /// what the policy names), so the query names it.
 pub async fn organization(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<Option<Organization>> {
-    let row = sqlx::query("SELECT id, name, created_at FROM organizations WHERE id = $1")
-        .bind(org_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    Ok(row.as_ref().map(organization_from))
+    let row =
+        sqlx::query("SELECT id, name, time_zone, created_at FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    row.as_ref().map(organization_from).transpose()
 }
 
 /// The organization, its row locked until the transaction ends.
 pub async fn lock_organization(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<Option<Organization>> {
-    let row =
-        sqlx::query("SELECT id, name, created_at FROM organizations WHERE id = $1 FOR UPDATE")
-            .bind(org_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    Ok(row.as_ref().map(organization_from))
+    let row = sqlx::query(
+        "SELECT id, name, time_zone, created_at FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(organization_from).transpose()
+}
+
+pub async fn set_organization_time_zone(
+    tx: &mut Tx,
+    org_id: Uuid,
+    zone: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE organizations SET time_zone = $2 WHERE id = $1")
+        .bind(org_id)
+        .bind(zone)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub async fn rename_organization(
@@ -3739,13 +3756,13 @@ pub async fn rename_organization(
     name: &str,
 ) -> anyhow::Result<Organization> {
     let row = sqlx::query(
-        "UPDATE organizations SET name = $2 WHERE id = $1 RETURNING id, name, created_at",
+        "UPDATE organizations SET name = $2 WHERE id = $1 RETURNING id, name, time_zone, created_at",
     )
     .bind(org_id)
     .bind(name)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(organization_from(&row))
+    organization_from(&row)
 }
 
 impl Store {

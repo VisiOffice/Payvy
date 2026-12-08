@@ -158,30 +158,18 @@ export function clearFiltersFor(view: View): Record<string, null> {
   return { ...clearFilters, ...customClears };
 }
 
-function localDay(d: Date) {
-  return [
-    d.getFullYear(),
-    String(d.getMonth() + 1).padStart(2, '0'),
-    String(d.getDate()).padStart(2, '0'),
-  ].join('-');
-}
-export function presetRange(preset: string) {
-  const now = new Date(),
-    y = now.getFullYear(),
-    m = now.getMonth();
-  let start = new Date(y, m, 1),
-    end = new Date(y, m + 1, 0);
-  if (preset === 'Last month') {
-    start = new Date(y, m - 1, 1);
-    end = new Date(y, m, 0);
+// UTC arithmetic keeps these plain dates independent of the browser's time zone.
+const calendarDate = (year: number, month: number, day: number) =>
+  new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
+
+export function presetRange(preset: string, today: string) {
+  const date = new Date(today);
+  const y = date.getUTCFullYear();
+  const m = date.getUTCMonth();
+  switch (preset) {
+    case 'Last month': return [calendarDate(y, m - 1, 1), calendarDate(y, m, 0)] as const;
+    case 'Last 30 days': return [calendarDate(y, m, date.getUTCDate() - 29), today] as const;
+    case 'This year': return [calendarDate(y, 0, 1), calendarDate(y, 11, 31)] as const;
+    default: return [calendarDate(y, m, 1), calendarDate(y, m + 1, 0)] as const;
   }
-  if (preset === 'Last 30 days') {
-    start = new Date(y, m, now.getDate() - 29);
-    end = now;
-  }
-  if (preset === 'This year') {
-    start = new Date(y, 0, 1);
-    end = new Date(y, 11, 31);
-  }
-  return [localDay(start), localDay(end)] as const;
 }

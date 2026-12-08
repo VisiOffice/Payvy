@@ -216,7 +216,7 @@ async fn bill_waits_until_period_end_then_auto_pays_when_clock_moves() {
     )
     .await;
 
-    let po_id = active_po(
+    active_po(
         &db,
         &v,
         "PO-DEC",
@@ -298,6 +298,70 @@ async fn bill_waits_until_period_end_then_auto_pays_when_clock_moves() {
     set_clock(&db, "2026-12-28T00:01:00Z");
     assert_eq!(status(&db.state, &robert, &bill_id).await, "ready_to_pay");
 
+    // The bill keeps its workflow but uses the live zone. December 28 in UTC
+    // is still the 27th in Los Angeles.
+    set_clock(&db, "2026-12-28T02:00:00Z");
+    assert_eq!(status(&db.state, &robert, &bill_id).await, "ready_to_pay");
+    commit(
+        &db.state,
+        &robert,
+        "org.set_time_zone",
+        json!({"time_zone":"America/Los_Angeles"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status(&db.state, &robert, &bill_id).await, "waiting_until");
+    assert_eq!(payment_worker::auto_pay(&db.state).await.unwrap(), 0);
+    assert!(fake.posts.lock().unwrap().is_empty());
+
+    let direct = commit(
+        &db.state,
+        &agent("workflow"),
+        "bill.auto_pay",
+        json!({"bill_id":bill_id}),
+    )
+    .await;
+    assert!(matches!(direct, Err(CommandError::Conflict(ref m)) if m.contains("waiting_until")));
+    assert!(fake.posts.lock().unwrap().is_empty());
+
+    // A second invoice needs a person's release at the same boundary.
+    set_workflow(
+        &db.state,
+        &robert,
+        Some(&v),
+        json!([
+            {"id":"period","type":"wait_until","what":"po_period_end"},
+            {"id":"pay","type":"pay","release":"manual"}
+        ]),
+    )
+    .await;
+    let manual = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id":v, "invoice_number":"INV-DEC-2", "invoice_date":"2026-12-15",
+            "amount_cents":15000, "po_number":"PO-DEC"
+        }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .clone();
+    let release = json!({"bill_id": manual, "pay_elsewhere":true});
+    let err = confirm(&db.state, &robert, "bill.release", release.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CommandError::Conflict(ref m) if m.contains("waiting_until")),
+        "{err}"
+    );
+
+    set_clock(&db, "2026-12-28T08:30:00Z");
+    assert_eq!(status(&db.state, &robert, &bill_id).await, "ready_to_pay");
+    confirm(&db.state, &robert, "bill.release", release)
+        .await
+        .unwrap();
+
     // Verify bill.list filter `status: "ready_to_pay"` finds it immediately.
     let listed = commit(
         &db.state,
@@ -319,7 +383,6 @@ async fn bill_waits_until_period_end_then_auto_pays_when_clock_moves() {
     assert_eq!(payment_worker::auto_pay(&db.state).await.unwrap(), 1);
     assert_eq!(fake.posts.lock().unwrap().len(), 1);
     assert_eq!(status(&db.state, &robert, &bill_id).await, "released");
-    let _ = po_id;
 
     db.drop().await;
 }

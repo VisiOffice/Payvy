@@ -517,6 +517,8 @@ mod tests {
                     disputed: None,
                     customer_funded: None,
                     po_period_ends: &[],
+                    today: crate::calendar::local_date(at(), chrono_tz::UTC),
+                    time_zone: chrono_tz::UTC,
                     now: at(),
                     auto_pay_limit: crate::workflow::AutoPayLimit::effective(None, None),
                 },

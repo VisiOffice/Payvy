@@ -36,16 +36,19 @@ services, or containers where credits arrive during the period):
   2. **Every** purchase order the bill is allocated on has a `period_end`, and
   3. The current date is **strictly after** `max(period_end) + days_after`
      (i.e. `today >= max(period_end) + days_after + 1 day`).
-- **Time zone:** Payvy does not currently have a company time zone setting, so
-  "the current date" is the **UTC calendar date** derived from `Cx::now`
-  (`now.date_naive()`).
+- **Time zone:** The company's calendar decides when the date passes. An Admin
+  can choose an IANA time zone in Settings → Company or with `org.set_time_zone`.
+  Existing and new companies default to UTC unless a zone is chosen. Changing
+  it applies immediately to every date rule, including bills already waiting.
+  A following hold starts from the instant the wait cleared, or the end of the
+  preceding step if that was later.
 - **Not satisfied reasons (`status: "waiting_until"`):**
   - No live PO allocation: `"not matched to a purchase order"` (`until` omitted).
   - Any allocated PO lacks `period_end`: `"PO <po_number> has no period end"`
     (or `"POs <list> have no period end"`) (`until` omitted).
   - Target date not yet passed: `"waiting until YYYY-MM-DD, after the period ends"`
     (or `"waiting until YYYY-MM-DD (N days after the period ends)"`) with
-    `until: "YYYY-MM-DD"` naming the first UTC date on which the step passes.
+    `until: "YYYY-MM-DD"` naming the first company date on which the step passes.
 - **No command or job lifts the wait:** once the clock passes `max(period_end) + days_after`,
   re-evaluating the bill moves it past the step automatically.
 - **Matches `wait_for`:**

@@ -442,7 +442,7 @@ async fn apply_group(
         .await?;
         match observed.status {
             Status::Sent if bill.state == State::Open => {
-                let paid_on = cx.now.date_naive();
+                let paid_on = cx.today();
                 store::mark_paid(
                     &mut cx.tx,
                     bill.id,
@@ -660,7 +660,7 @@ async fn apply(
     .await?;
     match observed.status {
         Status::Sent if bill.state == State::Open => {
-            let paid_on = cx.now.date_naive();
+            let paid_on = cx.today();
             store::mark_paid(
                 &mut cx.tx,
                 bill.id,

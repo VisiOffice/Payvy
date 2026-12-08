@@ -65,7 +65,16 @@ async fn filters_totals_roles_and_legacy_inputs() {
         assert_eq!(result["total"]["count"], 1);
         assert_eq!(result["bills"][0]["bill"]["id"], id);
     }
-    let received = &active["received_at"].as_str().unwrap()[..10];
+    // All three arrived at 08:00 UTC on the 20th, still the 19th in Honolulu.
+    commit(
+        &db.state,
+        &who,
+        "org.set_time_zone",
+        json!({"time_zone":"Pacific/Honolulu"}),
+    )
+    .await
+    .unwrap();
+    let received = "2027-01-19";
     assert_eq!(
         list(
             &db,

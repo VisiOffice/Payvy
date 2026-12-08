@@ -1438,6 +1438,13 @@ export interface OrgUpdateInput {
   name: string;
 }
 
+export interface OrgSetTimeZoneInput {
+  /**
+   * IANA time zone name, for example America/Los_Angeles
+   */
+  time_zone: string;
+}
+
 export interface BankAuthorizeInput {}
 
 export interface BankCompleteAuthorizationInput {
@@ -3192,6 +3199,7 @@ export interface CommandInputs {
   "billing.checkout": BillingCheckoutInput;
   "billing.portal": BillingPortalInput;
   "org.update": OrgUpdateInput;
+  "org.set_time_zone": OrgSetTimeZoneInput;
   "bank.authorize": BankAuthorizeInput;
   "bank.complete_authorization": BankCompleteAuthorizationInput;
   "bank.authorization": BankAuthorizationInput;
@@ -3436,11 +3444,12 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "connection.list": { tier: "read", personOnly: false, summary: "This company's OAuth agent connections: client, agent name, scopes, who approved it, last used, and whether it is revoked. Never any token or code." },
   "connection.approve": { tier: "routine", personOnly: true, summary: "Approve an OAuth agent connection for this company and issue a one-minute, single-use authorization code. The connection is always an agent: with read it can only call read commands; with prepare it can do what an agent key can do, and never approves, releases, marks paid, voids or accepts anything. Admin." },
   "connection.revoke": { tier: "routine", personOnly: true, summary: "Revoke an OAuth agent connection and its tokens: its next call is refused. What the agent did stays on the record. Admin." },
-  "org.get": { tier: "read", personOnly: false, summary: "This organization: its id, its name as people see it in the app and sign-in emails, and when it was created." },
+  "org.get": { tier: "read", personOnly: false, summary: "This organization: its id, its name as people see it in the app and sign-in emails, its time zone, and when it was created." },
   "billing.get": { tier: "read", personOnly: false, summary: "Hosted Payvy only: this company's subscription (plan, status, trial and period end) and its card-free trial (when it ends, and whether it is what the company runs on now) as the billing service last saw them, the plans on offer, and what its plan allows now. No links: opening Checkout or the portal is billing.checkout or billing.portal, for an Admin." },
   "billing.checkout": { tier: "routine", personOnly: true, summary: "Hosted Payvy only: a Stripe Checkout link to subscribe this company to a plan (byoa: bring your own agent, reader off; managed: Payvy reads invoices). A company that already subscribes gets the billing portal instead. The plan changes only when Stripe confirms the payment, never by opening the link. return_to says which page of the app Stripe sends the person back to: Settings > Billing (default) or the first-run checklist. Admin." },
   "billing.portal": { tier: "routine", personOnly: true, summary: "Hosted Payvy only: a link to the Stripe billing portal, to change plan or card, see invoices or cancel. Admin." },
   "org.update": { tier: "routine", personOnly: true, summary: "Rename the organization. The name is trimmed, 1 to 100 characters, and must differ from the current one. Bills, vendors and events are unchanged." },
+  "org.set_time_zone": { tier: "routine", personOnly: true, summary: "Change the company's IANA time zone. All date rules use the new zone immediately, including bills already waiting." },
   "bank.authorize": { tier: "routine", personOnly: true, summary: "Begin Ramp OAuth with read scopes. Returns a consent URL; the current bank remains active. Authorization expires after ten minutes." },
   "bank.complete_authorization": { tier: "routine", personOnly: true, summary: "Complete Ramp OAuth for the same person and company. Seals credentials but does not activate a connection. Never retry an unclear code exchange; start authorization again." },
   "bank.authorization": { tier: "read", personOnly: true, summary: "Read fresh Ramp entity and funding choices for your staged authorization. Choose an exact account and fingerprint before activation." },

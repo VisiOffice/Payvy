@@ -1,3 +1,4 @@
+import { useCompanyDateInput } from '../useCompanyDateInput';
 import { useCallback, useEffect, useState, type ComponentProps } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -761,10 +762,9 @@ function DeclarePaidDialog({
   onClose: () => void;
   onSaved: (po: PurchaseOrder) => void;
 }) {
-  const today = new Date().toISOString().slice(0, 10) as ISODate;
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<OutsidePayment['method']>('card');
-  const [paidOn, setPaidOn] = useState<string>(today);
+  const { today, date: paidOn, setDate: setPaidOn } = useCompanyDateInput();
   const [reference, setReference] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [note, setNote] = useState('');
@@ -874,12 +874,11 @@ function RecordFundingDialog({
   onClose: () => void;
   onSaved: (po: PurchaseOrder) => void;
 }) {
-  const today = new Date().toISOString().slice(0, 10) as ISODate;
   const [eventKey, setEventKey] = useState('');
   const [status, setStatus] = useState<'full' | 'partial'>('full');
   const [received, setReceived] = useState('');
   const [due, setDue] = useState('');
-  const [fundedOn, setFundedOn] = useState<string>(today);
+  const { today, date: fundedOn, setDate: setFundedOn } = useCompanyDateInput();
   const [method, setMethod] = useState('');
   const [reference, setReference] = useState('');
   const [note, setNote] = useState('');

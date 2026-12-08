@@ -13,12 +13,10 @@ export function date(iso: string | null | undefined): string {
 }
 
 /** How a due date reads against today: null when there's nothing to say. */
-export function dueLabel(iso: string | null | undefined): { text: string; tone: 'bad' | 'soon' | null } | null {
+export function dueLabel(iso: string | null | undefined, today: string): { text: string; tone: 'bad' | 'soon' | null } | null {
   if (!iso) return null;
-  const due = new Date(`${iso.slice(0, 10)}T00:00:00`);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const days = Math.round((due.getTime() - today.getTime()) / 86_400_000);
+  // Both operands are calendar dates. ISO dates parse at a common midnight.
+  const days = (Date.parse(iso.slice(0, 10)) - Date.parse(today)) / 86_400_000;
   if (days < 0) return { text: `Overdue by ${-days}d`, tone: 'bad' };
   if (days === 0) return { text: 'Due today', tone: 'bad' };
   if (days === 1) return { text: 'Due tomorrow', tone: 'soon' };

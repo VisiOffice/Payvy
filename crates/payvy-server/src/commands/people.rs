@@ -362,6 +362,8 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                     .mark,
                 po_period_ends: &po_period_ends,
                 auto_pay_limit: limits.for_vendor(bill.vendor_id),
+                today: cx.today(),
+                time_zone: cx.company.time_zone,
                 now: cx.now,
             },
         );
