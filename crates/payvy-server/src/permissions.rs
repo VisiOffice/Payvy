@@ -4,7 +4,7 @@
 use crate::{Actor, AppState};
 use payvy_domain::{
     commands::{COMMANDS, CommandSpec},
-    permissions::Role,
+    permissions::{Permission, Role},
 };
 use payvy_store::{self as store, ActorKind};
 
@@ -12,9 +12,22 @@ pub async fn roles(tx: &mut store::Tx, actor: &Actor) -> anyhow::Result<Vec<Role
     if actor.bootstrap {
         return Ok(vec![Role::Admin]);
     }
+    // A vendor contact is nobody at the company: it holds no company role,
+    // whatever its name.
+    if actor.kind == ActorKind::VendorContact {
+        return Ok(Vec::new());
+    }
     store::actor_roles(tx, actor.org_id, &actor.name).await
 }
 pub fn allowed(actor: &Actor, roles: &[Role], spec: &CommandSpec) -> bool {
+    // The vendor portal is its own world: a vendor contact runs only
+    // `portal.*` commands, and only a vendor contact runs them. No person,
+    // agent, connection or bootstrap credential reaches them, and no vendor
+    // contact reaches anything else.
+    let portal_command = spec.permission == Permission::Portal;
+    if actor.kind == ActorKind::VendorContact || portal_command {
+        return actor.kind == ActorKind::VendorContact && portal_command && actor.portal.is_some();
+    }
     if actor.kind == ActorKind::Agent {
         if spec.person_only {
             return false;

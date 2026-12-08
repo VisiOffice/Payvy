@@ -204,7 +204,9 @@ docker run --rm --env-file .env -p 127.0.0.1:7430:7430 payvy:X.Y.Z
 - **Environment variables:** `DATABASE_URL` and `PAYVY_API_KEY` are required to start. Use a
   non-superuser Postgres role (such as `deploy/postgres-init/01-app-role.sh` creates) so row-level
   security is enforced. Set `PAYVY_PUBLIC_URL` for web sign-in and `PAYVY_S3_*` for document
-  storage. See [`.env.example`](../.env.example) for the complete list of variables and optional
+  storage. The vendor portal is served under `/portal` on `PAYVY_PORTAL_URL` (default
+  `PAYVY_PUBLIC_URL`; a separate hostname pointed at the same server is recommended);
+  `PAYVY_PORTAL=off` removes it (see [vendor-portal.md](vendor-portal.md)). See [`.env.example`](../.env.example) for the complete list of variables and optional
   integrations (mail, document reading, banks, inbound email).
 - **Compose example:** [`docs/docker-compose.self-host.yml`](docker-compose.self-host.yml) builds
   the image from your checkout and wires it to Postgres (with the non-superuser `payvy` role) and SeaweedFS for local

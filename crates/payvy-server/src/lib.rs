@@ -19,6 +19,7 @@ pub mod oidc;
 pub mod operator;
 pub mod page_count;
 pub mod payment_worker;
+pub mod portal;
 pub mod secrets;
 pub mod sigv4;
 pub mod source_text;
@@ -64,6 +65,16 @@ pub struct Actor {
     pub scopes: Option<Vec<String>>,
     /// Set when this caller's current browser session came from an SSO connection.
     pub sso_connection_id: Option<Uuid>,
+    /// Set only for a vendor contact signed in to the vendor portal: the
+    /// vendor and contact its session carries (`ActorKind::VendorContact`).
+    pub portal: Option<PortalAccess>,
+}
+
+/// What a vendor contact's portal session carries besides its company.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalAccess {
+    pub vendor_id: Uuid,
+    pub contact_id: Uuid,
 }
 
 impl Actor {
@@ -78,6 +89,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            portal: None,
         }
     }
 
@@ -91,6 +103,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            portal: None,
         }
     }
 
@@ -104,6 +117,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            portal: None,
         }
     }
 
@@ -123,6 +137,27 @@ impl Actor {
             connection_id: Some(connection_id),
             scopes: Some(scopes),
             sso_connection_id: None,
+            portal: None,
+        }
+    }
+
+    /// A vendor contact signed in to the vendor portal. It runs only
+    /// `portal.*` commands (`permissions::allowed`), and every portal read
+    /// re-checks the contact through `payvy_store::portal::scope`.
+    pub fn vendor_contact(org_id: Uuid, vendor_id: Uuid, contact_id: Uuid) -> Self {
+        Self {
+            org_id,
+            name: payvy_store::portal::actor_name(contact_id),
+            kind: ActorKind::VendorContact,
+            bootstrap: false,
+            key_id: None,
+            connection_id: None,
+            scopes: None,
+            sso_connection_id: None,
+            portal: Some(PortalAccess {
+                vendor_id,
+                contact_id,
+            }),
         }
     }
 
@@ -211,6 +246,10 @@ pub struct AppState {
     pub jwks_cache: oidc::JwksCache,
     /// Injectable DNS TXT resolver for `sso.domain_verify`.
     pub txt_resolver: Arc<dyn dns::TxtResolver>,
+    /// None when the vendor portal is off on this server (`PAYVY_PORTAL=off`,
+    /// or no `PAYVY_PUBLIC_URL`): portal routes answer `not_configured` and
+    /// nobody can be invited.
+    pub portal: Option<Arc<portal::Portal>>,
 }
 
 /// Paying through the customer's bank: the key bank tokens are sealed with,
@@ -302,7 +341,13 @@ impl AppState {
             oauth_limiter: Arc::new(oauth::RateLimiter::default()),
             jwks_cache: oidc::JwksCache::new(),
             txt_resolver: Arc::new(dns::SystemTxtResolver),
+            portal: None,
         }
+    }
+
+    pub fn with_portal(mut self, portal: portal::Portal) -> Self {
+        self.portal = Some(Arc::new(portal));
+        self
     }
 
     pub fn with_txt_resolver(mut self, resolver: Arc<dyn dns::TxtResolver>) -> Self {
@@ -464,6 +509,7 @@ pub fn router(state: AppState) -> Router {
         .merge(operator_routes)
         .merge(webhooks)
         .merge(auth::routes())
+        .merge(portal::routes())
         .merge(sso_auth::routes())
         .merge(oauth::routes())
         .with_state(state);
@@ -602,6 +648,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
                 connection_id: None,
                 scopes: None,
                 sso_connection_id: None,
+                portal: None,
             }),
             Ok(None) if state.auth.is_some() => {
                 let now = (state.clock)();
@@ -682,6 +729,7 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 connection_id: None,
                 scopes: None,
                 sso_connection_id: None,
+                portal: None,
             }),
             Err(e) => {
                 tracing::error!("api key lookup: {e:#}");

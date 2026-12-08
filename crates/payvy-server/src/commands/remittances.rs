@@ -86,7 +86,7 @@ fn redact_reference(s: &str) -> String {
     out
 }
 
-fn valid_email(raw: &str) -> Option<String> {
+pub(super) fn valid_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
     if email.len() > 320
         || email.contains(char::is_whitespace)
@@ -101,7 +101,7 @@ fn valid_email(raw: &str) -> Option<String> {
     Some(email)
 }
 
-fn sender(cx: &Cx<'_>) -> &'static str {
+pub(super) fn sender(cx: &Cx<'_>) -> &'static str {
     match cx.auth {
         None => "unconfigured",
         Some(a) if a.mailer.is_log() => "log",

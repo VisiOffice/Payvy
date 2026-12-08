@@ -105,6 +105,7 @@ fn mail() -> Mail {
     Mail {
         to: "robert@example.com".into(),
         reply_to: None,
+        from_name: None,
         subject: "Sign in to Payvy".into(),
         text: "Open this link: https://beta.payvy.com/sign-in#token=abc\n".into(),
         html: None,

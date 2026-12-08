@@ -129,6 +129,70 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.contacts",
+      "permission": "read",
+      "person_only": false,
+      "summary": "A vendor's contacts, who may sign in to the vendor portal, when each last signed in or was invited, whether the company's portal is on, and recent portal activity.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\",\"email\",\"name\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"email\":{\"type\":\"string\",\"format\":\"email\"},\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":200},\"portal_access\":{\"type\":\"boolean\",\"description\":\"Whether this contact may sign in to the vendor portal (default true)\"}}}",
+      "name": "vendor.contact_add",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Add a contact at a vendor: a person at the vendor who may sign in to the vendor portal with an emailed link. Only a person at the company adds one; the vendor's ordinary email (which agents and extraction can write) never becomes a contact.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"contact_id\",\"portal_access\"],\"properties\":{\"contact_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"portal_access\":{\"type\":\"boolean\"}}}",
+      "name": "vendor.contact_set_access",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Allow or stop a vendor contact signing in to the vendor portal. Stopping it ends the contact's portal sessions and unused links at once.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"contact_id\"],\"properties\":{\"contact_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.contact_remove",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Remove a vendor contact. Their portal sessions and unused links stop working at once.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"contact_id\"],\"properties\":{\"contact_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.portal_invite",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Email a vendor contact an invitation to the vendor portal: a link that opens once and lasts 7 days. Person-only, because it emails someone outside the company. Needs the company's vendor portal on. A new invitation replaces the contact's earlier unused one.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "vendor_portal.settings",
+      "permission": "read",
+      "person_only": false,
+      "summary": "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), and whether this server offers the portal.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"enabled\"],\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"sender_name\":{\"type\":[\"string\",\"null\"],\"maxLength\":80,\"description\":\"The name portal emails come from; null uses the company name\"},\"reply_to\":{\"type\":[\"string\",\"null\"],\"description\":\"Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it.\"}}}",
+      "name": "vendor_portal.configure",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Turn the vendor portal on or off for the company and set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use). Turning it off stops every portal link and session at once.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "portal.whoami",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands.",
+      "tier": "read"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
       "name": "notification.queue",
       "permission": "admin",

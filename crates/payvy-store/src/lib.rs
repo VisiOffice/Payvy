@@ -24,6 +24,7 @@ mod request_notifications;
 pub use remittances::*;
 pub use request_notifications::*;
 mod operator;
+pub mod portal;
 mod reader_keys;
 pub mod requests;
 mod roles;
@@ -54,6 +55,9 @@ pub const DEFAULT_ORG: Uuid = Uuid::from_u128(1);
 pub enum ActorKind {
     Person,
     Agent,
+    /// A vendor's contact, signed in to the vendor portal. Runs only
+    /// `portal.*` commands, and only for its own vendor.
+    VendorContact,
 }
 
 impl ActorKind {
@@ -61,6 +65,7 @@ impl ActorKind {
         match self {
             ActorKind::Person => "person",
             ActorKind::Agent => "agent",
+            ActorKind::VendorContact => "vendor_contact",
         }
     }
 }

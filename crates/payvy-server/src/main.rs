@@ -248,6 +248,16 @@ struct WebArgs {
     /// point here. Without it, nobody can sign in (API keys still work).
     #[arg(long, env = "PAYVY_PUBLIC_URL")]
     public_url: Option<String>,
+    /// Where vendors open the vendor portal: a scheme and host, e.g.
+    /// https://vendors.example.com (a separate hostname keeps its cookie
+    /// apart from the company app's). Pages are under /portal. Defaults to
+    /// PAYVY_PUBLIC_URL.
+    #[arg(long, env = "PAYVY_PORTAL_URL")]
+    portal_url: Option<String>,
+    /// `off` turns the vendor portal off on this server, for installs kept
+    /// on a private network: no portal routes, no invitations.
+    #[arg(long, env = "PAYVY_PORTAL")]
+    portal: Option<String>,
     /// Comma-separated exact `Origin` values allowed on `/mcp` in addition to
     /// `PAYVY_PUBLIC_URL` (default: `https://claude.ai,https://claude.com`).
     #[arg(long, env = "PAYVY_MCP_ALLOWED_ORIGINS")]
@@ -646,6 +656,18 @@ async fn main() -> anyhow::Result<()> {
                     tracing::info!(%url, "web sign-in");
                     state = state.with_auth(payvy_server::auth::Auth::new(url, mailer));
                     notifying = true;
+                    match web.portal.as_deref().map(str::trim) {
+                        Some("off") => tracing::info!("PAYVY_PORTAL=off: the vendor portal is off"),
+                        Some(other) if !other.is_empty() && other != "on" => {
+                            anyhow::bail!("PAYVY_PORTAL is `off` or unset, not {other:?}")
+                        }
+                        _ => {
+                            let portal_url = web.portal_url.as_deref().unwrap_or(url);
+                            let portal = payvy_server::portal::Portal::new(portal_url)?;
+                            tracing::info!(url = %portal.sign_in_page(), "vendor portal");
+                            state = state.with_portal(portal);
+                        }
+                    }
                 }
                 None => {
                     tracing::warn!("PAYVY_PUBLIC_URL not set; nobody can sign in to the web app")

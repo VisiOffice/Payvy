@@ -31,6 +31,7 @@ import { VendorRules, type VendorPageRule } from './VendorRules';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
 import { VendorRemittance } from './VendorRemittance';
 import { VendorCredits } from '../credits/VendorCredits';
+import { VendorContacts } from './VendorContacts';
 import { OpenDisputes } from '../bills/OpenDisputes';
 import type { Listed } from '../bills/BillsTable';
 import { VendorActivity } from '../bills/VendorActivity';
@@ -48,7 +49,7 @@ import {
 } from '../customFields/CustomFields';
 
 import { VendorSites } from './Sites';
-type VendorTab = 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
+type VendorTab = 'contacts' | 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
@@ -148,7 +149,7 @@ function CompanyVendorPage() {
 
   const rawTab = params.get('tab');
   const tab: VendorTab =
-    rawTab === 'sites' ? 'sites' : rawTab === 'payment'
+    rawTab === 'contacts' && can('vendor.contacts') ? 'contacts' : rawTab === 'sites' ? 'sites' : rawTab === 'payment'
       ? 'payment'
       : rawTab === 'purchase-orders' && poEnabled
         ? 'purchase-orders'
@@ -243,6 +244,7 @@ function CompanyVendorPage() {
         />
         {poEnabled && <Tab value="purchase-orders" label="Purchase orders" panelId="vendor-purchase-orders" />}
         <Tab value="sites" label="Sites" panelId="vendor-sites" />
+        {can('vendor.contacts') && <Tab value="contacts" label="Contacts" panelId="vendor-contacts" />}
         <Tab value="rules" label="Rules" panelId="vendor-rules" />
         <Tab
           value="workflow"
@@ -449,6 +451,7 @@ function CompanyVendorPage() {
         </div>
       )}
 
+      {tab === 'contacts' && <div role="tabpanel" id="vendor-contacts"><VendorContacts key={vendor.id} vendorId={vendor.id} /></div>}
       {tab === 'sites' && <div role="tabpanel" id="vendor-sites"><VendorSites key={vendor.id} vendorId={vendor.id} /></div>}
       {tab === 'rules' && (
         <div role="tabpanel" id="vendor-rules">
