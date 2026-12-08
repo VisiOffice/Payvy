@@ -46,7 +46,7 @@ the file to the inbox. Voiding a different memo preserves the existing filing.
 History records a filing or relink as `document.filed` and a return to the
 inbox as `document.unfiled`.
 
-Migration 0072 also files existing inbox documents in each company when a live
+Migration 0073 also files existing inbox documents in each company when a live
 credit refers to the file and its latest reading attempt succeeded at the
 current arrangement version. The reading must be a statement or credit memo
 with no listed invoices, no visible page classified as an invoice, and a live
