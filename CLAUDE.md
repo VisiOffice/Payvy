@@ -382,6 +382,20 @@ Conventions follow Visirent (`~/Code/visirent`).
   expires and opening it proves nothing. It is queued on the command (`Cx::mail_after_commit`)
   and sent in the background only after the commit, never in preview. Whether someone has
   signed in is read from `sessions`, never stored.
+- **The vendor portal is its own world** (`portal.rs`, `commands/vendor_contacts.rs`,
+  `commands/portal_commands.rs`, `payvy_store::portal`, migration 0068). Only a person adds,
+  removes or invites a vendor contact (`vendor.contact_*`, `vendor.portal_invite`, person-only);
+  a contact is never taken from `vendors.email`. A portal session (`payvy_portal_session`, path
+  `/portal`, 12h, 1h idle, hashes only, carries `(org, vendor, contact)` only) acts as
+  `vendor_contact:<id>` (`ActorKind::VendorContact`), which runs only `portal.*`
+  (`Permission::Portal`, granted by no role), and nobody else runs `portal.*` — enforced at the
+  top of `commands::run` and in `permissions::allowed`. The portal cookie authenticates only
+  `/portal/api` and `/portal/auth`; company credentials never authenticate those. Every portal
+  read goes through `payvy_store::portal::scope(tx, org, vendor, contact)` and is a method on the
+  scope it returns, binding org and vendor; portal commands take no ids. Asking for a link
+  answers the same for any address and is rate-limited per address and client. Company-side
+  settings are `vendor_portal.*` (off by default; off ends every session and link). Agents
+  never email a vendor. See `docs/vendor-portal.md`.
 - **The README compares Payvy with Bill.com.** Keep every Bill.com figure sourced and dated, and
   keep the "what Bill.com has that Payvy doesn't" list honest.
 - SQL is static strings (`concat!` with the column macros); sqlx 0.9 refuses runtime-built SQL.
