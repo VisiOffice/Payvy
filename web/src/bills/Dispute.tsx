@@ -130,8 +130,8 @@ export function DisputeDialog({ billId, invoiced, payableNow, documents, onClose
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const payCents = cents(pay);
-  const withheld = payCents == null ? null : invoiced - payCents;
-  const valid = payCents != null && withheld != null && withheld > 0 && withheld < invoiced && reason.trim().length > 0;
+  const withheld = payCents == null ? null : payableNow - payCents;
+  const valid = payCents != null && withheld != null && withheld > 0 && withheld < payableNow && reason.trim().length > 0;
 
   async function submit() {
     setBusy(true);

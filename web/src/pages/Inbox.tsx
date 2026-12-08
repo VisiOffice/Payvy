@@ -408,6 +408,7 @@ function billColumns(
           <Text>{item.bill.invoice_number}{item.bill.memo ? ` · ${item.bill.memo}` : ''}</Text>
           {item.received_count && item.received_count > 1 && <Badge label={`Sent ${item.received_count}×`} variant="info" />}
           {item.pending_revision_amount_cents != null && <Badge label="Revised" variant="warning" />}
+          {item.vendor_has_unapplied_credit && <Badge label="Credit available" variant="info" />}
           {item.has_po_suggestion && <Badge label="PO suggested" variant="info" />}
         </HStack>
       ),

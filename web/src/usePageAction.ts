@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 
-export type PageAction = 'upload' | 'add-vendor' | 'start-request';
+export type PageAction = 'upload' | 'add-vendor' | 'start-request' | 'record-credit';
 
 /** Consume a menu action once, including when its page is already open. */
 export function usePageAction(action: PageAction, open: () => void) {

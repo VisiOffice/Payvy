@@ -12,6 +12,7 @@ import { ApiError, preview, run } from '../api/client';
 import { money } from '../money';
 import { useCan } from '../permissions';
 import { useSession } from '../session';
+import { ReleaseWarnings, type CreditWarning } from '../credits/ReleaseWarnings';
 import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import { NachaBatchDialog } from '../nacha/NachaBatchDialog';
 import { METHOD, type Bill } from './types';
@@ -83,6 +84,8 @@ type State =
   | {
       kind: 'ready';
       token: string;
+      payable: number;
+      warnings?: CreditWarning[];
       plan: Plan | null;
       cardPlan: CardPlan | null;
       outsidePlan: OutsidePlan | null;
@@ -115,8 +118,11 @@ export function ReleaseDialog({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let current = true;
     setState({ kind: 'loading' });
     preview<{
+      payable_cents: number;
+      warnings?: CreditWarning[];
       payment_plan?: Plan;
       card_plan?: CardPlan;
       outside_declaration_plan?: OutsidePlan;
@@ -127,9 +133,11 @@ export function ReleaseDialog({
       send_remittance: sendRemittance,
     })
       .then((p) =>
-        setState({
+        current && setState({
           kind: 'ready',
           token: p.confirm_token!,
+          payable: p.result.payable_cents,
+          warnings: p.result.warnings,
           plan: p.result.payment_plan ?? null,
           cardPlan: p.result.card_plan ?? null,
           outsidePlan: p.result.outside_declaration_plan ?? null,
@@ -137,6 +145,7 @@ export function ReleaseDialog({
         }),
       )
       .catch((e: unknown) => {
+        if (!current) return;
         const message = e instanceof Error ? e.message : String(e);
         if (planRefusedPayments(e)) {
           setState({ kind: 'no_payments' });
@@ -152,6 +161,7 @@ export function ReleaseDialog({
           setState({ kind: 'error', message });
         }
       });
+    return () => { current = false; };
   }, [bill.id, payElsewhere, sendRemittance]);
 
   async function release() {
@@ -169,13 +179,13 @@ export function ReleaseDialog({
         : r.result.card_plan?.state === 'failed' ? 'Mercury did not fund the card. The bill is back for release.'
         : r.result.card_plan ? 'Released. Waiting for the vendor’s card charge.'
         : status === 'awaiting_bank_approval'
-          ? `Sent to Mercury for approval: ${money(bill.amount_cents)} to ${bill.vendor_name}`
+          ? `Sent to Mercury for approval: ${money(state.payable)} to ${bill.vendor_name}`
           : status === 'failed'
             ? `The bank refused the payment to ${bill.vendor_name}; it's back in your inbox`
             : state.outsidePlan
               ? `Marked paid per outside-payment declaration on ${state.outsidePlan.po_number}; no payment was sent`
             : state.plan
-              ? `Paying ${money(bill.amount_cents)} to ${bill.vendor_name}`
+              ? `Paying ${money(state.payable)} to ${bill.vendor_name}`
               : `Released. Mark it paid once you've paid it.`,
       );
     } catch (e) {
@@ -199,7 +209,7 @@ export function ReleaseDialog({
   return (
     <Dialog isOpen onOpenChange={(open) => !open && onClose()} width={480} purpose="form">
       <DialogHeader
-        title={`Release ${money(bill.amount_cents)} to ${bill.vendor_name}`}
+        title={`Release ${money(state.kind === 'ready' ? state.payable : bill.amount_cents)} to ${bill.vendor_name}`}
         subtitle={`Invoice ${bill.invoice_number}`}
         onOpenChange={(open) => !open && onClose()}
       />
@@ -265,6 +275,7 @@ export function ReleaseDialog({
         )}
         {state.kind === 'ready' && (
           <VStack gap={4}>
+            <ReleaseWarnings warnings={state.warnings} bills={[bill]} onLeave={onClose} />
             {state.outsideWarning && (
               <Banner
                 status="warning"

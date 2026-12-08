@@ -24,6 +24,7 @@ export interface BillItem {
   pending_revision_amount_cents?: number | null;
   /** True when the bill has an open PO match suggestion waiting for a person. */
   has_po_suggestion?: boolean;
+  vendor_has_unapplied_credit?: boolean;
   /** look: waiting on someone other than you. */
   action: 'approve' | 'release' | 'look';
 }
