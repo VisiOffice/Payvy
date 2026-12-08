@@ -1,54 +1,16 @@
-import { useCan, useAccessVersion } from './permissions';
-import type { CommandName } from './api/commands.gen';
+import { useAccessVersion } from './permissions';
+import { settingsHome, useNavigation } from './navigation';
+import { CommandMenu, SettingsShortcut } from './CommandMenu';
+import { Icon } from '@astryxdesign/core/Icon';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useLocation, useNavigate } from 'react-router';
+import { useLocation, useMatch, useNavigate } from 'react-router';
 import { auth, run } from './api/client';
-import { AppShell } from '@astryxdesign/core/AppShell';
-import { SideNav, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav';
-import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
+import { AppShell, useAppShellMobile } from '@astryxdesign/core/AppShell';
+import { SideNav, SideNavItem, SideNavSection, useSideNavRenderMode } from '@astryxdesign/core/SideNav';
+import { DropdownMenu, type DropdownMenuProps } from '@astryxdesign/core/DropdownMenu';
 import { useSession } from './session';
-import { useSetup } from './setup';
 import { NavIcon } from './NavIcon';
 import { Kbd } from '@astryxdesign/core/Kbd';
-
-const NAV = [
-  { href: '/', label: 'Waiting on you', icon: 'inbox' },
-  { href: '/inbox', label: 'Inbox', icon: 'documents' },
-  { href: '/bills', label: 'All bills', icon: 'bills' },
-  { href: '/requests', label: 'Requests', icon: 'requests' },
-  { href: '/vendors', label: 'Vendors', icon: 'vendors' },
-  { href: '/purchase-orders', label: 'Purchase orders', icon: 'orders' },
-] as const;
-
-/** Settings are grouped by task. Each command gates the corresponding page. */
-export const SETTINGS: { title: string; items: { href: string; label: string; command?: CommandName; hostedOnly?: boolean }[] }[] = [
-  { title: 'Personal', items: [{ href: '/settings/preferences', label: 'Preferences' }] },
-  {
-    title: 'Company',
-    items: [
-      { href: '/settings/company', label: 'Company' },
-      { href: '/settings/people', label: 'People', command: 'person.list' },
-      { href: '/settings/agents', label: 'Agents', command: 'agent_key.create' },
-      { href: '/settings/billing', label: 'Billing', command: 'billing.checkout', hostedOnly: true },
-      { href: '/settings/notifications', label: 'Notifications', command: 'notification.configure' },
-      { href: '/settings/webhooks', label: 'Webhooks', command: 'webhook.list' },
-      { href: '/settings/sso', label: 'Single sign-on', command: 'sso.get' },
-      { href: '/settings/custom-fields', label: 'Custom fields', command: 'custom_field.define' },
-    ],
-  },
-  { title: 'Bills in', items: [{ href: '/settings/email', label: 'Email-in address', command: 'email.new_address' }] },
-  {
-    title: 'Paying',
-    items: [
-      { href: '/settings/workflows', label: 'Workflows', command: 'workflow.get' },
-      { href: '/settings/approvals', label: 'Approvals', command: 'approval_rules.set' },
-      { href: '/settings/bank', label: 'Bank', command: 'bank.connect' },
-      { href: '/settings/auto-pay', label: 'Auto-pay limit', command: 'auto_pay.raise_limit' },
-      { href: '/settings/purchase-orders', label: 'Purchase orders', command: 'po.configure' },
-      { href: '/settings/ledger', label: 'Ledger', command: 'ledger.configure' },
-    ],
-  },
-];
 
 /** Typing in a field never starts a shortcut. */
 function typing(e: KeyboardEvent) {
@@ -58,11 +20,20 @@ function typing(e: KeyboardEvent) {
 
 /** G then S opens settings, as in Linear. Caught before the page's own keys,
  * so the S never reaches a page that uses it. */
-function useGoToSettings(go: () => void) {
+function useShellShortcuts(go: () => void, toggle: () => void, open: boolean, enabled: boolean) {
   useEffect(() => {
     let armed = 0;
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented || typing(e)) return;
+      const mac = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+      if (enabled && e.key.toLowerCase() === 'k' && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)
+        && !e.altKey && !e.shiftKey && !e.isComposing) {
+        armed = 0;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) toggle();
+        return;
+      }
+      if (open || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented || typing(e)) return;
       const key = e.key.toLowerCase();
       if (key === 's' && armed && Date.now() - armed < 1200) {
         armed = 0;
@@ -75,65 +46,46 @@ function useGoToSettings(go: () => void) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [go]);
+  }, [go, toggle, open, enabled]);
 }
 
-const shortcut = (...keys: string[]) => (
-  <span className="payvy-menu-keys" aria-hidden="true">
-    {keys.map((k, i) => <span key={k}>{i > 0 && <span className="payvy-menu-then">then</span>}<Kbd keys={k} /></span>)}
-  </span>
-);
+/** On mobile, anchor a requested company menu to the visible copy of the header. */
+function CompanyMenu(props: DropdownMenuProps) {
+  const mode = useSideNavRenderMode();
+  const { isMobile, isMobileNavOpen } = useAppShellMobile();
+  const active = !isMobile || (isMobileNavOpen ? mode === 'drawer' : mode === 'topbar');
+  return <DropdownMenu {...props} isMenuOpen={active && props.isMenuOpen} onOpenChange={active ? props.onOpenChange : undefined} />;
+}
 
 /** Up to two initials, for a company mark or a person's avatar. */
 const initials = (name: string) => name.trim().split(/\s+/).slice(0, 2).map(word => word[0]).join('').toUpperCase();
 
 export function Shell({ children }: { children: ReactNode }) {
   const { me, signOut } = useSession();
-  const can = useCan();
   const access = useAccessVersion();
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
-  // A Vendor owner alone sees Waiting on you, Requests and their Vendors.
-  const company = can('bill.list');
-  const nav = NAV.filter(n => (n.href !== '/purchase-orders' || me.features.purchase_orders)
-    && (company || ['/', '/requests', '/vendors'].includes(n.href)));
-  // The first-run checklist stays in the menu until every step is done.
-  const setup = useSetup();
-  const starting = setup.loaded && !setup.failed && !setup.done;
+  const { main, settings } = useNavigation();
+  const sections = settings.flatMap(group => group.items);
+  const people = sections.find(i => i.href === '/settings/people');
+  const menuEnabled = !useMatch('/connect/authorize');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const toggle = useCallback(() => setMenuOpen(open => !open), []);
   const inSettings = pathname === '/settings' || pathname.startsWith('/settings/');
   // Where "Back to app" returns: the last page outside settings.
   const back = useRef('/');
   if (!inSettings) back.current = pathname + search;
-  const openSettings = useCallback(() => navigate('/settings'), [navigate]);
-  useGoToSettings(openSettings);
-  const groups = SETTINGS
-    .map(g => ({ ...g, items: g.items.filter(i => (!i.command || can(i.command)) && (!i.hostedOnly || !!me.plan?.billing)) }))
-    .filter(g => g.items.length > 0);
-  const billing = !!me.plan?.billing && can('billing.checkout');
+  const openSettings = useCallback(() => navigate(settingsHome.href), [navigate]);
+  useShellShortcuts(openSettings, toggle, menuOpen, menuEnabled);
   const [waiting, setWaiting] = useState<number | null>(null);
-  const [showNachaNav, setShowNachaNav] = useState(false);
-
-  useEffect(() => {
-    if (!company || !can('nacha.batch_list')) {
-      setShowNachaNav(false);
-      return;
-    }
-    let live = true;
-    const refresh = () => {
-      Promise.all([
-        run<{ connection?: { provider?: string } | null }>('bank.get', {}).catch(() => null),
-        run<{ batches: unknown[] }>('nacha.batch_list', { limit: 1 }).catch(() => null),
-      ]).then(([b, list]) => {
-        if (!live) return;
-        const isNacha = b?.result?.connection?.provider === 'nacha';
-        const hasBatches = (list?.result?.batches?.length ?? 0) > 0;
-        setShowNachaNav(isNacha || hasBatches);
-      });
-    };
-    refresh();
-    window.addEventListener('payvy:changed', refresh);
-    return () => { live = false; window.removeEventListener('payvy:changed', refresh); };
-  }, [company, can, access]);
+  const backToApp = { href: back.current, label: 'Back to app' };
+  const [companyOpen, setCompanyOpen] = useState(false);
+  function showCompanies() {
+    if (inSettings) navigate(back.current);
+    setCompanyOpen(true);
+  }
+  const searchControl = menuEnabled && <button type="button" className="payvy-search-trigger" aria-haspopup="dialog"
+    onClick={() => setMenuOpen(true)}><Icon icon="search" size="sm" />Search<Kbd keys="mod+k" aria-hidden /></button>;
 
   useEffect(() => {
     let live = true;
@@ -159,6 +111,7 @@ export function Shell({ children }: { children: ReactNode }) {
     })),
   ] : [];
   return (
+    <>
     <AppShell
       contentPadding={0}
       variant="section"
@@ -166,12 +119,11 @@ export function Shell({ children }: { children: ReactNode }) {
       sideNav={inSettings ? (
         <SideNav
           header={<div className="payvy-settings-back"><SideNavItem
-            label="Back to app"
-            href={back.current}
+            {...backToApp}
             icon={<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>}
-          /></div>}
+          />{searchControl}</div>}
         >
-          {groups.map(g => (
+          {settings.map(g => (
             <SideNavSection key={g.title} title={g.title}>
               {g.items.map(i => (
                 <SideNavItem key={i.href} label={i.label} href={i.href} isSelected={pathname.startsWith(i.href)} />
@@ -181,18 +133,18 @@ export function Shell({ children }: { children: ReactNode }) {
         </SideNav>
       ) : (
         <SideNav
-          header={<div className="payvy-company-menu"><DropdownMenu
+          header={<div className="payvy-company-menu"><CompanyMenu isMenuOpen={companyOpen} onOpenChange={setCompanyOpen}
             renderTrigger={props => <button {...props} className="payvy-company-switcher" aria-label={`${me.organization.name}, company menu`}>
               <span className="payvy-company-mark" aria-hidden="true">{initials(me.organization.name)}</span>
               <span className="payvy-company-label"><strong>{me.organization.name}</strong><span>Company</span></span>
               <svg width="14" height="18" viewBox="0 0 14 18" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m4 6 3-3 3 3m-6 6 3 3 3-3" /></svg>
             </button>}
             items={[
-              { label: 'Settings', href: '/settings', endContent: shortcut('g', 's') },
-              ...(can('person.list') ? [{ label: 'Invite and manage people', href: '/settings/people' }] : []),
+              { ...settingsHome, endContent: <SettingsShortcut /> },
+              ...(people ? [{ href: people.href, label: 'Invite and manage people' }] : []),
               ...switchItems,
             ]}
-          /></div>}
+          />{searchControl}</div>}
           footer={
             <div className="payvy-nav-footer"><DropdownMenu
               placement="end"
@@ -208,10 +160,8 @@ export function Shell({ children }: { children: ReactNode }) {
                 <span className="payvy-company-label"><strong>{me.person.name}</strong><span>{me.person.email}</span></span>
               </div>}
               items={[
-                { label: 'Preferences', href: '/settings/preferences' },
-                ...(billing ? [{ label: 'Billing', href: '/settings/billing' }] : []),
-                ...(can('notification.configure') ? [{ label: 'Notifications', href: '/settings/notifications' }] : []),
-                { label: 'Settings', href: '/settings', endContent: shortcut('g', 's') },
+                ...sections.filter(i => ['/settings/preferences', '/settings/billing', '/settings/notifications'].includes(i.href)),
+                { ...settingsHome, endContent: <SettingsShortcut /> },
                 { type: 'divider' as const },
                 { label: 'Sign out', onClick: signOut },
               ]}
@@ -219,7 +169,7 @@ export function Shell({ children }: { children: ReactNode }) {
           }
         >
           <SideNavSection title="Workspace">
-            {nav.map((n) => (
+            {main.map((n) => (
               <SideNavItem
                 key={n.href}
                 label={n.label}
@@ -229,20 +179,15 @@ export function Shell({ children }: { children: ReactNode }) {
                 isSelected={n.href === '/' ? pathname === '/' : pathname.startsWith(n.href)}
               />
             ))}
-            {showNachaNav && (
-              <SideNavItem
-                label="NACHA batches"
-                icon={<NavIcon name="batches" />}
-                href="/nacha-batches"
-                isSelected={pathname.startsWith('/nacha-batches')}
-              />
-            )}
-            {starting && <SideNavItem label="Get started" icon={<NavIcon name="start" />} href="/start" isSelected={pathname === '/start'} />}
           </SideNavSection>
         </SideNav>
       )}
     >
       {inSettings ? <div className="payvy-settings">{children}</div> : children}
     </AppShell>
+    {menuEnabled && menuOpen && <CommandMenu key={[access, me.organization.id, me.features.purchase_orders].join('|')} main={main} settings={sections}
+      back={inSettings ? backToApp : undefined} canSwitch={others.length > 0} onSwitch={showCompanies}
+      onClose={() => setMenuOpen(false)} />}
+    </>
   );
 }

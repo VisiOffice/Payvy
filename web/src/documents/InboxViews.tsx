@@ -380,7 +380,7 @@ export function InboxBoard({ docs, filed, undoSplit }: { docs: Row[]; filed: Row
 export function typing(e: KeyboardEvent): boolean {
   if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return true;
   const t = e.target as HTMLElement | null;
-  return !!t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || !!t.closest('[role="dialog"],[role="alertdialog"],[role="listbox"],[role="menu"]'));
+  return !!t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || !!t.closest('dialog[open],[role="dialog"],[role="alertdialog"],[role="listbox"],[role="menu"]'));
 }
 
 const VIEW_KEY = 'payvy.inbox.view';

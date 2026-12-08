@@ -1,6 +1,8 @@
+import { useParams } from 'react-router';
 import { useCompanyDateInput } from '../useCompanyDateInput';
 import { useCallback, useEffect, useState, type ComponentProps } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
+import { BreadcrumbItem, Breadcrumbs } from '@astryxdesign/core/Breadcrumbs';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -165,6 +167,7 @@ const columns: TableColumn<PurchaseOrder>[] = [
 ];
 
 export function PurchaseOrders() {
+  const { id } = useParams();
   const { me } = useSession();
   const can = useCan();
   if (!me.features.purchase_orders) {
@@ -181,10 +184,10 @@ export function PurchaseOrders() {
       </Page>
     );
   }
-  return <PurchaseOrderList />;
+  return <PurchaseOrderList key={id ?? 'list'} detailId={id} />;
 }
 
-function PurchaseOrderList() {
+function PurchaseOrderList({ detailId }: { detailId?: string }) {
   const { me } = useSession();
   const can = useCan();
   const [pos, setPos] = useState<PurchaseOrder[] | null>(null);
@@ -215,7 +218,13 @@ function PurchaseOrderList() {
 
   useEffect(loadDefs, [loadDefs]);
 
+  const selectedListId = detailId ? undefined : selected?.id;
   const load = useCallback(() => {
+    if (detailId) {
+      run<PurchaseOrder>('po.get', { po_id: detailId })
+        .then(r => { setSelected(r.result); setError(null); }, e => setError(e.message));
+      return;
+    }
     const customPayload = buildCustomFilterPayload(customFilters);
     run<{ purchase_orders: PurchaseOrder[] }>('po.list', {
       ...(q.trim() ? { q: q.trim() } : {}),
@@ -224,14 +233,13 @@ function PurchaseOrderList() {
       .then((r) => {
         setPos(r.result.purchase_orders);
         setError(null);
-        if (selected) {
-          const fresh = r.result.purchase_orders.find((p) => p.id === selected.id);
+        if (selectedListId) {
+          const fresh = r.result.purchase_orders.find((p) => p.id === selectedListId);
           if (fresh) setSelected(fresh);
         }
       })
       .catch((e) => setError(e.message));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected?.id, q, customFilters]);
+  }, [detailId, selectedListId, q, customFilters]);
   useEffect(load, [load]);
 
   async function promoteSenderKey(key: string, sampleValue: unknown) {
@@ -300,12 +308,13 @@ function PurchaseOrderList() {
   return (
     <Page
       wide
-      title="Purchase orders"
-      description="What each vendor is authorized to bill, what's reserved and consumed against it, and what's left."
+      title={detailId ? selected?.po_number ?? 'Purchase order' : 'Purchase orders'}
+      above={detailId ? <Breadcrumbs><BreadcrumbItem href="/purchase-orders">Purchase orders</BreadcrumbItem><BreadcrumbItem isCurrent>{selected?.po_number ?? 'Purchase order'}</BreadcrumbItem></Breadcrumbs> : undefined}
+      description={detailId ? undefined : "What each vendor is authorized to bill, what's reserved and consumed against it, and what's left."}
       actions={pos && <Button label="New purchase order" variant="primary" onClick={() => setCreating(true)} />}
     >
       {error && <Banner status="error" title="Couldn't load purchase orders" description={error} />}
-      {(customDefs.length > 0 || q || Object.keys(customFilters).length > 0 || (pos && pos.length > 0)) && (
+      {!detailId && (customDefs.length > 0 || q || Object.keys(customFilters).length > 0 || (pos && pos.length > 0)) && (
         <CustomFilterBar
           defs={customDefs}
           q={q}
@@ -315,7 +324,7 @@ function PurchaseOrderList() {
           onChange={setCustomFilters}
         />
       )}
-      {!pos && !error && <Spinner label="Loading purchase orders" />}
+      {!(detailId ? selected : pos) && !error && <Spinner label="Loading purchase orders" />}
       {pos && pos.length === 0 && (
         <EmptyState
           title={q || Object.keys(customFilters).length > 0 ? 'No matching purchase orders' : 'No purchase orders yet'}
@@ -333,7 +342,7 @@ function PurchaseOrderList() {
       {selected && (
         <VStack gap={3} padding={4}>
           <HStack gap={2} vAlign="center" wrap="wrap">
-            <Text size="lg" weight="semibold">{selected.po_number}</Text>
+            {!detailId && <Text size="lg" weight="semibold">{selected.po_number}</Text>}
             <Badge label={STATUS_BADGE[selected.status].label} variant={STATUS_BADGE[selected.status].variant} />
             <Text type="supporting">
               {selected.vendor_name}
