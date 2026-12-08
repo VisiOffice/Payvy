@@ -1394,6 +1394,17 @@ export interface PoMatchPreviewInput {
    * A PO reference read from the invoice, verified against the vendor's POs
    */
   po_number?: string;
+  /**
+   * Visible invoice text to check for exact printed identifiers
+   */
+  invoice_text?: string;
+}
+
+export interface PoMatchEvidenceInput {
+  po_id: string;
+  po_reference?: string;
+  service_address?: string;
+  vendor_reference?: string;
 }
 
 export interface PoMatchApplyInput {
@@ -3452,6 +3463,7 @@ export interface CommandInputs {
   "po.confirm_paid": PoConfirmPaidInput;
   "po.withdraw_paid": PoWithdrawPaidInput;
   "po.match_preview": PoMatchPreviewInput;
+  "po.match_evidence": PoMatchEvidenceInput;
   "po.match_apply": PoMatchApplyInput;
   "po.match_retry": PoMatchRetryInput;
   "po.match_tag": PoMatchTagInput;
@@ -3729,6 +3741,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.confirm_paid": { tier: "routine", personOnly: true, summary: "Confirm a paid-outside declaration on a purchase order (person only, Pay permission). Refused for the person who declared it. Once confirmed, a paired bill that is already released is marked paid at once." },
   "po.withdraw_paid": { tier: "routine", personOnly: true, summary: "Withdraw a paid-outside declaration on a purchase order (person only, Pay permission), with a reason. Allowed only while no bill has been marked paid by it." },
   "po.match_preview": { tier: "read", personOnly: false, summary: "Which of a bill's vendor's active POs it could go against: available amounts, a proposed allocation and any exception (no PO, over available). Writes and reserves nothing." },
+  "po.match_evidence": { tier: "read", personOnly: false, summary: "Check proposed invoice example fields against one purchase order's identifiers without saving anything." },
   "po.match_apply": { tier: "confirmed", personOnly: false, summary: "Reserve bill amounts against purchase orders. Atomic across every PO in the call: all affected POs are locked in a consistent order, the whole set is validated (active, vendor, available plus the revision's pinned allowance, total not over the bill), then everything reserves together or nothing does. Reserving is preparation, not approval. Optional evidence tags what on the invoice tied it to the PO." },
   "po.match_retry": { tier: "routine", personOnly: false, summary: "Fill any missing PO number or service address on an open, unmatched bill from its stored reading, then retry the plain automatic-matching rule. Always returns a structured diagnosis explaining why the bill matched or did not match." },
   "po.match_tag": { tier: "routine", personOnly: true, summary: "Record what on an invoice tied an already-allocated bill to its purchase order (person only). Each quote must normalize to the allocated PO's number, vendor reference, or service address; fills missing hints on the bill and saves a vendor field example." },

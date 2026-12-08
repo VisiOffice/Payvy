@@ -68,11 +68,12 @@ impl Expectation {
         grace_days: i32,
         tolerance: Cents,
         pos: &[PeriodPo],
+        unallocated: &[(NaiveDate, Uuid, Cents)],
     ) -> Vec<Period> {
-        let mut periods = Vec::new();
-        if !self.valid() {
-            return periods;
+        if !self.valid() || today < self.anchor_date {
+            return Vec::new();
         }
+        let mut calendar = Vec::new();
         for index in 0.. {
             let Some(start) = self.start(index) else {
                 break;
@@ -84,13 +85,63 @@ impl Expectation {
                 .start(index + 1)
                 .and_then(|d| d.pred_opt())
                 .unwrap_or(NaiveDate::MAX);
-            let mut bills = BTreeMap::new();
-            let mut po_ids = Vec::new();
-            for po in pos.iter().filter(|po| po.start <= end && start <= po.end) {
-                po_ids.push(po.id);
-                bills.extend(po.bills.iter().copied());
+            calendar.push((start, end));
+        }
+        // Group allocations by the exact service period. Several POs can
+        // authorize the same period and a split bill counts there only once.
+        let mut groups = BTreeMap::<_, (Vec<Uuid>, BTreeMap<Uuid, Cents>)>::new();
+        let mut covered_slots = std::collections::BTreeSet::new();
+        for po in pos
+            .iter()
+            .filter(|p| p.end >= self.anchor_date && p.start <= today)
+        {
+            let (ids, bills) = groups.entry((po.start, po.end)).or_default();
+            ids.push(po.id);
+            bills.extend(po.bills.iter().copied());
+            // Keep missing-invoice checks for gaps. A one-day overlap with
+            // the next cadence slot does not fulfil that next expectation.
+            let mut best = None;
+            for &(start, end) in &calendar {
+                let overlap = (po.end.min(end) - po.start.max(start)).num_days() + 1;
+                if overlap > 0 && best.is_none_or(|(days, _)| overlap > days) {
+                    best = Some((overlap, start));
+                }
+                if po.start <= start && end <= po.end {
+                    covered_slots.insert(start);
+                }
             }
-            periods.push(Period {
+            if let Some((_, start)) = best {
+                covered_slots.insert(start);
+            }
+        }
+        for &(start, end) in &calendar {
+            if !covered_slots.contains(&start) {
+                groups.entry((start, end)).or_default();
+            }
+        }
+        for &(date, id, amount) in unallocated {
+            if date < self.anchor_date || date > today {
+                continue;
+            }
+            let mut dated = groups
+                .iter()
+                .filter(|((s, e), (pos, _))| !pos.is_empty() && *s <= date && date <= *e);
+            let period = match (dated.next(), dated.next()) {
+                (Some((&period, _)), None) => Some(period),
+                (None, _) => calendar
+                    .iter()
+                    .copied()
+                    .find(|&(s, e)| s <= date && date <= e),
+                _ => None, // Overlapping, distinct service periods need an allocation.
+            };
+            if let Some(period) = period {
+                groups.entry(period).or_default().1.insert(id, amount);
+            }
+        }
+        groups
+            .into_iter()
+            .rev()
+            .map(|((start, end), (po_ids, bills))| Period {
                 start,
                 end,
                 po_ids,
@@ -104,10 +155,8 @@ impl Expectation {
                     .map(|(id, _)| *id)
                     .collect(),
                 bill_ids: bills.into_keys().collect(),
-            });
-        }
-        periods.reverse();
-        periods
+            })
+            .collect()
     }
 }
 
@@ -131,7 +180,7 @@ mod tests {
             cadence: Cadence::Monthly,
             anchor_date: date("2024-01-31"),
         };
-        let p = e.periods(date("2024-03-31"), 10, 0, &[]);
+        let p = e.periods(date("2024-03-31"), 10, 0, &[], &[]);
         assert_eq!(
             (p[1].start, p[1].end),
             (date("2024-02-29"), date("2024-03-30"))
@@ -150,8 +199,8 @@ mod tests {
             cadence: Cadence::Monthly,
             anchor_date: date("2024-01-01"),
         };
-        assert!(!e.periods(date("2024-02-10"), 10, 0, &[])[1].missing);
-        assert!(e.periods(date("2024-02-11"), 10, 0, &[])[1].missing);
+        assert!(!e.periods(date("2024-02-10"), 10, 0, &[], &[])[1].missing);
+        assert!(e.periods(date("2024-02-11"), 10, 0, &[], &[])[1].missing);
         let a = Uuid::from_u128(1);
         let b = Uuid::from_u128(2);
         let po = PeriodPo {
@@ -160,12 +209,12 @@ mod tests {
             end: date("2024-01-28"),
             bills: vec![(a, 99), (a, 99), (b, 100)],
         };
-        let p = e.periods(date("2024-01-20"), 10, 0, std::slice::from_ref(&po));
+        let p = e.periods(date("2024-01-20"), 10, 0, std::slice::from_ref(&po), &[]);
         assert!(p[0].extra);
         assert!(!p[0].missing);
         assert_eq!(p[0].amount_differs, [b]);
         assert!(
-            e.periods(date("2024-01-20"), 10, 1, &[po])[0]
+            e.periods(date("2024-01-20"), 10, 1, &[po], &[])[0]
                 .amount_differs
                 .is_empty()
         );

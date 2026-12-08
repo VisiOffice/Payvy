@@ -264,25 +264,7 @@ pub async fn delete(cx: &mut Cx<'_>, i: Id) -> Result<Value, CommandError> {
     Ok(json!({"deleted":true,"site_id":s.id,"vendor_id":s.vendor_id}))
 }
 
-/// A present address always decides, even if it has no usable key.
-pub fn plain_site<'a>(
-    sites: &'a [Site],
-    address: Option<&str>,
-    reference: Option<&str>,
-) -> Option<&'a Site> {
-    let street = address.and_then(street_key);
-    let reference = reference.map(reference_key).filter(|s| !s.is_empty());
-    let mut found = sites.iter().filter(|s| {
-        s.retired_at.is_none()
-            && if address.is_some() {
-                street.as_ref() == Some(&s.street_key)
-            } else {
-                reference.is_some() && reference == s.reference_key
-            }
-    });
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
-}
+pub use sites::plain_site;
 /// Editing an allocated PO can change the effective card even without a
 /// card-scope command. Compare the existing resolver on both sides of the
 /// change, under the release lock. A refusal rolls back the transaction.
@@ -417,12 +399,21 @@ fn periods(cx: &Cx<'_>, s: &Site, rows: &[PeriodRow], grace: i32, tolerance: i64
         return vec![];
     };
     let mut pos = BTreeMap::new();
+    let mut unallocated = Vec::new();
     for r in rows.iter().filter(|r| r.site_id == s.id) {
+        let Some(po_id) = r.po_id else {
+            if let (Some(date), Some(id), Some(amount)) =
+                (r.invoice_date, r.bill_id, r.amount_cents)
+            {
+                unallocated.push((date, id, amount));
+            }
+            continue;
+        };
         let (Some(start), Some(end)) = (r.period_start, r.period_end) else {
             continue;
         };
-        let po = pos.entry(r.po_id).or_insert_with(|| PeriodPo {
-            id: r.po_id,
+        let po = pos.entry(po_id).or_insert_with(|| PeriodPo {
+            id: po_id,
             start,
             end,
             bills: vec![],
@@ -437,6 +428,7 @@ fn periods(cx: &Cx<'_>, s: &Site, rows: &[PeriodRow], grace: i32, tolerance: i64
         grace,
         tolerance,
         &pos.into_values().collect::<Vec<_>>(),
+        &unallocated,
     )
 }
 async fn view(

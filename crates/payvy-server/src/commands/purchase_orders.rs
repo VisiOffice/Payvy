@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use payvy_domain::Cents;
-use payvy_domain::purchase_orders::allowance_cents;
+use payvy_domain::purchase_orders::{allowance_cents, reference_key, street_key};
 use payvy_store as store;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -131,6 +131,7 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
         "owner": po.owner, "activated_by": po.activated_by,
         "external_source": po.external_source, "external_id": po.external_id,
         "site_id": po.site_id, "site_name":site_name, "service_address": po.service_address,
+        "street_key": po.service_address.as_deref().and_then(street_key),
         "period_start": po.period_start, "period_end": po.period_end,
         "vendor_reference": po.vendor_reference, "metadata": po.metadata,
         "final_period": po.final_period,
@@ -1471,10 +1472,128 @@ fn finding_detail(f: &payvy_domain::quantity::Finding) -> String {
     }
 }
 
+// Use the same comparison keys for typed quotes, stored readings and text selected in the viewer.
+struct OrderIdentifiers {
+    number: String,
+    address: Option<String>,
+    references: Vec<String>,
+}
+
+impl OrderIdentifiers {
+    fn new(po: &po_store::PurchaseOrder, site_reference: Option<&str>) -> Self {
+        Self {
+            number: reference_key(&po.po_number),
+            address: po.service_address.as_deref().and_then(street_key),
+            references: [po.vendor_reference.as_deref(), site_reference]
+                .into_iter()
+                .flatten()
+                .map(reference_key)
+                .filter(|key| !key.is_empty())
+                .collect(),
+        }
+    }
+
+    fn checks(&self, number: &str, address: &str, reference: &str) -> EvidenceChecks {
+        EvidenceChecks {
+            po_reference: !self.number.is_empty() && reference_key(number) == self.number,
+            service_address: self.address.is_some() && street_key(address) == self.address,
+            vendor_reference: self.references.contains(&reference_key(reference)),
+        }
+    }
+
+    fn printed_in(&self, text: &InvoiceTextKeys<'_>) -> EvidenceChecks {
+        EvidenceChecks {
+            po_reference: text.references.contains_key(&self.number),
+            service_address: self
+                .address
+                .as_ref()
+                .is_some_and(|key| text.streets.contains_key(key)),
+            vendor_reference: self
+                .references
+                .iter()
+                .any(|key| text.references.contains_key(key)),
+        }
+    }
+}
+
+// Keep the original printed spelling for the warning. Several occurrences of
+// the same key agree; two different keys never select a location by text alone.
+#[derive(Default)]
+struct InvoiceTextKeys<'a> {
+    streets: BTreeMap<String, &'a str>,
+    references: BTreeMap<String, &'a str>,
+}
+
+impl<'a> InvoiceTextKeys<'a> {
+    fn from_pages(pages: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut keys = Self::default();
+        for line in pages.into_iter().flat_map(str::lines) {
+            for value in std::iter::once(line).chain(line.split_once(':').map(|(_, value)| value)) {
+                let value = value.trim();
+                if let Some(key) = street_key(value) {
+                    keys.streets.insert(key, value);
+                }
+                keys.references.insert(reference_key(value), value);
+            }
+            for word in line.split_whitespace() {
+                keys.references.entry(reference_key(word)).or_insert(word);
+            }
+        }
+        keys.references.remove("");
+        keys
+    }
+
+    fn unique_quote(
+        index: &BTreeMap<String, &'a str>,
+        keys: impl IntoIterator<Item = String>,
+    ) -> Option<&'a str> {
+        let mut matches = keys.into_iter().filter_map(|key| index.get(&key).copied());
+        let first = matches.next()?;
+        matches.all(|quote| quote == first).then_some(first)
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+struct EvidenceChecks {
+    po_reference: bool,
+    service_address: bool,
+    vendor_reference: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchEvidence {
+    po_id: Uuid,
+    #[serde(default)]
+    po_reference: String,
+    #[serde(default)]
+    service_address: String,
+    #[serde(default)]
+    vendor_reference: String,
+}
+
+pub async fn match_evidence(cx: &mut Cx<'_>, input: MatchEvidence) -> Result<Value, CommandError> {
+    let po = must_po(cx, input.po_id).await?;
+    let site = match po.site_id {
+        Some(id) => store::sites::get(&mut cx.tx, id)
+            .await?
+            .filter(|s| s.retired_at.is_none()),
+        None => None,
+    };
+    let identifiers = OrderIdentifiers::new(
+        &po,
+        site.as_ref().and_then(|s| s.vendor_reference.as_deref()),
+    );
+    Ok(json!({
+        "matches": identifiers.checks(&input.po_reference, &input.service_address, &input.vendor_reference),
+    }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preview {
     bill_id: Uuid,
+    invoice_text: Option<String>,
     po_number: Option<String>,
 }
 
@@ -1493,18 +1612,113 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
     let remaining = payable - existing;
     let mut candidates = Vec::new();
     let mut any_available = false;
-    for po in po_store::list_pos(&mut cx.tx, Some(bill.vendor_id)).await? {
-        if po.status != "active" {
-            continue;
-        }
+    let reading = super::extract::bill_reading(cx, &bill)
+        .await?
+        .map(|(_, ex)| ex);
+    let hint = |key: &str| {
+        reading
+            .as_ref()
+            .and_then(|r| {
+                r.draft
+                    .as_ref()
+                    .and_then(|v| v[key].as_str())
+                    .or_else(|| r.answer.as_ref().and_then(|v| v[key].as_str()))
+            })
+            .filter(|s| !s.trim().is_empty())
+    };
+    let number = hint("po_number").or(bill.po_reference.as_deref());
+    let source_pages = reading
+        .as_ref()
+        .and_then(|r| r.analysis.as_ref())
+        .and_then(|a| a["source_pages"].as_array());
+    let invoice_text = InvoiceTextKeys::from_pages(
+        source_pages
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .chain(input.invoice_text.as_deref()),
+    );
+    let active: Vec<_> = po_store::list_pos(&mut cx.tx, Some(bill.vendor_id))
+        .await?
+        .into_iter()
+        .filter(|po| po.status == "active")
+        .collect();
+    let sites = store::sites::list(&mut cx.tx, bill.vendor_id).await?;
+    let address = hint("service_address")
+        .or(bill.service_address.as_deref())
+        .or_else(|| {
+            InvoiceTextKeys::unique_quote(
+                &invoice_text.streets,
+                active
+                    .iter()
+                    .filter_map(|p| p.service_address.as_deref().and_then(street_key))
+                    .chain(
+                        sites
+                            .iter()
+                            .filter(|s| s.retired_at.is_none())
+                            .map(|s| s.street_key.clone()),
+                    ),
+            )
+        });
+    let reference = hint("vendor_reference")
+        .or_else(|| {
+            InvoiceTextKeys::unique_quote(
+                &invoice_text.references,
+                active
+                    .iter()
+                    .filter_map(|p| p.vendor_reference.as_deref().map(reference_key))
+                    .chain(
+                        sites
+                            .iter()
+                            .filter(|s| s.retired_at.is_none())
+                            .filter_map(|s| s.reference_key.clone()),
+                    ),
+            )
+        })
+        .or(number);
+    let printed_reference_key = reference.map(reference_key).filter(|key| !key.is_empty());
+    let printed_street = address.and_then(street_key);
+    let address_site = super::sites::plain_site(&sites, address, None);
+    let reference_site = super::sites::plain_site(&sites, None, reference);
+    let hinted_site = match (address_site, reference_site) {
+        (Some(a), Some(r)) if a.id != r.id => None,
+        (a, r) => a.or(r),
+    };
+    let (bill_policies, _) = policies_for_bill(cx, &bill).await?;
+    for po in active {
         let amounts = po_store::amounts(&mut cx.tx, &po).await?;
         let proposed = remaining.min(amounts.available_cents()).max(0);
         if proposed > 0 {
             any_available = true;
         }
         let (qty_findings, _) = quantity_check(cx, &bill, &po).await?;
-        let reference = input.po_number.as_deref();
-        let (bill_policies, _) = policies_for_bill(cx, &bill).await?;
+        let site = sites
+            .iter()
+            .find(|s| Some(s.id) == po.site_id && s.retired_at.is_none());
+        let site_reference = site.and_then(|s| s.vendor_reference.as_deref());
+        let identifiers = OrderIdentifiers::new(&po, site_reference);
+        let mut printed = identifiers.checks(
+            number.unwrap_or_default(),
+            address.unwrap_or_default(),
+            reference.unwrap_or_default(),
+        );
+        let same_address = printed.service_address;
+        let same_reference = printed_reference_key.as_ref().is_some_and(|key| {
+            *key == identifiers.number
+                || po
+                    .vendor_reference
+                    .as_ref()
+                    .is_some_and(|r| reference_key(r) == *key)
+                || reference_site.is_some_and(|s| Some(s.id) == po.site_id)
+        });
+        let reference_conflict = printed_reference_key.is_some()
+            && !identifiers.references.is_empty()
+            && !printed.vendor_reference
+            && !same_reference;
+        let found = identifiers.printed_in(&invoice_text);
+        printed.service_address |= found.service_address;
+        printed.po_reference |= found.po_reference;
+        printed.vendor_reference |= found.vendor_reference;
         let over_period = payvy_domain::purchase_orders::allocation_outside(
             po.period_start,
             po.period_end,
@@ -1523,9 +1737,16 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
             "period_end": po.period_end,
             "final_period": po.final_period,
             "final_match": final_match,
-            "verified_reference": reference.is_some() && (
-                reference == Some(po.po_number.as_str())
-                    || reference == po.vendor_reference.as_deref()
+            "printed": printed,
+            "same_site": hinted_site.is_some_and(|s| Some(s.id) == po.site_id),
+            "same_address": same_address,
+            "same_reference": same_reference,
+            "address_conflict": printed_street.is_some() && identifiers.address.is_some() && !same_address,
+            "reference_conflict": reference_conflict,
+            "in_period": (po.period_start.is_some() || po.period_end.is_some()) && !payvy_domain::purchase_orders::outside_period(po.period_start, po.period_end, bill.invoice_date),
+            "verified_reference": input.po_number.is_some() && (
+                input.po_number.as_deref() == Some(po.po_number.as_str())
+                    || input.po_number.as_deref() == po.vendor_reference.as_deref()
             ),
             "available_cents": amounts.available_cents(),
             "proposed_cents": proposed,
@@ -1546,7 +1767,7 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
     Ok(
         json!({ "bill_id": bill.id, "bill_amount_cents": bill.amount_cents,
         "already_allocated_cents": existing, "remaining_cents": remaining,
-        "candidates": candidates, "exception": exception, "reserves_nothing": true }),
+        "candidates": candidates, "invoice_address":address, "invoice_reference":reference, "exception": exception, "reserves_nothing": true }),
     )
 }
 
@@ -2498,6 +2719,9 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         site_ids.push(po.as_ref().and_then(|p| p.site_id));
         rows.push(json!({ "allocation_id": a.id, "po_id": a.po_id,
             "po_number": po.as_ref().map(|p| p.po_number.clone()),
+            "service_address": po.as_ref().and_then(|p| p.service_address.as_deref()),
+            "period_start": po.as_ref().and_then(|p| p.period_start),
+            "period_end": po.as_ref().and_then(|p| p.period_end),
             "external_source": po.as_ref().and_then(|p| p.external_source.clone()),
             "external_id": po.as_ref().and_then(|p| p.external_id.clone()),
             "amount_cents": a.amount_cents, "allocated_cents": a.amount_cents,

@@ -1050,7 +1050,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","required":["bill_id"],"properties":{"bill_id":{"type":"string","format":"uuid"},"po_number":{"type":"string","description":"A PO reference read from the invoice, verified against the vendor's POs"}}}"#,
+        input_schema: r#"{"type":"object","required":["bill_id"],"properties":{"bill_id":{"type":"string","format":"uuid"},"po_number":{"type":"string","description":"A PO reference read from the invoice, verified against the vendor's POs"},"invoice_text":{"type":"string","description":"Visible invoice text to check for exact printed identifiers"}}}"#,
+    },
+    CommandSpec {
+        name: "po.match_evidence",
+        summary: "Check proposed invoice example fields against one purchase order's identifiers without saving anything.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","required":["po_id"],"properties":{"po_id":{"type":"string","format":"uuid"},"po_reference":{"type":"string"},"service_address":{"type":"string"},"vendor_reference":{"type":"string"}}}"#,
     },
     CommandSpec {
         name: "po.match_apply",

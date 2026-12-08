@@ -1,5 +1,6 @@
 use crate::Tx;
 use chrono::{DateTime, Utc};
+use payvy_domain::purchase_orders::{reference_key, street_key};
 use payvy_domain::sites::Expectation;
 use serde::Serialize;
 pub use sqlx::types::Json;
@@ -20,6 +21,26 @@ pub struct Site {
     pub retired_at: Option<DateTime<Utc>>,
     pub retired_by: Option<String>,
     pub retirement_reason: Option<String>,
+}
+
+/// A present address always decides, even if it has no usable key.
+pub fn plain_site<'a>(
+    sites: &'a [Site],
+    address: Option<&str>,
+    reference: Option<&str>,
+) -> Option<&'a Site> {
+    let street = address.and_then(street_key);
+    let reference = reference.map(reference_key).filter(|s| !s.is_empty());
+    let mut found = sites.iter().filter(|s| {
+        s.retired_at.is_none()
+            && if address.is_some() {
+                street.as_ref() == Some(&s.street_key)
+            } else {
+                reference.is_some() && reference == s.reference_key
+            }
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Site>> {
@@ -76,8 +97,9 @@ pub async fn card_sites(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<Uuid>> {
 #[derive(sqlx::FromRow, Debug, Clone, Serialize)]
 pub struct PeriodRow {
     pub site_id: Uuid,
-    pub po_id: Uuid,
-    pub po_number: String,
+    pub po_id: Option<Uuid>,
+    pub po_number: Option<String>,
+    pub invoice_date: Option<chrono::NaiveDate>,
     pub period_start: Option<chrono::NaiveDate>,
     pub period_end: Option<chrono::NaiveDate>,
     pub bill_id: Option<Uuid>,
@@ -93,13 +115,70 @@ pub async fn period_rows(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Period
         return Ok(vec![]);
     }
     let (adjusted_ids, payables) = crate::payables::adjusted_payables(tx, None).await?;
-    Ok(sqlx::query_as("SELECT DISTINCT p.site_id,p.id AS po_id,p.po_number,p.period_start,p.period_end,
-        b.id AS bill_id,b.invoice_number,b.state,coalesce(d.payable,b.amount_cents) AS amount_cents,b.paid_on,b.paid_method
+    let mut rows: Vec<PeriodRow> = sqlx::query_as("SELECT DISTINCT p.site_id,p.id AS po_id,p.po_number,p.period_start,p.period_end,
+        b.id AS bill_id,b.invoice_date,b.invoice_number,b.state,coalesce(d.payable,b.amount_cents) AS amount_cents,b.paid_on,b.paid_method
         FROM purchase_orders p LEFT JOIN po_allocations a ON a.po_id=p.id AND a.state <> 'released'
         LEFT JOIN bills b ON b.id=a.bill_id AND b.vendor_id=p.vendor_id
         LEFT JOIN unnest($2::uuid[],$3::bigint[]) d(id,payable) ON d.id=b.id
         WHERE p.site_id=ANY($1) ORDER BY p.site_id,po_id,bill_id")
-        .bind(ids).bind(adjusted_ids).bind(payables).fetch_all(&mut **tx).await?)
+        .bind(ids).bind(&adjusted_ids).bind(&payables).fetch_all(&mut **tx).await?;
+    // An unallocated invoice may inform an expectation if its own hints
+    // identify one live site. It does not acquire a site or a card scope.
+    let live: Vec<Site> = sqlx::query_as("SELECT * FROM sites WHERE retired_at IS NULL AND vendor_id IN
+        (SELECT vendor_id FROM sites WHERE id=ANY($1) AND expectation IS NOT NULL AND retired_at IS NULL)")
+        .bind(ids).fetch_all(&mut **tx).await?;
+    let mut by_vendor = std::collections::HashMap::<_, Vec<Site>>::new();
+    for site in live {
+        by_vendor.entry(site.vendor_id).or_default().push(site);
+    }
+    let vendors: Vec<_> = by_vendor.keys().copied().collect();
+    if !vendors.is_empty() {
+        #[derive(sqlx::FromRow)]
+        struct Unallocated {
+            vendor_id: Uuid,
+            service_address: Option<String>,
+            po_reference: Option<String>,
+            bill_id: Uuid,
+            invoice_date: chrono::NaiveDate,
+            invoice_number: String,
+            state: String,
+            amount_cents: i64,
+            paid_on: Option<chrono::NaiveDate>,
+            paid_method: Option<String>,
+        }
+        let bills = sqlx::query_as::<_,Unallocated>("SELECT b.vendor_id,b.service_address,b.po_reference,
+            b.id AS bill_id,b.invoice_date,b.invoice_number,b.state,coalesce(d.payable,b.amount_cents) AS amount_cents,b.paid_on,b.paid_method
+            FROM bills b LEFT JOIN unnest($2::uuid[],$3::bigint[]) d(id,payable) ON d.id=b.id
+            WHERE b.vendor_id=ANY($1) AND b.state IN ('open','paid') AND (b.service_address IS NOT NULL OR b.po_reference IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM po_allocations a WHERE a.bill_id=b.id AND a.state <> 'released')
+            ORDER BY b.invoice_date,b.id")
+            .bind(&vendors).bind(&adjusted_ids).bind(&payables).fetch_all(&mut **tx).await?;
+        for bill in bills {
+            if let Some(site) = plain_site(
+                &by_vendor[&bill.vendor_id],
+                bill.service_address.as_deref(),
+                bill.po_reference.as_deref(),
+            ) && site.expectation.is_some()
+                && ids.contains(&site.id)
+            {
+                rows.push(PeriodRow {
+                    site_id: site.id,
+                    po_id: None,
+                    po_number: None,
+                    period_start: None,
+                    period_end: None,
+                    bill_id: Some(bill.bill_id),
+                    invoice_date: Some(bill.invoice_date),
+                    invoice_number: Some(bill.invoice_number),
+                    state: Some(bill.state),
+                    amount_cents: Some(bill.amount_cents),
+                    paid_on: bill.paid_on,
+                    paid_method: bill.paid_method,
+                });
+            }
+        }
+    }
+    Ok(rows)
 }
 #[derive(sqlx::FromRow)]
 pub struct SiteSettings {

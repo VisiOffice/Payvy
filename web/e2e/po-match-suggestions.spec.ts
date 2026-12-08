@@ -99,6 +99,9 @@ test('suggestion card accepts a verified suggestion and lets a person choose ano
     await expect(card2).toBeVisible();
     await card2.getByRole('button', { name: 'Choose another…', exact: true }).click();
     await card2.getByRole('button', { name: 'Choose PO-4472', exact: true }).click();
+    const warning = page.getByRole('dialog');
+    await expect(warning).toContainText('120 Main St');
+    await warning.getByRole('button', {name: 'Reserve here anyway'}).click();
     await expect(card2).toBeHidden();
     await expect(page.getByRole('main')).toContainText('Covered in full');
     await expect(page.getByRole('main')).toContainText('$500.00');

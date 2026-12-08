@@ -157,6 +157,8 @@ and every exception are unchanged, and `po.allocation_reverse` undoes it.
 It is recorded as `po.match_applied` by Payvy's `workflow` agent, with
 `automatic`, the `rule` and the caller in `triggered_by`.
 
+On the bill page, **Available purchase orders** puts orders with a matching site, address or reference first when their period includes the invoice date. Each row shows its address and service period. If a different available order agrees with an address or reference printed on the invoice, the reservation offers both orders before applying. After a hand match, a person can click matching invoice text to save an example or skip the form. These comparisons use the same street and reference keys as automatic matching.
+
 If a match or reservation is refused on the bill page, the page refreshes the
 bill, its funding status and the available purchase orders before showing the
 reason. If another reservation already covers the payable amount, the message

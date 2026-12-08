@@ -145,7 +145,7 @@ test("a vendor's PO rules are set on its page and persist", async ({ page }) => 
   await expect(funding).not.toBeChecked();
 });
 
-test('candidate POs sort fitting period first, hoist shared address, and reserve whole bill in one click', async ({ page }, info) => {
+test('candidate POs sort fitting period first, show each address, and reserve whole bill in one click', async ({ page }, info) => {
   test.setTimeout(90_000);
   const before = await agent<{ enabled: boolean }>('po.settings', {});
   if (!before.enabled) {
@@ -198,8 +198,8 @@ test('candidate POs sort fitting period first, hoist shared address, and reserve
     const available = page.getByRole('region', { name: 'Available purchase orders' });
     await expect(available).toBeVisible();
 
-    // Shared address appears once above the list, not repeated per row.
-    await expect(available.getByText('742 Evergreen Terrace')).toHaveCount(1);
+    // Each row shows its full service address.
+    await expect(available.locator('.payvy-po-row-primary').filter({hasText: address})).toHaveCount(3);
 
     // Fitting period is listed first; the other two carry "Outside its period".
     const rows = available.locator('.payvy-po-row');
@@ -219,7 +219,7 @@ test('candidate POs sort fitting period first, hoist shared address, and reserve
     // Clicking Reserve on the first row reserves the whole bill without needing an amount box.
     await rows.nth(0).getByRole('button', { name: 'Reserve against PO-SITE-2026-11-P15' }).click();
     await expect(page.getByText('Reserved against the purchase order').first()).toBeVisible();
-    await page.getByRole('button', { name: 'Skip', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Save example' })).toHaveCount(0);
 
     const coverage = page.getByRole('region', { name: 'Coverage' });
     await expect(coverage).toContainText('Covered in full');

@@ -985,11 +985,19 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\",\"description\":\"A PO reference read from the invoice, verified against the vendor's POs\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_number\":{\"type\":\"string\",\"description\":\"A PO reference read from the invoice, verified against the vendor's POs\"},\"invoice_text\":{\"type\":\"string\",\"description\":\"Visible invoice text to check for exact printed identifiers\"}}}",
       "name": "po.match_preview",
       "permission": "read",
       "person_only": false,
       "summary": "Which of a bill's vendor's active POs it could go against: available amounts, a proposed allocation and any exception (no PO, over available). Writes and reserves nothing.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"required\":[\"po_id\"],\"properties\":{\"po_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"po_reference\":{\"type\":\"string\"},\"service_address\":{\"type\":\"string\"},\"vendor_reference\":{\"type\":\"string\"}}}",
+      "name": "po.match_evidence",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Check proposed invoice example fields against one purchase order's identifiers without saving anything.",
       "tier": "read"
     },
     {

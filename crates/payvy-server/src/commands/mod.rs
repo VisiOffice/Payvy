@@ -646,6 +646,7 @@ where
         "po.withdraw_funded" => Box::pin(purchase_orders::withdraw_funded(cx, parse(input)?)),
         "po.confirm_paid" => Box::pin(purchase_orders::confirm_paid(cx, parse(input)?)),
         "po.withdraw_paid" => Box::pin(purchase_orders::withdraw_paid(cx, parse(input)?)),
+        "po.match_evidence" => Box::pin(purchase_orders::match_evidence(cx, parse(input)?)),
         "po.match_preview" => Box::pin(purchase_orders::match_preview(cx, parse(input)?)),
         "po.match_apply" => Box::pin(purchase_orders::match_apply(cx, parse(input)?)),
         "po.match_retry" => Box::pin(purchase_orders::match_retry(cx, parse(input)?)),

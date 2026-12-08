@@ -6,6 +6,9 @@ import { useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
+import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { DateInput } from '@astryxdesign/core/DateInput';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
@@ -20,16 +23,16 @@ import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
 import { IssueCard } from '../cards/IssueCard';
-import { Allowed } from '../permissions';
+import { Allowed, useCan } from '../permissions';
 
 type CardScope = 'general' | 'pos' | 'sites';
 const scopeOptions = [
-  { value: 'general', label: 'Any bill (the general card)' },
+  { value: 'general', label: 'Any bill (the general card)', description: 'Takes every bill no other card claims.' },
   { value: 'pos', label: 'Specific purchase orders' },
   { value: 'sites', label: 'Specific sites' },
 ];
 
-export interface CardOnFile {
+export interface CardOnFile extends Record<string, unknown> {
   id: string;
   last_four: string;
   nickname: string | null;
@@ -49,7 +52,7 @@ export interface CardOnFile {
   pos: { po_id: string; po_number: string; service_address: string | null }[];
 }
 
-interface VendorPo { id: string; po_number: string; service_address: string | null; status: string }
+interface VendorPo { id: string; street_key: string | null; po_number: string; service_address: string | null; status: string }
 
 export interface CardCharge {
   id: string;
@@ -109,7 +112,9 @@ export function VendorCardOnFile({
       setFundingReview({card:card.id,mode,token:p.confirm_token,before:labelLimit(p.result.before),after:labelLimit(p.result.after)});
     } catch(e) { setError(message(e)); }
   }
-  const [scope, setScope] = useState<CardScope>('general');
+  const [scope, setScope] = useState<CardScope>();
+  const [limits, setLimits] = useState<string | null>(null);
+  const can = useCan();
   const [linkPos, setLinkPos] = useState<string[]>([]);
   const [vendorPos, setVendorPos] = useState<VendorPo[] | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
@@ -144,26 +149,32 @@ export function VendorCardOnFile({
   }
 
   async function loadScopes() {
-    try {
-      const r = await run<{ purchase_orders: VendorPo[] }>('po.list', { vendor_id: vendorId });
-      setVendorPos(r.result.purchase_orders);
-      const { result } = await run<{ sites: { id: string; name: string; retired_at: string | null }[] }>(
-        'site.list', { vendor_id: vendorId },
-      );
-      setSiteOptions(result.sites.filter(s => !s.retired_at).map(s => ({ value: s.id, label: s.name })));
-    } catch (e) { setError(message(e)); }
+    const [orders, locations] = await Promise.all([
+      run<{ purchase_orders: VendorPo[] }>('po.list', { vendor_id: vendorId }),
+      run<{ sites: { id: string; name: string; retired_at: string | null }[] }>('site.list', { vendor_id: vendorId }),
+    ]);
+    const live = locations.result.sites.filter(s => !s.retired_at);
+    const pos = orders.result.purchase_orders;
+    setVendorPos(pos);
+    setSiteOptions(live.map(s => ({ value: s.id, label: s.name })));
+    const addresses = pos.filter(po => po.status === 'active').map(po => po.street_key ?? po.service_address?.trim()).filter(Boolean);
+    return live.length > 0 || new Set(addresses).size > 1;
   }
 
   async function openChooser() {
-    void loadScopes();
-    setScope('general');
+    setScope(undefined);
+    setCards(null);
     setLinkPos([]);
     setLinkSites([]);
     setChoosing(true);
     setChosen(undefined);
     setError(null);
     try {
-      const r = await run<{ cards: BankCard[] }>('bank.cards', {});
+      const [r, requiresChoice] = await Promise.all([
+        run<{ cards: BankCard[] }>('bank.cards', {}),
+        pendingIssue ? Promise.resolve(false) : loadScopes(),
+      ]);
+      setScope(requiresChoice ? undefined : 'general');
       setCards(r.result.cards);
     } catch (e) {
       setError(message(e));
@@ -174,98 +185,52 @@ export function VendorCardOnFile({
     (c) => ['active', 'frozen'].includes(c.status) && !c.on_file_with,
   );
 
+  const editingCard = cardsOnFile.find(card => card.id === editing);
+  const limitCard = cardsOnFile.find(card => card.id === limits);
+  const columns: TableColumn<CardOnFile>[] = [
+    { key: 'card', header: 'Card', width: proportional(2, { minWidth: 130 }), renderCell: k => [`••${k.last_four}`, k.nickname].filter(Boolean).join(' · ') },
+    { key: 'scope', header: 'For', width: proportional(2, { minWidth: 125 }), renderCell: k =>
+      k.general ? 'General' : k.sites?.length ? k.sites.map(s => s.name).join(', ') :
+        <details>
+          <summary>{k.pos.length} {k.pos.length === 1 ? 'purchase order' : 'purchase orders'}</summary>
+          <ul>{k.pos.map(po => <li key={po.po_id}>{[po.po_number, po.service_address].filter(Boolean).join(' · ')}</li>)}</ul>
+        </details> },
+    { key: 'funding', header: 'Funding', width: proportional(2, { minWidth: 160 }), renderCell: k => (
+      <VStack gap={0}>
+        <Text>{k.funding === 'per_bill' ? 'Funded by bill' : 'Managed at the bank'}</Text>
+        {k.target && <Button size="sm" variant="ghost" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}
+          onClick={() => setLimits(k.id)} />}
+        {k.limit_pending && <Text type="supporting">Update pending</Text>}
+        {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
+      </VStack>) },
+    { key: 'linked', header: 'Linked', width: proportional(2, { minWidth: 130 }), renderCell: k =>
+      <VStack gap={0}><Text>{k.linked_by}</Text><Text type="supporting">{date(k.linked_at)}</Text></VStack> },
+    { key: 'actions', header: '', width: pixel(64), renderCell: k => {
+      const items = [
+        ...(can('vendor.card_set_funding') ? [{label: 'Change funding…', onClick: () => void reviewFunding(k)}] : []),
+        ...(can('vendor.card_set_pos') ? [{label: 'Change scope…', onClick: () => {
+          void loadScopes().catch(e => setError(message(e)));
+          setEditing(k.id);
+          setEditScope(k.general ? 'general' : k.site_ids?.length ? 'sites' : 'pos');
+          setEditSites(k.site_ids ?? []);
+          setEditPos(k.pos.map(po => po.po_id));
+        }}] : []),
+        ...(can('vendor.unlink_card') ? [{label: 'Remove card', onClick: () => { setRemoving(k.id); setReason(''); }}] : []),
+      ];
+      return items.length > 0 && <DropdownMenu items={items} hasChevron={false} menuWidth={190}
+        button={{label: '•••', 'aria-label': `Actions for card ${k.last_four}`, variant: 'ghost', size: 'sm', isDisabled: busy}} />;
+    } },
+  ];
+
   return (
     <VStack gap={3}>
-      {cardsOnFile.length === 0 ? (
-        <Text type="supporting">
-          None. If {vendorName} keeps one of your cards and charges it, link that card: releasing its bills then sends no
-          payment, and Payvy marks a bill paid when a charge plainly pays it.
-        </Text>
-      ) : (
-        <VStack gap={3}>
-          {cardsOnFile.map((k) => (
-            <VStack key={k.id} gap={1}>
-              <MetadataList>
-                <MetadataListItem label="Card">{label(k)}</MetadataListItem>
-                <MetadataListItem label="Funding">{k.funding === 'per_bill' ? 'Funded by bill' : 'Managed at the bank'}</MetadataListItem>
-                {k.target && <>
-                  <MetadataListItem label="Last confirmed limit">{k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}{k.limit_pending && ' · update pending'}{k.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
-                  <MetadataListItem label="Target daily limit">{money(k.target.limit_cents)}</MetadataListItem>
-                  <MetadataListItem label="Waiting bills">{money(k.target.waiting_cents)}</MetadataListItem>
-                  {!!k.target.paired_window_cents && <MetadataListItem label="Paired charges in the last 24 hours">{money(k.target.paired_window_cents)}</MetadataListItem>}
-                  {!!k.target.aged_unresolved_cents && <MetadataListItem label="Unresolved charges older than 24 hours">−{money(k.target.aged_unresolved_cents)}</MetadataListItem>}
-                  {k.last_drift && <MetadataListItem label="Bank limit differed">{money(k.last_drift.payload.observed.amountCents)} on {date(k.last_drift.at)}</MetadataListItem>}
-                </>}
-                <MetadataListItem label="For">
-                  {k.general
-                    ? 'Any bill (the general card)'
-                    : k.sites?.length ? k.sites.map(s => s.name).join(', ')
-                      : k.pos.map((po) => po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number).join(', ') || 'No purchase orders yet'}
-                </MetadataListItem>
-                <MetadataListItem label="Linked by">
-                  {k.linked_by} on {date(k.linked_at)}
-                </MetadataListItem>
-              </MetadataList>
-              <HStack gap={2} wrap="wrap">
-                <Allowed command="vendor.card_set_funding"><Button label="Change funding…" variant="ghost" size="sm" isDisabled={busy} onClick={() => void reviewFunding(k)} /></Allowed>
-                <Allowed command="vendor.card_set_pos">
-                  <Button label="Change scope…" variant="ghost" size="sm" isDisabled={busy}
-                    onClick={() => {
-                      void loadScopes();
-                      setEditing(k.id);
-                      setEditScope(k.general ? 'general' : k.site_ids?.length ? 'sites' : 'pos');
-                      setEditSites(k.site_ids ?? []);
-                      setEditPos(k.pos.map(po => po.po_id));
-                    }} />
-                </Allowed>
-                {fundingReview?.card === k.id && <VStack gap={2}>
-                  <Text>{fundingReview.mode === 'open' ? 'Return control of this limit to the bank' : 'Fund this card only for released bills'}</Text>
-                  <Text type="supporting">{fundingReview.before} → {fundingReview.after}</Text>
-                  <HStack gap={2}><Button label="Cancel" variant="ghost" onClick={() => setFundingReview(null)} />
-                    <Button label="Confirm funding change" isDisabled={busy} onClick={() => void act(() => run('vendor.card_set_funding', {vendor_card_id:k.id,funding:fundingReview.mode},fundingReview.token), () => setFundingReview(null))} /></HStack>
-                </VStack>}
-                <Allowed command="vendor.unlink_card">
-                  <Button label="Remove card" aria-label={`Remove card ${label(k)}`} variant="ghost" size="sm" isDisabled={busy}
-                    onClick={() => { setRemoving(k.id); setReason(''); }} />
-                </Allowed>
-              </HStack>
-              {editing === k.id && (
-                <VStack gap={2}>
-                  <Selector label="This card is for" value={editScope}
-                    onChange={(v) => setEditScope(v as typeof editScope)}
-                    options={scopeOptions} />
-                  {editScope === 'pos' && (
-                    <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={editPos} onChange={setEditPos}
-                      options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
-                  )}
-                  {editScope === 'sites' && <MultiSelector label="Sites" value={editSites} onChange={setEditSites} options={siteOptions} />}
-                  <HStack gap={2}>
-                    <Button label="Save scope" isDisabled={busy || ((editScope === 'pos' && !editPos.length) || (editScope === 'sites' && !editSites.length))}
-                      clickAction={async () => {
-                        const saved = await act(() => editScope === 'sites'
-                          ? run('vendor.card_set_sites', { vendor_card_id: k.id, site_ids: editSites })
-                          : run('vendor.card_set_pos', { vendor_card_id: k.id, po_ids: editScope === 'general' ? [] : editPos }));
-                        if (saved) setEditing(null);
-                      }} />
-                    <Button label="Cancel" variant="ghost" onClick={() => setEditing(null)} />
-                  </HStack>
-                </VStack>
-              )}
-            </VStack>
-          ))}
-          <Text type="supporting">
-            Releasing a bill on a card sends no payment: {vendorName} charges it, and Payvy marks the bill paid when the
-            charge posts.
-          </Text>
-        </VStack>
-      )}
-
+      <Text type="supporting">{vendorName} charges the card, so releasing a bill sends no transfer and the matching posted charge marks it paid.</Text>
       {pendingIssue && <Banner status="warning" title="Check the card in Mercury"
         description="Mercury did not confirm whether it created the card. Select the issued card to recover its original scope." />}
       {!choosing && !removing && (
         <HStack gap={2} wrap="wrap">
           <Allowed command="vendor.issue_card">
-            {!pendingIssue && <IssueCard vendorId={vendorId} sites={siteOptions} loadScopes={loadScopes} refresh={onChanged}
+            {!pendingIssue && <IssueCard vendorId={vendorId} sites={siteOptions} loadScopes={async () => { await loadScopes(); }} refresh={onChanged}
               pos={(vendorPos ?? []).map(po => ({value:po.id,label:po.po_number}))} />}
           </Allowed>
           <Allowed command="vendor.link_card">
@@ -275,78 +240,144 @@ export function VendorCardOnFile({
       )}
 
       {choosing && (
-        <VStack gap={2}>
-          {!cards && !error && <Text type="supporting">Asking the bank for your cards…</Text>}
-          {cards && usable.length === 0 && <Text>No other active card is free to link. A card can be on file with one vendor only.</Text>}
-          {usable.length > 0 && (
-            <Selector
-              label="Card at the bank"
-              placeholder="Choose the card this vendor keeps"
-              value={chosen}
-              onChange={setChosen}
-              isDisabled={busy}
-              options={usable.map((c) => ({ value: c.id, label: `${label(c)}${c.status === 'frozen' ? ' · frozen' : ''}` }))}
-            />
-          )}
-          {!pendingIssue && <>
-          <Selector
-            label="This card is for"
-            value={scope}
-            onChange={(v) => setScope(v as typeof scope)}
-            options={scopeOptions}
-          />
-          {scope === 'sites' && <MultiSelector label="Sites" value={linkSites} onChange={setLinkSites} options={siteOptions} />}
-          {scope === 'pos' && (
-            <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={linkPos} onChange={setLinkPos}
-              options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
-          )}
-          <DateInput
-            label="Match charges from"
-            format="date"
-            value={/^\d{4}-\d{2}-\d{2}$/.test(from) ? (from as ISODate) : undefined}
-            onChange={(v) => setFrom(v ?? '')}
-          />
-          <Text type="supporting">Leave empty to start 30 days back. Earlier charges are left alone.</Text>
-          </>}
-          <HStack gap={2}>
-            <Button
-              label={pendingIssue ? "Recover card" : "Link card"}
-              isDisabled={busy || !chosen || (scope === 'sites' && !linkSites.length) || (scope === 'pos' && linkPos.length === 0)}
-              clickAction={async () => {
-                await act(() =>
-                  run('vendor.link_card', {
-                    vendor_id: vendorId, card_id: chosen!,
-                    ...(pendingIssue ? {issue_attempt_id:pendingIssue} : from ? { charges_from: from } : {}),
-                    ...(scope === 'sites' ? { site_ids: linkSites } : {}),
-                    ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
-                  }), () => setChoosing(false),
-                );
-              }}
-            />
-            <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setChoosing(false)} />
-          </HStack>
-        </VStack>
+        <Dialog isOpen onOpenChange={open => { if (!open && !busy) setChoosing(false); }} purpose="form">
+          <DialogHeader title={pendingIssue ? 'Recover issued card' : 'Link a card'} />
+          <VStack gap={2} padding={3}>
+            {error && <Banner status="error" title={error} />}
+            {!cards && !error && <Text type="supporting">Asking the bank for your cards…</Text>}
+            {cards && usable.length === 0 && <Text>No other active card is free to link. A card can be on file with one vendor only.</Text>}
+            {usable.length > 0 && (
+              <Selector
+                label="Card at the bank"
+                placeholder="Choose the card this vendor keeps"
+                value={chosen}
+                onChange={setChosen}
+                isDisabled={busy}
+                options={usable.map((c) => ({ value: c.id, label: `${label(c)}${c.status === 'frozen' ? ' · frozen' : ''}` }))}
+              />
+            )}
+            {!pendingIssue && <>
+              <Selector
+                label="This card is for"
+                value={scope}
+                isRequired
+                isDisabled={!cards}
+                placeholder="Choose a scope"
+                onChange={(v) => setScope(v as typeof scope)}
+                options={scopeOptions}
+              />
+              {scope === 'sites' && <MultiSelector label="Sites" value={linkSites} onChange={setLinkSites} options={siteOptions} />}
+              {scope === 'pos' && (
+                <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={linkPos} onChange={setLinkPos}
+                  options={(vendorPos ?? []).map((po) => ({ value: po.id, label: po.service_address ? `${po.po_number} · ${po.service_address}` : po.po_number }))} />
+              )}
+              <DateInput
+                label="Match charges from"
+                format="date"
+                value={/^\d{4}-\d{2}-\d{2}$/.test(from) ? (from as ISODate) : undefined}
+                onChange={(v) => setFrom(v ?? '')}
+              />
+              <Text type="supporting">Leave empty to start 30 days back. Earlier charges are left alone.</Text>
+            </>}
+            <HStack gap={2}>
+              <Button
+                label={pendingIssue ? "Recover card" : "Link card"}
+                isDisabled={busy || !chosen || (!pendingIssue && !scope) || (scope === 'sites' && !linkSites.length) || (scope === 'pos' && linkPos.length === 0)}
+                clickAction={async () => {
+                  await act(() =>
+                    run('vendor.link_card', {
+                      vendor_id: vendorId, card_id: chosen!,
+                      ...(pendingIssue ? {issue_attempt_id:pendingIssue} : from ? { charges_from: from } : {}),
+                      ...(scope === 'sites' ? { site_ids: linkSites } : {}),
+                      ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
+                    }), () => setChoosing(false),
+                  );
+                }}
+              />
+              <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setChoosing(false)} />
+            </HStack>
+          </VStack>
+        </Dialog>
       )}
 
+      {cardsOnFile.length > 0 && <div className="payvy-table payvy-grid">
+        <Table density="compact" columns={columns} data={cardsOnFile} idKey="id" />
+      </div>}
+      {limitCard?.target && <Dialog isOpen onOpenChange={open => !open && setLimits(null)} purpose="form">
+        <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
+        <MetadataList>
+          <MetadataListItem label="Last confirmed limit">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : `${money(limitCard.last_limit_cents)} daily`}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
+          <MetadataListItem label="Target daily limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
+          <MetadataListItem label="Waiting bills">{money(limitCard.target.waiting_cents)}</MetadataListItem>
+          {!!limitCard.target.paired_window_cents && <MetadataListItem label="Paired charges in the last 24 hours">{money(limitCard.target.paired_window_cents)}</MetadataListItem>}
+          {!!limitCard.target.aged_unresolved_cents && <MetadataListItem label="Unresolved charges older than 24 hours">−{money(limitCard.target.aged_unresolved_cents)}</MetadataListItem>}
+          {limitCard.last_drift && <MetadataListItem label="Bank limit differed">{money(limitCard.last_drift.payload.observed.amountCents)} on {date(limitCard.last_drift.at)}</MetadataListItem>}
+        </MetadataList>
+      </Dialog>}
+      {fundingReview && <Dialog isOpen onOpenChange={open => !open && setFundingReview(null)} purpose="form">
+        <DialogHeader title={`Change funding for ••${cardsOnFile.find(k => k.id === fundingReview.card)?.last_four}`} />
+        <VStack gap={2} padding={3}>
+          <Text>{fundingReview.mode === 'open' ? 'Return control of this limit to the bank' : 'Fund this card only for released bills'}</Text>
+          <Text type="supporting">{fundingReview.before} → {fundingReview.after}</Text>
+          {error && <Banner status="error" title={error} />}
+          <HStack gap={2}>
+            <Button label="Cancel" variant="ghost" onClick={() => setFundingReview(null)} />
+            <Button label="Confirm funding change" isDisabled={busy} clickAction={async () => {
+              await act(() => run('vendor.card_set_funding', {
+                vendor_card_id: fundingReview.card, funding: fundingReview.mode,
+              }, fundingReview.token), () => setFundingReview(null));
+            }} />
+          </HStack>
+        </VStack>
+      </Dialog>}
+      {editingCard && (
+        <Dialog isOpen onOpenChange={open => !open && setEditing(null)} purpose="form">
+          <DialogHeader title={`Change scope for ••${editingCard.last_four}`} />
+          <VStack gap={2} padding={3}>
+            <Selector label="This card is for" value={editScope}
+              onChange={v => setEditScope(v as CardScope)} options={scopeOptions} />
+            {editScope === 'pos' && (
+              <MultiSelector label="Purchase orders" placeholder="Choose purchase orders" value={editPos} onChange={setEditPos}
+                options={(vendorPos ?? []).map(po => ({value: po.id, label: [po.po_number, po.service_address].filter(Boolean).join(' · ')}))} />
+            )}
+            {editScope === 'sites' && <MultiSelector label="Sites" value={editSites} onChange={setEditSites} options={siteOptions} />}
+            {error && <Banner status="error" title={error} />}
+            <HStack gap={2}>
+              <Button label="Save scope" isDisabled={busy || (editScope === 'pos' && !editPos.length) || (editScope === 'sites' && !editSites.length)}
+                clickAction={async () => {
+                  await act(() => editScope === 'sites'
+                    ? run('vendor.card_set_sites', { vendor_card_id: editingCard.id, site_ids: editSites })
+                    : run('vendor.card_set_pos', { vendor_card_id: editingCard.id, po_ids: editScope === 'general' ? [] : editPos }),
+                    () => setEditing(null));
+                }} />
+              <Button label="Cancel" variant="ghost" onClick={() => setEditing(null)} />
+            </HStack>
+          </VStack>
+        </Dialog>
+      )}
       {removing && (
-        <VStack gap={2}>
-          <TextInput label="Why remove it" value={reason} onChange={setReason} placeholder="e.g. they now take ACH" isDisabled={busy} />
-          <HStack gap={2}>
-            <Button
-              label="Remove card"
-              variant="destructive"
-              isDisabled={busy || !reason.trim()}
-              clickAction={async () => {
-                const ok = await act(() => run('vendor.unlink_card', { vendor_id: vendorId, vendor_card_id: removing, reason: reason.trim() }));
-                if (ok) setRemoving(null);
-              }}
-            />
-            <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setRemoving(null)} />
-          </HStack>
-        </VStack>
+        <Dialog isOpen onOpenChange={open => { if (!open && !busy) setRemoving(null); }} purpose="form">
+          <DialogHeader title={`Remove card ••${cardsOnFile.find(k => k.id === removing)?.last_four}`} />
+          <VStack gap={2} padding={3}>
+            {error && <Banner status="error" title={error} />}
+            <TextInput label="Why remove it" value={reason} onChange={setReason} placeholder="e.g. they now take ACH" isDisabled={busy} />
+            <HStack gap={2}>
+              <Button
+                label="Remove card"
+                variant="destructive"
+                isDisabled={busy || !reason.trim()}
+                clickAction={async () => {
+                  const ok = await act(() => run('vendor.unlink_card', { vendor_id: vendorId, vendor_card_id: removing, reason: reason.trim() }));
+                  if (ok) setRemoving(null);
+                }}
+              />
+              <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setRemoving(null)} />
+            </HStack>
+          </VStack>
+        </Dialog>
       )}
 
-      {error && <Banner status="error" title={error} />}
+      {error && !choosing && !removing && !editingCard && !fundingReview && <Banner status="error" title={error} />}
 
       {charges.length > 0 && (
         <VStack gap={2}>

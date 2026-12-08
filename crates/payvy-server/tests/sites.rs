@@ -311,6 +311,42 @@ async fn a_site_reference_explains_a_failed_match_even_with_an_unrecognized_bill
     )
     .await["bill"]["id"]
         .clone();
+    let preview = call(&db, "po.match_preview", json!({"bill_id":inv})).await;
+    let candidate = &preview["candidates"][0];
+    assert_eq!(candidate["same_site"], true);
+    assert_eq!(candidate["same_reference"], true);
+    assert_eq!(candidate["address_conflict"], true);
+    assert_eq!(candidate["same_address"], false);
+    assert_eq!(candidate["in_period"], false);
+    assert_eq!(candidate["reference_conflict"], false);
+    assert_eq!(
+        candidate["printed"],
+        json!({"service_address":false,"po_reference":false,"vendor_reference":true})
+    );
+    assert_eq!(preview["invoice_address"], "75 Walnut Road");
+    assert_eq!(preview["invoice_reference"], "WH-85902");
+    let checked = call(
+        &db,
+        "po.match_evidence",
+        json!({
+            "po_id":po["id"], "service_address":"71 WALNUT ROAD", "vendor_reference":"wh #85902",
+            "po_reference":"S30"
+        }),
+    )
+    .await;
+    assert_eq!(
+        checked["matches"],
+        json!({"service_address":true,"po_reference":false,"vendor_reference":true})
+    );
+    assert_eq!(
+        call(
+            &db,
+            "po.match_preview",
+            json!({"bill_id":inv,"invoice_text":"PO: S-3\n71 Walnut Road\nRef: WH-859021"})
+        )
+        .await["candidates"][0]["printed"],
+        json!({"service_address":true,"po_reference":true,"vendor_reference":true})
+    );
     let diagnosis = call(&db, "po.match_retry", json!({"bill_id":inv})).await;
     assert!(diagnosis["matched"].is_null());
     assert_eq!(diagnosis["diagnosis"]["site"]["id"], site);
@@ -613,6 +649,116 @@ async fn an_unused_site_can_be_deleted_and_a_used_one_cannot() {
             .unwrap_err()
             .to_string()
             .contains("retire it instead")
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn consecutive_orders_count_invoices_in_their_allocated_period() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    call(
+        &db,
+        "person.add",
+        json!({"name":"Owner","actor":"owner","email":"owner@example.com","roles":["admin"]}),
+    )
+    .await;
+    let v = vendor(&db.state, &person("admin"), "Lantern service").await;
+    let site = call(&db,"site.create",json!({
+        "vendor_id":v,"name":"Workshop","service_address":"42 Birch Road",
+        "expectation":{"expected_cents":1200,"cadence":"every_days","every_days":28,"anchor_date":"2026-10-28"}
+    })).await["site"]["id"].clone();
+    for (number, start, end) in [
+        ("P1", "2026-10-27", "2026-11-23"),
+        ("P2", "2026-11-24", "2026-12-21"),
+    ] {
+        let po = call(&db,"po.create",json!({"vendor_id":v,"po_number":number,"owner":"owner",
+            "authorized_cents":12000,"service_address":"42 Birch Rd","period_start":start,"period_end":end})).await;
+        assert_eq!(po["street_key"], "42 birch");
+        call(&db, "po.activate", json!({"po_id":po["id"]})).await;
+    }
+    let invoice = async |number: &str, date: &str, order: &str| {
+        call(
+            &db,
+            "bill.create",
+            json!({"vendor_id":v,"invoice_number":number,"invoice_date":date,
+            "amount_cents":1200,"po_number":order,"service_address":"42 Birch Rd."}),
+        )
+        .await["bill"]["id"]
+            .clone()
+    };
+    let a = invoice("A", "2026-10-28", "P1").await;
+    let b = invoice("B", "2026-11-29", "P2").await;
+    let periods = async || {
+        call(&db, "site.get", json!({"site_id":site})).await["site"]["periods"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let rows = periods().await;
+    for (start, end, id) in [
+        ("2026-10-27", "2026-11-23", &a),
+        ("2026-11-24", "2026-12-21", &b),
+    ] {
+        let p = rows.iter().find(|p| p["start"] == start).unwrap();
+        assert_eq!(p["end"], end);
+        assert_eq!(p["bill_ids"], json!([id]));
+        assert_eq!(p["extra"], false);
+        let bill = call(&db, "bill.get", json!({"bill_id":id})).await;
+        let allocation = &bill["purchase_orders"]["allocations"][0];
+        assert_eq!(allocation["po_id"], p["po_ids"][0]);
+        assert_eq!(allocation["service_address"], "42 Birch Rd");
+        assert_eq!(allocation["period_start"], start);
+        assert_eq!(allocation["period_end"], end);
+        assert!(
+            !bill["purchase_orders"]["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["kind"] == "extra")
+        );
+    }
+    // A hand allocation controls even when the invoice date is in the next period.
+    let c = invoice("C", "2026-11-30", "P1").await;
+    let p1 = &rows.iter().find(|p| p["start"] == "2026-10-27").unwrap()["po_ids"][0];
+    confirm(
+        &db.state,
+        &person("admin"),
+        "po.match_apply",
+        json!({
+            "bill_id":c,"allocations":[{"po_id":p1,"amount_cents":1200}]
+        }),
+    )
+    .await
+    .unwrap();
+    let bill = call(&db, "bill.get", json!({"bill_id":c})).await;
+    assert!(
+        bill["purchase_orders"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "extra"
+                && n["detail"] == "Workshop has 2 invoices for 2026-10-27 through 2026-11-23")
+    );
+    let rows = periods().await;
+    let first = rows.iter().find(|p| p["start"] == "2026-10-27").unwrap();
+    assert_eq!(first["extra"], true);
+    assert!(first["bill_ids"].as_array().unwrap().contains(&c));
+    assert_eq!(rows.iter().filter(|p| p["extra"] == true).count(), 1);
+
+    // A wrong printed number prevents auto-allocation. Its address still
+    // identifies the site for the expectation's invoice-date fallback.
+    let unallocated = invoice("D", "2026-11-29", "unknown").await;
+    let rows = periods().await;
+    let second = rows.iter().find(|p| p["start"] == "2026-11-24").unwrap();
+    assert_eq!(second["extra"], true);
+    assert!(
+        second["bill_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&unallocated)
     );
     db.drop().await;
 }
