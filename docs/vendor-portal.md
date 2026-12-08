@@ -14,7 +14,7 @@ self-hosted and hosted.
 
 A contact is a person at a vendor who may sign in: a lowercase email address,
 a name, whether they may sign in (`portal_access`), who added them and when,
-and when they were removed (`vendor_contacts`, migration 0068).
+and when they were removed (`vendor_contacts`, migration 0071).
 
 - Only a person at the company adds, removes or changes a contact
   (`vendor.contact_add`, `vendor.contact_remove`, `vendor.contact_set_access`;

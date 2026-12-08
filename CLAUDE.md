@@ -383,7 +383,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   and sent in the background only after the commit, never in preview. Whether someone has
   signed in is read from `sessions`, never stored.
 - **The vendor portal is its own world** (`portal.rs`, `commands/vendor_contacts.rs`,
-  `commands/portal_commands.rs`, `payvy_store::portal`, migration 0068). Only a person adds,
+  `commands/portal_commands.rs`, `payvy_store::portal`, migration 0071). Only a person adds,
   removes or invites a vendor contact (`vendor.contact_*`, `vendor.portal_invite`, person-only);
   a contact is never taken from `vendors.email`. A portal session (`payvy_portal_session`, path
   `/portal`, 12h, 1h idle, hashes only, carries `(org, vendor, contact)` only) acts as
