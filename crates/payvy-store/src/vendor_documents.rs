@@ -1,5 +1,5 @@
 //! Postgres queries for vendor documents, document requests, expiry reports,
-//! and sealed vendor taxpayer IDs (migration 0069).
+//! and sealed vendor taxpayer IDs (migration 0072).
 
 use std::fmt;
 

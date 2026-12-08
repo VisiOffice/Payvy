@@ -1,6 +1,6 @@
 # Vendor documents
 
-Tax forms (W-9, W-8), certificates of insurance (COI), contracts, order forms, SOWs, and other paperwork filed on a vendor (`vendor_documents`, `vendor_document_requests`, `vendor_tax_ids`, migration 0069).
+Tax forms (W-9, W-8), certificates of insurance (COI), contracts, order forms, SOWs, and other paperwork filed on a vendor (`vendor_documents`, `vendor_document_requests`, `vendor_tax_ids`, migration 0072).
 
 This covers the company-side workflow: people and agents file paperwork on a vendor, and people review, request, and maintain it from the vendor page. Vendor portal uploads, emailed document requests, and expiry reminder emails arrive with the vendor portal.
 

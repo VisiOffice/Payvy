@@ -43,7 +43,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   record both sides of the filing in the same transaction. Only a person can detach. The supporting
   file keeps its own arrangement and never enters the invoice stack, workflow, or payment calculation.
 - **Vendor documents stay out of the invoice inbox, count only when accepted by a person, and seal taxpayer IDs.**
-  (`payvy_domain::vendor_documents`, `commands/vendor_documents.rs`, migration 0069). Uploading with
+  (`payvy_domain::vendor_documents`, `commands/vendor_documents.rs`, migration 0072). Uploading with
   `document.upload { vendor_document: true }` sets `documents.status = 'vendor_document'` and
   `supporting_upload = true`, so vendor paperwork (W-9, W-8, COI, contract, etc.) never enters the
   inbox, invoice stack, or automatic invoice reader — even after removal. Filing (`vendor.file_document`)
