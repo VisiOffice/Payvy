@@ -1487,7 +1487,10 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
         .iter()
         .map(|a| a.amount_cents)
         .sum();
-    let remaining = bill.amount_cents - existing;
+    let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
+    let remaining = payable - existing;
     let mut candidates = Vec::new();
     let mut any_available = false;
     for po in po_store::list_pos(&mut cx.tx, Some(bill.vendor_id)).await? {
@@ -1511,8 +1514,7 @@ pub async fn match_preview(cx: &mut Cx<'_>, input: Preview) -> Result<Value, Com
         // A final period matches an invoice that still fits in what is left
         // when the service window fits. The address is on the PO for the
         // person reviewing the match. Leftover stays until they close it.
-        let final_match =
-            po.final_period && !over_period && bill.amount_cents <= amounts.available_cents();
+        let final_match = po.final_period && !over_period && payable <= amounts.available_cents();
         candidates.push(json!({
             "po_id": po.id, "po_number": po.po_number,
             "vendor_reference": po.vendor_reference,
@@ -1604,7 +1606,9 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
         .map(|a| a.amount_cents)
         .sum();
     let total: Cents = by_po.values().sum();
-    let (_, payable_cents) = super::bills::payable(cx, &bill).await?;
+    let payable_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     if existing + total > payable_cents {
         return Err(CommandError::Conflict(format!(
             "allocations total {} over what this bill will pay ({})",
@@ -1668,7 +1672,7 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
     let examples = save_evidence_tags(cx, &bill, &locked, &input.evidence).await?;
     po_store::supersede_open_po_match_suggestion(&mut cx.tx, bill.id).await?;
     let mut out = json!({ "bill_id": bill.id, "bill_amount_cents": bill.amount_cents,
-        "allocated_cents": existing + total, "uncovered_cents": bill.amount_cents - existing - total,
+        "allocated_cents": existing + total, "uncovered_cents": payable_cents - existing - total,
         "allocations": made });
     if !examples.is_empty() {
         out["examples"] = json!(examples);
@@ -1818,7 +1822,9 @@ pub async fn bill_exceptions(
     let allocs = bill_allocations(cx, bill.id).await?;
     let covered: Cents = allocs.iter().map(|a| a.amount_cents).sum();
     // Cover is judged against what the bill will pay, not the invoice.
-    let (_, payable_cents) = super::bills::payable(cx, bill).await?;
+    let payable_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     // A suspended or ineligible PO is the first exception, but never the
     // only one: permitting it must not skip the coverage, funding and
     // quantity gates below (an override for one kind never clears another).
@@ -2539,7 +2545,9 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
     // flag_only policies show beside the bill without blocking it.
     let (policies, policy_version) = policies_for_bill(cx, bill).await?;
     let mut notices = Vec::new();
-    let payable = super::bills::payable(cx, bill).await?.1;
+    let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     let offer =
         if bill.state == payvy_domain::bills::State::Open && site_ids.iter().all(Option::is_none) {
             invoice_site_offer(cx, bill, payable).await?
@@ -2823,7 +2831,10 @@ pub(super) async fn resize_allocations(
                 .into(),
         ));
     }
-    let po = must_po(cx, pos[0]).await?;
+    let po = po_store::lock_pos(&mut cx.tx, &pos)
+        .await?
+        .pop()
+        .ok_or(CommandError::NotFound("purchase order"))?;
     // A suspended or closed PO takes no new allocation, here either.
     if po.status != "active" {
         return Err(CommandError::Conflict(format!(
@@ -2984,7 +2995,9 @@ async fn place_bill(
         })
         .collect();
     let (bill_policies, _) = policies_for_bill(cx, &bill).await?;
-    let (_, cover_cents) = super::bills::payable(cx, &bill).await?;
+    let cover_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     let Some((i, rule)) = payvy_domain::purchase_orders::auto_match(
         cover_cents,
         bill.po_reference.as_deref(),
@@ -4554,9 +4567,10 @@ async fn settle_po_declarations(
         .collect();
     let mut domain_bills = Vec::with_capacity(bills.len());
     for b in &bills {
-        let disputed = store::counting_disputed_cents(&mut cx.tx, b.bill_id).await?;
         domain_bills.push(payvy_domain::purchase_orders::PoBillCandidate {
-            amount_cents: payvy_domain::bills::payable_cents(b.amount_cents, disputed),
+            amount_cents: super::bills::payable(cx, b.bill_id, b.amount_cents)
+                .await?
+                .payable_cents,
             invoice_number: b.invoice_number.clone(),
         });
     }
@@ -4646,9 +4660,10 @@ pub(super) async fn bill_outside_payment(
             .collect();
         let mut domain_bills = Vec::with_capacity(open_bills.len());
         for b in &open_bills {
-            let disputed = super::bills::withheld(cx, b.bill_id).await?;
             domain_bills.push(payvy_domain::purchase_orders::PoBillCandidate {
-                amount_cents: payvy_domain::bills::payable_cents(b.amount_cents, disputed),
+                amount_cents: super::bills::payable(cx, b.bill_id, b.amount_cents)
+                    .await?
+                    .payable_cents,
                 invoice_number: b.invoice_number.clone(),
             });
         }
@@ -5031,7 +5046,9 @@ async fn diagnose_bill(
         })
         .collect();
     let (bill_policies, _) = policies_for_bill(cx, bill).await?;
-    let (_, cover_cents) = super::bills::payable(cx, bill).await?;
+    let cover_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     let sites = store::sites::list(&mut cx.tx, bill.vendor_id).await?;
     // Diagnosis can explain either piece of evidence, even when the other
     // one fails. Conflicting evidence cannot name a single site.
@@ -5950,7 +5967,9 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
         })
         .collect();
 
-    let (_, cover_cents) = super::bills::payable(cx, &bill).await?;
+    let cover_cents = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     let checked = payvy_domain::purchase_orders::check_located_hints(
         cover_cents,
         bill.po_reference.as_deref(),
@@ -6034,7 +6053,7 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
             po.id,
             rev.id,
             Some(bill.id),
-            bill.amount_cents,
+            cover_cents,
             "reserved",
             "match",
             AUTO_MATCHER,
@@ -6052,7 +6071,7 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
             json!({
                 "bill_id": bill.id,
                 "allocation_id": alloc_id,
-                "amount_cents": bill.amount_cents,
+                "amount_cents": cover_cents,
                 "rule": "model_located",
                 "quote": primary_quote,
                 "triggered_by": triggered_by,
@@ -6102,7 +6121,7 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
                 "allocation_id": alloc_id,
                 "po_id": po.id,
                 "po_number": po.po_number,
-                "amount_cents": bill.amount_cents,
+                "amount_cents": cover_cents,
                 "rule": "model_located",
                 "quote": primary_quote,
             },
@@ -6193,6 +6212,9 @@ pub async fn suggestion_accept(
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
 
+    let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+        .await?
+        .payable_cents;
     // Reserve through the exact same code path as po.match_apply.
     let applied = match_apply(
         cx,
@@ -6200,7 +6222,7 @@ pub async fn suggestion_accept(
             bill_id: bill.id,
             allocations: vec![AllocIn {
                 po_id,
-                amount_cents: bill.amount_cents,
+                amount_cents: payable,
             }],
             evidence: Vec::new(),
         },
@@ -6400,6 +6422,9 @@ pub async fn suggestion_reject(
         .ok_or(CommandError::NotFound("bill"))?;
 
     let applied = if let Some(chosen) = input.chosen_po_id {
+        let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+            .await?
+            .payable_cents;
         Some(
             match_apply(
                 cx,
@@ -6407,7 +6432,7 @@ pub async fn suggestion_reject(
                     bill_id: bill.id,
                     allocations: vec![AllocIn {
                         po_id: chosen,
-                        amount_cents: bill.amount_cents,
+                        amount_cents: payable,
                     }],
                     evidence: Vec::new(),
                 },

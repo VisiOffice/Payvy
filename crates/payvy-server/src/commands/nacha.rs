@@ -546,7 +546,9 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
                 ))
             })?;
 
-        let (_, payable_cents) = bills::payable(cx, &bill).await?;
+        let payable_cents = bills::payable(cx, bill.id, bill.amount_cents)
+            .await?
+            .payable_cents;
         if payable_cents <= 0 {
             return Err(CommandError::Conflict(format!(
                 "bill {} ({}) has nothing payable after disputes",
@@ -761,7 +763,7 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
             cand.bill.id,
             json!({
                 "bill_id": cand.bill.id,
-                "amount_cents": cand.bill.amount_cents,
+                "amount_cents": cand.payable_cents,
                 "payment": {
                     "bank": "nacha",
                     "from_account": c.account_name,
@@ -1102,6 +1104,7 @@ pub async fn batch_mark_paid(cx: &mut Cx<'_>, input: BatchMarkPaid) -> Result<Va
                 Some(&batch.filename),
             )
             .await?;
+            let amounts = super::bills::payable(cx, bill.id, bill.amount_cents).await?;
             cx.emit(
                 "bill.paid",
                 bill.id,
@@ -1109,7 +1112,8 @@ pub async fn batch_mark_paid(cx: &mut Cx<'_>, input: BatchMarkPaid) -> Result<Va
                     "bill_id": bill.id,
                     "amount_cents": updated.amount_cents,
                     "invoiced_cents": bill.amount_cents,
-                    "disputed_cents": bill.amount_cents - updated.amount_cents,
+                    "disputed_cents": amounts.disputed_cents,
+                    "credited_cents": amounts.credited_cents,
                     "paid_on": settled_on,
                     "method": updated.method,
                     "reference": batch.filename,

@@ -5,6 +5,14 @@ the quote, a charge that was never agreed. The company pays what it owes
 and withholds the rest (`bill.dispute`, person-only, the permission
 `bill.approve` uses — the people who sign off on bills).
 
+## Dispute or credit?
+
+Open a dispute when the company challenges a charge on a particular bill. Record a
+vendor-issued memo with `credit.create` when the company needs to track the memo,
+use part of it, or carry the remainder to another bill. Closing a dispute as
+`credited` already reduces what that bill pays. Applying the same memo for the
+same charge would count it twice. See [Vendor credits](credits.md).
+
 ## The model
 
 The bill keeps the invoiced amount (`bills.amount_cents` never changes).
@@ -16,6 +24,7 @@ company. What Payvy pays is **derived, never stored**:
 payable = invoiced − (the open dispute's cents, or those of a dispute
                      closed as written_off or credited, or withdrawn
                      after the bill was paid short)
+                  − live vendor credit applications
 ```
 
 Only one dispute reduces a bill at a time: a bill with part written off
@@ -73,7 +82,7 @@ for it as a second check.
 ## Resent copies
 
 A copy at the invoiced amount is a recorded resend, as before; the
-dispute stands. A copy at exactly the payable amount is a corrected
+dispute stands. A copy at the invoice amount less the dispute, before applying separate credit memos, is a corrected
 invoice: still a pending revision for a person, and accepting it closes
 the open dispute as `corrected` in the same transaction. A copy at any
 other amount is a pending revision as today; accepting is refused while

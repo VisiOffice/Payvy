@@ -549,7 +549,11 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         (_, "bank") => store::get_payment(&mut cx.tx, r.payment_id.unwrap_or(r.source_id))
             .await?
             .map_or(bill.amount_cents, |p| p.amount_cents),
-        _ => super::bills::payable(cx, &bill).await?.1,
+        _ => {
+            super::bills::payable(cx, bill.id, bill.amount_cents)
+                .await?
+                .payable_cents
+        }
     };
     // For a group: every invoice in it, with what was paid of it.
     let mut group_lines: Vec<(

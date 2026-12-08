@@ -515,6 +515,8 @@ mod tests {
                     declared_paid_outside: None,
                     card_conflict: None,
                     disputed: None,
+                    credited: None,
+                    payable_cents: self.amount,
                     customer_funded: None,
                     po_period_ends: &[],
                     today: crate::calendar::local_date(at(), chrono_tz::UTC),

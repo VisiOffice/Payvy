@@ -4,12 +4,6 @@ use super::*;
 use crate::{Bill, cards};
 use std::collections::{HashMap, HashSet};
 
-pub struct CountingDispute {
-    pub withheld: i64,
-    pub latest_cents: i64,
-    pub reason: String,
-}
-
 #[derive(Default)]
 pub struct BillInputs {
     pub enabled: bool,
@@ -26,7 +20,7 @@ pub struct BillInputs {
     pub site_rows: HashMap<Uuid, Vec<crate::sites::PeriodRow>>,
     pub card_sites: HashMap<Uuid, Vec<Uuid>>,
     pub card_pos: HashMap<Uuid, Vec<Uuid>>,
-    pub disputed: HashMap<Uuid, CountingDispute>,
+    pub adjusted: HashMap<Uuid, crate::payables::Payable>,
     pub overrides: HashMap<Uuid, Vec<Override>>,
     pub settings: HashMap<Uuid, VendorSettings>,
     pub available: HashMap<Uuid, i64>,
@@ -139,14 +133,14 @@ impl BillInputs {
             }
         }
         let declared_pos: Vec<_> = out.declarations.keys().copied().collect();
-        let mut disputed_ids = ids.clone();
+        let mut adjusted_ids = ids.clone();
         let rows=sqlx::query("SELECT DISTINCT a.po_id,b.id,b.amount_cents,b.invoice_number FROM po_allocations a JOIN purchase_orders p ON p.id=a.po_id
             JOIN bills b ON b.id=a.bill_id AND b.vendor_id=p.vendor_id WHERE a.po_id=ANY($1) AND a.state<>'released' AND b.state='open'
             AND NOT EXISTS(SELECT 1 FROM po_outside_payments d WHERE d.bill_id=b.id) ORDER BY a.po_id,b.id")
             .bind(&declared_pos).fetch_all(&mut **tx).await?;
         for r in rows {
             let bill_id = r.get("id");
-            disputed_ids.push(bill_id);
+            adjusted_ids.push(bill_id);
             out.peers
                 .entry(r.get("po_id"))
                 .or_default()
@@ -156,20 +150,10 @@ impl BillInputs {
                     invoice_number: r.get("invoice_number"),
                 });
         }
-        let rows=sqlx::query("SELECT DISTINCT ON(bill_id) bill_id,sum(disputed_cents) OVER(PARTITION BY bill_id)::bigint AS withheld,disputed_cents,reason
-                FROM bill_disputes WHERE bill_id=ANY($1) AND (status='open' OR outcome IN ('written_off','credited') OR remainder_bill_id IS NOT NULL)
-                ORDER BY bill_id,(status='open') DESC,opened_at DESC")
-            .bind(&disputed_ids).fetch_all(&mut **tx).await?;
-        for r in rows {
-            out.disputed.insert(
-                r.get("bill_id"),
-                CountingDispute {
-                    withheld: r.get("withheld"),
-                    latest_cents: r.get("disputed_cents"),
-                    reason: r.get("reason"),
-                },
-            );
-        }
+        out.adjusted = crate::payables::adjusted_bills(tx, Some(&adjusted_ids))
+            .await?
+            .into_iter()
+            .collect();
         let mut card_ids = Vec::new();
         for card in cards::live_cards_for_vendors(tx, &vendors).await? {
             card_ids.push(card.id);
