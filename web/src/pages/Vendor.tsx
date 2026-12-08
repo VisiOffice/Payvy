@@ -32,6 +32,7 @@ import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCard
 import { VendorRemittance } from './VendorRemittance';
 import { VendorCredits } from '../credits/VendorCredits';
 import { VendorContacts } from './VendorContacts';
+import { VendorDocuments } from './VendorDocuments';
 import { OpenDisputes } from '../bills/OpenDisputes';
 import type { Listed } from '../bills/BillsTable';
 import { VendorActivity } from '../bills/VendorActivity';
@@ -40,8 +41,14 @@ import { date } from '../money';
 import { describeStep, type Current } from '../workflow';
 import { Builder, loadPeople } from '../workflows/Builder';
 import type { PersonOption } from '../workflows/StepEditor';
-import { DocumentLink } from '../requests/Form';
-import { LIFECYCLE, type RequestSummary, type VendorDocument } from '../requests/model';
+import {
+  LIFECYCLE,
+  type RequestSummary,
+  type VendorDocument,
+  type VendorDocumentExpiry,
+  type VendorDocumentRequest,
+  type VendorTaxId,
+} from '../requests/model';
 import {
   CustomDetailsCard,
   type CustomFieldDef,
@@ -54,6 +61,9 @@ type VendorTab = 'contacts' | 'sites' | 'overview' | 'payment' | 'purchase-order
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
   documents?: VendorDocument[];
+  document_requests?: VendorDocumentRequest[];
+  document_expiry?: VendorDocumentExpiry;
+  tax_id?: VendorTaxId | null;
   requests?: RequestSummary[];
   accounts: { id: string; account_number: string; location: string | null }[];
   workflow: Current;
@@ -335,7 +345,16 @@ function CompanyVendorPage() {
                 </VStack>
               </Card>
             </VStack>
-            <VendorPaperwork documents={detail.documents ?? []} requests={detail.requests ?? []} />
+            <VendorDocuments
+              vendorId={vendor.id}
+              vendorName={vendor.name}
+              documents={detail.documents ?? []}
+              documentRequests={detail.document_requests ?? []}
+              taxId={detail.tax_id ?? null}
+              people={people}
+              onChanged={loadVendor}
+            />
+            <VendorRequests requests={detail.requests ?? []} />
           </VStack>
         </div>
       )}
@@ -523,30 +542,25 @@ function CompanyVendorPage() {
   );
 }
 
-/** Documents from onboarding and later requests, and the requests themselves. */
-function VendorPaperwork({ documents, requests }: { documents: VendorDocument[]; requests: RequestSummary[] }) {
-  if (!documents.length && !requests.length) return null;
+/** Onboarding and existing-vendor requests linked to this vendor. */
+function VendorRequests({ requests }: { requests: RequestSummary[] }) {
+  if (!requests.length) return null;
   return (
-    <HStack gap={6} wrap="wrap" vAlign="start">
-      {documents.length > 0 && <VStack gap={3} width={420} maxWidth="100%">
-        <Heading level={2}>Documents</Heading>
-        <Card><VStack gap={2}>{documents.map(d => <DocumentLink key={d.id} d={d} />)}</VStack></Card>
-      </VStack>}
-      {requests.length > 0 && <VStack gap={3} width={420} maxWidth="100%">
-        <Heading level={2}>Requests</Heading>
-        <Card><VStack gap={2}>{requests.map(r => <HStack key={r.id} gap={2} vAlign="center">
-          <Link href={`/requests/${r.id}`}>{r.workflow.name}</Link>
-          <Badge label={LIFECYCLE[r.lifecycle].label} variant={LIFECYCLE[r.lifecycle].variant} />
-          <Text type="supporting">{date(r.created_at)}</Text>
-        </HStack>)}</VStack></Card>
-      </VStack>}
-    </HStack>
+    <VStack gap={3} maxWidth={560}>
+      <Heading level={2}>Requests</Heading>
+      <Card><VStack gap={2}>{requests.map(r => <HStack key={r.id} gap={2} vAlign="center">
+        <Link href={`/requests/${r.id}`}>{r.workflow.name}</Link>
+        <Badge label={LIFECYCLE[r.lifecycle].label} variant={LIFECYCLE[r.lifecycle].variant} />
+        <Text type="supporting">{date(r.created_at)}</Text>
+      </HStack>)}</VStack></Card>
+    </VStack>
   );
 }
 
 interface OwnedDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; owner_actor: string | null; payment_setup: 'ready' | 'invite_pending' | 'not_set' };
   documents: VendorDocument[];
+  document_requests?: VendorDocumentRequest[];
   requests: RequestSummary[];
   custom?: Record<string, unknown>;
   custom_fields?: ProjectedCustomField[];
@@ -585,7 +599,14 @@ function OwnedVendorPage() {
         </div>
         <Allowed command="credit.list"><VendorCredits key={v.id} vendor={v} /></Allowed>
         <VendorSites key={v.id} vendorId={v.id} />
-        <VendorPaperwork documents={detail.documents} requests={detail.requests} />
+        <VendorDocuments
+          vendorId={v.id}
+          vendorName={v.name}
+          documents={detail.documents}
+          documentRequests={detail.document_requests ?? []}
+          readOnly
+        />
+        <VendorRequests requests={detail.requests} />
       </VStack>
     </Page>
   );

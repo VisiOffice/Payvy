@@ -91,9 +91,13 @@ test('a vendor owner requests a new vendor, an admin approves and creates it', a
     await vera.goto('/vendors');
     await vera.getByRole('link', { name: 'Northwind Analytics' }).click();
     await expect(vera.getByText('Not set up yet')).toBeVisible();
-    await expect(vera.getByRole('link', { name: /acme-supply-190412\.pdf/ })).toBeVisible();
+    // The W-9 she attached carries the full taxpayer ID: it stays on her request,
+    // never on the vendor page a vendor owner sees.
+    await expect(vera.getByRole('link', { name: /acme-supply-190412\.pdf/ })).toHaveCount(0);
     await expect(vera.getByRole('tab')).toHaveCount(0);
     await vera.screenshot({ path: info.outputPath('owned-vendor.png'), fullPage: true });
+    await vera.goto(requestUrl);
+    await expect(vera.getByRole('link', { name: /acme-supply-190412\.pdf/ })).toBeVisible();
   } finally {
     await ctx.close();
   }

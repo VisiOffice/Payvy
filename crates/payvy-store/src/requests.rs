@@ -578,6 +578,7 @@ pub struct VendorDocument {
     pub id: Uuid,
     pub request_id: Option<Uuid>,
     pub vendor_id: Option<Uuid>,
+    pub document_id: Option<Uuid>,
     pub field_id: Option<String>,
     pub kind: String,
     pub filename: String,
@@ -586,21 +587,34 @@ pub struct VendorDocument {
     pub sha256: String,
     #[serde(skip)]
     pub storage_key: String,
+    pub expires_on: Option<chrono::NaiveDate>,
+    pub note: Option<String>,
+    pub status: String,
+    pub accepted_by: Option<String>,
+    pub accepted_at: Option<DateTime<Utc>>,
+    pub rejected_by: Option<String>,
+    pub rejected_at: Option<DateTime<Utc>>,
+    pub rejection_reason: Option<String>,
+    pub superseded_by: Option<Uuid>,
+    pub superseded_at: Option<DateTime<Utc>>,
+    pub removed_by: Option<String>,
+    pub removed_at: Option<DateTime<Utc>>,
     pub uploaded_by: String,
     pub uploaded_at: DateTime<Utc>,
 }
 
 macro_rules! doc_cols {
     () => {
-        "id, request_id, vendor_id, field_id, kind, filename, content_type, size_bytes, sha256, storage_key, uploaded_by, uploaded_at"
+        "id, request_id, vendor_id, document_id, field_id, kind, filename, content_type, size_bytes, sha256, storage_key, expires_on, note, status, accepted_by, accepted_at, rejected_by, rejected_at, rejection_reason, superseded_by, superseded_at, removed_by, removed_at, uploaded_by, uploaded_at"
     };
 }
 
-fn doc(r: &PgRow) -> VendorDocument {
+pub(crate) fn doc(r: &PgRow) -> VendorDocument {
     VendorDocument {
         id: r.get("id"),
         request_id: r.get("request_id"),
         vendor_id: r.get("vendor_id"),
+        document_id: r.get("document_id"),
         field_id: r.get("field_id"),
         kind: r.get("kind"),
         filename: r.get("filename"),
@@ -608,6 +622,18 @@ fn doc(r: &PgRow) -> VendorDocument {
         size_bytes: r.get("size_bytes"),
         sha256: r.get("sha256"),
         storage_key: r.get("storage_key"),
+        expires_on: r.get("expires_on"),
+        note: r.get("note"),
+        status: r.get("status"),
+        accepted_by: r.get("accepted_by"),
+        accepted_at: r.get("accepted_at"),
+        rejected_by: r.get("rejected_by"),
+        rejected_at: r.get("rejected_at"),
+        rejection_reason: r.get("rejection_reason"),
+        superseded_by: r.get("superseded_by"),
+        superseded_at: r.get("superseded_at"),
+        removed_by: r.get("removed_by"),
+        removed_at: r.get("removed_at"),
         uploaded_by: r.get("uploaded_by"),
         uploaded_at: r.get("uploaded_at"),
     }
@@ -665,18 +691,6 @@ pub async fn request_documents(
         " FROM vendor_documents WHERE request_id = $1 ORDER BY uploaded_at"
     ))
     .bind(request_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(rows.iter().map(doc).collect())
-}
-
-pub async fn vendor_documents(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Vec<VendorDocument>> {
-    let rows = sqlx::query(concat!(
-        "SELECT ",
-        doc_cols!(),
-        " FROM vendor_documents WHERE vendor_id = $1 ORDER BY uploaded_at DESC"
-    ))
-    .bind(vendor_id)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(doc).collect())

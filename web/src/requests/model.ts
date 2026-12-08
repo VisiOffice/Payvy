@@ -75,9 +75,64 @@ export interface StepProgress {
 }
 export interface Progress { steps: StepProgress[]; active_step?: string; waiting_on: string[]; approved: boolean }
 
+export type VendorDocumentStatus = 'submitted' | 'accepted' | 'rejected' | 'superseded';
+export type ExpiryState = 'expired' | 'expiring_soon' | 'valid';
+
 export interface VendorDocument {
-  id: string; request_id: string | null; vendor_id: string | null; field_id: string | null; kind: DocKind;
-  filename: string; content_type: string; size_bytes: number; uploaded_by: string; uploaded_at: string;
+  id: string;
+  request_id: string | null;
+  vendor_id: string | null;
+  document_id?: string | null;
+  field_id: string | null;
+  kind: DocKind;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  expires_on?: string | null;
+  expiry_state?: ExpiryState | null;
+  days_until_expiry?: number | null;
+  note?: string | null;
+  status?: VendorDocumentStatus;
+  accepted_by?: string | null;
+  accepted_at?: string | null;
+  rejected_by?: string | null;
+  rejected_at?: string | null;
+  rejection_reason?: string | null;
+  superseded_by?: string | null;
+  superseded_at?: string | null;
+  uploaded_by: string;
+  uploaded_at: string;
+}
+
+export interface VendorDocumentRequest {
+  id: string;
+  vendor_id: string;
+  kind: DocKind;
+  due_on: string | null;
+  note: string | null;
+  status: 'open' | 'fulfilled' | 'cancelled';
+  created_by: string;
+  created_at: string;
+  fulfilled_by_document_id: string | null;
+  fulfilled_at: string | null;
+  cancelled_by: string | null;
+  cancelled_at: string | null;
+  overdue?: boolean;
+}
+
+export interface VendorTaxId {
+  type: 'ein' | 'ssn';
+  last4: string;
+  source_document_id: string | null;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface VendorDocumentExpiry {
+  today: string;
+  within_days: number;
+  expired_count: number;
+  expiring_soon_count: number;
 }
 
 export interface Request {

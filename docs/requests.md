@@ -68,6 +68,8 @@ Proposals are never shown to VendorOwner-only callers.
 - Anyone with a role creates and edits a draft (`request.create`, `request.update`,
   `request.upload_document`); agents may draft too. Files are stored like other documents
   (type from the bytes, keyed by content hash) as `vendor_documents` rows linked to the request.
+  Once filed with the vendor they start `submitted` and count only after a person accepts them
+  on the vendor page (`docs/vendor-documents.md`).
 - `request.submit` (person-only) checks required and visible answers.
 - `request.approve`, `request.send_back`, `request.decline` (person-only). Who may act is
   `requests::turn`: never whoever asked for or owns the request (or drafted it, for an

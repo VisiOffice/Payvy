@@ -42,6 +42,20 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **A supporting document sits beside a bill, never inside what was approved.** Attach and detach
   record both sides of the filing in the same transaction. Only a person can detach. The supporting
   file keeps its own arrangement and never enters the invoice stack, workflow, or payment calculation.
+- **Vendor documents stay out of the invoice inbox, count only when accepted by a person, and seal taxpayer IDs.**
+  (`payvy_domain::vendor_documents`, `commands/vendor_documents.rs`, migration 0072). Uploading with
+  `document.upload { vendor_document: true }` sets `documents.status = 'vendor_document'` and
+  `supporting_upload = true`, so vendor paperwork (W-9, W-8, COI, contract, etc.) never enters the
+  inbox, invoice stack, or automatic invoice reader — even after removal. Filing (`vendor.file_document`)
+  starts `submitted`; agents may file, list, and check expiry, while only a person may accept, reject
+  (reason required), remove, request (`vendor.request_document`; email delivery arrives with the portal),
+  cancel a request, or set a taxpayer ID. Accepting supersedes any older accepted document of the same
+  kind (preserving history) and fulfils matching open `vendor_document_requests` (exact kind or W-9/W-8
+  pair). Expiry uses `Cx::today` in the company time zone (`vendor.expiring_documents`). Taxpayer IDs
+  (`vendor_tax_ids`, 9-digit EIN/SSN) are sealed under `PAYVY_SECRETS_KEY` bound to `(org_id, vendor_id)`;
+  results show only `type` and `last4`, events carry only the type, and the value never appears in results,
+  events, errors, or logs. W-9 and W-8 files carry the full number, so a Vendor owner never sees them
+  (`commands::tax_form` filters both reads; the file route refuses them). See `docs/vendor-documents.md`.
 - **A resent invoice stacks, never pays twice.** Every copy of an invoice (vendor +
   normalized number, as `bill.create` detects) files with its bill in `bill_arrivals`
   and emits `bill.invoice_received`; same amount with the same lines is a recorded

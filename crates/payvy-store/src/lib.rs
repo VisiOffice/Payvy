@@ -29,6 +29,7 @@ mod reader_keys;
 pub mod requests;
 mod roles;
 pub mod sso;
+pub mod vendor_documents;
 pub mod webhooks;
 pub use notifications::*;
 pub use oauth::*;
@@ -522,6 +523,14 @@ pub async fn insert_vendor(
 
 pub async fn get_vendor(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Vendor>> {
     let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom FROM vendors WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.as_ref().map(vendor))
+}
+
+pub async fn lock_vendor(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Vendor>> {
+    let row = sqlx::query("SELECT id, name, email, terms_days, remittance_email, remittance_mode, owner_actor, custom FROM vendors WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -1725,6 +1734,20 @@ pub async fn mark_supporting_upload(tx: &mut Tx, document_id: Uuid) -> anyhow::R
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// Marks a document as vendor paperwork so it never enters the invoice inbox,
+/// invoice stack, or background invoice reader.
+pub async fn mark_vendor_document(tx: &mut Tx, document_id: Uuid) -> anyhow::Result<Document> {
+    let row = sqlx::query(concat!(
+        "UPDATE documents SET status = 'vendor_document', supporting_upload = true
+         WHERE id = $1 RETURNING ",
+        document_cols!()
+    ))
+    .bind(document_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(document(&row))
 }
 
 pub async fn trash_document(tx: &mut Tx, id: Uuid, reason: &str) -> anyhow::Result<()> {
