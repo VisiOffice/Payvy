@@ -324,6 +324,114 @@ export interface VendorPageRuleRetireInput {
   rule_id: string;
 }
 
+export interface VendorFileDocumentInput {
+  vendor_id: string;
+  /**
+   * An uploaded document from document.upload (with vendor_document: true) or an unfiled inbox document
+   */
+  document_id: string;
+  kind: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+  /**
+   * Optional expiry date (YYYY-MM-DD), e.g. for a certificate of insurance (coi)
+   */
+  expires_on?: string;
+  /**
+   * Optional note, up to 500 characters
+   */
+  note?: string;
+}
+
+export interface VendorListDocumentsInput {
+  vendor_id: string;
+  kind?: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+  status?: "submitted" | "accepted" | "rejected" | "superseded";
+  /**
+   * Window in days for marking accepted documents as expiring_soon (default 30)
+   */
+  expiring_within_days?: number;
+  /**
+   * Include removed documents in the result (default false)
+   */
+  include_removed?: boolean;
+}
+
+export interface VendorAcceptDocumentInput {
+  vendor_document_id: string;
+  /**
+   * Optional expiry date (YYYY-MM-DD) to set or confirm at acceptance, e.g. for a COI
+   */
+  expires_on?: string;
+  /**
+   * Taxpayer ID type when recording a TIN with an accepted W-9
+   */
+  tin_type?: "ein" | "ssn";
+  /**
+   * 9-digit US taxpayer ID (XX-XXXXXXX for EIN or XXX-XX-XXXX for SSN); stored sealed and never returned
+   */
+  tin?: string;
+}
+
+export interface VendorRejectDocumentInput {
+  vendor_document_id: string;
+  /**
+   * Why the document is rejected (1 to 500 characters)
+   */
+  reason: string;
+}
+
+export interface VendorRemoveDocumentInput {
+  vendor_document_id: string;
+  /**
+   * Optional reason for removing the document (up to 500 characters)
+   */
+  reason?: string;
+}
+
+export interface VendorRequestDocumentInput {
+  vendor_id: string;
+  kind: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+  /**
+   * Optional due date (YYYY-MM-DD)
+   */
+  due_on?: string;
+  /**
+   * Optional note (up to 500 characters)
+   */
+  note?: string;
+}
+
+export interface VendorCancelDocumentRequestInput {
+  request_id: string;
+}
+
+export interface VendorSetTaxIdInput {
+  vendor_id: string;
+  tin_type: "ein" | "ssn";
+  /**
+   * 9-digit US taxpayer ID (XX-XXXXXXX for EIN or XXX-XX-XXXX for SSN)
+   */
+  tin: string;
+  /**
+   * Optional W-9 vendor_document_id this taxpayer ID was read from
+   */
+  source_document_id?: string;
+}
+
+export interface VendorExpiringDocumentsInput {
+  /**
+   * Number of days ahead to include in expiring_soon (default 30)
+   */
+  within_days?: number;
+  /**
+   * Optional filter to a single vendor
+   */
+  vendor_id?: string;
+  /**
+   * Optional filter to a single document kind
+   */
+  kind?: "w9" | "w8" | "order_form" | "sow" | "contract" | "coi" | "other";
+}
+
 export interface VendorListInput {
   /**
    * Search vendor name, email, and text custom fields
@@ -1866,6 +1974,10 @@ export interface DocumentUploadInput {
    * Upload for supporting filing. The automatic invoice reader skips this file; attach it with bill.attach_document.
    */
   supporting?: boolean;
+  /**
+   * Upload for vendor paperwork (W-9, W-8, COI, contract). Never enters the invoice inbox or automatic invoice reader; file it on a vendor with vendor.file_document.
+   */
+  vendor_document?: boolean;
 }
 
 export interface DocumentListInput {
@@ -3247,6 +3359,15 @@ export interface CommandInputs {
   "vendor.update": VendorUpdateInput;
   "vendor.page_rule_add": VendorPageRuleAddInput;
   "vendor.page_rule_retire": VendorPageRuleRetireInput;
+  "vendor.file_document": VendorFileDocumentInput;
+  "vendor.list_documents": VendorListDocumentsInput;
+  "vendor.accept_document": VendorAcceptDocumentInput;
+  "vendor.reject_document": VendorRejectDocumentInput;
+  "vendor.remove_document": VendorRemoveDocumentInput;
+  "vendor.request_document": VendorRequestDocumentInput;
+  "vendor.cancel_document_request": VendorCancelDocumentRequestInput;
+  "vendor.set_tax_id": VendorSetTaxIdInput;
+  "vendor.expiring_documents": VendorExpiringDocumentsInput;
   "vendor.list": VendorListInput;
   "vendor.get": VendorGetInput;
   "vendor.payments": VendorPaymentsInput;
@@ -3515,6 +3636,15 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email, payment terms, owner or custom fields. Send null to clear a field; leave a field out to keep it. Only a person can change name, email or owner, since they decide which invoices match the vendor and where payment-detail invitations go." },
   "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice, credit_memo or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
   "vendor.page_rule_retire": { tier: "routine", personOnly: true, summary: "Retire an active vendor page rule so future readings stop hiding that kind of page for the vendor. Person-only. Already-hidden pages on existing documents stay as they are." },
+  "vendor.file_document": { tier: "routine", personOnly: false, summary: "File an uploaded document on a vendor as tax, insurance, or contract paperwork (W-9, W-8, COI, order form, SOW, contract, other). Starts in submitted status until a person accepts it. Never enters the invoice inbox or automatic invoice reader." },
+  "vendor.list_documents": { tier: "read", personOnly: false, summary: "List a vendor's filed documents (current and history), document requests, expiry status in the company's time zone, and taxpayer ID summary (type and last four digits only)." },
+  "vendor.accept_document": { tier: "routine", personOnly: true, summary: "Accept a submitted vendor document. Person-only. Supersedes any previously accepted document of the same kind (keeping history) and fulfils matching open document requests. For a W-9, may optionally record or confirm the vendor's taxpayer ID (EIN or SSN, sealed under PAYVY_SECRETS_KEY)." },
+  "vendor.reject_document": { tier: "routine", personOnly: true, summary: "Reject a submitted vendor document with a required reason. Person-only." },
+  "vendor.remove_document": { tier: "routine", personOnly: true, summary: "Remove a filed vendor document from active view while keeping its audit record. Person-only. The underlying file never enters the invoice inbox." },
+  "vendor.request_document": { tier: "routine", personOnly: true, summary: "Record an open request for a document from a vendor (e.g. W-9 or COI) with an optional due date and note. Person-only. Email delivery arrives with the vendor portal. Fulfilled automatically when an accepted document of the requested kind is filed." },
+  "vendor.cancel_document_request": { tier: "routine", personOnly: true, summary: "Cancel an open vendor document request. Person-only." },
+  "vendor.set_tax_id": { tier: "routine", personOnly: true, summary: "Record or update a vendor's taxpayer ID (EIN or SSN, 9 digits). Person-only. Sealed under PAYVY_SECRETS_KEY; results show only the type and last four digits, and the value never appears in results, events, errors or logs." },
+  "vendor.expiring_documents": { tier: "read", personOnly: false, summary: "Report accepted vendor documents that have expired or will expire within within_days (default 30), evaluated in the company's time zone." },
   "vendor.list": { tier: "read", personOnly: false, summary: "List vendors with their open bill count and amount, whether each has its own workflow (else it follows the organization default), and how many workflow proposals wait for a person. Supports text search (q) and up to 3 exact-match custom field filters." },
   "vendor.get": { tier: "read", personOnly: false, summary: "A vendor with its account numbers, the workflow its bills follow and any open workflow proposals." },
   "vendor.payments": { tier: "read", personOnly: false, summary: "What has been paid to a vendor, newest first: payments sent through the bank, charges on its cards on file, and bills recorded as paid another way. Each names the bill it paid, if any." },
