@@ -133,5 +133,8 @@ jobs:
             web/playwright-report*/
             web/test-results/
             web/e2e/.state*/server.log
+            web/e2e/.lane-*.log
+          # The lane logs are dotfiles, which this action skips unless told.
+          include-hidden-files: true
           retention-days: 7
           if-no-files-found: ignore
