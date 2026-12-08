@@ -17,5 +17,6 @@ export const CHECK: Record<string, string> = {
   amount_due_readable: 'Amount due',
   balance_adds_up: 'Balance adds up',
   not_a_duplicate: 'Possible duplicate',
+  credit_memo_pages: 'Credit memo pages',
   one_invoice: 'One invoice',
 };

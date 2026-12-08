@@ -25,6 +25,7 @@ import { billStatus } from '../status';
 import { BillingLink, describeRelease, NO_PAYMENTS_TITLE, planRefusedPayments, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
 import { SELECTION_CAP, statusOf, type Listed } from './BillsTable';
 import { RemittanceToggle } from '../notifications/RemittanceChoice';
+import { ReleaseWarnings, type CreditWarning } from '../credits/ReleaseWarnings';
 import { NachaBatchDialog } from '../nacha/NachaBatchDialog';
 
 type ISODate = NonNullable<ComponentProps<typeof DateInput>['value']>;
@@ -130,6 +131,7 @@ interface Row {
   cardPlan?: CardPlan | null;
   outsidePlan?: OutsidePlan | null;
   outsideWarning?: OutsideWarning | null;
+  warnings?: CreditWarning[];
   message?: string;
   /** Payvy can't send this one, but releasing to pay another way still works. */
   why?: CantSend;
@@ -179,10 +181,19 @@ function rowDetail(row: Row): string {
   }
 }
 
-function VendorReleaseReview({ rows, members, onePayment, onChange }: {
+interface GroupPreview {
+  token?: string;
+  warnings?: CreditWarning[];
+  error?: string;
+  total?: number;
+}
+
+function VendorReleaseReview({ rows, members, onePayment, onChange, groupPreview, onLeave }: {
   rows: Row[];
   members: Row[];
   onePayment: boolean;
+  groupPreview?: GroupPreview;
+  onLeave: () => void;
   onChange: (one: boolean) => void;
 }) {
   const firstRow = rows[0]!;
@@ -190,7 +201,7 @@ function VendorReleaseReview({ rows, members, onePayment, onChange }: {
   const first = firstRow.plan;
   const shared = first && rows.every((r) => r.phase === 'ready' && r.plan?.to === first.to
     && r.plan.method === first.method && r.plan.destination === first.destination);
-  const total = members.reduce((sum, r) => sum + r.plan!.amount_cents, 0);
+  const total = groupPreview?.total ?? members.reduce((sum, r) => sum + r.plan!.amount_cents, 0);
   return (
     <section className="payvy-release-vendor" aria-label={name}>
       <header>
@@ -212,6 +223,10 @@ function VendorReleaseReview({ rows, members, onePayment, onChange }: {
           </tr>
         ))}</tbody>
       </table>
+      {rows.some(r => r.phase === 'ready') && <ReleaseWarnings
+        warnings={onePayment && groupPreview?.token ? groupPreview.warnings : rows.find(r => r.warnings?.length)?.warnings}
+        bills={rows.filter(r => r.phase === 'ready').map(r => r.listed.bill)} onLeave={onLeave} />}
+      {onePayment && members.length > 1 && groupPreview?.error && <Banner status="error" title={groupPreview.error} />}
       {members.length > 1 && (
         <div className="payvy-release-grouping">
           <span>Pay {members.length} invoices</span>
@@ -235,6 +250,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   // behind it must never restart the previews while releases are going out.
   const [bills] = useState(picked);
   const [rows, setRows] = useState<Row[]>(() => bills.map((listed) => ({ listed, phase: 'previewing' as const })));
+  const [groupPreviews, setGroupPreviews] = useState<Record<string, GroupPreview>>({});
   const [payElsewhere, setPayElsewhere] = useState(false);
   const [sendRemittance, setSendRemittance] = useState(true);
   // Per vendor: pay its bank-ready bills as one payment (the default)
@@ -249,12 +265,14 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
   useEffect(() => {
     let active = true;
     stopRef.current = false;
+    setGroupPreviews({});
     setRows(bills.map((listed) => ({ listed, phase: 'previewing' as const })));
     (async () => {
+      const groups = new Map<string, string[]>();
       for (const listed of bills) {
         if (!active || stopRef.current) return;
         try {
-          const p = await preview<{ payment_plan?: Plan; card_plan?: CardPlan; outside_declaration_plan?: OutsidePlan; outside_declaration_warning?: OutsideWarning }>(
+          const p = await preview<{ payment_plan?: Plan; card_plan?: CardPlan; outside_declaration_plan?: OutsidePlan; outside_declaration_warning?: OutsideWarning; warnings?: CreditWarning[] }>(
             'bill.release',
             { bill_id: listed.bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance },
           );
@@ -262,9 +280,15 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
           const plan = p.result.payment_plan ?? null;
           const cardPlan = p.result.card_plan ?? null;
           const outsidePlan = p.result.outside_declaration_plan ?? null;
+          if (plan && !cardPlan && !outsidePlan && !p.result.outside_declaration_warning) {
+            const vendorId = listed.bill.vendor_id;
+            const ids = groups.get(vendorId) ?? [];
+            ids.push(listed.bill.id);
+            groups.set(vendorId, ids);
+          }
           setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id ? {
             ...r, phase: 'ready', token: p.confirm_token,
-            plan, cardPlan, outsidePlan,
+            plan, cardPlan, outsidePlan, warnings: p.result.warnings,
             outsideWarning: p.result.outside_declaration_warning ?? null,
             message: describeRelease(plan, outsidePlan, cardPlan),
           } : r));
@@ -273,6 +297,20 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
           setRows((prev) => prev.map((r) => r.listed.bill.id === listed.bill.id
             ? { ...r, phase: 'refused', message: e instanceof Error ? e.message : String(e), why: cantSend(e) } : r));
         }
+      }
+      for (const [vendor, ids] of groups) {
+        if (!active) return;
+        if (ids.length < 2) continue;
+        let group: GroupPreview;
+        try {
+          const p = await preview<{ payment: Plan; warnings?: CreditWarning[] }>('bill.release_together', {
+            bill_ids: ids as [string, string, ...string[]], send_remittance: sendRemittance,
+          });
+          group = { token: p.confirm_token, warnings: p.result.warnings, total: p.result.payment.amount_cents };
+        } catch (e) {
+          group = { error: e instanceof Error ? e.message : String(e) };
+        }
+        if (active) setGroupPreviews(prev => ({ ...prev, [vendor]: group }));
       }
     })();
     return () => { active = false; };
@@ -303,6 +341,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
     vendorGroups.set(id, members);
     if (together[id] !== false) bankPayments -= members.length - 1;
   }
+  const needsGroupPreview = [...vendorGroups.keys()].some(id => together[id] !== false && !groupPreviews[id]?.token);
   const cant = rows.filter((r) => r.phase === 'refused' && r.why);
   const reasons = new Set(cant.map((r) => r.why));
   const noPayee = new Map(cant.filter((r) => r.why === 'no_payee').map((r) => [r.listed.bill.vendor_id, r.listed.bill.vendor_name]));
@@ -313,17 +352,13 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
     : noPayee.size === 1 ? `No bank details in Payvy for ${[...noPayee.values()][0]}`
     : `No bank details in Payvy for ${noPayee.size} vendors`;
 
-  async function commitGroup(members: Row[]) {
+  async function commitGroup(members: Row[], token: string) {
     const ids = members.map((r) => r.listed.bill.id) as [string, string, ...string[]];
     const mark = (phase: Row['phase'], message?: string) =>
       setRows((prev) => prev.map((r) => ids.includes(r.listed.bill.id) ? { ...r, phase, message } : r));
     mark('committing');
     try {
-      const p = await preview<{ payment: Plan; bills: { bill_id: string }[] }>(
-        'bill.release_together',
-        { bill_ids: ids, send_remittance: sendRemittance },
-      );
-      await run('bill.release_together', { bill_ids: ids, send_remittance: sendRemittance }, p.confirm_token);
+      await run('bill.release_together', { bill_ids: ids, send_remittance: sendRemittance }, token);
       mark('done', 'Released as one payment');
     } catch (e) {
       // Never retry a failed group commit automatically: it can send money.
@@ -341,7 +376,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         const live = members.filter((m) => rowsRef.current.find((r) => r.listed.bill.id === m.listed.bill.id)?.phase === 'ready');
         if (live.length < 2) continue;
         live.forEach((m) => grouped.add(m.listed.bill.id));
-        await commitGroup(live);
+        await commitGroup(live, groupPreviews[vendorId]!.token!);
       }
     }
     for (const row of rowsRef.current) {
@@ -393,7 +428,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         {payElsewhere && <Text type="supporting">Paying another way: nothing is sent through the bank for any of these.</Text>}
         {Array.from(vendors, ([id, group]) => (
           <VendorReleaseReview key={id} rows={group} members={running || finished ? [] : vendorGroups.get(id) ?? []}
-            onePayment={together[id] !== false}
+            onePayment={together[id] !== false} groupPreview={groupPreviews[id]} onLeave={close}
             onChange={(one) => setTogether((prev) => ({ ...prev, [id]: one }))} />
         ))}
         {rows.some((r) => r.outsideWarning) && (
@@ -415,7 +450,7 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         <HStack gap={2} hAlign="end">
           <Button label={finished ? 'Done' : 'Cancel'} variant="ghost" onClick={close} />
           {!finished && (
-            <Button label={`Release ${ready.length} ${ready.length === 1 ? 'bill' : 'bills'}`} variant="primary" isDisabled={previewing || running || ready.length === 0} clickAction={commitAll} />
+            <Button label={`Release ${ready.length} ${ready.length === 1 ? 'bill' : 'bills'}`} variant="primary" isDisabled={previewing || needsGroupPreview || running || ready.length === 0} clickAction={commitAll} />
           )}
         </HStack>
       </footer>

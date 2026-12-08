@@ -9,6 +9,7 @@ import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Collapsible } from '@astryxdesign/core/Collapsible';
+import { DocumentCredits } from '../credits/DocumentCredits';
 import { DateInput } from '@astryxdesign/core/DateInput';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -271,7 +272,8 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
       setReviewPayload(review.result.review?.payload ?? review.result.initial);
       setReviewExtraction(review.result.review?.extraction_id ?? review.result.extraction_id);
       setForm(review.result.required && review.result.review ? formOfReview(review.result.review.payload) : first ? withInvoice(form, first) : form);
-      setSelected(new Set(first ? first.pages : visiblePages(d.result)));
+      const creditPages = d.result.extractions[0]?.page_kinds?.filter(p => p.kind === 'credit_memo').map(p => p.page) ?? [];
+      setSelected(new Set(first ? first.pages : visiblePages(d.result).filter(p => !creditPages.includes(p))));
       setError(null);
     } catch (e) {
       if (current === request.current) setError(e instanceof Error ? e.message : String(e));
@@ -369,11 +371,24 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   };
   const copying = useClickToCopy(editable, fill);
 
-  if (error) return <div className="payvy-review-error"><Link href="/inbox">← Inbox</Link><h1>Review invoice</h1><Banner status="error" title="Couldn't load this document" description={error} /><Button label="Try again" variant="secondary" onClick={() => void load()} /></div>;
+  if (error) return <div className="payvy-review-error"><Link href="/inbox">← Inbox</Link><h1>Review document</h1><Banner status="error" title="Couldn't load this document" description={error} /><Button label="Try again" variant="secondary" onClick={() => void load()} /></div>;
   if (!detail) return <DocumentLoading />;
 
   const doc = detail.document;
   const x = latest?.extraction;
+  const hasInvoicePages = !!latest?.page_kinds?.some(p => p.kind === 'invoice') || !!latest?.invoices?.length;
+  const standaloneCredit = x?.draft?.kind === 'credit_memo' && !hasInvoicePages;
+  const creditDrafts = x?.draft?.credit_drafts?.length ? x.draft.credit_drafts : standaloneCredit ? [{
+    credit_number: x.draft?.invoice_number ?? null, credit_date: x.draft?.invoice_date ?? null,
+    amount_cents: x.draft?.total_cents == null ? null : Math.abs(x.draft.total_cents),
+    names_invoice_number: null, pages: [],
+  }] : [];
+  const creditOnly = standaloneCredit || (x?.draft?.kind === 'statement' && creditDrafts.length > 0 && !hasInvoicePages);
+  const creditInFooter = creditOnly && doc.status === 'inbox' && can('bill.create');
+  const creditSection = (creditDrafts.length > 0 || detail.extractions.some(e => e.extraction.draft?.credit_drafts?.length)) && (
+    <DocumentCredits key={x?.id} documentId={doc.id} drafts={creditDrafts} vendors={vendors}
+      vendorId={x?.vendor_match?.result === 'matched' ? x.vendor_match.vendor_id : undefined} />
+  );
   const amountCents = cents(form.amount);
   const visible = visiblePages(detail);
   const picked = visible.filter((p) => selected.has(p));
@@ -388,7 +403,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     .filter((d) => !d.retired_at && d.required?.bill && !(customDrafts[d.key] ?? '').trim())
     .map((d) => d.label);
   const canCreate =
-    can('bill.create') &&
+    !creditOnly && can('bill.create') &&
     doc.status === 'inbox' &&
     !!form.vendor_id &&
     !!form.invoice_number.trim() &&
@@ -398,7 +413,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     (visible.length <= 1 || picked.length > 0) && (!activeReview || (reviewReady && !partial && groups.length <= 1));
   const createLabel = partial ? `Create bill from ${picked.length} ${picked.length === 1 ? 'page' : 'pages'}` : 'Create bill';
   const set = (patch: Partial<Form>) => setForm((f) => ({ ...f, ...patch }));
-  const picking = doc.status === 'inbox' && !detail.pages.locked;
+  const picking = !creditOnly && doc.status === 'inbox' && !detail.pages.locked;
   const invoiceCount = splitCount ?? groups.length;
   // In the invoice cards, "Create N bills" is the one way to make them all;
   // one invoice is reviewed from its card.
@@ -600,7 +615,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     <div className="payvy-document-review" data-mobile-view={mobileView} data-embedded={embedded || undefined}>
       <header className="payvy-review-header">
         {embedded ? <Link href={`/inbox/${doc.id}`}>Open full page</Link> : <Link href="/inbox">← Inbox</Link>}
-        <h1>Review invoice</h1>
+        <h1>{creditOnly ? 'Review credit memo' : 'Review invoice'}</h1>
         <p className="payvy-review-filename" title={doc.filename}>{doc.filename}</p>
         <span className="payvy-document-status">
           {doc.status === 'filed'
@@ -615,16 +630,16 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         </span>
       </header>
       <div className="payvy-review-tabs"><SegmentedControl label="Document view" value={mobileView} onChange={setMobileView}>
-        <SegmentedControlItem value="details" label="Invoice details" /><SegmentedControlItem value="original" label="Original document" />
+        <SegmentedControlItem value="details" label={creditOnly ? 'Credit details' : 'Invoice details'} /><SegmentedControlItem value="original" label="Original document" />
       </SegmentedControl></div>
       <div className="payvy-review-workspace">
-      <section className="payvy-review-side" aria-label="Invoice details" onFocusCapture={copying.onFormFocus}>
+      <section className="payvy-review-side" aria-label={creditOnly ? 'Credit details' : 'Invoice details'} onFocusCapture={copying.onFormFocus}>
         <div className="payvy-review-body"><VStack gap={5}>
           <div className="payvy-invoice-summary">
-            <span className="payvy-eyebrow">Invoice details</span>
-            <Heading level={2}>{x?.draft?.vendor_name ?? 'Your invoice'}</Heading>
-            {amountCents !== null && amountCents > 0 && <strong className="payvy-invoice-amount">{money(amountCents)}</strong>}
-            <p>Compare these details with the original before creating a bill.</p>
+            <span className="payvy-eyebrow">{creditOnly ? 'Credit details' : 'Invoice details'}</span>
+            <Heading level={2}>{x?.draft?.vendor_name ?? (creditOnly ? 'Credit memo' : 'Your invoice')}</Heading>
+            {!creditOnly && amountCents !== null && amountCents > 0 && <strong className="payvy-invoice-amount">{money(amountCents)}</strong>}
+            <p>{creditOnly ? 'Check the credit against the original memo.' : 'Compare these details with the original before creating a bill.'}</p>
           </div>
 
           {doc.merged_into && <Banner status="info" title="Pages merged into another document" description={<Link href={`/inbox/${doc.merged_into}`}>Open merged document</Link>} />}
@@ -727,7 +742,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               endContent={readerLocked ? <ReaderLocked /> : <Allowed command="document.extract"><Button label="Read again" size="sm" clickAction={readAgain} /></Allowed>}
             />
           )}
-          {doc.status === 'inbox' && open.length > 0 && (
+          {!creditOnly && doc.status === 'inbox' && open.length > 0 && (
             <Banner
               status="warning"
               title={open.length === 1 ? "One thing to check" : `${open.length} things to check`}
@@ -736,12 +751,15 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   {open.map((c) => (
                     <li key={c.check}>
                       <strong>{CHECK[c.check] ?? c.check}:</strong> {checkDetail(c, latest?.new_vendor?.name)}
+                      {c.check === 'credit_memo_pages' && creditSection}
                     </li>
                   ))}
                 </ul>
               }
             />
           )}
+          {!creditInFooter &&
+            (doc.status !== 'inbox' || creditOnly || !open.some(c => c.check === 'credit_memo_pages')) && creditSection}
           {doc.status === 'inbox' && hasBalanceAmounts && x?.draft && (
             <MetadataList>
               {x.draft.previous_balance_cents != null && (
@@ -769,7 +787,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             />
           )}
 
-          {doc.status === 'inbox' && (
+          {!creditOnly && doc.status === 'inbox' && (
             <fieldset disabled={!can('bill.create') || reviewBusy || reading} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}><VStack gap={4}>
               <Field focusKey="vendor_name" onFocus={setFocus} copying={copying}>
                 <Selector
@@ -937,7 +955,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         </VStack></div>
         {doc.status === 'inbox' && can('bill.create') && <footer className="payvy-review-actions">
           {/* Beside Create bill, so it is read before the button is pressed. */}
-          {!cards && existingBill && amountCents !== null && (
+          {!creditOnly && !cards && existingBill && amountCents !== null && (
             <div className="payvy-stack-notice"><Banner
               status="warning"
               title="Create bill will stack this copy on an existing bill"
@@ -954,7 +972,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               }
             /></div>
           )}
-          {cards ? <div className="payvy-review-primary"><div><strong>Create the bills from the invoice {splitMode === 'table' ? 'table' : 'cards'}</strong><p>Use Create {invoiceCount} bills there, or Review this one on a {splitMode === 'table' ? 'row' : 'card'} to make one bill at a time.</p></div></div> : <div className="payvy-review-primary"><div><strong>{!canCreate ? activeReview ? 'Save and resolve the invoice review' : 'Complete the details' : open.length ? 'Review the checks above' : 'Ready for your review'}</strong><p>{missing.length
+          {creditOnly ? creditSection : cards ? <div className="payvy-review-primary"><div><strong>Create the bills from the invoice {splitMode === 'table' ? 'table' : 'cards'}</strong><p>Use Create {invoiceCount} bills there, or Review this one on a {splitMode === 'table' ? 'row' : 'card'} to make one bill at a time.</p></div></div> : <div className="payvy-review-primary"><div><strong>{!canCreate ? activeReview ? 'Save and resolve the invoice review' : 'Complete the details' : open.length ? 'Review the checks above' : 'Ready for your review'}</strong><p>{missing.length
                   ? `To create the bill, ${missing.join(' and ')}.`
                   : visible.length > 1 && picked.length === 0
                     ? 'Tick the pages for this bill.'
@@ -987,7 +1005,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             detail={detail}
             invoices={groups}
             vendorName={x?.draft?.vendor_name ?? null}
-            canCreate={can('bill.create') && can('document.split')}
+            canCreate={!creditOnly && can('bill.create') && can('document.split')}
             onReview={(pages, read) => {
               setSelected(new Set(pages));
               if (read) setForm((f) => withInvoice(f, read));

@@ -4,6 +4,32 @@ Record a vendor's credit memo as soon as it arrives, even if the invoice it name
 yet to arrive. A person chooses which bills receive the credit and how much goes on
 each. An application belongs to one bill and one credit from the same vendor.
 
+## In the app
+
+In **Inbox**, open the document and choose **Record credit**. Check the vendor,
+credit number, date, amount and any invoice number printed on the memo. When a
+file includes invoices, record the memo beside the **Credit memo pages** check.
+Use **Create bill** for the invoice pages. Recording a credit leaves the document
+in **To review**. Its **Recorded as** link opens the vendor’s credits.
+
+On the vendor’s overview, **Credits** shows each memo’s amount, how much has
+been applied, which bills received it and how much remains. Choose **Record
+credit** to enter a memo by hand. You can also open **Record a credit** from the
+command menu.
+
+Look for **Credit available** on All bills or Waiting on you. Open the bill and
+choose **Apply credit**. Memos naming this invoice appear first. Check the
+proposed amount or enter a smaller one. At least one cent must remain payable.
+The bill shows its invoiced amount, applied credits, disputed amount withheld
+and final payable amount. A dispute already closed as credited has already
+reduced the bill for that charge.
+
+When releasing one bill or several together, the payment preview lists any
+unused credit and its memo numbers. You can apply a credit before paying or
+continue with the release. To undo an application, choose **Remove** on the
+open, unreleased bill. To void a memo, remove all its applications, then choose
+**Void** on the vendor page, enter the reason, and confirm the preview.
+
 ## Amounts
 
 All amounts are integer cents. A bill keeps its invoiced amount. Its payable amount

@@ -34,6 +34,9 @@ test('two bills pay together as one payment, or separately when chosen', async (
 
     const b1 = await bill({ vendor_id: v, invoice_number: 'TG-1', invoice_date: '2026-11-01', amount_cents: 10_000 });
     const b2 = await bill({ vendor_id: v, invoice_number: 'TG-2', invoice_date: '2026-11-01', amount_cents: 20_000 });
+    await agent('credit.create', {
+      vendor_id: v, credit_number: 'TG-C1', credit_date: '2026-11-01', amount_cents: 500,
+    });
     const before = (await transfers()).length;
 
     // One payment (the default).
@@ -44,6 +47,9 @@ test('two bills pay together as one payment, or separately when chosen', async (
     await page.getByRole('button', { name: 'Release…' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByRole('combobox', { name: /Payment for Together Vendor/ })).toContainText('One payment of $300.00');
+    await expect(dialog.getByText('This vendor has $5.00 in unused credit')).toBeVisible();
+    await expect(dialog.getByText('TG-C1', { exact: true })).toBeVisible();
+    await expect(dialog.getByRole('link', { name: 'Apply credit to TG-1' })).toHaveAttribute('href', `/bills/${b1}?applyCredit=1`);
     const invoices = dialog.getByRole('table', { name: 'Invoices for Together Vendor' });
     await expect(invoices.getByRole('columnheader', { name: 'Amount' })).toBeVisible();
     await expect(invoices.getByRole('row').filter({ hasText: 'TG-1' })).toContainText('$100.00');

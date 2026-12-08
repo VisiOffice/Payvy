@@ -25,6 +25,8 @@ import type { PoMatchApplyInput } from '../api/commands.gen';
 import { Page } from '../Page';
 import { type ReleaseContext, billStatus } from '../status';
 import { ReasonDialog } from '../inbox/ReasonDialog';
+import { ApplyCredit, CreditCard } from '../credits/BillCredits';
+import type { BillCredits } from '../credits/types';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill as BillT } from '../inbox/types';
@@ -72,7 +74,7 @@ interface PoSuggestion {
   model: string | null;
 }
 
-interface Detail extends ReleaseContext {
+interface Detail extends ReleaseContext, BillCredits {
   invoice_review_pages_changed: boolean;
   invoice_review?: { id:string; version:number; document_id:string; created_by:string; summary_reason:string | null; payload:ReviewPayload } | null;
   bill: BillT & { created_by: string; created_at: string };
@@ -218,7 +220,7 @@ export function BillPage() {
   const [read, setRead] = useState<Read | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
-  const [open, setOpen] = useState<'release' | 'reject' | 'dispute' | null>(null);
+  const [open, setOpen] = useState<'release' | 'reject' | 'dispute' | 'apply' | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const onCopyRef = useRef<((text: string) => void) | null>(null);
   const toast = useToast();
@@ -340,6 +342,15 @@ export function BillPage() {
     setParams(next === 'details' ? {} : { tab: next }, { replace: true });
   }
 
+  function closeApply() {
+    setOpen(null);
+    if (params.has('applyCredit')) {
+      const next = new URLSearchParams(params);
+      next.delete('applyCredit');
+      setParams(next, { replace: true });
+    }
+  }
+
   const side = (
     <VStack gap={5} padding={5}>
       <VStack gap={2}>
@@ -455,6 +466,8 @@ export function BillPage() {
           documents={detail.documents} onChanged={() => void load()} />
       )}
 
+      <CreditCard key={b.id} detail={detail} onApply={() => setOpen('apply')} onChanged={load} />
+
       <TabList value={tab} onChange={selectTab} hasDivider role="tablist">
         <Tab value="details" label="Details" panelId="bill-details" />
         {poOn && <Tab value="purchase-orders" label={poTabLabel} panelId="bill-purchase-orders" />}
@@ -477,11 +490,12 @@ export function BillPage() {
                 )}
               </MetadataListItem>
               {b.memo && <MetadataListItem label="Memo">{b.memo}</MetadataListItem>}
-              {detail.dispute && (
+              {(detail.dispute || !!detail.credited_cents) && (
                 <>
                   <MetadataListItem label="Invoiced">{money(detail.invoiced_cents ?? b.amount_cents)}</MetadataListItem>
-                  <MetadataListItem label="Disputed">{money(detail.disputed_cents ?? 0)}</MetadataListItem>
-                  <MetadataListItem label="To pay">{money(detail.payable_cents ?? b.amount_cents)}</MetadataListItem>
+                  <MetadataListItem label="Credited">{money(detail.credited_cents ?? 0)}</MetadataListItem>
+                  <MetadataListItem label="Withheld">{money(detail.disputed_cents ?? 0)}</MetadataListItem>
+                  <MetadataListItem label="Payable">{money(detail.payable_cents ?? b.amount_cents)}</MetadataListItem>
                 </>
               )}
               {detail.card_on_file?.card && (
@@ -719,6 +733,11 @@ export function BillPage() {
         <DisputeDialog billId={b.id} invoiced={detail.invoiced_cents ?? b.amount_cents}
           payableNow={detail.payable_cents ?? b.amount_cents} documents={detail.documents}
           onClose={() => setOpen(null)} onDone={() => { setOpen(null); void load(); }} />
+      )}
+      {(open === 'apply' || params.has('applyCredit')) && can('credit.apply') && detail.vendor_unapplied_credit_cents != null && (
+        <ApplyCredit key={b.id} billId={b.id} vendorId={b.vendor_id} payable={detail.payable_cents ?? b.amount_cents}
+          suggested={detail.suggested_credits} creditedDispute={detail.dispute?.outcome === 'credited'}
+          onClose={closeApply} onDone={() => { closeApply(); load(); }} />
       )}
       {open === 'release' && (
         <ReleaseDialog

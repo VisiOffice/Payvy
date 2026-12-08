@@ -1,3 +1,4 @@
+import { RecordCredit, type CreditVendor } from '../credits/RecordCredit';
 import { usePageAction } from '../usePageAction';
 import { Allowed, useCan } from '../permissions';
 import { useEffect, useState } from 'react';
@@ -93,6 +94,11 @@ export function Vendors() {
   const [adding, setAdding] = useState(false);
   const navigate = useNavigate();
   const can = useCan();
+  const [creditVendors, setCreditVendors] = useState<CreditVendor[]>();
+  usePageAction('record-credit', () => {
+    if (can('credit.create')) run<{ vendors: CreditVendor[] }>('vendor.list', {})
+      .then(r => setCreditVendors(r.result.vendors)).catch(e => setError(e.message));
+  });
   usePageAction('add-vendor', () => { if (can('vendor.create')) setAdding(true); });
 
   useEffect(() => {
@@ -153,6 +159,8 @@ export function Vendors() {
       )}
       {vendors && vendors.length > 0 && scope === 'company' && <div className="payvy-table payvy-grid"><Table data={vendors} columns={columns} idKey="id" hasHover /></div>}
       {vendors && vendors.length > 0 && scope === 'owned' && <div className="payvy-table payvy-grid"><Table data={vendors as unknown as OwnedVendor[]} columns={ownedColumns} idKey="id" hasHover /></div>}
+      {creditVendors && can('credit.create') && <RecordCredit vendors={creditVendors} onClose={() => setCreditVendors(undefined)}
+        onRecorded={c => { setCreditVendors(undefined); navigate(`/vendors/${c.vendor_id}#credits`); }} />}
       {adding && <VendorDialog onClose={() => setAdding(false)} onSaved={(v) => navigate(`/vendors/${v.id}`)} />}
     </Page>
   );

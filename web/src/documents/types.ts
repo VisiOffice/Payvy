@@ -76,6 +76,8 @@ export type VendorMatch =
   | { result: 'no_match' };
 
 export interface Draft {
+  kind?: string;
+  credit_drafts?: import('../credits/types').CreditDraft[];
   vendor_name: string | null;
   invoice_number: string | null;
   invoice_date: string | null;

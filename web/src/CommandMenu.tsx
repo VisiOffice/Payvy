@@ -127,6 +127,7 @@ export function CommandMenu({ main, settings, back, canSwitch, onSwitch, onClose
   const navigate = useNavigate();
   const can = useCan();
   const upload = can('document.upload');
+  const recordCredit = can('credit.create');
   const add = can('vendor.create');
   const start = can('request.create');
   const [q, setQuery] = useState('');
@@ -136,10 +137,11 @@ export function CommandMenu({ main, settings, back, canSwitch, onSwitch, onClose
     ...(back ? [entry('Settings', back)] : []),
     ...settings.map(d => entry('Settings', d)),
     ...(upload ? [entry('Actions', { label: 'Upload a document', href: '/inbox', icon: 'upload', action: 'upload' })] : []),
+    ...(recordCredit ? [entry('Actions', { label: 'Record a credit', href: '/vendors', icon: 'vendors', action: 'record-credit' })] : []),
     ...(add ? [entry('Actions', { label: 'Add a vendor', href: '/vendors', icon: 'vendors', action: 'add-vendor' })] : []),
     ...(start ? [entry('Actions', { label: 'Start a request', href: '/requests', icon: 'requests', action: 'start-request' })] : []),
     ...(canSwitch ? [entry('Actions', { label: 'Switch company', href: '/', icon: 'switch', action: 'switch-company' })] : []),
-  ], [main, settings, back, canSwitch, upload, add, start]);
+  ], [main, settings, back, canSwitch, upload, add, start, recordCredit]);
   const records = useMemo(() => [
     ...(answer?.groups.bills ?? []), ...(answer?.groups.vendors ?? []), ...(answer?.groups.orders ?? []),
   ], [answer]);

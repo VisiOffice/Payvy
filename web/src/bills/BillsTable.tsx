@@ -19,6 +19,7 @@ interface BillRow extends Record<string, unknown> {
   sent: string | null;
   revised: boolean;
   disputed: boolean;
+  creditAvailable: boolean;
   poSuggested: boolean;
   outsideState: string | null;
   paidDate: string;
@@ -45,6 +46,7 @@ export interface Listed extends ReleaseContext {
   has_po_suggestion?: boolean;
   outside_payment?: { state: string; po_number: string } | null;
   disputed_cents?: number;
+  vendor_has_unapplied_credit?: boolean;
   payable_cents: number;
 }
 
@@ -67,6 +69,7 @@ const COLUMNS: TableColumn<BillRow>[] = [
         <Link href={`/bills/${row.id}`}>{row.invoice}</Link>
         {row.sent && <> <Badge label={row.sent} variant="info" /></>}
         {row.revised && <> <Badge label="Revised" variant="warning" /></>}
+        {row.creditAvailable && <> <Badge label="Credit available" variant="info" /></>}
         {row.disputed && <> <Badge label="Disputed" variant="warning" /></>}
         {row.poSuggested && <> <Badge label="PO suggested" variant="info" /></>}
         {row.outsideState && (
@@ -150,6 +153,7 @@ export function rows(bills: Listed[]): BillRow[] {
     sent: l.received_count && l.received_count > 1 ? `Sent ${l.received_count}×` : null,
     revised: l.pending_revision_amount_cents != null,
     disputed: !!l.disputed_cents,
+    creditAvailable: !!l.vendor_has_unapplied_credit,
     poSuggested: !!l.has_po_suggestion,
     outsideState: l.outside_payment?.state ?? null,
   }));

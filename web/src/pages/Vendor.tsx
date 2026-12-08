@@ -30,6 +30,7 @@ import { VendorPoSettings, type FieldExample } from './VendorPoSettings';
 import { VendorRules, type VendorPageRule } from './VendorRules';
 import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCardOnFile';
 import { VendorRemittance } from './VendorRemittance';
+import { VendorCredits } from '../credits/VendorCredits';
 import { OpenDisputes } from '../bills/OpenDisputes';
 import type { Listed } from '../bills/BillsTable';
 import { VendorActivity } from '../bills/VendorActivity';
@@ -262,6 +263,9 @@ function CompanyVendorPage() {
               }} />
             </VStack>
 
+            <Allowed command="credit.list"><VendorCredits key={vendor.id} vendor={vendor} bills={bills}
+              onChanged={() => { run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 })
+                .then(r => setBills(r.result.bills)).catch(e => setError(e.message)); }} /></Allowed>
             <OpenDisputes vendorId={id} bills={bills} />
 
             <div style={{ maxWidth: 560 }}>
@@ -576,6 +580,7 @@ function OwnedVendorPage() {
             canEdit={false}
           />
         </div>
+        <Allowed command="credit.list"><VendorCredits key={v.id} vendor={v} /></Allowed>
         <VendorSites key={v.id} vendorId={v.id} />
         <VendorPaperwork documents={detail.documents} requests={detail.requests} />
       </VStack>
