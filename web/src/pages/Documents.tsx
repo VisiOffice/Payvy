@@ -1,3 +1,4 @@
+import { usePageAction } from '../usePageAction';
 import { MergeDocuments } from '../documents/MergeDocuments';
 import { Allowed, useCan } from '../permissions';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -88,6 +89,7 @@ function useFileDrag(onDrop: (files: File[]) => void, enabled: boolean): boolean
 /** The file picker. The drop target is the page itself. */
 function AddInvoices({ busy, onFiles }: { busy: boolean; onFiles: (files: File[]) => void }) {
   const input = useRef<HTMLInputElement>(null);
+  usePageAction('upload', () => { if (!busy) input.current?.click(); });
   return (
     <div className="payvy-add-invoices">
       <Button label="Add invoices" tooltip="PDFs, scans, or photos, up to 25 MB each" onClick={() => input.current?.click()} isDisabled={busy} />

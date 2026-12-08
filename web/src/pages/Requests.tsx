@@ -16,8 +16,10 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Table, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
+import { useCan } from '../permissions';
 import { Page } from '../Page';
 import { run } from '../api/client';
+import { usePageAction } from '../usePageAction';
 import { useSession } from '../session';
 import { LIFECYCLE, dollars, type PersonName, type RequestSummary, type RequestView, type RequestWorkflow } from '../requests/model';
 
@@ -28,6 +30,8 @@ export function Requests() {
   const [people, setPeople] = useState<PersonName[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const can = useCan();
+  usePageAction('start-request', () => { if (can('request.create')) setStarting(true); });
 
   const load = useCallback(() => {
     run<{ requests: RequestSummary[] }>('request.list', view === 'mine' ? { mine: true } : {})

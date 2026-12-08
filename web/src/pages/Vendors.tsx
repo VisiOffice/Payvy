@@ -1,4 +1,5 @@
-import { Allowed } from '../permissions';
+import { usePageAction } from '../usePageAction';
+import { Allowed, useCan } from '../permissions';
 import { useEffect, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -91,6 +92,8 @@ export function Vendors() {
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const navigate = useNavigate();
+  const can = useCan();
+  usePageAction('add-vendor', () => { if (can('vendor.create')) setAdding(true); });
 
   useEffect(() => {
     run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', {

@@ -517,8 +517,6 @@ body { -webkit-font-smoothing: antialiased; }
 }
 /* A menu item's shortcut: G then S. */
 .payvy-menu-keys { display: inline-flex; align-items: center; gap: 4px; color: var(--color-text-secondary); font-size: 11px; }
-.payvy-menu-keys > span { display: inline-flex; align-items: center; gap: 4px; }
-.payvy-menu-then { font-size: 11px; }
 
 /* Inbox side by side: a slim list beside the chosen document's review. */
 .payvy-inbox-side { display: grid; grid-template-columns: minmax(260px, 320px) minmax(0, 1fr); height: max(560px, calc(100dvh - 300px)); border-top: 1px solid var(--color-border); }
@@ -678,3 +676,43 @@ body { -webkit-font-smoothing: antialiased; }
 .payvy-site-scroll tr > :last-child { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .payvy-site-scroll small { display: block; }
 @media(max-width:600px) { .payvy-site-card { grid-template-columns: minmax(0,1fr); } }
+
+.payvy-search-trigger {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px;
+  border: 0; border-radius: 8px; background: transparent;
+  color: var(--color-text-secondary); font: inherit; font-size: 14px; cursor: pointer;
+}
+.payvy-search-trigger:hover { background: var(--color-background-muted); }
+.payvy-search-trigger .astryx-kbd, .payvy-command-menu .payvy-menu-keys { margin-inline-start: auto; }
+[data-mode='topbar'] :is(.payvy-company-menu, .payvy-settings-back) { display: flex; align-items: center; min-width: 0; padding: 0; }
+[data-mode='topbar'] .payvy-search-trigger { width: auto; margin-inline-start: auto; }
+[data-mode='topbar'] .payvy-search-trigger .astryx-kbd { display: none; }
+
+.payvy-command-menu.astryx-dialog {
+  --astryx-dialog-padding: 0px;
+  --menu-tint: color-mix(in srgb, var(--color-background-card) 58%, var(--color-neutral));
+  --menu-ink: color-mix(in srgb, var(--color-text-primary) 45%, var(--color-text-secondary));
+  --menu-icon: color-mix(in srgb, var(--color-icon-secondary) 60%, var(--color-background-card));
+  border: 0; border-radius: 20px; background: var(--color-background-card);
+  box-shadow: 0 8px 32px var(--color-shadow), inset 0 0 0 .5px var(--color-border-emphasized);
+}
+.payvy-command-menu .astryx-layout-header { border: 0; }
+.payvy-command-menu .astryx-layout-footer { display: none; }
+.payvy-command-menu .astryx-command-palette-input {
+  box-sizing: border-box; height: 40px; padding: 0 14px;
+  background: var(--menu-tint); border-radius: 20px;
+}
+.payvy-command-menu .astryx-command-palette-input input { color: var(--menu-ink); }
+.payvy-command-menu .astryx-command-palette-input input:focus-visible { outline: none; }
+.payvy-command-menu .astryx-command-palette-list { gap: 6px; padding: 4px 0 8px; }
+.payvy-command-menu .astryx-command-palette-group { padding: 0; gap: 0; }
+.payvy-command-menu .astryx-command-palette-group-heading { padding: 5px 14px; font-size: 12px; }
+.payvy-command-menu .astryx-command-palette-item {
+  box-sizing: border-box; height: 40px; padding: 0 14px; border-radius: 20px; color: var(--menu-ink);
+}
+.payvy-command-menu .astryx-command-palette-item[data-highlighted] { background: var(--menu-tint); }
+.payvy-command-menu svg { flex-shrink: 0; color: var(--menu-icon); }
+/* One line a row: the name, then what tells two records apart, quietly at the end. */
+.payvy-command-menu .payvy-command-label { flex: 1; display: flex; align-items: baseline; gap: 12px; min-width: 0; white-space: nowrap; }
+.payvy-command-menu .payvy-command-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.payvy-command-menu .payvy-command-label small { margin-inline-start: auto; flex-shrink: 0; color: var(--color-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }

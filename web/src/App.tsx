@@ -176,7 +176,7 @@ export function App() {
           <Route path="/vendors/:id/sites/:siteId" element={<Suspense fallback={<Spinner label="Loading site"/>}><SitePage/></Suspense>} />
           <Route path="/vendors" element={<Vendors />} />
           <Route
-            path="/purchase-orders"
+            path="/purchase-orders/:id?"
             element={
               <Suspense fallback={<Spinner label="Loading" />}>
                 <PurchaseOrders />
