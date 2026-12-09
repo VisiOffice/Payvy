@@ -84,10 +84,10 @@ export function Frame({
             <HStack gap={3}>
               <Link href="/portal">Invoices</Link>
               <Link href="/portal/payments">Payments</Link>
+              <Link href="/portal/payment-details">Payment details</Link>
             </HStack>
           </div>
           <HStack gap={3} vAlign="center">
-            <Link href="/portal/payment-details">Payment details</Link>
             <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
           </HStack>
         </HStack>
