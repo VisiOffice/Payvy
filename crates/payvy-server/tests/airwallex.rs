@@ -50,6 +50,8 @@ struct State0 {
     next: Option<Next>,
     /// The status a new transfer starts in.
     start: Option<&'static str>,
+    /// Airwallex has forgotten request_ids (it remembers them 7 days).
+    forgotten: bool,
 }
 
 #[derive(Clone, Default)]
@@ -248,7 +250,7 @@ async fn create(State(f): State<Fake>, h: HeaderMap, Json(body): Json<Value>) ->
     let mut s = f.0.lock().unwrap();
     s.creates.push(body.clone());
     let request_id = body["request_id"].as_str().unwrap().to_owned();
-    if s.transfers.iter().any(|t| t["request_id"] == request_id) {
+    if !s.forgotten && s.transfers.iter().any(|t| t["request_id"] == request_id) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "code": "request_id_duplicate", "message": "request_id was used" })),
@@ -788,11 +790,34 @@ async fn a_lost_answer_is_adopted_from_the_duplicate_request_id() {
     let payment = out["payments"][0].clone();
     assert_eq!(payment["status"], "submitting");
 
-    // The resend gets request_id_duplicate and adopts the one transfer.
+    // The resend finds the transfer under its request_id and adopts it
+    // without posting again.
     let p = refresh(&db, &payment).await;
     assert_eq!(p["status"], "pending");
     assert_eq!(p["transaction_id"], "tr-1");
-    assert_eq!(fake.creates(), 2);
+    assert_eq!(fake.creates(), 1);
+    assert_eq!(fake.transfers().len(), 1);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_transfer_airwallex_no_longer_remembers_the_key_for_is_never_made_twice() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+
+    fake.next(Next::Lose);
+    let out = release(&db, &b).await.unwrap();
+    let payment = out["payments"][0].clone();
+    assert_eq!(payment["status"], "submitting");
+
+    // Past Airwallex's 7 days a repeated request_id would be accepted as
+    // new. Payvy looks the key up first, so it still adopts the one transfer.
+    fake.0.lock().unwrap().forgotten = true;
+    let p = refresh(&db, &payment).await;
+    assert_eq!(p["transaction_id"], "tr-1");
+    assert_eq!(fake.creates(), 1);
     assert_eq!(fake.transfers().len(), 1);
     db.drop().await;
 }

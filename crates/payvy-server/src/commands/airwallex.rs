@@ -686,8 +686,15 @@ fn matches(t: &Transfer, payee: &Payee, a: &Attempt<'_>) -> bool {
 }
 
 /// Creates the transfer (within a day of the first attempt), or looks
-/// it up (after). Never creates twice under one key: Airwallex answers a
-/// resend with the transfer it already has.
+/// it up (after). Never creates twice under one key.
+///
+/// Before every create Payvy first looks the key up in Airwallex. The key
+/// is deterministic (bill and attempt number), and Airwallex refuses a
+/// repeated `request_id` for only 7 days: if the database write after a
+/// create were lost and the bill released again later, the same key would
+/// be sent again after Airwallex had forgotten it, and a second transfer
+/// made. The lookup (Airwallex's last 30 days) closes that gap. A lookup
+/// that fails sends nothing.
 pub(super) async fn send(
     cx: &mut Cx<'_>,
     c: &BankConnection,
@@ -704,6 +711,17 @@ pub(super) async fn send(
     let client = client(cx, c).await?;
     if cx.now - a.created_at >= RESEND_WINDOW {
         return look_up(cx, c, &client, payee, a).await;
+    }
+    match client.transfer_by_request_id(a.key, "").await {
+        Ok(Some(t)) => return adopt(cx, c, payee, a, t).await,
+        Ok(None) => {}
+        Err(BankError::Unauthorized(m)) => {
+            store::airwallex::set_transfers(&mut cx.tx, c.id, "refused").await?;
+            return Ok(Err(BankError::Unauthorized(format!(
+                "Airwallex refused to read transfers ({m}); the key needs Transfers Write. Replace it with bank.replace_token"
+            ))));
+        }
+        Err(e) => return Ok(Err(e)),
     }
     let req = TransferRequest::new(
         a.key,

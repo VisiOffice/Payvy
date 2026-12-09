@@ -295,7 +295,8 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Airwallex pays by beneficiary** (`commands/airwallex.rs`, mode `api`): the rail is the
   saved beneficiary's, never sent with a transfer; the accepted beneficiary's fingerprint is
   re-read at preview and commit, and a change blocks paying until the payee is accepted again.
-  A transfer's `request_id` is the attempt key; a `request_id_duplicate` is adopted only when
+  A transfer's `request_id` is the attempt key, looked up in Airwallex before every create
+  (it forgets keys after 7 days); a found transfer or a `request_id_duplicate` is adopted only when
   beneficiary, amount and currencies match, and after 24h Payvy only looks transfers up, never
   creates. Client ID and key are sealed together; tests use a fake (`tests/airwallex.rs`).
 - **Ramp is setup-only** (`mode: setup`): no payment submission or auto-pay. Its

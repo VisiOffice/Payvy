@@ -571,9 +571,14 @@ Release, release-together and auto-pay use the same durable payment rows as Merc
   asks Airwallex to validate the transfer (creating nothing) and shows the fee.
 - At **commit**, it re-reads the beneficiary again and creates the transfer with the payment's
   attempt key as `request_id`, from USD to USD, to the beneficiary.
-- An unclear answer (timeout, 5xx, 429) leaves the payment `submitting`. The next check sends the
-  same `request_id`; Airwallex answers `request_id_duplicate` and Payvy adopts the transfer it
-  already has **only** when its beneficiary, amount and currencies match (the wallet is the
+- Before **every** create, Payvy first looks the `request_id` up in Airwallex (its last 30 days)
+  and adopts what it finds instead of posting. The key is deterministic and Airwallex refuses a
+  repeated `request_id` for only 7 days, so without the lookup a lost database write followed by
+  a later release could send the same key after Airwallex forgot it, and pay twice. A lookup
+  that fails sends nothing.
+- An unclear answer (timeout, 5xx, 429) leaves the payment `submitting`. The next check finds the
+  transfer under the same `request_id` (or Airwallex answers `request_id_duplicate`), and Payvy
+  adopts it **only** when its beneficiary, amount and currencies match (the wallet is the
   login). Anything else is left `submitting` for a person, under Waiting on you.
 - A day after the first attempt Payvy never creates the transfer again: it only looks it up by
   `request_id`, and Waiting on you says "Check Airwallex for this payment" until it turns up.
