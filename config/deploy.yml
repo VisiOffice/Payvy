@@ -15,6 +15,10 @@ servers:
       memory: 1g
       cpus: 1
       pids-limit: 128
+      # The converter service is reached over the private network only
+      # (docs/converter.md); its name is pinned so the container needs no
+      # private DNS.
+      add-host: trading-scanner.tail118899.ts.net:100.88.43.15
 
 ssh:
   proxy: root@100.95.75.126
@@ -71,6 +75,9 @@ env:
     # publicly. Entitle every company already in use before turning this on.
     PAYVY_HOSTED: "true"
     PAYVY_BILLING_URL: https://signup.payvy.com
+    # Word and Excel invoices are scanned and converted by the separate
+    # converter service (docs/converter.md), never on this server.
+    PAYVY_OFFICE_CONVERTER_URL: https://trading-scanner.tail118899.ts.net:8443
   secret:
     - DATABASE_URL
     - PAYVY_API_KEY
@@ -85,6 +92,8 @@ env:
     # The same values as the management app's (payvy-hosted).
     - PAYVY_OPERATOR_KEY
     - PAYVY_BILLING_KEY
+    # The converter service's token; it lives on the converter's host.
+    - PAYVY_OFFICE_CONVERTER_TOKEN
 
 accessories:
   db:
