@@ -825,6 +825,10 @@ export interface BillCreateInput {
   }[];
   allow_duplicate?: boolean;
   /**
+   * Only a person entering a bill with extraction_id can record the printed customer account number for the selected vendor.
+   */
+  remember_account?: boolean;
+  /**
    * The inbox document this bill was read from; it is filed with the bill, which pins its current page arrangement
    */
   document_id?: string;

@@ -1403,6 +1403,20 @@ fn domain(email: &str) -> Option<String> {
     (!d.is_empty() && !SHARED_DOMAINS.contains(&d.as_str())).then_some(d)
 }
 
+fn name_words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = name
+        .to_lowercase()
+        .replace('&', " and ")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if words.first().is_some_and(|w| w == "the") {
+        words.remove(0);
+    }
+    words
+}
+
 /// A business name compared loosely: case, punctuation and the legal
 /// suffix don't matter, so "King Environmental, LLC" is "king environmental".
 pub fn name_key(name: &str) -> String {
@@ -1422,20 +1436,40 @@ pub fn name_key(name: &str) -> String {
         "pllc",
         "pc",
     ];
-    let mut words: Vec<String> = name
-        .to_lowercase()
-        .replace('&', " and ")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if words.first().is_some_and(|w| w == "the") {
-        words.remove(0);
-    }
+    let mut words = name_words(name);
     while words.len() > 1 && words.last().is_some_and(|w| SUFFIXES.contains(&w.as_str())) {
         words.pop();
     }
     words.join(" ")
+}
+
+/// A whole business name at the start of the printed name can suggest a
+/// vendor for a person to choose. This is deliberately outside match_vendor.
+pub fn suggests_existing_vendor(printed: &str, existing: &str) -> bool {
+    let printed = printed.trim();
+    let existing_words = name_words(existing);
+    if existing_words.is_empty() {
+        return false;
+    }
+    if name_words(printed).starts_with(&existing_words) {
+        return true;
+    }
+    let existing = name_key(existing);
+    [
+        printed.rsplit_once(" - "),
+        printed.rsplit_once(','),
+        printed.strip_suffix(')').and_then(|s| s.rsplit_once('(')),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|(base, suffix)| !suffix.trim().is_empty() && name_key(base) == existing)
+}
+
+impl<Id> Candidate<Id> {
+    /// Compare the account exactly as the extraction matcher does.
+    pub fn has_account_key(&self, key: &str) -> bool {
+        !key.is_empty() && self.account_numbers.iter().any(|n| invoice_key(n) == key)
+    }
 }
 
 /// Finds the vendor a draft is from. `sender` is the address the document
@@ -1466,7 +1500,7 @@ pub fn match_vendor<Id: Clone + PartialEq>(
         let mut reasons = Vec::new();
         let mut confidence = None;
         if let Some(a) = &account
-            && c.account_numbers.iter().any(|n| invoice_key(n) == *a)
+            && c.has_account_key(a)
         {
             reasons.push(format!(
                 "account number {} is on file for {}",
@@ -1497,7 +1531,7 @@ pub fn match_vendor<Id: Clone + PartialEq>(
         // An account number beats an email domain: a vendor with several
         // entities on one domain still has one account number per entity.
         if let Some(a) = &account {
-            top.retain(|(_, c, _)| c.account_numbers.iter().any(|n| invoice_key(n) == *a));
+            top.retain(|(_, c, _)| c.has_account_key(a));
         }
     }
     match top.len() {
@@ -2281,6 +2315,41 @@ mod tests {
         );
         draft.vendor_name = s("Unknown Hauling");
         assert_eq!(match_vendor(&draft, None, &vendors()), VendorMatch::NoMatch);
+    }
+
+    #[test]
+    fn vendor_suggestions_require_the_whole_existing_name() {
+        for printed in [
+            "Wren Hollow - Depot",
+            "The Wren Hollow, North",
+            "WREN HOLLOW (West)",
+            "Wren Hollow East Branch",
+            "Wren Hollow LLC - West",
+            "Wren-Hollow, LLC",
+        ] {
+            assert!(
+                suggests_existing_vendor(printed, "Wren Hollow"),
+                "{printed}"
+            );
+        }
+        for printed in [
+            "Wren Meadow - Depot",
+            "Wren Holloway, West",
+            "Wren",
+            "West Wren Hollow",
+            "",
+        ] {
+            assert!(
+                !suggests_existing_vendor(printed, "Wren Hollow"),
+                "{printed}"
+            );
+        }
+        assert!(suggests_existing_vendor(
+            "Wren Hollow LLC (West)",
+            "Wren Hollow Co."
+        ));
+        assert!(!suggests_existing_vendor("Wren Supply - West", "Wren Co."));
+        assert!(!suggests_existing_vendor("Wren Hollow", "---"));
     }
 
     #[test]

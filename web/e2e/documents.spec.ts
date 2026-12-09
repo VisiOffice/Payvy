@@ -1,6 +1,6 @@
 // Adding an invoice from the browser: it's uploaded, read, and opened for review.
 import { expect, test, type Page } from '@playwright/test';
-import { vendor } from './api';
+import { agent, vendor } from './api';
 import { pdf } from './pdf';
 
 /** A file drag on the inbox. `dragenter` shows the overlay; `drop` hands the file over. */
@@ -66,4 +66,75 @@ test('dropping a PDF on the inbox adds it, and a file over 25 MB is refused by n
   await dragFile(page, 'drop', { name: 'too-big.pdf', type: 'application/pdf', bytes: 26 * 1024 * 1024 });
   await expect(page.getByRole('region', { name: 'Notifications' }).getByText('too-big.pdf is larger than 25 MB')).toBeVisible();
   await expect(page).toHaveURL(/\/inbox$/);
+});
+
+test('correcting a branch invoice remembers its account for the next invoice', async ({ page }) => {
+  await vendor('Wren Hollow');
+  await vendor('Lantern Vale');
+  async function uploadInvoice(invoice: string) {
+    await page.goto('/inbox');
+    await page.locator('input[type=file]').setInputFiles({
+      name: `${invoice}.pdf`, mimeType: 'application/pdf',
+      buffer: pdf(['Wren Hollow - East', `Invoice ${invoice}`, 'Account WH-0041', 'Date 11/11/2026', 'Service 12.00', 'Total 12.00']),
+    });
+    await expect(page.getByLabel('Invoice number')).toHaveValue(invoice);
+  }
+  await uploadInvoice('WH-701');
+  await expect(page.getByRole('button', { name: 'Add Wren Hollow - East as a new vendor' })).toBeVisible();
+  await page.getByRole('button', { name: 'Use Wren Hollow', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: 'Remember account WH-0041 for Wren Hollow' })).toBeChecked();
+  await page.getByRole('button', { name: 'Create bill', exact: true }).click();
+  await expect(page).toHaveURL(/\/bills\/[0-9a-f-]{36}$/);
+
+  await uploadInvoice('WH-702');
+  await expect(page.getByText(/Matched Wren Hollow: account number WH-0041 is on file/)).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Remember account/ })).toHaveCount(0);
+  await page.getByRole('button', { name: /^Vendor/ }).click();
+  await page.getByRole('option', { name: 'Lantern Vale', exact: true }).click();
+  await expect(page.getByText('Account WH-0041 is already on file for Wren Hollow.')).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Remember account/ })).toHaveCount(0);
+  const request = page.waitForRequest('**/api/commands/bill.create');
+  await page.getByRole('button', { name: 'Create bill', exact: true }).click();
+  expect((await request).postDataJSON().input).not.toHaveProperty('remember_account');
+  await expect(page).toHaveURL(/\/bills\/[0-9a-f-]{36}$/);
+});
+
+test('bill creation retries only an older API refusing the remember_account field', async ({ page }) => {
+  const name = 'Brindle Loom';
+  const id = await vendor(name);
+  const original = pdf([name + ' - West', 'Invoice L-401', 'Account L-09', 'Date 11/11/2026', 'Service 8.00', 'Total 8.00']);
+  const doc = await agent<{ id: string }>('document.upload', {
+    filename: 'loom.pdf', content_base64: original.toString('base64'),
+  });
+  await agent('document.submit_reading', { document_id: doc.id, reading: {
+    kind: 'invoice', vendor_name: name + ' - West', account_number: 'L-09', invoice_number: 'L-401',
+    invoice_date: '2026-11-11', currency: 'USD', total: '8.00', lines: [{ description: 'Service', amount: '8.00' }],
+  } });
+  await page.goto(`/inbox/${doc.id}`);
+  await page.getByRole('button', { name: 'Use ' + name, exact: true }).click();
+  const checkbox = page.getByRole('checkbox', { name: /Remember account L-09/ });
+  await expect(checkbox).toBeChecked();
+
+  const inputs: Record<string, unknown>[] = [];
+  await page.route('**/api/commands/bill.create', async route => {
+    const input = route.request().postDataJSON().input;
+    inputs.push(input);
+    if (inputs.length > 2) return route.continue();
+    // Other validation errors must stay visible and preserve the person's choice.
+    const message = inputs.length === 1 ? 'invalid input: invoice needs review' : "invalid input: unknown field `remember_account`";
+    await route.fulfill({ status: 422, json: { error: { code: 'invalid_input', message } } });
+  });
+  const create = page.getByRole('button', { name: 'Create bill', exact: true });
+  await create.click();
+  const notices = page.getByRole('region', { name: 'Notifications' });
+  await expect(notices.getByText('invalid input: invoice needs review')).toBeVisible();
+  expect(inputs).toHaveLength(1);
+  await create.click();
+  await expect(page).toHaveURL(/\/bills\/[0-9a-f-]{36}$/);
+  await expect(notices.getByText(/The account was not remembered/)).toBeVisible();
+  const { remember_account, ...bill } = inputs[0]!;
+  expect(remember_account).toBe(true);
+  expect(inputs).toEqual([inputs[0], inputs[0], bill]);
+  const got = await agent<{ accounts: unknown[] }>('vendor.get', { vendor_id: id });
+  expect(got.accounts).toEqual([]);
 });

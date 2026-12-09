@@ -1006,3 +1006,192 @@ async fn a_plan_without_the_reader_makes_no_model_calls() {
     assert_eq!(fake.requests().len(), 2);
     db.drop().await;
 }
+
+/// Upload and submit a distinct reading so bill creation and subsequent
+/// matching exercise the production extraction path.
+async fn branch_reading(db: &TestDb, invoice: &str, account: Option<&str>) -> Value {
+    let doc = upload(db).await;
+    commit(
+        &db.state,
+        &agent("reader"),
+        "document.submit_reading",
+        json!({ "document_id": doc, "reading": {
+            "kind": "invoice", "vendor_name": "Wren Hollow - East",
+            "account_number": account, "invoice_number": invoice,
+            "invoice_date": "2027-01-10", "currency": "USD", "total": "12.00",
+            "lines": [{"description": "Service", "amount": "12.00"}]
+        }}),
+    )
+    .await
+    .unwrap()["result"]
+        .clone()
+}
+
+fn corrected_bill(reading: &Value, vendor: &str) -> Value {
+    let row = &reading["extraction"];
+    json!({ "vendor_id": vendor, "document_id": row["document_id"], "extraction_id": row["id"],
+        "invoice_number": row["draft"]["invoice_number"], "invoice_date": "2027-01-10",
+        "amount_cents": 1200, "remember_account": true })
+}
+
+#[tokio::test]
+async fn remembering_a_printed_account_is_atomic_and_company_scoped() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let clerk = person("clerk");
+    let local = vendor(&db.state, &clerk, "Wren Hollow").await;
+    let remote = payvy_server::Actor::administrator(db.add_org().await, "other-clerk");
+    let outside = vendor(&db.state, &remote, "Lantern Vale").await;
+    commit(
+        &db.state,
+        &remote,
+        "vendor.add_account",
+        json!({"vendor_id":outside,"account_number":"WH41"}),
+    )
+    .await
+    .unwrap();
+
+    let first = branch_reading(&db, "D-701", Some("WH-0041")).await;
+    assert_eq!(first["extraction"]["vendor_match"]["result"], "no_match");
+    let input = corrected_bill(&first, &local);
+    let preview = payvy_server::commands::run(
+        &db.state,
+        &clerk,
+        "bill.create",
+        input.clone(),
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert!(
+        preview["events"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("vendor.account_added"))
+    );
+    let mut stale = input.clone();
+    stale["expected_version"] = json!(17);
+    assert!(
+        commit(&db.state, &clerk, "bill.create", stale)
+            .await
+            .is_err()
+    );
+    let get = commit(&db.state, &clerk, "vendor.get", json!({"vendor_id":local}))
+        .await
+        .unwrap();
+    assert_eq!(get["result"]["accounts"], json!([]));
+
+    let bill = commit(&db.state, &clerk, "bill.create", input)
+        .await
+        .unwrap();
+    let events = commit(&db.state, &clerk, "event.list", json!({}))
+        .await
+        .unwrap();
+    let history = events["result"]["events"].as_array().unwrap();
+    let added = history
+        .iter()
+        .find(|e| e["kind"] == "vendor.account_added")
+        .unwrap();
+    assert_eq!(added["actor"], "clerk");
+    assert_eq!(added["payload"]["account_number"], "WH-0041");
+    assert_eq!(added["payload"]["vendor_id"], local);
+    let created = history
+        .iter()
+        .find(|e| e["kind"] == "bill.created")
+        .unwrap();
+    assert_eq!(created["payload"]["account_remembered"], true);
+    assert_eq!(created["payload"]["bill_id"], bill["result"]["bill"]["id"]);
+
+    let next = branch_reading(&db, "D-702", Some("wh41")).await;
+    assert_eq!(next["bill_input"]["vendor_id"], local);
+    let existing = commit(
+        &db.state,
+        &clerk,
+        "bill.create",
+        corrected_bill(&next, &local),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !existing["events"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("vendor.account_added"))
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn remembering_requires_a_person_an_extraction_and_an_unclaimed_account() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let clerk = person("clerk");
+    let reader = agent("reader");
+    let chosen = vendor(&db.state, &clerk, "Wren Hollow").await;
+    let other = vendor(&db.state, &clerk, "Lantern Vale").await;
+    let without = branch_reading(&db, "D-801", None).await;
+    let input = corrected_bill(&without, &chosen);
+    let err = commit(&db.state, &clerk, "bill.create", input.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(s) if s.contains("account number")));
+    let mut manual = input;
+    manual.as_object_mut().unwrap().remove("extraction_id");
+    let err = commit(&db.state, &clerk, "bill.create", manual)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(s) if s.contains("extraction_id")));
+
+    let read = branch_reading(&db, "D-802", Some("WH-0082")).await;
+    let input = corrected_bill(&read, &chosen);
+    let err = commit(&db.state, &reader, "bill.create", input.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CommandError::Invalid(s) if s.contains("person") && s.contains("remember_account"))
+    );
+    commit(
+        &db.state,
+        &reader,
+        "vendor.add_account",
+        json!({"vendor_id":other,"account_number":"wh82"}),
+    )
+    .await
+    .unwrap();
+    let err = commit(&db.state, &clerk, "bill.create", input.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(s) if s.contains("Lantern Vale")));
+    let detail = commit(
+        &db.state,
+        &clerk,
+        "document.get",
+        json!({"document_id":input["document_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["result"]["document"]["status"], "inbox");
+    assert_eq!(
+        detail["result"]["extractions"][0]["account_owners"],
+        json!([{"id":other,"name":"Lantern Vale"}])
+    );
+    let mut ordinary = input;
+    ordinary.as_object_mut().unwrap().remove("remember_account");
+    commit(&db.state, &reader, "bill.create", ordinary)
+        .await
+        .unwrap();
+
+    let fresh = branch_reading(&db, "D-803", Some("WH-0099")).await;
+    let mut ordinary = corrected_bill(&fresh, &chosen);
+    ordinary.as_object_mut().unwrap().remove("remember_account");
+    commit(&db.state, &clerk, "bill.create", ordinary)
+        .await
+        .unwrap();
+    let got = commit(&db.state, &clerk, "vendor.get", json!({"vendor_id":chosen}))
+        .await
+        .unwrap();
+    assert_eq!(got["result"]["accounts"], json!([]));
+    db.drop().await;
+}

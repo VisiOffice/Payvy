@@ -31,6 +31,11 @@ const blank: Read = {
 
 /** Keyed by text found in the file itself. */
 const READS: [string, Read][] = [
+  ...['WH-701', 'WH-702'].map((invoice): [string, Read] => [invoice, {
+    ...blank, kind: 'invoice', vendor_name: 'Wren Hollow - East', invoice_number: invoice,
+    account_number: 'WH-0041', invoice_date: '2026-11-11', currency: 'USD', total: '12.00',
+    lines: [{ description: 'Service', amount: '12.00' }],
+  }]),
   ['SITE-104', {
     ...blank, kind: 'invoice', vendor_name: 'Harbor Equipment', invoice_number: 'SITE-104',
     invoice_date: '2026-11-11', currency: 'USD', total: '30.86', service_address: '18 Harbor Road',

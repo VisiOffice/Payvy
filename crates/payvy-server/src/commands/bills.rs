@@ -481,6 +481,8 @@ pub struct Create {
     allow_duplicate: bool,
     document_id: Option<Uuid>,
     extraction_id: Option<Uuid>,
+    #[serde(default)]
+    remember_account: bool,
     review_id: Option<Uuid>,
     /// The PO number the invoice prints; from the extraction when left out.
     po_number: Option<String>,
@@ -500,6 +502,18 @@ pub struct Create {
 }
 
 pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, CommandError> {
+    if input.remember_account {
+        if cx.actor.kind != ActorKind::Person {
+            return Err(CommandError::Invalid(
+                "only a person can use remember_account when creating a bill".into(),
+            ));
+        }
+        if input.extraction_id.is_none() {
+            return Err(CommandError::Invalid(
+                "remember_account requires extraction_id".into(),
+            ));
+        }
+    }
     let review = match input.document_id {
         Some(doc) => {
             // Keep enrollment changes atomic with document-backed bill creation.
@@ -557,6 +571,11 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
             }
         }
         input.lines = lines;
+        if input.remember_account && input.extraction_id != r.extraction_id {
+            return Err(CommandError::Invalid(
+                "remember_account requires the saved review's extraction_id".into(),
+            ));
+        }
         input.extraction_id = r.extraction_id;
         input.expected_version = Some(r.arrangement_version);
     }
@@ -606,8 +625,16 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
             )));
         }
     }
-    let corrected = match input.extraction_id {
-        Some(id) => {
+    let reading = match input.extraction_id {
+        Some(id) => Some(
+            store::get_extraction(&mut cx.tx, id)
+                .await?
+                .ok_or(CommandError::NotFound("extraction"))?,
+        ),
+        None => None,
+    };
+    let corrected = match &reading {
+        Some(row) => {
             let entered = json!({
                 "vendor_id": vendor.id,
                 "invoice_number": invoice_number,
@@ -616,18 +643,30 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 "amount_cents": input.amount_cents,
                 "lines": (!input.lines.is_empty()).then_some(&input.lines),
             });
-            Some(extract::corrections(cx, id, input.document_id, &entered).await?)
+            Some(extract::corrections(row, input.document_id, &entered)?)
         }
         None => None,
     };
     // What ties the invoice to a PO, kept on the bill for automatic
     // matching now and when a PO arrives later.
-    let (read_po, read_address) = match input.extraction_id {
-        Some(id) => printed_po_hints(cx, id).await?,
-        None => (None, None),
+    let printed = |field: &str| {
+        text(
+            reading
+                .as_ref()
+                .and_then(|r| r.draft.as_ref()?[field].as_str())
+                .map(str::to_owned),
+        )
     };
-    let po_reference = text(input.po_number.take()).or(read_po);
-    let service_address = text(input.service_address.take()).or(read_address);
+    let account_remembered = if input.remember_account {
+        let number = printed("account_number").ok_or_else(|| {
+            CommandError::Invalid("the reading has no printed account number to remember".into())
+        })?;
+        super::vendors::remember_account(cx, vendor.id, &number).await?
+    } else {
+        false
+    };
+    let po_reference = text(input.po_number.take()).or_else(|| printed("po_number"));
+    let service_address = text(input.service_address.take()).or_else(|| printed("service_address"));
     let key = rules::invoice_key(&invoice_number);
     let external_ref = text(input.external_ref);
     let memo = text(input.memo);
@@ -707,6 +746,9 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 "extraction_id": input.extraction_id, "corrected": corrected, "review_id": input.review_id,
                 "arrangement_id": arrangement_id, "document_id": document_id,
                 "split_from": split_from });
+    if account_remembered {
+        created_payload["account_remembered"] = json!(true);
+    }
     if !custom_outcome.after.is_empty() {
         created_payload["custom"] = Value::Object(custom_outcome.after);
     }
@@ -733,19 +775,6 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         result["auto_matched"] = m;
     }
     Ok(result)
-}
-
-/// The PO number and service address an extraction read, if any.
-async fn printed_po_hints(
-    cx: &mut Cx<'_>,
-    extraction_id: Uuid,
-) -> Result<(Option<String>, Option<String>), CommandError> {
-    let draft = store::get_extraction(&mut cx.tx, extraction_id)
-        .await?
-        .and_then(|r| r.draft)
-        .unwrap_or_default();
-    let field = |k: &str| draft[k].as_str().map(str::to_owned);
-    Ok((text(field("po_number")), text(field("service_address"))))
 }
 
 /// A copy of an invoice that is already a bill: it stacks on that bill
@@ -1428,6 +1457,7 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
                 allow_duplicate: false,
                 document_id: None,
                 extraction_id: None,
+                remember_account: false,
                 review_id: None,
                 po_number: None,
                 service_address: bill.service_address.clone(),

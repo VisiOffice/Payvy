@@ -80,6 +80,7 @@ export type VendorMatch =
   | { result: 'no_match' };
 
 export interface Draft {
+  account_number?: string | null;
   kind?: string;
   credit_drafts?: import('../credits/types').CreditDraft[];
   vendor_name: string | null;
@@ -143,6 +144,8 @@ export interface ExtractionSummary {
   failed_checks: string[];
   bill_input: BillInput | null;
   new_vendor: { name: string; email: string | null } | null;
+  suggested_vendors?: { id: string; name: string }[];
+  account_owners?: { id: string; name: string }[];
   /** Advisory notice comparing a carried balance against open earlier bills. */
   carried_balance?: CarriedBalanceNotice | null;
   /** Read before the pages were last rearranged. */

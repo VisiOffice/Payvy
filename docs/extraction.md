@@ -21,6 +21,14 @@ with it.
    domain (free mail like gmail.com doesn't count), then the name, ignoring case, punctuation and
    suffixes like LLC. If two vendors fit equally well, a person chooses. If the vendor already has
    a bill with this invoice number, the draft is flagged as a duplicate.
+   When the printed name includes a branch or location, review can suggest an existing vendor
+   before offering to add a new one. A person chooses whether to use the suggestion.
+   After a failed vendor check, choosing a vendor offers to remember an unclaimed printed
+   account number. Leaving the box ticked sends `remember_account: true` with the extraction ID.
+   Payvy records the number from that reading and the bill in one transaction under the person's
+   name. Later invoices can match on the account. If another vendor in the company has the
+   number, review names it and the person can still enter the bill without remembering it.
+   Agents can maintain accounts explicitly with `vendor.add_account`.
 4. **The result is kept** on the document (`document.get` → `extractions`). It has every check with
    its reason, `ready` (true when every check passed) and `bill_input`: the exact `bill.create`
    input it suggests. That input includes the lines when they can carry the total, with tax as its

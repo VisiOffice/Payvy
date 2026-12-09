@@ -222,9 +222,54 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
     let version = versions.first().map_or(0, |a| a.version);
     let locked = lock(cx, &doc).await?;
     let extraction_rows = store::document_extractions(&mut cx.tx, doc.id).await?;
+    // Ownership and suggestions are current at review time, including for a
+    // saved review pinned to an older reading. Fetch the company directory once.
+    let mut candidates = None;
     let mut extractions = Vec::with_capacity(extraction_rows.len());
     for row in &extraction_rows {
         let mut summary = super::extract::summary(row);
+        let account = row
+            .draft
+            .as_ref()
+            .and_then(|d| d["account_number"].as_str());
+        let new_name = summary["new_vendor"]["name"].as_str();
+        if doc.status == "inbox" && (account.is_some() || new_name.is_some()) {
+            let vendors = match &candidates {
+                Some(vendors) => vendors,
+                None => candidates.insert(store::vendor_candidates(&mut cx.tx).await?),
+            };
+            if let Some(name) = new_name {
+                let mut suggestions: Vec<_> = vendors
+                    .iter()
+                    .filter(|v| payvy_domain::extraction::suggests_existing_vendor(name, &v.name))
+                    .collect();
+                suggestions.sort_by_key(|v| {
+                    (
+                        std::cmp::Reverse(payvy_domain::extraction::name_key(&v.name).len()),
+                        &v.name,
+                        v.id,
+                    )
+                });
+                summary["suggested_vendors"] = json!(
+                    suggestions
+                        .iter()
+                        .map(|v| json!({"id": v.id, "name": v.name}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(number) = account {
+                let key = payvy_domain::bills::invoice_key(number);
+                if !key.is_empty() {
+                    summary["account_owners"] = json!(
+                        vendors
+                            .iter()
+                            .filter(|v| v.has_account_key(&key))
+                            .map(|v| json!({"id": v.id, "name": v.name}))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
         summary["out_of_date"] = json!(row.arrangement_version < version);
         summary["carried_balance"] =
             json!(super::extract::extraction_carried_balance(cx, row, doc.bill_id).await?);

@@ -1052,15 +1052,11 @@ fn bill_input(row: &Extraction, d: &Draft, matched: Option<&VendorMatch<Uuid>>) 
 
 /// Which fields of a new bill differ from what the extraction suggested:
 /// the record of what a reviewer corrected.
-pub(super) async fn corrections(
-    cx: &mut Cx<'_>,
-    extraction_id: Uuid,
+pub(super) fn corrections(
+    row: &Extraction,
     document_id: Option<Uuid>,
     entered: &Value,
 ) -> Result<Vec<String>, CommandError> {
-    let row = store::get_extraction(&mut cx.tx, extraction_id)
-        .await?
-        .ok_or(CommandError::NotFound("extraction"))?;
     if document_id != Some(row.document_id) {
         return Err(CommandError::Invalid(format!(
             "extraction {} is of document {}; pass that as document_id",
@@ -1073,7 +1069,7 @@ pub(super) async fn corrections(
             row.id
         )));
     }
-    let suggested = summary(&row)["bill_input"].clone();
+    let suggested = summary(row)["bill_input"].clone();
     Ok([
         "vendor_id",
         "invoice_number",
