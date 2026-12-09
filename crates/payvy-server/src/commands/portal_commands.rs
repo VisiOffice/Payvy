@@ -26,6 +26,15 @@ use super::{CommandError, Cx, Empty};
 /// The vendor contact's scope, checked now: live, allowed in, its vendor's,
 /// and the company's portal on.
 pub(super) async fn enter(cx: &mut Cx<'_>) -> Result<PortalScope, CommandError> {
+    // A person previewing this vendor's portal. They are checked like the
+    // vendor's page: a vendor they can't see is not found, the same as
+    // another company's. No contact, and the portal may be off.
+    if let Some(vendor) = cx.actor.preview_vendor() {
+        let vendor = super::requests::visible_vendor(cx, vendor).await?;
+        return portal::scope_for_preview(&mut cx.tx, cx.org, vendor.id)
+            .await?
+            .ok_or(CommandError::NotFound("vendor"));
+    }
     let Some(access) = cx.actor.portal else {
         return Err(CommandError::Forbidden(
             "only a vendor contact's portal session runs portal commands".into(),
@@ -63,6 +72,9 @@ pub(super) async fn enter_contact(cx: &mut Cx<'_>) -> Result<PortalScope, Comman
 
 pub async fn whoami(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
     let scope = enter(cx).await?;
+    if scope.is_preview() {
+        return super::portal_preview::whoami(cx, &scope).await;
+    }
     let me = scope
         .whoami(&mut cx.tx)
         .await?

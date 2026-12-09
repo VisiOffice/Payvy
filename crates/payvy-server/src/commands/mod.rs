@@ -60,6 +60,8 @@ mod payee_invites;
 mod payments;
 mod people;
 mod portal_commands;
+mod portal_preview;
+pub use portal_preview::{PREVIEW_HEADER, preview_actor};
 mod portal_messages;
 pub mod portal_payee;
 mod portal_uploads;
@@ -230,7 +232,16 @@ pub async fn run(
             spec.name
         )));
     }
-    if portal_command && !matches!(actor.kind, ActorKind::VendorContact | ActorKind::VendorKey) {
+    if portal_command && actor.preview_vendor().is_some() {
+        // A person previewing a vendor's portal: the listed reads only,
+        // previewed or committed. A portal command added later is refused
+        // here until it is listed.
+        if !commands::PORTAL_PREVIEW_COMMANDS.contains(&spec.name) {
+            return Err(CommandError::Forbidden(portal_preview::READ_ONLY.into()));
+        }
+    } else if portal_command
+        && !matches!(actor.kind, ActorKind::VendorContact | ActorKind::VendorKey)
+    {
         return Err(CommandError::Forbidden(format!(
             "{} runs only in a vendor contact's portal session or with its vendor's read-only API key",
             spec.name
@@ -330,6 +341,7 @@ pub async fn run(
         txt_resolver: state.txt_resolver.as_ref(),
         portal: state.portal.as_deref(),
         scanner: state.scanner.as_deref(),
+        confirm: &state.confirm,
     };
     // Serialize credit balance decisions and release before locking bill rows.
     if matches!(
@@ -508,6 +520,7 @@ where
         "vendor.portal_invite" => Box::pin(vendor_contacts::invite(cx, parse(input)?)),
         "vendor_portal.settings" => Box::pin(vendor_contacts::settings(cx, parse(input)?)),
         "vendor_portal.configure" => Box::pin(vendor_contacts::configure(cx, parse(input)?)),
+        "vendor.portal_preview" => Box::pin(portal_preview::open(cx, parse(input)?)),
         "portal.whoami" => Box::pin(portal_commands::whoami(cx, parse(input)?)),
         "portal.invoices" => Box::pin(portal_commands::invoices(cx, parse(input)?)),
         "portal.invoice" => Box::pin(portal_commands::invoice(cx, parse(input)?)),
@@ -840,6 +853,8 @@ pub(crate) struct Cx<'a> {
     portal: Option<&'a crate::portal::Portal>,
     /// None when no malware scan is configured for portal uploads.
     scanner: Option<&'a crate::scan::Scanner>,
+    /// Signs the ticket `vendor.portal_preview` hands out.
+    confirm: &'a crate::confirm::Confirmer,
 }
 
 impl<'a> Cx<'a> {

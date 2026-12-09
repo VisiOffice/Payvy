@@ -169,6 +169,14 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.portal_preview",
+      "permission": "request",
+      "person_only": true,
+      "summary": "Open a read-only preview of the vendor portal as this vendor sees it, to check it before inviting a contact or to look at the same screen as a vendor who calls. Person-only, for anyone who can see the vendor; works with no contacts and with the portal off (portal.enabled says which). No vendor contact is signed in and nothing is sent to the vendor. The result's ticket lasts 30 minutes and is for this person and vendor only: send it as the header x-payvy-portal-preview: <vendor_id>:<ticket> on POST /api/commands/{name} to run the portal reads listed in commands, which answer what a contact of the vendor would get. Every other portal command answers \"Preview is read-only\".",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
       "name": "vendor_portal.settings",
       "permission": "read",

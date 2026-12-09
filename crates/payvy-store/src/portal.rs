@@ -527,6 +527,30 @@ pub async fn scope_for_key(
     }))
 }
 
+/// The door for a preview (`vendor.portal_preview`): a person at the
+/// company looking at this vendor's portal. No contact, no key, and the
+/// portal may be off; the vendor must be this company's. The caller has
+/// already checked the person may see the vendor. The scope carries the nil
+/// contact id, which is no contact's, so nothing read through it is "yours".
+pub async fn scope_for_preview(
+    tx: &mut Tx,
+    org: Uuid,
+    vendor: Uuid,
+) -> anyhow::Result<Option<PortalScope>> {
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM vendors v WHERE v.org_id = $1 AND v.id = $2)",
+    )
+    .bind(org)
+    .bind(vendor)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(ok.then_some(PortalScope {
+        org_id: org,
+        vendor_id: vendor,
+        contact_id: Uuid::nil(),
+    }))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Whoami {
     pub company: String,
@@ -546,14 +570,23 @@ impl PortalScope {
         self.contact_id
     }
 
-    /// Who is signed in, for whom, at which company.
+    /// Whether this is a person's preview: no contact is signed in.
+    pub fn is_preview(&self) -> bool {
+        self.contact_id.is_nil()
+    }
+
+    /// Who is signed in, for whom, at which company. In a preview there is
+    /// no contact and both contact fields are empty.
     pub async fn whoami(&self, tx: &mut Tx) -> anyhow::Result<Option<Whoami>> {
         let row = sqlx::query(
-            "SELECT o.name AS company, v.name AS vendor, c.name AS contact_name, c.email AS contact_email
-               FROM vendor_contacts c
-               JOIN vendors v ON v.id = c.vendor_id AND v.org_id = c.org_id
-               JOIN organizations o ON o.id = c.org_id
-              WHERE c.org_id = $1 AND c.vendor_id = $2 AND c.id = $3",
+            "SELECT o.name AS company, v.name AS vendor,
+                    COALESCE(c.name, '') AS contact_name, COALESCE(c.email, '') AS contact_email
+               FROM vendors v
+               JOIN organizations o ON o.id = v.org_id
+               LEFT JOIN vendor_contacts c
+                 ON c.vendor_id = v.id AND c.org_id = v.org_id AND c.id = $3
+              WHERE v.org_id = $1 AND v.id = $2
+                AND (c.id IS NOT NULL OR $3 = '00000000-0000-0000-0000-000000000000'::uuid)",
         )
         .bind(self.org_id)
         .bind(self.vendor_id)

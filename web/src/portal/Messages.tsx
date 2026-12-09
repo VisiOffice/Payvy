@@ -13,7 +13,7 @@ import { TextArea } from '@astryxdesign/core/TextArea';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ACCEPT, base64 } from '../documents/upload';
 import { money } from '../money';
-import { PortalError, portal } from './api';
+import { PortalError, usePortal } from './api';
 
 interface Attachment {
   document_id: string;
@@ -64,6 +64,8 @@ export function Messages({
   onChanged: () => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const { run, preview } = usePortal();
+  const readOnly = preview !== null;
   const [thread, setThread] = useState<Thread | null>(null);
   const [text, setText] = useState('');
   const [files, setFiles] = useState<PendingFile[]>([]);
@@ -76,8 +78,7 @@ export function Messages({
 
   useEffect(() => {
     let cancel = false;
-    portal
-      .run<{ accepting: boolean; max_file_mb: number }>('portal.uploads', {})
+    run<{ accepting: boolean; max_file_mb: number }>('portal.uploads', {})
       .then((result) => {
         if (cancel) return;
         setTakesFiles(result.accepting);
@@ -87,11 +88,10 @@ export function Messages({
     return () => {
       cancel = true;
     };
-  }, []);
+  }, [run]);
 
   function load() {
-    portal
-      .run<Thread>('portal.messages', { id: invoiceId })
+    run<Thread>('portal.messages', { id: invoiceId })
       .then((result) => {
         setThread(result);
         setError(null);
@@ -101,8 +101,7 @@ export function Messages({
 
   useEffect(() => {
     let cancel = false;
-    portal
-      .run<Thread>('portal.messages', { id: invoiceId })
+    run<Thread>('portal.messages', { id: invoiceId })
       .then((result) => {
         if (cancel) return;
         setThread(result);
@@ -114,7 +113,7 @@ export function Messages({
     return () => {
       cancel = true;
     };
-  }, [invoiceId]);
+  }, [invoiceId, run]);
 
   async function addFiles(list: File[]) {
     setError(null);
@@ -153,7 +152,7 @@ export function Messages({
     // person's: a window opened after an await is blocked as a popup.
     const tab = window.open('', '_blank');
     try {
-      const file = await portal.run<{ download_url: string }>('portal.attachment', { document_id: documentId });
+      const file = await run<{ download_url: string }>('portal.attachment', { document_id: documentId });
       if (tab) {
         tab.opener = null;
         tab.location.replace(file.download_url);
@@ -178,7 +177,7 @@ export function Messages({
     setError(null);
     setNote(null);
     try {
-      const result = await portal.run<{
+      const result = await run<{
         corrected_invoice_received?: boolean;
         not_accepted?: string[];
         message: PortalMessage;
@@ -230,7 +229,13 @@ export function Messages({
           <Text type="supporting">{new Date(message.created_at).toLocaleString()}</Text>
         </VStack>
       ))}
-      <TextArea label="Reply" value={text} onChange={setText} description={`This is sent to ${company} as you write it.`} />
+      <TextArea
+        label="Reply"
+        value={text}
+        onChange={setText}
+        isDisabled={readOnly}
+        description={`This is sent to ${company} as you write it.`}
+      />
       {files.map((file, index) => (
         <VStack key={`${file.filename}-${index}`} gap={2}>
           <Text>{file.filename}</Text>
@@ -255,11 +260,16 @@ export function Messages({
           <Button
             label="Add a file"
             variant="secondary"
-            isDisabled={busy || files.length >= 3}
+            isDisabled={readOnly || busy || files.length >= 3}
             onClick={() => input.current?.click()}
           />
         )}
-        <Button label="Reply" variant="primary" isDisabled={busy || text.trim().length === 0} clickAction={reply} />
+        <Button
+          label="Reply"
+          variant="primary"
+          isDisabled={readOnly || busy || text.trim().length === 0}
+          clickAction={reply}
+        />
       </HStack>
       <input
         ref={input}

@@ -219,7 +219,12 @@ function CompanyVendorPage() {
   return (
     <Page
       title={vendor.name}
-      actions={<Allowed command="vendor.update"><Button label="Edit vendor" variant="secondary" onClick={() => setEditing(true)} /></Allowed>}
+      actions={
+        <HStack gap={2}>
+          <Allowed command="vendor.portal_preview"><Button label="View vendor portal" variant="secondary" href={`/vendors/${vendor.id}/portal`} /></Allowed>
+          <Allowed command="vendor.update"><Button label="Edit vendor" variant="secondary" onClick={() => setEditing(true)} /></Allowed>
+        </HStack>
+      }
       above={
         <Breadcrumbs>
           <BreadcrumbItem href="/vendors">Vendors</BreadcrumbItem>
@@ -582,7 +587,12 @@ function OwnedVendorPage() {
   return (
     <Page title={v.name}
       above={<Breadcrumbs><BreadcrumbItem href="/vendors">Vendors</BreadcrumbItem><BreadcrumbItem isCurrent>{v.name}</BreadcrumbItem></Breadcrumbs>}
-      actions={<Button label="New request" variant="secondary" href="/requests" />}>
+      actions={
+        <HStack gap={2}>
+          <Allowed command="vendor.portal_preview"><Button label="View vendor portal" variant="secondary" href={`/vendors/${v.id}/portal`} /></Allowed>
+          <Button label="New request" variant="secondary" href="/requests" />
+        </HStack>
+      }>
       <VStack gap={6}>
         <Card maxWidth={560}><MetadataList>
           <MetadataListItem label="Billing email">{v.email ?? '—'}</MetadataListItem>

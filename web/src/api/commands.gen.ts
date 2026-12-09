@@ -238,6 +238,10 @@ export interface VendorPortalInviteInput {
   contact_id: string;
 }
 
+export interface VendorPortalPreviewInput {
+  vendor_id: string;
+}
+
 export interface VendorPortalSettingsInput {}
 
 export interface VendorPortalConfigureInput {
@@ -3649,6 +3653,7 @@ export interface CommandInputs {
   "vendor.contact_set_access": VendorContactSetAccessInput;
   "vendor.contact_remove": VendorContactRemoveInput;
   "vendor.portal_invite": VendorPortalInviteInput;
+  "vendor.portal_preview": VendorPortalPreviewInput;
   "vendor_portal.settings": VendorPortalSettingsInput;
   "vendor_portal.configure": VendorPortalConfigureInput;
   "portal.whoami": PortalWhoamiInput;
@@ -3954,6 +3959,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.contact_set_access": { tier: "routine", personOnly: true, summary: "Allow or stop a vendor contact signing in to the vendor portal. Stopping it ends the contact's portal sessions and unused links at once." },
   "vendor.contact_remove": { tier: "routine", personOnly: true, summary: "Remove a vendor contact. Their portal sessions and unused links stop working at once." },
   "vendor.portal_invite": { tier: "routine", personOnly: true, summary: "Email a vendor contact an invitation to the vendor portal: a link that opens once and lasts 7 days. Person-only, because it emails someone outside the company. Needs the company's vendor portal on. A new invitation replaces the contact's earlier unused one." },
+  "vendor.portal_preview": { tier: "routine", personOnly: true, summary: "Open a read-only preview of the vendor portal as this vendor sees it, to check it before inviting a contact or to look at the same screen as a vendor who calls. Person-only, for anyone who can see the vendor; works with no contacts and with the portal off (portal.enabled says which). No vendor contact is signed in and nothing is sent to the vendor. The result's ticket lasts 30 minutes and is for this person and vendor only: send it as the header x-payvy-portal-preview: <vendor_id>:<ticket> on POST /api/commands/{name} to run the portal reads listed in commands, which answer what a contact of the vendor would get. Every other portal command answers \"Preview is read-only\"." },
   "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), whether vendors may upload invoices and its limits (uploads), whether remittance emails print the portal address in the footer (off by default; written out, not a link), and whether this server offers the portal." },
   "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), choose whether vendors see invoice due dates, and choose whether remittance emails print the portal address in the footer. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date. The footer address is off by default, written out and not linked." },
   "portal.whoami": { tier: "read", personOnly: false, summary: "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands." },

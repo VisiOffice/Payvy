@@ -2,6 +2,8 @@
 // own endpoints: the portal never calls /api or /auth, and the company app
 // never calls these. Every call carries the client header the server
 // requires for cookie-authenticated calls.
+import { createContext, useContext } from 'react';
+
 export class PortalError extends Error {
   constructor(
     public status: number,
@@ -34,7 +36,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export interface Whoami {
   company: { name: string };
   vendor: { name: string };
-  contact: { name: string; email: string };
+  /** Null when a person at the company is previewing: nobody is signed in. */
+  contact: { name: string; email: string } | null;
+  /** Only in a preview: whether the company's portal is on. */
+  preview?: { portal_enabled: boolean };
 }
 
 export const portal = {
@@ -45,3 +50,20 @@ export const portal = {
   run: <R,>(name: `portal.${string}`, input: Record<string, unknown> = {}) =>
     request<{ result: R }>('POST', `/portal/api/commands/${name}`, { input }).then((r) => r.result),
 };
+
+export type Run = <R,>(name: `portal.${string}`, input?: Record<string, unknown>) => Promise<R>;
+
+/** Where the portal's pages get their data and hang their links. A signed-in
+ *  vendor contact has the default. A person at the company previewing a
+ *  vendor's portal (`Preview.tsx`) gets the same pages with another `run`,
+ *  another base path, and `preview` set, which disables everything that
+ *  writes; the server refuses those commands whatever the page does. */
+export interface PortalView {
+  run: Run;
+  /** The path the pages are under: `/portal`, or the preview's. */
+  base: string;
+  preview: { portalEnabled: boolean; back: string } | null;
+}
+
+export const PortalViewContext = createContext<PortalView>({ run: portal.run, base: '/portal', preview: null });
+export const usePortal = () => useContext(PortalViewContext);

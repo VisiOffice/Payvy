@@ -17,7 +17,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { date, money } from '../money';
-import { PortalError, portal, type Whoami } from './api';
+import { PortalError, portal, usePortal, type Whoami } from './api';
 import { Messages } from './Messages';
 
 export interface PublicInvoice {
@@ -64,6 +64,7 @@ export function Frame({
   onSignedOut: () => void;
   children: ReactNode;
 }) {
+  const { base, preview } = usePortal();
   const [busy, setBusy] = useState(false);
   async function signOut() {
     setBusy(true);
@@ -85,16 +86,31 @@ export function Frame({
               {me.company.name} · {me.vendor.name}
             </Text>
             <HStack gap={3}>
-              <Link href="/portal">Invoices</Link>
-              <Link href="/portal/payments">Payments</Link>
-              <Link href="/portal/payment-details">Payment details</Link>
+              <Link href={base}>Invoices</Link>
+              <Link href={`${base}/payments`}>Payments</Link>
+              <Link href={`${base}/payment-details`}>Payment details</Link>
             </HStack>
           </div>
           <HStack gap={3} vAlign="center">
-            <Link href="/portal/api-keys">API keys</Link>
-            <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
+            <Link href={`${base}/api-keys`}>API keys</Link>
+            {preview ? (
+              <Button label="Close preview" variant="secondary" size="sm" href={preview.back} />
+            ) : (
+              <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
+            )}
           </HStack>
         </HStack>
+        {preview && (
+          <Banner
+            status="info"
+            title={`Preview: this is what ${me.vendor.name} sees in the vendor portal. Nothing you do here is sent.`}
+            description={
+              preview.portalEnabled
+                ? undefined
+                : "The vendor portal is off for your company, so vendors can't see this yet."
+            }
+          />
+        )}
         <Card width={720} maxWidth="calc(100vw - 32px)" padding={6}>
           {children}
         </Card>
@@ -107,12 +123,12 @@ export function InvoiceList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   const [q, setQ] = useState('');
   const [invoices, setInvoices] = useState<PublicInvoice[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { run, base } = usePortal();
 
   useEffect(() => {
     let cancel = false;
     const query = q.trim();
-    portal
-      .run<{ invoices: PublicInvoice[] }>('portal.invoices', query ? { q: query } : {})
+    run<{ invoices: PublicInvoice[] }>('portal.invoices', query ? { q: query } : {})
       .then((result) => {
         if (!cancel) {
           setInvoices(result.invoices);
@@ -125,7 +141,7 @@ export function InvoiceList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
     return () => {
       cancel = true;
     };
-  }, [q]);
+  }, [q, run]);
 
   const searching = q.trim() !== '';
   return (
@@ -133,7 +149,7 @@ export function InvoiceList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
       <VStack gap={4}>
         <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
           <Heading level={1}>Invoices</Heading>
-          <Link href="/portal/upload">Send an invoice</Link>
+          <Link href={`${base}/upload`}>Send an invoice</Link>
         </HStack>
         <TextInput label="Search" value={q} onChange={setQ} placeholder="Invoice number or amount" />
         {error && <Banner status="error" title={error} />}
@@ -155,10 +171,11 @@ export function InvoiceList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
 
 function InvoiceRow({ invoice }: { invoice: PublicInvoice }) {
   const where = invoice.site ?? invoice.account;
+  const { base } = usePortal();
   return (
     <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
       <VStack gap={1}>
-        <Link href={`/portal/invoices/${invoice.id}`}>{invoice.invoice_number}</Link>
+        <Link href={`${base}/invoices/${invoice.id}`}>{invoice.invoice_number}</Link>
         <Text type="supporting">
           {date(invoice.invoice_date)}
           {where ? ` · ${where}` : ''}
@@ -193,12 +210,12 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   const [error, setError] = useState<string | null>(null);
   // Bumped after a reply: answering a question changes the invoice's status.
   const [version, setVersion] = useState(0);
+  const { run, base } = usePortal();
 
   useEffect(() => {
     if (!id) return;
     let cancel = false;
-    portal
-      .run<{ invoice: PublicInvoice }>('portal.invoice', { id })
+    run<{ invoice: PublicInvoice }>('portal.invoice', { id })
       .then((result) => {
         if (!cancel) setInvoice(result.invoice);
       })
@@ -210,13 +227,13 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
     return () => {
       cancel = true;
     };
-  }, [id, version]);
+  }, [id, version, run]);
 
   const paid = invoice ? paidLine(invoice) : null;
   return (
     <Frame me={me} onSignedOut={onSignedOut}>
       <VStack gap={4}>
-        <Link href="/portal">Invoices</Link>
+        <Link href={base}>Invoices</Link>
         {missing && <Banner status="warning" title="That invoice isn't available." />}
         {error && <Banner status="error" title={error} />}
         {!invoice && !missing && !error && <Spinner label="Loading invoice" />}
@@ -240,7 +257,7 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
               {paid && <MetadataListItem label="Paid">{paid}</MetadataListItem>}
             </MetadataList>
             {invoice.duplicate_of && (
-              <Link href={`/portal/invoices/${invoice.duplicate_of}`}>This matches an earlier invoice</Link>
+              <Link href={`${base}/invoices/${invoice.duplicate_of}`}>This matches an earlier invoice</Link>
             )}
             {invoice.custom && invoice.custom.length > 0 && (
               <MetadataList>

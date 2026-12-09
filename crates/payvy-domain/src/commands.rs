@@ -219,6 +219,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["contact_id"],"properties":{"contact_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
+        name: "vendor.portal_preview",
+        summary: "Open a read-only preview of the vendor portal as this vendor sees it, to check it before inviting a contact or to look at the same screen as a vendor who calls. Person-only, for anyone who can see the vendor; works with no contacts and with the portal off (portal.enabled says which). No vendor contact is signed in and nothing is sent to the vendor. The result's ticket lasts 30 minutes and is for this person and vendor only: send it as the header x-payvy-portal-preview: <vendor_id>:<ticket> on POST /api/commands/{name} to run the portal reads listed in commands, which answer what a contact of the vendor would get. Every other portal command answers \"Preview is read-only\".",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Request,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
         name: "vendor_portal.settings",
         summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), whether vendors may upload invoices and its limits (uploads), whether remittance emails print the portal address in the footer (off by default; written out, not a link), and whether this server offers the portal.",
         tier: RiskTier::Read,
@@ -2523,6 +2531,28 @@ pub const VENDOR_KEY_COMMANDS: &[&str] = &[
     "portal.payment_pdf",
 ];
 
+/// Every portal command a person at the company may run in a preview of a
+/// vendor's portal (`vendor.portal_preview`): the reads behind the portal's
+/// pages. A list, never a rule over tiers, so a portal command added later
+/// is not previewable until someone adds it here, and never add a write:
+/// every portal command not listed answers "Preview is read-only".
+/// `the_portal_preview_commands_are_portal_reads` holds every entry to a
+/// read-tier portal command.
+pub const PORTAL_PREVIEW_COMMANDS: &[&str] = &[
+    "portal.whoami",
+    "portal.invoices",
+    "portal.invoice",
+    "portal.messages",
+    "portal.attachment",
+    "portal.uploads",
+    "portal.payments",
+    "portal.payment",
+    "portal.payment_pdf",
+    "portal.payment_details",
+    "portal.payment_details_form",
+    "portal.key_list",
+];
+
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|c| c.name == name)
 }
@@ -2544,6 +2574,26 @@ mod tests {
             assert_eq!(spec.permission, Permission::Portal, "{name}");
             assert!(!spec.person_only, "{name}");
             assert!(!name.starts_with("portal.key_"), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_portal_preview_commands_are_portal_reads() {
+        for name in PORTAL_PREVIEW_COMMANDS {
+            let spec = find(name).unwrap_or_else(|| panic!("{name} isn't a command"));
+            assert_eq!(spec.tier, RiskTier::Read, "{name}");
+            assert_eq!(spec.permission, Permission::Portal, "{name}");
+        }
+        // Every portal read is either previewable or left out on purpose:
+        // a new one fails here until someone decides.
+        for spec in COMMANDS {
+            if spec.permission == Permission::Portal && spec.tier == RiskTier::Read {
+                assert!(
+                    PORTAL_PREVIEW_COMMANDS.contains(&spec.name),
+                    "{}: list it in PORTAL_PREVIEW_COMMANDS, or name it here as not previewable",
+                    spec.name
+                );
+            }
         }
     }
 
