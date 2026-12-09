@@ -15,12 +15,21 @@ use uuid::Uuid;
 pub use payvy_convert::convert::{ConvertError, MAX_PAGES, TIMEOUT};
 pub use payvy_convert::{Limiter, check_pdf};
 
-/// How long a signed converter link stays valid: a few minutes.
-const SIGN_FOR: Duration = Duration::from_secs(5 * 60);
-/// Connect and total limits for one call to the converter service. The
-/// total covers scanning, conversion and both transfers.
+/// How long a signed converter link stays valid. The whole remote
+/// exchange is bounded well under this, so two minutes is the
+/// shortest signing that covers the call and a little clock skew.
+const SIGN_FOR: Duration = Duration::from_secs(2 * 60);
+/// Connect and total limits for one call to the converter service.
+/// The total covers storing the original, the POST, reading the PDF
+/// back and deleting the temporary object, and is well under two
+/// minutes; the service's own deadline (75 seconds at most) is
+/// shorter still, so its phases finish or are abandoned first.
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(240);
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The deadline Payvy asks the service to keep, in milliseconds.
+const REMOTE_DEADLINE_MS: u64 = 75_000;
+/// A verdict is a few short fields; anything larger is refused.
+const MAX_VERDICT_BYTES: usize = 8 * 1024;
 
 /// What a converter may need besides the file: the company (the
 /// temporary output key lives under its prefix) and storage (the remote
@@ -28,6 +37,10 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(240);
 pub struct ConvertContext<'a> {
     pub org_id: Uuid,
     pub storage: Option<&'a payvy_storage::Storage>,
+    /// A document row already references the original's object, so
+    /// a failed conversion must not delete it. Callers check by the
+    /// original's hash before converting.
+    pub original_referenced: bool,
 }
 
 /// Bytes and kind in, PDF bytes out.
@@ -117,6 +130,7 @@ pub struct RemoteConverter {
     url: String,
     token: String,
     http: reqwest::Client,
+    limiter: Limiter,
 }
 
 #[derive(serde::Serialize)]
@@ -126,6 +140,7 @@ struct ConvertCall<'a> {
     output_url: &'a str,
     max_bytes: usize,
     max_pages: u32,
+    deadline_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +161,20 @@ impl RemoteConverter {
             !token.trim().is_empty(),
             "PAYVY_OFFICE_CONVERTER_TOKEN is empty"
         );
+        // The service address must be https unless it is loopback
+        // (or this is a debug build, for local tests).
+        let parsed = reqwest::Url::parse(url.trim())
+            .map_err(|_| anyhow::anyhow!("PAYVY_OFFICE_CONVERTER_URL is not a URL"))?;
+        let loopback = parsed.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        anyhow::ensure!(
+            parsed.scheme() == "https" || loopback || cfg!(debug_assertions),
+            "PAYVY_OFFICE_CONVERTER_URL must be https unless the host is loopback"
+        );
         let http = reqwest::Client::builder()
             .connect_timeout(REMOTE_CONNECT_TIMEOUT)
             .timeout(REMOTE_TIMEOUT)
@@ -155,6 +184,13 @@ impl RemoteConverter {
             url: url.trim().trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
             http,
+            // The same limiter the local backend has: at most
+            // `PAYVY_OFFICE_CONVERTER_CONCURRENCY` calls at once
+            // (default 2), a bounded wait, then busy.
+            limiter: Limiter::new(
+                payvy_convert::concurrency_from_env(),
+                payvy_convert::convert::ACQUIRE_TIMEOUT,
+            ),
         })
     }
 
@@ -188,6 +224,10 @@ impl RemoteConverter {
         if payvy_domain::documents::archive_is_hostile(bytes) {
             return Err(ConvertError::Failed);
         }
+        // Bounded before anything is stored: a caller that cannot
+        // get a slot in time is busy, and holds no database
+        // connection-hogging call open past the wait.
+        let _permit = self.limiter.acquire().await?;
         // Store the original first, content-addressed as always.
         let original_sha = hex::encode(Sha256::digest(bytes));
         let original_key = payvy_domain::documents::original_storage_key(
@@ -195,24 +235,53 @@ impl RemoteConverter {
             &original_sha,
             kind,
         );
-        storage
-            .put(&original_key, bytes.to_vec(), kind.content_type())
-            .await
-            .map_err(|_| ConvertError::Unavailable)?;
         let temp_key = format!(
             "orgs/{}/converter-temp/{}.pdf",
             ctx.org_id,
             Uuid::new_v4().simple()
         );
-        // From here the temporary object may exist: delete it on every path.
-        let result = self
-            .call_and_verify(storage, &original_key, &temp_key, kind)
-            .await;
+        // The whole exchange (store, POST, read back, deletes) is
+        // bounded; on timeout the objects are still cleaned up below.
+        let exchanged = tokio::time::timeout(
+            REMOTE_TIMEOUT,
+            self.exchange(storage, bytes, kind, &original_key, &temp_key),
+        )
+        .await;
+        let result = match exchanged {
+            Ok(result) => result,
+            Err(_) => Err(ConvertError::Unavailable),
+        };
         if let Err(e) = storage.delete(&temp_key).await {
             let key_hash = hex::encode(Sha256::digest(temp_key.as_bytes()));
             tracing::warn!(key_hash, "converter temporary object not deleted: {e:#}");
         }
+        // The stored original has no row on any outcome except
+        // success, so it is removed — unless a document row already
+        // references that object (the same file filed earlier).
+        if result.is_err()
+            && !ctx.original_referenced
+            && let Err(e) = storage.delete(&original_key).await
+        {
+            let key_hash = hex::encode(Sha256::digest(original_key.as_bytes()));
+            tracing::warn!(key_hash, "converter original object not deleted: {e:#}");
+        }
         result
+    }
+
+    async fn exchange(
+        &self,
+        storage: &payvy_storage::Storage,
+        bytes: &[u8],
+        kind: OfficeKind,
+        original_key: &str,
+        temp_key: &str,
+    ) -> Result<Vec<u8>, ConvertError> {
+        storage
+            .put(original_key, bytes.to_vec(), kind.content_type())
+            .await
+            .map_err(|_| ConvertError::Unavailable)?;
+        self.call_and_verify(storage, original_key, temp_key, kind)
+            .await
     }
 
     async fn call_and_verify(
@@ -230,8 +299,9 @@ impl RemoteConverter {
             output_url: &output_url,
             max_bytes: payvy_domain::documents::MAX_BYTES,
             max_pages: MAX_PAGES,
+            deadline_ms: REMOTE_DEADLINE_MS,
         };
-        let response = self
+        let mut response = self
             .http
             .post(format!("{}/convert", self.url))
             .bearer_auth(&self.token)
@@ -239,20 +309,40 @@ impl RemoteConverter {
             .send()
             .await
             .map_err(|_| ConvertError::Unavailable)?;
-        // Busy and down both refuse with the retry message; the verdict
-        // body (never file bytes or tool output) decides the rest.
-        let verdict: Verdict = response
-            .json()
-            .await
-            .map_err(|_| ConvertError::Unavailable)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            // A refused token is a configuration fault, not a bad file.
+            return Err(ConvertError::Unavailable);
+        }
+        // The verdict body is capped: it is a few short fields, never
+        // file bytes or tool output.
+        if response
+            .content_length()
+            .is_some_and(|n| n as usize > MAX_VERDICT_BYTES)
+        {
+            return Err(ConvertError::Unavailable);
+        }
+        let mut body = Vec::new();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|_| ConvertError::Unavailable)?;
+            let Some(chunk) = chunk else { break };
+            if body.len() + chunk.len() > MAX_VERDICT_BYTES {
+                return Err(ConvertError::Unavailable);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let verdict: Verdict =
+            serde_json::from_slice(&body).map_err(|_| ConvertError::Unavailable)?;
         match verdict.status.as_str() {
             "converted" => {}
             "infected" => return Err(ConvertError::Infected),
             "timed_out" => return Err(ConvertError::TimedOut),
             "too_many_pages" => return Err(ConvertError::TooManyPages(MAX_PAGES)),
             "busy" => return Err(ConvertError::Busy),
-            // A refused token is a configuration fault, not a bad file.
-            "unauthorized" => return Err(ConvertError::Unavailable),
+            // Infrastructure faults are not a bad file.
+            "unavailable" | "unauthorized" => return Err(ConvertError::Unavailable),
             _ => return Err(ConvertError::Failed),
         }
         let (Some(want_pages), Some(want_size), Some(want_sha)) =
@@ -263,7 +353,7 @@ impl RemoteConverter {
         // Read the PDF back and verify it here: the normal document
         // check, the page count, and the size and hash from the verdict.
         let pdf = storage
-            .get(temp_key)
+            .get_capped(temp_key, payvy_domain::documents::MAX_BYTES)
             .await
             .map_err(|_| ConvertError::Unavailable)?;
         if pdf.len() as u64 != want_size {
@@ -305,6 +395,17 @@ impl OfficeConverter for RemoteConverter {
     > {
         Box::pin(self.convert_remote(ctx, bytes, kind))
     }
+}
+
+/// Start-up rule: at most one converter backend may be configured.
+/// `main` refuses to start when both are, rather than picking one.
+pub fn check_backend_choice(local: bool, remote: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !(local && remote),
+        "set only one converter: PAYVY_OFFICE_CONVERTER (local) or \
+         PAYVY_OFFICE_CONVERTER_URL + PAYVY_OFFICE_CONVERTER_TOKEN (remote), not both"
+    );
+    Ok(())
 }
 
 type FakeRule = dyn Fn(&[u8], OfficeKind) -> Result<Vec<u8>, ConvertError> + Send + Sync;
@@ -527,6 +628,34 @@ mod tests {
                                 return axum::Json(serde_json::json!({"status":"infected"}))
                                     .into_response();
                             }
+                            "unavailable" => {
+                                return (
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    axum::Json(serde_json::json!({"status":"unavailable"})),
+                                )
+                                    .into_response();
+                            }
+                            "bigverdict" => {
+                                return axum::Json(serde_json::json!({
+                                    "status": "converted", "page_count": 1,
+                                    "size_bytes": 3, "sha256": "x".repeat(9000),
+                                }))
+                                .into_response();
+                            }
+                            "notpdf" => {
+                                let bytes = b"not a pdf".to_vec();
+                                let _ = client
+                                    .put(&call.output_url)
+                                    .body(bytes.clone())
+                                    .send()
+                                    .await;
+                                return axum::Json(serde_json::json!({
+                                    "status": "converted", "page_count": 1,
+                                    "size_bytes": bytes.len(),
+                                    "sha256": hex::encode(Sha256::digest(&bytes)),
+                                }))
+                                .into_response();
+                            }
                             _ => {}
                         }
                         let _ = client
@@ -567,6 +696,7 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
+            original_referenced: false,
         };
         let pdf = converter
             .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
@@ -590,6 +720,7 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
+            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -605,14 +736,74 @@ mod tests {
                 .all(|k| !k.contains("converter-temp")),
             "temp object left behind on a refused verdict"
         );
+        assert!(
+            s3.objects.lock().unwrap().is_empty(),
+            "stored original left behind on a refused verdict"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_unavailable_and_a_wrong_type_pdf_leave_nothing_stored() {
+        let (converter, storage, s3) = remote("unavailable").await;
+        let ctx = ConvertContext {
+            org_id: Uuid::new_v4(),
+            storage: Some(&storage),
+            original_referenced: false,
+        };
+        assert_eq!(
+            converter
+                .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
+                .await,
+            Err(ConvertError::Unavailable)
+        );
+        assert!(s3.objects.lock().unwrap().is_empty());
+        // A PDF whose type differs from what the verdict claims.
+        let (converter, storage, s3) = remote("notpdf").await;
+        let ctx = ConvertContext {
+            org_id: Uuid::new_v4(),
+            storage: Some(&storage),
+            original_referenced: false,
+        };
+        assert_eq!(
+            converter
+                .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
+                .await,
+            Err(ConvertError::Failed)
+        );
+        assert!(s3.objects.lock().unwrap().is_empty());
+        // An oversized verdict body is refused as unavailable.
+        let (converter, storage, _s3) = remote("bigverdict").await;
+        let ctx = ConvertContext {
+            org_id: Uuid::new_v4(),
+            storage: Some(&storage),
+            original_referenced: false,
+        };
+        assert_eq!(
+            converter
+                .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
+                .await,
+            Err(ConvertError::Unavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_storage_get_refuses_an_oversize_object() {
+        let (_s3, storage) = fake_s3().await;
+        storage
+            .put("big", vec![b'a'; 4096], "text/plain")
+            .await
+            .unwrap();
+        assert!(storage.get_capped("big", 1024).await.is_err());
+        assert_eq!(storage.get_capped("big", 8192).await.unwrap().len(), 4096);
     }
 
     #[tokio::test]
     async fn remote_infected_busy_and_down_refuse_with_the_right_errors() {
-        let (converter, storage, _s3) = remote("infected").await;
+        let (converter, storage, s3) = remote("infected").await;
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
+            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -620,10 +811,15 @@ mod tests {
                 .await,
             Err(ConvertError::Infected)
         );
+        assert!(
+            s3.objects.lock().unwrap().is_empty(),
+            "infected left a stored object behind"
+        );
         let (converter, storage, _s3) = remote("busy").await;
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
+            original_referenced: false,
         };
         let err = converter
             .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
@@ -639,6 +835,7 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
+            original_referenced: false,
         };
         let err = converter
             .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
@@ -652,12 +849,24 @@ mod tests {
     }
 
     #[test]
-    fn both_backends_configured_is_a_startup_error_shape() {
-        // The startup check itself is in `main`; here the env pairing rule:
-        // a URL without a token (or the reverse) is refused, never ignored.
+    fn both_backends_configured_is_a_startup_error() {
+        // The real start-up rule `main` runs: both backends is an
+        // error, either one alone (or neither) is fine.
+        assert!(check_backend_choice(true, true).is_err());
+        assert!(check_backend_choice(true, false).is_ok());
+        assert!(check_backend_choice(false, true).is_ok());
+        assert!(check_backend_choice(false, false).is_ok());
+        // The env pairing rule: a URL without a token (or the
+        // reverse) is refused, never ignored.
         assert!(RemoteConverter::new("", "token").is_err());
         assert!(RemoteConverter::new("http://127.0.0.1:1", "").is_err());
         assert!(RemoteConverter::new("http://127.0.0.1:1", "token").is_ok());
+        // A remote address must be https off loopback in release;
+        // loopback http is fine in this debug test build.
+        assert!(
+            RemoteConverter::new("http://converter.example.com", "token").is_ok()
+                == cfg!(debug_assertions)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

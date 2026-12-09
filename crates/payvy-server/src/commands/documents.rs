@@ -165,19 +165,47 @@ pub(super) async fn prepare_file(
             let pdf = if cx.preview {
                 b"%PDF-1.4\n%%EOF\n".to_vec()
             } else {
-                // No database lock is held during this call: callers
-                // convert before taking their locks, and the duplicate
-                // check above is a plain read. The surrounding
-                // transaction is still open (see the PR body).
+                // This call is made inside the command's transaction,
+                // which is why it is bounded so tightly: the remote
+                // backend allows at most two calls at once with a
+                // 30-second wait, and the whole exchange (store,
+                // convert, read back, delete) gives up well under
+                // two minutes, so an open transaction cannot hold a
+                // pool connection (of ten) for longer than that.
+                // Callers convert before taking their row locks, and
+                // the duplicate check above is a plain read.
                 let ctx = crate::convert::ConvertContext {
                     org_id: cx.org,
                     storage: cx.storage().ok(),
+                    // The duplicate check above found no row using
+                    // this original, so a failed call may delete it.
+                    original_referenced: false,
                 };
-                cx.converter()
+                match cx
+                    .converter()
                     .map_err(|e| PrepareError::Invalid(e.to_string()))?
                     .convert_with_context(&ctx, &bytes, office)
                     .await
-                    .map_err(PrepareError::Conversion)?
+                {
+                    Ok(pdf) => pdf,
+                    Err(error) => {
+                        // The remote backend stored the original
+                        // before converting and removes it on
+                        // failure; re-check here in case a row has
+                        // since come to reference that object, and
+                        // remove it only when none has.
+                        if store::document_by_original_hash(&mut cx.tx, &sha256)
+                            .await?
+                            .is_none()
+                            && let Ok(storage) = cx.storage()
+                        {
+                            let original_key =
+                                rules::original_storage_key(&cx.org.to_string(), &sha256, office);
+                            let _ = storage.delete(&original_key).await;
+                        }
+                        return Err(PrepareError::Conversion(error));
+                    }
+                }
             };
             Ok(Box::new(Prepared {
                 bytes: pdf,

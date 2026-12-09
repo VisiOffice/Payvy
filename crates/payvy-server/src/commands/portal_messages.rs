@@ -229,6 +229,12 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                     Err(PrepareError::AlreadyHere(existing)) => {
                         converted = Some(Clean::AlreadyHere(existing))
                     }
+                    // The remote converter scanned the file itself:
+                    // an infected verdict is a scan refusal, in the
+                    // same shape as a direct scan refusal above.
+                    Err(PrepareError::Conversion(crate::convert::ConvertError::Infected)) => {
+                        rejected = Some(json!({ "scan": "infected" }))
+                    }
                     Err(PrepareError::Conversion(e)) => {
                         rejected = Some(json!({ "conversion": e.to_string() }))
                     }

@@ -649,11 +649,9 @@ async fn main() -> anyhow::Result<()> {
             // host, or the remote converter service. Both is an error.
             let local = payvy_server::convert::LibreOffice::from_env()?;
             let remote = payvy_server::convert::RemoteConverter::from_env()?;
+            payvy_server::convert::check_backend_choice(local.is_some(), remote.is_some())?;
             match (local, remote) {
-                (Some(_), Some(_)) => anyhow::bail!(
-                    "set only one converter: PAYVY_OFFICE_CONVERTER (local) or \
-                     PAYVY_OFFICE_CONVERTER_URL + PAYVY_OFFICE_CONVERTER_TOKEN (remote), not both"
-                ),
+                (Some(_), Some(_)) => unreachable!("checked above"),
                 (Some(converter), None) => {
                     tracing::info!("Word and Excel files are converted to PDF locally");
                     state = state.with_office_converter(std::sync::Arc::new(converter));
