@@ -454,7 +454,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   a contact is never taken from `vendors.email`. A portal session (`payvy_portal_session`, path
   `/portal`, 12h, 1h idle, hashes only, carries `(org, vendor, contact)` only) acts as
   `vendor_contact:<id>` (`ActorKind::VendorContact`), which runs only `portal.*`
-  (`Permission::Portal`, granted by no role), and nobody else runs `portal.*` — enforced at the
+  (`Permission::Portal`, granted by no role), and nobody else runs `portal.*` (a person's
+  read-only preview, below, is the one exception) — enforced at the
   top of `commands::run` and in `permissions::allowed`. The portal cookie authenticates only
   `/portal/api` and `/portal/auth`; company credentials never authenticate those. Every portal
   read goes through `payvy_store::portal::scope(tx, org, vendor, contact)` and is a method on the
@@ -526,6 +527,18 @@ Conventions follow Visirent (`~/Code/visirent`).
   contact, stopping its access or turning the portal off revokes its keys in the same
   transaction, for good. Create and revoke emit `vendor_api_key.*` events in the same
   transaction; a no-op revoke is an error. See `docs/vendor-portal.md`.
+- **A portal preview is the person, read-only, never a vendor contact** (`commands/portal_preview.rs`,
+  `vendor.portal_preview`, person-only, `Permission::Request` + `visible_vendor`). Opening one emits
+  `vendor.portal_previewed` and returns a 30-minute ticket (a confirm token over person + vendor,
+  not stored) that the company command route takes in `x-payvy-portal-preview`; it makes no
+  session, cookie or contact row, and works with no contacts and the portal off. The previewing
+  person (`Actor::previewing`, people only) runs exactly the portal reads in
+  `payvy_domain::commands::PORTAL_PREVIEW_COMMANDS`, through the same handlers and serializers as
+  a contact, scoped by `portal::scope_for_preview` after `visible_vendor`; every other portal
+  command answers "Preview is read-only" in `commands::run`, previewed or committed. A new portal
+  command is not previewable until listed, and never list a write. Preview reads emit nothing and
+  touch no key, session or upload count; nothing is "yours". The UI's disabled buttons are a
+  courtesy, never the gate. See "Viewing a vendor's portal" in `docs/vendor-portal.md`.
 - **The README compares Payvy with Bill.com.** Keep every Bill.com figure sourced and dated, and
   keep the "what Bill.com has that Payvy doesn't" list honest.
 - SQL is static strings (`concat!` with the column macros); sqlx 0.9 refuses runtime-built SQL.

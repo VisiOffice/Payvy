@@ -13,7 +13,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { Frame } from './Invoices';
-import { portal, type Whoami } from './api';
+import { usePortal, type Whoami } from './api';
 
 interface VendorKey {
   id: string;
@@ -42,15 +42,17 @@ export function ApiKeysPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   const [made, setMade] = useState<{ name: string; key: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const { run, preview } = usePortal();
+  const readOnly = preview !== null;
 
   const load = useCallback(async () => {
     try {
-      setKeys((await portal.run<{ keys: VendorKey[] }>('portal.key_list')).keys);
+      setKeys((await run<{ keys: VendorKey[] }>('portal.key_list')).keys);
       setError(null);
     } catch (e) {
       setError(message(e));
     }
-  }, []);
+  }, [run]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -70,7 +72,7 @@ export function ApiKeysPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   const create = () =>
     act(async () => {
       const label = name.trim();
-      const result = await portal.run<{ key: string }>('portal.key_create', { name: label });
+      const result = await run<{ key: string }>('portal.key_create', { name: label });
       setMade({ name: label, key: result.key });
       setCopied(false);
       setName('');
@@ -78,7 +80,7 @@ export function ApiKeysPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
 
   const revoke = (key: VendorKey) =>
     act(async () => {
-      await portal.run('portal.key_revoke', { id: key.id });
+      await run('portal.key_revoke', { id: key.id });
     });
 
   async function copy(text: string) {
@@ -138,7 +140,7 @@ export function ApiKeysPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
                 aria-label={`Revoke key ${key.name}`}
                 variant="ghost"
                 size="sm"
-                isDisabled={busy}
+                isDisabled={readOnly || busy}
                 onClick={() => void revoke(key)}
               />
             )}
@@ -156,9 +158,10 @@ export function ApiKeysPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
               description="What will use it, so you can tell keys apart. It lasts a year."
               value={name}
               onChange={setName}
+              isDisabled={readOnly}
             />
             <HStack>
-              <Button label="Create key" variant="secondary" type="submit" isDisabled={busy || !name.trim()} />
+              <Button label="Create key" variant="secondary" type="submit" isDisabled={readOnly || busy || !name.trim()} />
             </HStack>
           </VStack>
         </form>

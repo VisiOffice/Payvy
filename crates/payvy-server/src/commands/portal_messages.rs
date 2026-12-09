@@ -37,7 +37,13 @@ pub async fn messages(cx: &mut Cx<'_>, input: InvoiceId) -> Result<Value, Comman
         .ok_or(CommandError::NotFound("invoice"))?;
     let rows = scope.messages(&mut cx.tx, bill.id, 200).await?;
     let files = scope.message_attachments(&mut cx.tx, bill.id).await?;
-    let mine = cx.actor.name.as_str();
+    // In a preview nobody is the vendor's contact, so no message is "yours",
+    // even one this person wrote to the vendor.
+    let mine = if scope.is_preview() {
+        ""
+    } else {
+        cx.actor.name.as_str()
+    };
     let messages: Vec<Value> = rows
         .iter()
         .map(|row| public_message(row, &files, mine))

@@ -73,6 +73,10 @@ pub struct Actor {
     /// Set when this caller authenticated with a vendor API key row
     /// (`vendor_api_keys`), never with an `api_keys` row.
     pub vendor_key_id: Option<Uuid>,
+    /// Set only by [`Actor::previewing`]: a person at the company looking at
+    /// this vendor's portal as the vendor sees it (`vendor.portal_preview`).
+    /// The actor stays the person; it is never a vendor contact.
+    preview_vendor: Option<Uuid>,
 }
 
 /// What a vendor contact's portal session carries besides its company.
@@ -96,6 +100,7 @@ impl Actor {
             sso_connection_id: None,
             portal: None,
             vendor_key_id: None,
+            preview_vendor: None,
         }
     }
 
@@ -111,6 +116,7 @@ impl Actor {
             sso_connection_id: None,
             portal: None,
             vendor_key_id: None,
+            preview_vendor: None,
         }
     }
 
@@ -126,6 +132,7 @@ impl Actor {
             sso_connection_id: None,
             portal: None,
             vendor_key_id: None,
+            preview_vendor: None,
         }
     }
 
@@ -147,6 +154,7 @@ impl Actor {
             sso_connection_id: None,
             portal: None,
             vendor_key_id: None,
+            preview_vendor: None,
         }
     }
 
@@ -168,6 +176,7 @@ impl Actor {
                 contact_id,
             }),
             vendor_key_id: None,
+            preview_vendor: None,
         }
     }
 
@@ -189,7 +198,28 @@ impl Actor {
                 contact_id,
             }),
             vendor_key_id: Some(key_id),
+            preview_vendor: None,
         }
+    }
+
+    /// This person, previewing a vendor's portal: it may run the portal
+    /// reads in `PORTAL_PREVIEW_COMMANDS` for that vendor and no other
+    /// portal command. Nobody but a person previews: for an agent, a
+    /// connection, a vendor contact or a vendor key this changes nothing.
+    /// The command route calls it only after checking the preview ticket
+    /// (`commands::preview_actor`); every read still checks that the person
+    /// may see the vendor.
+    pub fn previewing(mut self, vendor_id: Uuid) -> Self {
+        if self.kind == ActorKind::Person && self.connection_id.is_none() {
+            self.preview_vendor = Some(vendor_id);
+        }
+        self
+    }
+
+    /// The vendor whose portal this person is previewing, if any.
+    pub fn preview_vendor(&self) -> Option<Uuid> {
+        self.preview_vendor
+            .filter(|_| self.kind == ActorKind::Person)
     }
 
     /// The `api_keys` row this caller authenticated as.
@@ -833,6 +863,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
                 sso_connection_id: None,
                 portal: None,
                 vendor_key_id: None,
+                preview_vendor: None,
             }),
             Ok(None) if state.auth.is_some() => {
                 let now = (state.clock)();
@@ -927,6 +958,7 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 sso_connection_id: None,
                 portal: None,
                 vendor_key_id: None,
+                preview_vendor: None,
             }),
             Err(e) => {
                 tracing::error!("api key lookup: {e:#}");
@@ -1022,6 +1054,7 @@ async fn run_command(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<RunBody>,
 ) -> Result<Json<Value>, CommandError> {
     let mode = match body.mode {
@@ -1030,6 +1063,9 @@ async fn run_command(
             confirm_token: body.confirm_token,
         },
     };
+    // A person previewing a vendor's portal: the header carries the ticket
+    // `vendor.portal_preview` gave them.
+    let actor = commands::preview_actor(&state, actor, &name, &headers)?;
     commands::run(&state, &actor, &name, body.input, mode)
         .await
         .map(Json)

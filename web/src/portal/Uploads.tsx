@@ -16,7 +16,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { ACCEPT, base64 } from '../documents/upload';
 import { date } from '../money';
 import { Frame } from './Invoices';
-import { PortalError, portal, type Whoami } from './api';
+import { PortalError, usePortal, type Whoami } from './api';
 
 export interface PublicUpload {
   id: string;
@@ -57,16 +57,17 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
   const [poNumber, setPoNumber] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const { run, base, preview } = usePortal();
+  const readOnly = preview !== null;
 
   const load = useCallback(() => {
-    portal
-      .run<Uploads>('portal.uploads')
+    run<Uploads>('portal.uploads')
       .then((result) => {
         setData(result);
         setError(null);
       })
       .catch((e) => setError(e instanceof PortalError ? e.message : 'Could not load your uploads.'));
-  }, []);
+  }, [run]);
   useEffect(load, [load]);
 
   async function send(files: File[]) {
@@ -80,7 +81,7 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
       }
       setBusy(`Sending ${index + 1} of ${files.length}: ${file.name}`);
       try {
-        await portal.run<{ upload: PublicUpload }>('portal.upload', {
+        await run<{ upload: PublicUpload }>('portal.upload', {
           filename: file.name,
           content_base64: await base64(file),
           ...(poNumber.trim() ? { po_number: poNumber.trim() } : {}),
@@ -99,7 +100,7 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
   return (
     <Frame me={me} onSignedOut={onSignedOut}>
       <VStack gap={4}>
-        <Link href="/portal">Invoices</Link>
+        <Link href={base}>Invoices</Link>
         <Heading level={1}>Send an invoice</Heading>
         {error && <Banner status="error" title={error} />}
         {!data && !error && <Spinner label="Loading" />}
@@ -116,13 +117,14 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
               label="PO number (optional)"
               value={poNumber}
               onChange={setPoNumber}
+              isDisabled={readOnly}
               placeholder="If the company gave you one"
             />
             <HStack gap={3} vAlign="center" wrap="wrap">
               <Button
                 label="Choose files"
                 variant="primary"
-                isDisabled={busy !== null || data.remaining_today === 0}
+                isDisabled={readOnly || busy !== null || data.remaining_today === 0}
                 onClick={() => input.current?.click()}
               />
               {busy && <Spinner size="sm" label={busy} />}
@@ -150,7 +152,7 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
               <HStack key={upload.id} gap={3} hAlign="between" vAlign="center" wrap="wrap">
                 <VStack gap={1}>
                   {upload.invoice_id ? (
-                    <Link href={`/portal/invoices/${upload.invoice_id}`}>{upload.filename}</Link>
+                    <Link href={`${base}/invoices/${upload.invoice_id}`}>{upload.filename}</Link>
                   ) : (
                     <Text>{upload.filename}</Text>
                   )}

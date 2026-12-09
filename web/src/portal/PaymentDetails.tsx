@@ -19,7 +19,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { date } from '../money';
 import { fieldProblem, startingValues, type FormField } from '../pages/AirwallexRecipientDialog';
 import { Frame } from './Invoices';
-import { PortalError, portal, type Whoami } from './api';
+import { PortalError, usePortal, type Whoami } from './api';
 
 interface Submitted {
   id: string;
@@ -54,14 +54,15 @@ export function PaymentDetailsPage({ me, onSignedOut }: { me: Whoami; onSignedOu
   const [overview, setOverview] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  const { run, base } = usePortal();
 
   const load = useCallback(async () => {
     try {
-      setOverview(await portal.run<Overview>('portal.payment_details'));
+      setOverview(await run<Overview>('portal.payment_details'));
     } catch (e) {
       setError(message(e, 'Could not load your payment details.'));
     }
-  }, []);
+  }, [run]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -74,7 +75,7 @@ export function PaymentDetailsPage({ me, onSignedOut }: { me: Whoami; onSignedOu
   return (
     <Frame me={me} onSignedOut={onSignedOut}>
       <VStack gap={4}>
-        <Link href="/portal">Invoices</Link>
+        <Link href={base}>Invoices</Link>
         <Heading level={1}>Payment details</Heading>
         <Text type="supporting">
           Where {me.company.name} pays {me.vendor.name}. Nothing you send here changes that until a person at{' '}
@@ -127,12 +128,15 @@ function History({ details }: { details: Submitted[] }) {
 function BankInvite({ me, onDone }: { me: Whoami; onDone: (label: string) => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { run, preview } = usePortal();
+  // In a preview nobody is signed in, so there is no address to name.
+  const email = me.contact?.email ?? 'your email address';
   async function start() {
     setBusy(true);
     setError(null);
     try {
-      await portal.run('portal.payment_details_invite');
-      await onDone(`Check ${me.contact.email}: ${me.company.name}'s bank sent you a page to enter your details.`);
+      await run('portal.payment_details_invite');
+      await onDone(`Check ${email}: ${me.company.name}'s bank sent you a page to enter your details.`);
     } catch (e) {
       setError(message(e, 'Could not start. Try again.'));
     } finally {
@@ -142,12 +146,12 @@ function BankInvite({ me, onDone }: { me: Whoami; onDone: (label: string) => Pro
   return (
     <VStack gap={3}>
       <Text>
-        {me.company.name}&apos;s bank will email {me.contact.email} a secure page to enter your bank details for ACH. They go
+        {me.company.name}&apos;s bank will email {email} a secure page to enter your bank details for ACH. They go
         to the bank, not through this portal.
       </Text>
       {error && <Banner status="error" title={error} />}
       <HStack>
-        <Button label="Email me the bank's page" variant="primary" isDisabled={busy} onClick={() => void start()} />
+        <Button label="Email me the bank's page" variant="primary" isDisabled={busy || preview !== null} onClick={() => void start()} />
       </HStack>
     </VStack>
   );
@@ -160,16 +164,18 @@ function DetailsForm({ me, onDone }: { me: Whoami; onDone: (label: string) => Pr
   const [fields, setFields] = useState<FormField[] | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { run, preview } = usePortal();
+  // A preview shows the form as the vendor sees it and sends nothing.
+  const [sending, setBusy] = useState(false);
+  const busy = sending || preview !== null;
 
   useEffect(() => {
     let active = true;
     setFields(null);
     setError(null);
     setTouched(false);
-    portal
-      .run<{ fields: FormField[] }>('portal.payment_details_form', { entity_type: entity })
+    run<{ fields: FormField[] }>('portal.payment_details_form', { entity_type: entity })
       .then((r) => {
         if (!active) return;
         setFields(r.fields);
@@ -185,7 +191,7 @@ function DetailsForm({ me, onDone }: { me: Whoami; onDone: (label: string) => Pr
     return () => {
       active = false;
     };
-  }, [entity, me.vendor.name]);
+  }, [entity, me.vendor.name, run]);
 
   const problems = (fields ?? []).map((f) => [f, fieldProblem(f, values[f.path] ?? '')] as const);
   const ready = fields !== null && problems.every(([, p]) => p === null);
@@ -201,7 +207,7 @@ function DetailsForm({ me, onDone }: { me: Whoami; onDone: (label: string) => Pr
       if (v) sent[f.path] = v;
     }
     try {
-      await portal.run('portal.payment_details_submit', { entity_type: entity, fields: sent });
+      await run('portal.payment_details_submit', { entity_type: entity, fields: sent });
       setValues({});
       await onDone(`Sent. ${me.company.name} will review your details.`);
     } catch (e) {

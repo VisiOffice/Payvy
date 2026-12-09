@@ -35,6 +35,16 @@ pub fn allowed(actor: &Actor, roles: &[Role], spec: &CommandSpec) -> bool {
             && actor.portal.is_some()
             && actor.vendor_key_id.is_some();
     }
+    if portal_command && actor.preview_vendor().is_some() {
+        // A person previewing a vendor's portal (`vendor.portal_preview`):
+        // the listed portal reads only, never a write, and only someone
+        // with a company role. Which vendor they may see is checked where
+        // the read enters (`portal_commands::enter`).
+        return actor.kind == ActorKind::Person
+            && spec.tier == payvy_domain::commands::RiskTier::Read
+            && payvy_domain::commands::PORTAL_PREVIEW_COMMANDS.contains(&spec.name)
+            && Permission::Request.allows(roles);
+    }
     if actor.kind == ActorKind::VendorContact || portal_command {
         return actor.kind == ActorKind::VendorContact && portal_command && actor.portal.is_some();
     }

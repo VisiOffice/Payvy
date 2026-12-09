@@ -14,7 +14,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { date, money } from '../money';
 import { Frame } from './Invoices';
-import { PortalError, portal, type Whoami } from './api';
+import { PortalError, usePortal, type Whoami } from './api';
 
 interface PublicCredit {
   number: string;
@@ -50,11 +50,11 @@ function how(payment: PublicPayment): string {
 export function PaymentList({ me, onSignedOut }: { me: Whoami; onSignedOut: () => void }) {
   const [payments, setPayments] = useState<PublicPayment[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { run } = usePortal();
 
   useEffect(() => {
     let cancel = false;
-    portal
-      .run<{ payments: PublicPayment[] }>('portal.payments')
+    run<{ payments: PublicPayment[] }>('portal.payments')
       .then((result) => {
         if (!cancel) {
           setPayments(result.payments);
@@ -67,7 +67,7 @@ export function PaymentList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
     return () => {
       cancel = true;
     };
-  }, []);
+  }, [run]);
 
   return (
     <Frame me={me} onSignedOut={onSignedOut}>
@@ -90,11 +90,12 @@ export function PaymentList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
 
 function PaymentRow({ payment }: { payment: PublicPayment }) {
   const invoices = payment.invoices.map((invoice) => invoice.number).join(', ');
+  const { base } = usePortal();
   return (
     <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
       <VStack gap={1}>
         <HStack gap={2} vAlign="center" wrap="wrap">
-          <Link href={`/portal/payments/${payment.id}`}>{how(payment)}</Link>
+          <Link href={`${base}/payments/${payment.id}`}>{how(payment)}</Link>
           {payment.returned && <Badge label="Returned" variant="warning" />}
         </HStack>
         <Text type="supporting">
@@ -115,12 +116,12 @@ export function PaymentPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const { run, base } = usePortal();
 
   useEffect(() => {
     if (!id) return;
     let cancel = false;
-    portal
-      .run<{ payment: PublicPayment }>('portal.payment', { id })
+    run<{ payment: PublicPayment }>('portal.payment', { id })
       .then((result) => {
         if (!cancel) setPayment(result.payment);
       })
@@ -132,14 +133,14 @@ export function PaymentPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
     return () => {
       cancel = true;
     };
-  }, [id]);
+  }, [id, run]);
 
   async function download() {
     if (!id) return;
     setDownloading(true);
     setError(null);
     try {
-      const file = await portal.run<{ filename: string; pdf_base64: string }>('portal.payment_pdf', { id });
+      const file = await run<{ filename: string; pdf_base64: string }>('portal.payment_pdf', { id });
       const bytes = Uint8Array.from(atob(file.pdf_base64), (c) => c.charCodeAt(0));
       const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
       const link = document.createElement('a');
@@ -159,7 +160,7 @@ export function PaymentPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   return (
     <Frame me={me} onSignedOut={onSignedOut}>
       <VStack gap={4}>
-        <Link href="/portal/payments">Payments</Link>
+        <Link href={`${base}/payments`}>Payments</Link>
         {missing && <Banner status="warning" title="That payment isn't available." />}
         {error && <Banner status="error" title={error} />}
         {!payment && !missing && !error && <Spinner label="Loading payment" />}
@@ -180,7 +181,7 @@ export function PaymentPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
             <VStack gap={3}>
               {payment.invoices.map((invoice) => (
                 <VStack key={invoice.id} gap={1}>
-                  <Link href={`/portal/invoices/${invoice.id}`}>{invoice.number}</Link>
+                  <Link href={`${base}/invoices/${invoice.id}`}>{invoice.number}</Link>
                   <Text type="supporting">
                     {date(invoice.date)} · Paid {money(invoice.paid_cents)}
                     {invoice.paid_cents !== invoice.invoiced_cents ? ` of ${money(invoice.invoiced_cents)}` : ''}

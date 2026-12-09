@@ -51,17 +51,35 @@ export function PortalApp() {
       </Routes>
     );
   }
-  const signedOut = () => setState({ kind: 'signed_out' });
+  return <PortalPages base="/portal" me={state.me} onSignedOut={() => setState({ kind: 'signed_out' })} />;
+}
+
+/** The portal's pages under `base`: `/portal` for a signed-in contact, and
+ *  the preview's path for a person at the company (`Preview.tsx`), so both
+ *  see the same pages. `nested` when a route of the company app already
+ *  matched `base`, so the paths here are relative to it. */
+export function PortalPages({
+  base,
+  nested = false,
+  me,
+  onSignedOut,
+}: {
+  base: string;
+  nested?: boolean;
+  me: Whoami;
+  onSignedOut: () => void;
+}) {
+  const under = nested ? '' : base;
   return (
     <Routes>
-      <Route path="/portal/payments/:id" element={<PaymentPage me={state.me} onSignedOut={signedOut} />} />
-      <Route path="/portal/payments" element={<PaymentList me={state.me} onSignedOut={signedOut} />} />
-      <Route path="/portal/invoices/:id" element={<InvoicePage me={state.me} onSignedOut={signedOut} />} />
-      <Route path="/portal/upload" element={<UploadPage me={state.me} onSignedOut={signedOut} />} />
-      <Route path="/portal/payment-details" element={<PaymentDetailsPage me={state.me} onSignedOut={signedOut} />} />
-      <Route path="/portal/api-keys" element={<ApiKeysPage me={state.me} onSignedOut={signedOut} />} />
-      <Route path="/portal" element={<InvoiceList me={state.me} onSignedOut={signedOut} />} />
-      <Route path="*" element={<Navigate to="/portal" replace />} />
+      <Route path={`${under}/payments/:id`} element={<PaymentPage me={me} onSignedOut={onSignedOut} />} />
+      <Route path={`${under}/payments`} element={<PaymentList me={me} onSignedOut={onSignedOut} />} />
+      <Route path={`${under}/invoices/:id`} element={<InvoicePage me={me} onSignedOut={onSignedOut} />} />
+      <Route path={`${under}/upload`} element={<UploadPage me={me} onSignedOut={onSignedOut} />} />
+      <Route path={`${under}/payment-details`} element={<PaymentDetailsPage me={me} onSignedOut={onSignedOut} />} />
+      <Route path={`${under}/api-keys`} element={<ApiKeysPage me={me} onSignedOut={onSignedOut} />} />
+      <Route path={under || '/'} element={<InvoiceList me={me} onSignedOut={onSignedOut} />} />
+      <Route path="*" element={<Navigate to={base} replace />} />
     </Routes>
   );
 }

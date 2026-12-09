@@ -40,6 +40,7 @@ const CustomFieldsSettings = lazy(() => import('./pages/CustomFieldsSettings').t
 const ApprovalSettings = lazy(() => import('./pages/ApprovalSettings').then((m) => ({ default: m.ApprovalSettings })));
 const SitePage = lazy(() => import('./pages/Sites').then(m=>({default:m.SitePage})));
 const VendorPage = lazy(() => import('./pages/Vendor').then((m) => ({ default: m.VendorPage })));
+const PortalPreview = lazy(() => import('./portal/Preview').then((m) => ({ default: m.PortalPreview })));
 const PurchaseOrderSettings = lazy(() => import('./pages/PurchaseOrderSettings').then((m) => ({ default: m.PurchaseOrderSettings })));
 const AgentSettings = lazy(() => import('./pages/AgentSettings').then((m) => ({ default: m.AgentSettings })));
 const ConnectAuthorize = lazy(() => import('./pages/ConnectAuthorize').then((m) => ({ default: m.ConnectAuthorize })));
@@ -176,6 +177,14 @@ export function App() {
           <Route path="/workflows/:key" element={<OldWorkflowLink />} />
           <Route path="/vendors/:id/sites/:siteId" element={<Suspense fallback={<Spinner label="Loading site"/>}><SitePage/></Suspense>} />
           <Route path="/vendors" element={<Vendors />} />
+          <Route
+            path="/vendors/:id/portal/*"
+            element={
+              <Suspense fallback={<Spinner label="Loading" />}>
+                <PortalPreview />
+              </Suspense>
+            }
+          />
           <Route
             path="/purchase-orders/:id?"
             element={
