@@ -250,9 +250,24 @@ export interface VendorPortalConfigureInput {
    * Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it.
    */
   reply_to?: string | null;
+  /**
+   * When true, vendors see each invoice's due date, labeled due. Off by default. Not a promised payment date. Omit to keep the current setting.
+   */
+  show_due_dates?: boolean;
 }
 
 export interface PortalWhoamiInput {}
+
+export interface PortalInvoicesInput {
+  /**
+   * Invoice number or amount in dollars. Empty matches every invoice of this vendor.
+   */
+  q?: string;
+}
+
+export interface PortalInvoiceInput {
+  id: string;
+}
 
 export interface NotificationQueueInput {
   bill_id: string;
@@ -3342,6 +3357,10 @@ export interface CustomFieldDefineInput {
    * Display order (defaults to the end)
    */
   position?: number;
+  /**
+   * When true, and the field applies to bills, vendors see its value on their invoices. Off by default. Display only.
+   */
+  vendor_visible?: boolean;
 }
 
 export interface CustomFieldUpdateInput {
@@ -3361,6 +3380,10 @@ export interface CustomFieldUpdateInput {
     vendor?: boolean;
   };
   position?: number;
+  /**
+   * Whether vendors see this field's value on their invoices. Omit to keep the current setting.
+   */
+  vendor_visible?: boolean;
 }
 
 export interface CustomFieldRetireInput {
@@ -3396,6 +3419,8 @@ export interface CommandInputs {
   "vendor_portal.settings": VendorPortalSettingsInput;
   "vendor_portal.configure": VendorPortalConfigureInput;
   "portal.whoami": PortalWhoamiInput;
+  "portal.invoices": PortalInvoicesInput;
+  "portal.invoice": PortalInvoiceInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "request_notification.list": RequestNotificationListInput;
@@ -3671,9 +3696,11 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.contact_set_access": { tier: "routine", personOnly: true, summary: "Allow or stop a vendor contact signing in to the vendor portal. Stopping it ends the contact's portal sessions and unused links at once." },
   "vendor.contact_remove": { tier: "routine", personOnly: true, summary: "Remove a vendor contact. Their portal sessions and unused links stop working at once." },
   "vendor.portal_invite": { tier: "routine", personOnly: true, summary: "Email a vendor contact an invitation to the vendor portal: a link that opens once and lasts 7 days. Person-only, because it emails someone outside the company. Needs the company's vendor portal on. A new invitation replaces the contact's earlier unused one." },
-  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), and whether this server offers the portal." },
-  "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company and set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use). Turning it off stops every portal link and session at once." },
+  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), and whether this server offers the portal." },
+  "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), and choose whether vendors see invoice due dates. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date." },
   "portal.whoami": { tier: "read", personOnly: false, summary: "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands." },
+  "portal.invoices": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's invoices, newest first. Each shows its number, date, invoiced amount, payable amount when a dispute or credit withholds part, site or account when there is exactly one, and a public status (received, in review, approved, scheduled, paid, partly paid, needs your attention, not payable, or duplicate). Never the company's workflow, an approver, a hold, or a field that is not vendor-visible. Search q matches the invoice number or the invoiced amount in dollars." },
+  "portal.invoice": { tier: "read", personOnly: false, summary: "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },
@@ -3727,14 +3754,14 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.detach_document": { tier: "routine", personOnly: true, summary: "Return a supporting document to the inbox and record who removed it." },
   "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
   "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, waiting_until, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
-  "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can." },
+  "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can. visible_to_vendor is the public status and label the vendor portal shows for this bill." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
   "bill.disputes": { tier: "read", personOnly: false, summary: "Disputes across bills, newest first: who opened each, why, and how it closed. Filter by vendor and open/closed status." },
   "bill.revision_accept": { tier: "routine", personOnly: true, summary: "Accept a revised invoice stacked on this bill (person only): the latest copy's amount and lines become the payable ones, and the bill can be paid again. The prior version stays in the bill's stack, not payable. This prepares the bill; it is not approval." },
   "bill.revision_reject": { tier: "routine", personOnly: true, summary: "Reject a revised invoice stacked on this bill (person only): the bill keeps the amount it already carries, the revised copy stays in its stack, and the bill can be paid again." },
   "bill.approve": { tier: "routine", personOnly: true, summary: "Approve a bill at its current approval step. You must be one of that step's approvers. One person gives a bill one approval, so you can't approve a second step, or a step a later one needs you for; and when approval_rules has submitter_cannot_approve on, whoever entered the bill or uploaded its document can't approve it. A refusal says who else can. bill.get shows it in approval before you try." },
-  "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final." },
+  "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final. The reason is shown to the vendor in the portal." },
   "bill.signal": { tier: "routine", personOnly: false, summary: "Report that something outside Payvy happened for a bill, e.g. customer_funded when the customer has paid for this cost. A workflow's wait_for step waits for its signal. Name the bill by bill_id or by the external_ref it was created with." },
   "bill.release_together": { tier: "confirmed", personOnly: true, summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group." },
   "bill.release": { tier: "confirmed", personOnly: true, summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent. Preview first; commit with the returned token." },
@@ -3917,8 +3944,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "sso.disable": { tier: "confirmed", personOnly: true, summary: "Disable single sign-on for this company and turn off SSO requirement while keeping the saved configuration." },
   "sso.history": { tier: "read", personOnly: true, summary: "Recent single sign-on attempts for this company, with coarse outcome word, email address, and timestamp (never tokens)." },
   "custom_field.list": { tier: "read", personOnly: false, summary: "List company-defined custom fields in display order. Vendor owners see only vendor custom fields." },
-  "custom_field.define": { tier: "routine", personOnly: true, summary: "Define a new custom field for bills, purchase orders, and/or vendors (Admin only; at most 30 live fields per company). Custom fields never drive Payvy behaviour." },
-  "custom_field.update": { tier: "routine", personOnly: true, summary: "Update a live custom field's label, applies_to, choice options (add/retire only, never rename), required flags, or position (Admin only). Key and kind are immutable." },
+  "custom_field.define": { tier: "routine", personOnly: true, summary: "Define a new custom field for bills, purchase orders, and/or vendors (Admin only; at most 30 live fields per company). Custom fields never drive Payvy behaviour. vendor_visible, off by default, lets a vendor see the value on their invoices." },
+  "custom_field.update": { tier: "routine", personOnly: true, summary: "Update a live custom field's label, applies_to, choice options (add/retire only, never rename), required flags, position, or whether vendors see it on their invoices (Admin only). Key and kind are immutable. Omit a field to keep it." },
   "custom_field.retire": { tier: "routine", personOnly: true, summary: "Retire a live custom field (Admin only). Existing stored values stay readable and filterable, but can no longer be written." },
   "custom_field.reactivate": { tier: "routine", personOnly: true, summary: "Reactivate a retired custom field (Admin only; subject to the 30 live fields limit and live key uniqueness)." },
 };

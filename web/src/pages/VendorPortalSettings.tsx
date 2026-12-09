@@ -15,7 +15,14 @@ import { run } from '../api/client';
 import { useCan } from '../permissions';
 
 interface Data {
-  settings: { enabled: boolean; sender_name: string | null; reply_to: string | null; updated_by: string | null; updated_at: string | null };
+  settings: {
+    enabled: boolean;
+    sender_name: string | null;
+    reply_to: string | null;
+    show_due_dates: boolean;
+    updated_by: string | null;
+    updated_at: string | null;
+  };
   available: boolean;
   sign_in_page: string | null;
   sender: 'unconfigured' | 'log' | 'email';
@@ -47,7 +54,12 @@ export function VendorPortalSettings() {
     void load();
   }, [load]);
 
-  async function save(patch: { enabled?: boolean; sender_name?: string | null; reply_to?: string | null }) {
+  async function save(patch: {
+    enabled?: boolean;
+    sender_name?: string | null;
+    reply_to?: string | null;
+    show_due_dates?: boolean;
+  }) {
     if (!data) return;
     setBusy(true);
     try {
@@ -85,6 +97,13 @@ export function VendorPortalSettings() {
                 isDisabled={busy || !canConfigure || (!data.available && !data.settings.enabled)}
                 changeAction={(enabled) => save({ enabled })}
                 description="Contacts you add on a vendor's page can then be invited and sign in with an emailed link. Turning it off signs everyone out and cancels unused links at once."
+              />
+              <Switch
+                label="Show due dates"
+                value={data.settings.show_due_dates}
+                isDisabled={busy || !canConfigure}
+                changeAction={(show_due_dates) => save({ show_due_dates })}
+                description="Vendors see each invoice's due date, labeled due. This is when the invoice is due, not a date you promise to pay. Off by default."
               />
               {data.sign_in_page && (
                 <Text type="supporting">Vendors sign in at {data.sign_in_page}.</Text>

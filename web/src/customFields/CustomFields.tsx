@@ -39,6 +39,7 @@ export interface CustomFieldDef {
   choices: ChoiceOption[];
   required: RequiredByEntity;
   position: number;
+  vendor_visible: boolean;
   retired_at: string | null;
 }
 

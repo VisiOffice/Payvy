@@ -11,6 +11,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Switch } from '@astryxdesign/core/Switch';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
@@ -60,6 +61,7 @@ export function CustomFieldsSettings() {
     purchase_order: false,
     vendor: false,
   });
+  const [vendorVisible, setVendorVisible] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -114,6 +116,7 @@ export function CustomFieldsSettings() {
         kind,
         ...(kind === 'choice' ? { choices: choiceList } : {}),
         required,
+        vendor_visible: vendorVisible,
       });
       setLabel('');
       setKey('');
@@ -123,6 +126,7 @@ export function CustomFieldsSettings() {
       setChoices([]);
       setNewChoice('');
       setRequired({ bill: false, purchase_order: false, vendor: false });
+      setVendorVisible(false);
       toast({ body: 'Custom field defined' });
       load();
     } catch (e) {
@@ -143,6 +147,18 @@ export function CustomFieldsSettings() {
       const posB = a.position === b.position ? target : b.position;
       await run('custom_field.update', { field_id: a.id, position: posB });
       await run('custom_field.update', { field_id: b.id, position: posA });
+      load();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function setFieldVisible(def: CustomFieldDef, vendor_visible: boolean) {
+    setBusyId(def.id);
+    try {
+      await run('custom_field.update', { field_id: def.id, vendor_visible });
       load();
     } catch (e) {
       toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
@@ -301,6 +317,13 @@ export function CustomFieldsSettings() {
                 </Text>
               </VStack>
             )}
+            <Switch
+              label="Visible to vendors"
+              value={vendorVisible}
+              isDisabled={creating}
+              changeAction={setVendorVisible}
+              description="When this field applies to bills, vendors see its label and value on their invoices. Off by default. It still never drives approval or payment."
+            />
             {formError && <Banner status="error" title="Couldn't define field" description={formError} />}
             <HStack gap={2}>
               <Button
@@ -376,6 +399,13 @@ export function CustomFieldsSettings() {
                             .join(', ')}`
                         : ''}
                     </Text>
+                    <Switch
+                      label="Visible to vendors"
+                      value={def.vendor_visible}
+                      isDisabled={busyId !== null}
+                      changeAction={(vendor_visible) => void setFieldVisible(def, vendor_visible)}
+                      description="When this field applies to bills, vendors see its label and value on their invoices. Off by default."
+                    />
                     {def.kind === 'choice' && def.choices.length > 0 && (
                       <HStack gap={1} wrap="wrap">
                         {def.choices.map((c) => (
@@ -460,6 +490,7 @@ function EditFieldDialog({
     vendor: Boolean(def.required?.vendor),
   });
   const [choices, setChoices] = useState<ChoiceOption[]>(def.choices);
+  const [vendorVisible, setVendorVisible] = useState(def.vendor_visible);
   const [newChoice, setNewChoice] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -500,6 +531,7 @@ function EditFieldDialog({
         label: label.trim(),
         applies_to: [firstEntity, ...appliesTo.slice(1)],
         required,
+        vendor_visible: vendorVisible,
         ...(def.kind === 'choice' ? { choices: nextChoices } : {}),
       });
       onSaved();
@@ -514,6 +546,13 @@ function EditFieldDialog({
       <DialogHeader title={`Edit ${def.label}`} subtitle={`Key: ${def.key} · ${FIELD_KIND_LABEL[def.kind]}`} onOpenChange={(o) => !o && !busy && onClose()} />
       <VStack gap={4} padding={4}>
         <TextInput label="Label" value={label} onChange={setLabel} isRequired isDisabled={busy} />
+        <Switch
+          label="Visible to vendors"
+          value={vendorVisible}
+          isDisabled={busy}
+          changeAction={setVendorVisible}
+          description="When this field applies to bills, vendors see its label and value on their invoices. Off by default."
+        />
         <VStack gap={2}>
           <Text weight="semibold">Applies to</Text>
           <HStack gap={4} wrap="wrap">
