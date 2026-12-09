@@ -472,7 +472,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   settings are `vendor_portal.*` (off by default; off ends every session and link). Agents
   never email a vendor. See `docs/vendor-portal.md`.
 - **Portal payment details are proposals, never payees** (`commands/portal_payee.rs`,
-  `payvy_domain::portal_payee`, migration 0081). Mercury: the contact's own Mercury invitation
+  `payvy_domain::portal_payee`, migration 0083). Mercury: the contact's own Mercury invitation
   (`payee_invites::start`/`send`, never resent). Airwallex: its form's values validated, sealed
   under `PAYVY_SECRETS_KEY` (purpose `portal_payment_details:<id>`) and held for a person; only
   the display, last four and fingerprint are clear, and the sealed values are deleted whenever the

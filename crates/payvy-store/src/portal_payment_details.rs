@@ -1,5 +1,5 @@
 //! Payment details a vendor contact gives in the vendor portal (#184,
-//! migration 0081).
+//! migration 0083).
 //!
 //! The vendor's own reads and writes are methods on [`PortalScope`], like
 //! every portal read: each binds the company and the vendor in its SQL. The
