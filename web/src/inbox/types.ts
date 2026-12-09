@@ -9,6 +9,7 @@ export interface Bill {
   invoice_date: string;
   due_date: string | null;
   amount_cents: number;
+  currency?: string;
   memo: string | null;
   state: string;
 }

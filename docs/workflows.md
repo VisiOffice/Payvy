@@ -59,3 +59,7 @@ services, or containers where credits arrive during the period):
   - `bill.release` refuses a bill in `waiting_until` with a conflict naming its
     status (`check_pay_step`), matching `wait_for` and `hold` (there is no
     bypass or override around workflow wait steps).
+
+## Currency
+
+Approval thresholds (`min_amount_cents`) and auto-pay limits are USD amounts. They apply only to USD bills: a bill in another currency never skips an approval for being small and never pays automatically (it waits for a person at its pay step). See [bill-currencies.md](bill-currencies.md).

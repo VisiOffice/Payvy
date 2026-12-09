@@ -147,3 +147,7 @@ See [Remittance emails](notifications.md#remittance-emails-to-vendors) and
 The remote ledger needs a receipted bill-adjustment operation. Until it supports
 one, the credited amount stays open there and the bill history reports the refusal.
 The required contract is in [Posting to the ledger](ledger.md#not-done).
+
+## Currency
+
+A credit memo has a currency (`credit.create { currency }`, default USD) and only pays down bills in that same currency. `credit.apply` refuses a bill in another currency, and a bill's payable amount only nets credits that share its currency. See [bill-currencies.md](bill-currencies.md).

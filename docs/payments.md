@@ -695,7 +695,7 @@ a bill paid when one plainly pays it. See [cards.md](cards.md).
 
 ## Not yet
 
-- Bills in other currencies, and Wise and Airwallex for international payments.
+- Paying bills in other currencies (#216), and Wise for international payments. Bills already carry their currency; no provider pays a non-USD bill yet — see [bill-currencies.md](bill-currencies.md).
 - Ramp and Brex.
 - Paying through Rho (its current API doesn't offer it to us), and stored
   Rho transaction sync for reconciliation matching.
