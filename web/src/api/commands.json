@@ -649,7 +649,7 @@
       "tier": "confirmed"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"proposal_id\"],\"properties\":{\"proposal_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"proposal_id\"],\"properties\":{\"proposal_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\"},\"notify_vendor\":{\"type\":\"boolean\",\"description\":\"Email the vendor's portal contacts and remittance address that its payment details changed (change_notice_to on the proposal lists them). Defaults to true.\"}}}",
       "name": "vendor.accept_payee",
       "permission": "pay",
       "person_only": true,

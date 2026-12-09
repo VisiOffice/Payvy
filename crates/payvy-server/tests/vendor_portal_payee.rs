@@ -543,6 +543,15 @@ async fn on_mercury_the_bank_asks_and_a_person_accepts() {
             .contains("already had on file")
     );
     let proposal = change["id"].as_str().unwrap().to_owned();
+    // The person accepting sees who the change email would go to.
+    let mut notice_to: Vec<&str> = change["change_notice_to"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    notice_to.sort();
+    assert_eq!(notice_to, ["ar@king.example", "sam@king.example"]);
 
     let pending = run(&w, &as_pat, "portal.payment_details", json!({}))
         .await
@@ -617,6 +626,48 @@ async fn on_mercury_the_bank_asks_and_a_person_accepts() {
     let submitted = events(&w, "vendor.portal_payment_details_submitted").await;
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0]["actor"], format!("vendor_contact:{pat}"));
+    w.db.drop().await;
+}
+
+#[tokio::test]
+async fn a_person_can_accept_without_emailing_the_vendor() {
+    let Some(w) = world().await else { return };
+    connect_mercury(&w).await;
+    let v = vendor(&w.db.state, &person("robert"), "King Environmental").await;
+    let pat = add_contact(&w, &v, "pat@king.example").await;
+    add_contact(&w, &v, "sam@king.example").await;
+    let as_pat = contact(&v, &pat);
+    run(&w, &as_pat, "portal.payment_details_invite", json!({}))
+        .await
+        .unwrap();
+    {
+        let mut b = w.fake.0.lock().unwrap();
+        let i = b.invites.get_mut("invite-1").unwrap();
+        i["status"] = json!("completed");
+        i["recipientId"] = json!(KING);
+    }
+    payment_worker::check_invites(&w.db.state).await.unwrap();
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    let change = &inbox["payee_changes"][0]["proposal"];
+    assert_eq!(change["change_notice_to"], json!(["sam@king.example"]));
+    let proposal = change["id"].as_str().unwrap().to_owned();
+
+    let before = w.sent.lock().unwrap().len();
+    run(
+        &w,
+        &person("robert"),
+        "vendor.accept_payee",
+        json!({ "proposal_id": proposal, "notify_vendor": false }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(w.sent.lock().unwrap().len(), before, "no email went out");
+    assert!(events(&w, "vendor.payment_change_notice").await.is_empty());
+    let accepted = events(&w, "vendor.payee_accepted").await;
+    assert_eq!(accepted[0]["payload"]["notify_vendor"], false);
     w.db.drop().await;
 }
 

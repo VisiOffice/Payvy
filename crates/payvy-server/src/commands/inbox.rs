@@ -74,7 +74,8 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     for p in open_payees {
         let vendor_name = name_of(&mut cx.tx, p.vendor_id).await?;
         let current = store::active_payee(&mut cx.tx, p.vendor_id).await?;
-        let proposal = super::bank::payee_view(cx, &p, &accepters);
+        let mut proposal = super::bank::payee_view(cx, &p, &accepters);
+        proposal["change_notice_to"] = json!(super::portal_payee::notice_recipients(cx, &p).await?);
         payees.push(json!({ "proposal": proposal, "vendor_name": vendor_name, "current": current,
             "is_current_connection": paying.as_ref().is_some_and(|c| c.id == p.connection_id),
             "current_is_current_connection": current.as_ref().is_some_and(|p| paying.as_ref().is_some_and(|c| c.id == p.connection_id)),

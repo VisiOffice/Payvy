@@ -807,6 +807,10 @@ export interface NachaBatchCancelInput {
 export interface VendorAcceptPayeeInput {
   proposal_id: string;
   reason?: string;
+  /**
+   * Email the vendor's portal contacts and remittance address that its payment details changed (change_notice_to on the proposal lists them). Defaults to true.
+   */
+  notify_vendor?: boolean;
 }
 
 export interface VendorDeclinePayeeInput {
