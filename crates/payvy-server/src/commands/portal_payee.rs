@@ -50,7 +50,7 @@ pub(crate) fn sealed_as(id: Uuid) -> String {
 /// How a vendor gives details now, from how the company pays.
 enum Way {
     BankInvite,
-    Held(BankConnection),
+    Held(Box<BankConnection>),
     Unavailable,
 }
 
@@ -77,7 +77,7 @@ async fn way(cx: &mut Cx<'_>) -> Result<Way, CommandError> {
             // details either: a person replaces it first.
             match store::airwallex::get(&mut cx.tx, c.id).await? {
                 Some(d) if d.beneficiaries_write == "refused" => Way::Unavailable,
-                _ => Way::Held(c),
+                _ => Way::Held(Box::new(c)),
             }
         }
         Provider::Mercury
