@@ -115,7 +115,7 @@ due date, labeled "due". It is never a date the company promises to pay.
 When the setting is off, the field is omitted.
 
 Printing the portal address on remittance emails is off by default
-(`portal_settings.show_address_on_remittances`, migration 0078). When it is
+(`portal_settings.show_address_on_remittances`, migration 0079). When it is
 on, and this server offers the portal, the remittance email ends with the
 sign-in address written out (`Your vendor portal: https://…/portal/sign-in`).
 The mail does not make that a link: there is no anchor. It is still not an
