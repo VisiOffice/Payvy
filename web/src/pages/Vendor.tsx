@@ -366,8 +366,8 @@ function CompanyVendorPage() {
               <Banner status="info" title={`Ask ${vendor.name} for their bank details`}
                 description={`Send ${vendor.email ?? 'the vendor'} an invite below to enter their own bank details, or link a recipient you already have in your bank. Payvy never asks for account numbers in a request.`} />
             )}
-            <HStack gap={6} wrap="wrap" vAlign="start">
-              <VStack gap={3} width={420} maxWidth="100%">
+            <div className="payvy-vendor-payment">
+              <VStack gap={3}>
                 <Heading level={2}>Paid to</Heading>
                 <Card>
                   <VStack gap={3}>
@@ -439,7 +439,8 @@ function CompanyVendorPage() {
                 </Card>
               </VStack>
 
-              <VStack gap={3} width={680} maxWidth="100%">
+              <VendorRemittance vendor={vendor} onChanged={loadVendor} />
+              <div className="payvy-vendor-payment-wide"><VStack gap={3}>
                 <Heading level={2}>Card on file</Heading>
                 <Card>
                   <VendorCardOnFile
@@ -456,10 +457,9 @@ function CompanyVendorPage() {
                     }}
                   />
                 </Card>
-              </VStack>
-              <VendorRemittance vendor={vendor} onChanged={loadVendor} />
-            </HStack>
-            <VendorAutoPayLimit vendorId={vendor.id} limit={detail.auto_pay_limit} onSaved={() => void loadVendor()} />
+              </VStack></div>
+              <div className="payvy-vendor-payment-wide"><VendorAutoPayLimit vendorId={vendor.id} limit={detail.auto_pay_limit} onSaved={() => void loadVendor()} /></div>
+            </div>
           </VStack>
         </div>
       )}

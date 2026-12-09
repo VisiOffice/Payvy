@@ -142,6 +142,11 @@ body { -webkit-font-smoothing: antialiased; }
   .payvy-section-heading { flex-wrap: wrap; }
   .payvy-workflow-summary { flex-direction: column; }
 }
+/* A vendor's payment settings: two equal columns, with the wider sections spanning both; one column when narrow. */
+.payvy-vendor-payment { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px 24px; align-items: start; }
+.payvy-vendor-payment > * { min-width: 0; }
+.payvy-vendor-payment-wide { grid-column: 1 / -1; }
+@media (max-width: 1000px) { .payvy-vendor-payment { grid-template-columns: minmax(0, 1fr); } }
 /* Keep the action column in reach inside the vendor's payment panel. */
 .payvy-card-table { min-width: 0; max-width: 100%; }
 /* Inside a padded card or dialog the table bleeds out by that padding, which would slide it under this wrapper's border. */

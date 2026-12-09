@@ -53,7 +53,7 @@ export function VendorRemittance({ vendor, onChanged }: { vendor: RemitVendor; o
   }
 
   return (
-    <VStack gap={3} width={420} maxWidth="100%">
+    <VStack gap={3}>
       <Heading level={2}>Remittance email</Heading>
       <Card>
         <VStack gap={3}>
