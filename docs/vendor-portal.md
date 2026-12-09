@@ -357,6 +357,81 @@ company and vendor names. It has no link.
 An id that is not this vendor's sent payment — another vendor's, another
 company's, a payment still pending, or one that does not exist — is not found,
 and those answers are the same.
+## Read-only API keys for vendors
+
+A signed-in vendor contact can make a read-only API key for the vendor's
+own systems — its accounts-receivable software or an agent — so they can
+check invoice and payment status without anyone signing in
+(`vendor_api_keys`, migration 0082).
+
+- **Who makes and revokes one.** In the portal, **API keys**
+  (`/portal/api-keys`) makes a key (`portal.key_create`), lists the vendor's
+  keys (`portal.key_list`) and revokes one (`portal.key_revoke`); any
+  signed-in contact of the vendor manages all of the vendor's keys. On the
+  company side the vendor page's Contacts tab lists the same keys
+  (`vendor.key_list`, anyone who can read the vendor, agents included) and a
+  person who can prepare revokes one (`vendor.key_revoke`, person-only, the
+  same people who can remove the contact). Nobody at the company makes a
+  key. Either side's revoke takes effect on the key's next call.
+- **The secret is shown once**, in the result of `portal.key_create`. Only
+  its SHA-256 hash is stored, like an agent key, and the secret and hash
+  never appear in a later result, an event, an error or a log. The key is
+  `pvk_<company id>_<secret>`: the company id is plain text so the key can
+  be looked up inside that company's row-level-security scope, and the
+  hash decides whether it is real.
+- **What it runs** is a list, `payvy_domain::commands::VENDOR_KEY_COMMANDS`:
+  `portal.whoami`, `portal.invoices`, `portal.invoice`, `portal.payments`,
+  `portal.payment` and `portal.payment_pdf` — what the portal shows of
+  invoices, payments and remittances, through the same commands, so the
+  same fields. Nothing else: no upload and no list of uploads, no key
+  management, no portal write, no company command. A portal command added
+  later reaches no key until it is added to the list, and a test holds
+  every entry to a read-tier portal command. The key is its own actor,
+  `vendor_key:<key id>` (`ActorKind::VendorKey`), with no company role;
+  `permissions::allowed` checks the list and `commands::run` refuses
+  anything that isn't a portal command before that. Every read goes through
+  the store's one door, here `portal::scope_for_key`, which binds the
+  company and the vendor and checks the key, its contact and the portal
+  switch again inside the read's own transaction: another vendor's invoice
+  or payment, another company's, and a missing id are the same not-found
+  answer.
+- **Where it works.** `Authorization: Bearer pvk_...` on
+  `POST /portal/api/commands/{name}` (no cookie and no `x-payvy-client`
+  header: it is not a cookie) and on MCP at `POST /mcp`, where `tools/list`
+  shows only those six tools. It is refused on every company route
+  (`/api/commands`, document files, NACHA downloads) before any lookup, and
+  on a server with no vendor portal configured. A company key or a portal
+  cookie never becomes a vendor key.
+- **It ends.** A key lasts until `expires_at`, at most a year after it is
+  made (a year when none is given). An expired or revoked key is refused
+  the same way as an unknown one. Removing the contact that made a key,
+  stopping that contact's portal access, or turning the company's portal
+  off revokes its keys in the same transaction (`keys_revoked` on the
+  event). Giving access back or turning the portal on again revives none.
+  Creating a key takes the settings row and the contact's row first and
+  checks again, so a key is never created behind a revoke that could not
+  see it. A vendor has at most 20 live keys and makes at most 40 in 24 hours,
+  revoked ones included.
+- **What the vendor sees about a key** is its name, dates, last use, whether
+  it is revoked, and whether this contact made it. Who at the company
+  revoked it, and any acting name or other contact's id, is not included.
+- **Use is on the record, once an hour.** The first read a key completes
+  with a command in any hour appends `vendor_api_key.used` on the vendor,
+  under the key's actor, naming the key and the command, in the read's own
+  transaction. Further reads with that command in the hour add nothing, so
+  a system that polls cannot fill the company's events or nudge its
+  webhooks at will: at most six events an hour per key. A read that is
+  refused or finds nothing leaves no event. The key's `last_used_at` is
+  set whenever it authenticates, and lists show it. These events are not in
+  the vendor page's portal activity; they are in `event.list`, and an
+  outgoing webhook subscribed to every kind is nudged by them.
+- **Rate limit.** 600 calls per key per 15 minutes, in the server's memory
+  like the OAuth limits (so per server process); past it the answer is
+  `429 rate_limited`.
+- **Events.** Creating and revoking are writes: each emits
+  `vendor_api_key.created` or `vendor_api_key.revoked` on the vendor in the
+  same transaction, naming the key by id and never the secret, and a revoke
+  that changes nothing (already revoked) is an error.
 
 ## Messages
 

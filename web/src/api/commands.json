@@ -321,6 +321,46 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "portal.key_list",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: this vendor's read-only API keys: id, name, who made it, when, when it expires, when it was last used and whether it is revoked. Never the key itself or its hash. A signed-in vendor contact sees them; a vendor API key cannot.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80,\"description\":\"What the key is for, e.g. acme-ar-agent\"},\"expires_at\":{\"type\":[\"string\",\"null\"],\"format\":\"date-time\",\"description\":\"When the key stops working: in the future, at most a year from now. Omit for one year from now.\"}}}",
+      "name": "portal.key_create",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: make a read-only API key for this vendor's own systems (its accounts-receivable software or agent). It runs only portal.whoami, portal.invoices, portal.invoice, portal.payments, portal.payment and portal.payment_pdf, over REST (POST /portal/api/commands/{name}) and MCP (/mcp), for this one vendor of this one company, and writes nothing. The key is in this result only; Payvy keeps a hash. Removing the contact that made it, stopping their portal access, or turning the portal off revokes it. expires_at is optional and at most a year away; without it the key lasts a year. A vendor has at most 20 live keys.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "portal.key_revoke",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: revoke one of this vendor's read-only API keys: its next call is refused. What it read stays on the record. Only a signed-in vendor contact revokes here; a vendor API key cannot revoke itself or another key.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.key_list",
+      "permission": "read",
+      "person_only": false,
+      "summary": "A vendor's read-only API keys as the company sees them: id, name, the contact that made it, when, when it expires, when it was last used and whether it is revoked. Never the key itself or its hash.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "vendor.key_revoke",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Revoke a vendor's read-only API key from the company side: its next call is refused. What it read stays on the record. The vendor can make another in the portal.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
       "name": "notification.queue",
       "permission": "admin",

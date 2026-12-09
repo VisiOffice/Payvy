@@ -70,6 +70,9 @@ pub struct Actor {
     /// Set only for a vendor contact signed in to the vendor portal: the
     /// vendor and contact its session carries (`ActorKind::VendorContact`).
     pub portal: Option<PortalAccess>,
+    /// Set when this caller authenticated with a vendor API key row
+    /// (`vendor_api_keys`), never with an `api_keys` row.
+    pub vendor_key_id: Option<Uuid>,
 }
 
 /// What a vendor contact's portal session carries besides its company.
@@ -92,6 +95,7 @@ impl Actor {
             scopes: None,
             sso_connection_id: None,
             portal: None,
+            vendor_key_id: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl Actor {
             scopes: None,
             sso_connection_id: None,
             portal: None,
+            vendor_key_id: None,
         }
     }
 
@@ -120,6 +125,7 @@ impl Actor {
             scopes: None,
             sso_connection_id: None,
             portal: None,
+            vendor_key_id: None,
         }
     }
 
@@ -140,6 +146,7 @@ impl Actor {
             scopes: Some(scopes),
             sso_connection_id: None,
             portal: None,
+            vendor_key_id: None,
         }
     }
 
@@ -160,6 +167,28 @@ impl Actor {
                 vendor_id,
                 contact_id,
             }),
+            vendor_key_id: None,
+        }
+    }
+
+    /// A vendor's read-only API key. It runs only read-only `portal.*`
+    /// commands (`permissions::allowed`), and every portal read re-checks
+    /// the key through `payvy_store::portal::scope_for_key`.
+    pub fn vendor_key(org_id: Uuid, vendor_id: Uuid, contact_id: Uuid, key_id: Uuid) -> Self {
+        Self {
+            org_id,
+            name: payvy_store::vendor_api_keys::key_actor_name(key_id),
+            kind: ActorKind::VendorKey,
+            bootstrap: false,
+            key_id: None,
+            connection_id: None,
+            scopes: None,
+            sso_connection_id: None,
+            portal: Some(PortalAccess {
+                vendor_id,
+                contact_id,
+            }),
+            vendor_key_id: Some(key_id),
         }
     }
 
@@ -256,6 +285,8 @@ pub struct AppState {
     /// vendors upload through the portal go to the inbox unscanned, like
     /// every other upload.
     pub scanner: Option<Arc<scan::Scanner>>,
+    /// Per-key sliding-window rate limiter for vendor API keys.
+    pub vendor_key_limiter: Arc<oauth::RateLimiter>,
 }
 
 /// Paying through the customer's bank: the key bank tokens are sealed with,
@@ -396,6 +427,7 @@ impl AppState {
             txt_resolver: Arc::new(dns::SystemTxtResolver),
             portal: None,
             scanner: None,
+            vendor_key_limiter: Arc::new(oauth::RateLimiter::default()),
         }
     }
 
@@ -515,6 +547,78 @@ pub fn new_api_key() -> anyhow::Result<(String, String)> {
 
 pub fn hash_key(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+/// A new vendor API key and the hash that gets stored. The key carries its
+/// company id (`pvk_<org>_<secret>`) so authentication can open that
+/// company's row-level-security scope; the secret is shown once.
+pub fn new_vendor_api_key(org_id: Uuid) -> anyhow::Result<(String, String)> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+    let key = format!("pvk_{org_id}_{}", hex::encode(bytes));
+    let hash = hash_key(&key);
+    Ok((key, hash))
+}
+
+/// The company a vendor API key claims, from its plain-text prefix. The
+/// hash lookup inside that company's scope decides whether it is real.
+pub fn vendor_key_org(token: &str) -> Option<Uuid> {
+    let rest = token.strip_prefix("pvk_")?;
+    let (org, secret) = rest.split_once('_')?;
+    if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    org.parse().ok()
+}
+
+/// Vendor API keys may make at most this many authenticated calls in the
+/// limiter's 15-minute window.
+pub const VENDOR_KEY_LIMIT: usize = 600;
+
+pub(crate) enum VendorKeyLookup {
+    Actor(Actor),
+    RateLimited,
+    Refused,
+}
+
+/// Authenticates a presented vendor API key: hash lookup in the company's
+/// scope, then the per-key rate limit. Called only by the portal's command
+/// route and `/mcp`, never by the company's routes.
+pub(crate) async fn actor_for_vendor_key(state: &AppState, token: &str) -> VendorKeyLookup {
+    // A server with no vendor portal has no vendor keys either, on any route.
+    if state.portal.is_none() {
+        return VendorKeyLookup::Refused;
+    }
+    let Some(org) = vendor_key_org(token) else {
+        return VendorKeyLookup::Refused;
+    };
+    let now = (state.clock)();
+    match state
+        .store
+        .actor_for_vendor_key_hash(org, &hash_key(token), now)
+        .await
+    {
+        Ok(Some(auth)) => {
+            if !state.vendor_key_limiter.check(
+                &format!("vendor_key:{}", auth.key_id),
+                now,
+                VENDOR_KEY_LIMIT,
+            ) {
+                return VendorKeyLookup::RateLimited;
+            }
+            VendorKeyLookup::Actor(Actor::vendor_key(
+                org,
+                auth.vendor_id,
+                auth.contact_id,
+                auth.key_id,
+            ))
+        }
+        Ok(None) => VendorKeyLookup::Refused,
+        Err(e) => {
+            tracing::error!("vendor api key lookup: {e:#}");
+            VendorKeyLookup::Refused
+        }
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -697,6 +801,22 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
     let Some(token) = given else {
         return mcp_unauthorized(&state);
     };
+    if crate::vendor_key_org(&token).is_some() {
+        return match crate::actor_for_vendor_key(&state, &token).await {
+            crate::VendorKeyLookup::Actor(actor) => {
+                req.extensions_mut().insert(actor);
+                next.run(req).await
+            }
+            crate::VendorKeyLookup::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": { "code": "rate_limited", "message": "Too many requests with this vendor API key. Wait a few minutes and try again." }
+                })),
+            )
+                .into_response(),
+            crate::VendorKeyLookup::Refused => mcp_unauthorized(&state),
+        };
+    }
     let actor = if state.is_admin_key(&token) {
         Some(Actor::administrator(payvy_store::DEFAULT_ORG, "admin"))
     } else {
@@ -712,6 +832,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
                 scopes: None,
                 sso_connection_id: None,
                 portal: None,
+                vendor_key_id: None,
             }),
             Ok(None) if state.auth.is_some() => {
                 let now = (state.clock)();
@@ -778,6 +899,18 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
         )
             .into_response();
     }
+    // A vendor's key is nobody on the company's routes (commands, document
+    // files, NACHA downloads): it is refused here before any lookup, real
+    // or not, and works only on the portal's command route and `/mcp`.
+    if let Some(k) = &given
+        && crate::vendor_key_org(k).is_some()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": { "code": "unauthorized", "message": "missing or wrong API key" } })),
+        )
+            .into_response();
+    }
     let actor = match given {
         Some(k) if state.is_admin_key(&k) => {
             Some(Actor::administrator(payvy_store::DEFAULT_ORG, "admin"))
@@ -793,6 +926,7 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 scopes: None,
                 sso_connection_id: None,
                 portal: None,
+                vendor_key_id: None,
             }),
             Err(e) => {
                 tracing::error!("api key lookup: {e:#}");

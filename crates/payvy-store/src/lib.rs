@@ -43,6 +43,7 @@ mod reader_keys;
 pub mod requests;
 mod roles;
 pub mod sso;
+pub mod vendor_api_keys;
 pub mod vendor_documents;
 pub mod webhooks;
 pub use notifications::*;
@@ -73,6 +74,9 @@ pub enum ActorKind {
     /// A vendor's contact, signed in to the vendor portal. Runs only
     /// `portal.*` commands, and only for its own vendor.
     VendorContact,
+    /// A vendor's read-only API key. Runs only read-only `portal.*`
+    /// commands, and only for its own vendor.
+    VendorKey,
 }
 
 impl ActorKind {
@@ -81,6 +85,7 @@ impl ActorKind {
             ActorKind::Person => "person",
             ActorKind::Agent => "agent",
             ActorKind::VendorContact => "vendor_contact",
+            ActorKind::VendorKey => "vendor_key",
         }
     }
 }

@@ -91,6 +91,7 @@ export function Frame({
             </HStack>
           </div>
           <HStack gap={3} vAlign="center">
+            <Link href="/portal/api-keys">API keys</Link>
             <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
           </HStack>
         </HStack>

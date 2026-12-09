@@ -118,9 +118,15 @@ pub async fn set_settings(
     Ok(())
 }
 
-/// Ends every portal session and revokes every unused link of the company
-/// (the portal was turned off). Returns (sessions, links).
-pub async fn end_all(tx: &mut Tx, org: Uuid, now: DateTime<Utc>) -> anyhow::Result<(u64, u64)> {
+/// Ends every portal session, revokes every unused link and every vendor
+/// API key of the company (the portal was turned off). Returns (sessions,
+/// links, keys).
+pub async fn end_all(
+    tx: &mut Tx,
+    org: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(u64, u64, u64)> {
+    let keys = crate::vendor_api_keys::revoke_all_keys(tx, org, "portal_off", now).await?;
     let sessions = sqlx::query(
         "UPDATE portal_sessions SET ended_at = $2 WHERE org_id = $1 AND ended_at IS NULL AND expires_at > $2",
     )
@@ -138,7 +144,7 @@ pub async fn end_all(tx: &mut Tx, org: Uuid, now: DateTime<Utc>) -> anyhow::Resu
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    Ok((sessions, links))
+    Ok((sessions, links, keys))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -301,15 +307,20 @@ async fn add_route(tx: &mut Tx, org: Uuid, contact: Uuid, email_hash: &str) -> a
 pub struct Ended {
     pub sessions_ended: u64,
     pub links_revoked: u64,
+    pub keys_revoked: u64,
 }
 
-/// Ends a contact's sessions, revokes its unused links and drops its route.
+/// Ends a contact's sessions, revokes its unused links and its vendor API
+/// keys, and drops its route.
 async fn cut_off(
     tx: &mut Tx,
     org: Uuid,
     contact: Uuid,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Ended> {
+    let keys_revoked =
+        crate::vendor_api_keys::revoke_keys_of_contact(tx, org, contact, "contact_cut_off", now)
+            .await?;
     sqlx::query("DELETE FROM portal_contact_routes WHERE contact_id = $1 AND org_id = $2")
         .bind(contact)
         .bind(org)
@@ -338,6 +349,7 @@ async fn cut_off(
     Ok(Ended {
         sessions_ended,
         links_revoked,
+        keys_revoked,
     })
 }
 
@@ -469,6 +481,43 @@ pub async fn scope(
     .bind(org)
     .bind(vendor)
     .bind(contact)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(ok.then_some(PortalScope {
+        org_id: org,
+        vendor_id: vendor,
+        contact_id: contact,
+    }))
+}
+
+/// The same door for a vendor API key: the key is live (not revoked, not
+/// expired), belongs to this vendor of this company, its contact is live
+/// with portal access, and the company's portal is on.
+pub async fn scope_for_key(
+    tx: &mut Tx,
+    org: Uuid,
+    vendor: Uuid,
+    contact: Uuid,
+    key: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<PortalScope>> {
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM vendor_api_keys k
+              JOIN vendor_contacts c
+                ON c.id = k.contact_id AND c.org_id = k.org_id AND c.vendor_id = k.vendor_id
+              JOIN vendors v ON v.id = k.vendor_id AND v.org_id = k.org_id
+              JOIN portal_settings s ON s.org_id = k.org_id
+             WHERE k.org_id = $1 AND k.vendor_id = $2 AND k.contact_id = $3 AND k.id = $4
+               AND k.revoked_at IS NULL
+               AND (k.expires_at IS NULL OR k.expires_at > $5)
+               AND c.removed_at IS NULL AND c.portal_access AND s.enabled)",
+    )
+    .bind(org)
+    .bind(vendor)
+    .bind(contact)
+    .bind(key)
+    .bind(now)
     .fetch_one(&mut **tx)
     .await?;
     Ok(ok.then_some(PortalScope {

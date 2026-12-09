@@ -43,8 +43,20 @@ interface Data {
   activity: PortalEvent[];
 }
 
+interface VendorKey {
+  id: string;
+  contact_id: string;
+  name: string;
+  created_at: string;
+  created_by: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const when = (at: string) => new Date(at).toLocaleString();
+const day = (at: string) => new Date(at).toLocaleDateString();
 
 const ACTIVITY: Record<string, string> = {
   'vendor.contact_added': 'added a contact',
@@ -54,7 +66,83 @@ const ACTIVITY: Record<string, string> = {
   'portal.signed_in': 'signed in to the portal',
   'portal.signed_out': 'signed out of the portal',
   'portal.uploaded': 'uploaded an invoice',
+  'vendor_api_key.created': 'created a read-only API key',
+  'vendor_api_key.revoked': 'revoked a read-only API key',
 };
+
+function VendorApiKeys({ vendorId, contacts }: { vendorId: string; contacts: Contact[] }) {
+  const [keys, setKeys] = useState<VendorKey[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const load = useCallback(async () => {
+    try {
+      setKeys((await run<{ keys: VendorKey[] }>('vendor.key_list', { vendor_id: vendorId })).result.keys);
+    } catch {
+      setKeys(null);
+    }
+  }, [vendorId]);
+  // The contacts are reloaded after every change on this page, and removing
+  // a contact or stopping its access revokes its keys: load again with them.
+  useEffect(() => {
+    void load();
+  }, [load, contacts]);
+  // Nothing to say until a vendor has made one: keys are made in the portal.
+  if (keys === null || keys.length === 0) return null;
+  return (
+    <VStack gap={2}>
+      <Heading level={3}>API keys</Heading>
+      <Text type="supporting">
+        Read-only keys this vendor made in the portal so its own software can check invoice and payment status. A key
+        reads only what the vendor sees in the portal. Revoking one stops it at once; the vendor can make another.
+      </Text>
+      {keys.map((key) => {
+        const by = contacts.find((c) => c.id === key.contact_id)?.name;
+        return (
+          <HStack key={key.id} gap={3} vAlign="center">
+            <div style={{ flex: '1 1 0', minWidth: 0 }}>
+              <VStack gap={1}>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Text weight="semibold">{key.name}</Text>
+                  {key.revoked_at && <Badge label="Revoked" variant="neutral" />}
+                </HStack>
+                <Text type="supporting">
+                  {`Created ${day(key.created_at)}`}
+                  {by ? ` by ${by}` : ''}
+                  {key.revoked_at
+                    ? ` · revoked ${when(key.revoked_at)}`
+                    : `${key.expires_at ? ` · expires ${day(key.expires_at)}` : ''}${key.last_used_at ? ` · last used ${when(key.last_used_at)}` : ' · never used'}`}
+                </Text>
+              </VStack>
+            </div>
+            {!key.revoked_at && (
+              <Allowed command="vendor.key_revoke">
+                <Button
+                  label="Revoke"
+                  aria-label={`Revoke key ${key.name}`}
+                  variant="ghost"
+                  size="sm"
+                  isDisabled={busy}
+                  clickAction={async () => {
+                    setBusy(true);
+                    try {
+                      await run('vendor.key_revoke', { id: key.id });
+                      toast({ body: `Key ${key.name} revoked` });
+                      await load();
+                    } catch (e) {
+                      toast({ body: message(e), type: 'error' });
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                />
+              </Allowed>
+            )}
+          </HStack>
+        );
+      })}
+    </VStack>
+  );
+}
 
 export function VendorContacts({ vendorId }: { vendorId: string }) {
   const [data, setData] = useState<Data | null>(null);
@@ -186,6 +274,7 @@ export function VendorContacts({ vendorId }: { vendorId: string }) {
           </form>
         </Card>
       </Allowed>
+      <VendorApiKeys vendorId={vendorId} contacts={data.contacts} />
       {data.activity.length > 0 && (
         <VStack gap={2}>
           <Heading level={3}>Portal activity</Heading>
