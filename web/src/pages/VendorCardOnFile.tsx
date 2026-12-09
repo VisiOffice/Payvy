@@ -236,20 +236,24 @@ export function VendorCardOnFile({
           <ul>{k.pos.map(po => <li key={po.po_id}>{[po.po_number, po.service_address].filter(Boolean).join(' · ')}</li>)}</ul>
         </details> },
     { key: 'funding', header: 'Funding', width: proportional(3, { minWidth: 0 }), renderCell: k => (
-      <VStack gap={0}>
-        <Text>{cardFunding[k.funding ?? 'open'].name}</Text>
-        <Text type="supporting">{cardFunding[k.funding ?? 'open'].description}</Text>
-        {k.target && <Button size="sm" variant="ghost" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}
-          onClick={() => { setShowAll(false); setLimits(k.id); }} />}
-        {k.limit_pending && <Text type="supporting">Update pending</Text>}
-        {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
-        {can('vendor.card_set_funding') && <Button label="Change" size="sm" variant="ghost" isDisabled={busy} onClick={() => void reviewFunding(k)} />}
+      <VStack gap={1}>
+        <VStack gap={0}>
+          <Text>{cardFunding[k.funding ?? 'open'].name}</Text>
+          <Text type="supporting">{cardFunding[k.funding ?? 'open'].description}</Text>
+          {k.limit_pending && <Text type="supporting">Update pending</Text>}
+          {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
+        </VStack>
+        <HStack gap={1} wrap="wrap">
+          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}
+            onClick={() => { setShowAll(false); setLimits(k.id); }} />}
+          {can('vendor.card_set_funding') && <Button label="Change" size="sm" variant="secondary" isDisabled={busy} onClick={() => void reviewFunding(k)} />}
+        </HStack>
       </VStack>) },
     { key: 'linked', header: 'Linked', width: proportional(2, { minWidth: 0 }), renderCell: k =>
       <VStack gap={0}><Text>{k.linked_by}</Text><Text type="supporting">{date(k.linked_at)}</Text></VStack> },
     { key: 'charges_from', header: 'Match charges from', width: proportional(2, { minWidth: 0 }),
       renderCell: k => date(k.charges_from) },
-    { key: 'actions', header: '', width: pixel(64), renderCell: k => {
+    { key: 'actions', header: '', width: pixel(72), renderCell: k => {
       const items = [
         ...(can('vendor.card_set_funding') ? [{label: 'Change funding…', onClick: () => void reviewFunding(k)}] : []),
         ...(can('vendor.card_set_pos') ? [{label: 'Change scope…', onClick: () => {
@@ -358,14 +362,18 @@ export function VendorCardOnFile({
           <Table density="compact" columns={columns.filter(c => c.key !== 'linked' && c.key !== 'charges_from')}
             data={cardsOnFile.slice(-5)} idKey="id" />
         </div>
-        <Button label={cardsOnFile.length > 5 ? `View all ${cardsOnFile.length} cards` : 'View all cards'}
-          variant="ghost" size="sm" isDisabled={busy} onClick={() => setShowAll(true)} />
+        <HStack>
+          <Button label={cardsOnFile.length > 5 ? `View all ${cardsOnFile.length} cards` : 'View all cards'}
+            variant="secondary" size="sm" isDisabled={busy} onClick={() => setShowAll(true)} />
+        </HStack>
       </>}
       {showAll && <Dialog isOpen onOpenChange={setShowAll} width={1000} purpose="info">
         <DialogHeader title="All cards on file" onOpenChange={setShowAll} />
-        <div className="payvy-table payvy-grid payvy-card-table payvy-card-table-full">
-          <Table density="compact" columns={fullColumns} data={cardsOnFile} idKey="id" />
-        </div>
+        <VStack padding={3}>
+          <div className="payvy-table payvy-grid payvy-card-table payvy-card-table-full">
+            <Table density="compact" columns={fullColumns} data={cardsOnFile} idKey="id" />
+          </div>
+        </VStack>
       </Dialog>}
       {limitCard?.target && <Dialog isOpen onOpenChange={open => !open && setLimits(null)} purpose="form">
         <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
