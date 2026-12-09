@@ -207,17 +207,20 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let payees = store::vendor_payees(&mut cx.tx, v.id).await?;
     let accepters = super::bank::payee_accepters(cx).await?;
     let current_bank = store::live_paying_connection(&mut cx.tx).await?;
-    let payees: Vec<Value> = payees
-        .into_iter()
-        .map(|p| {
-            let is_current = current_bank
-                .as_ref()
-                .is_some_and(|c| c.id == p.connection_id);
-            let mut value = super::bank::payee_view(cx, &p, &accepters);
-            value["is_current_connection"] = json!(is_current);
-            value
-        })
-        .collect();
+    let mut payee_views: Vec<Value> = Vec::with_capacity(payees.len());
+    for p in payees {
+        let is_current = current_bank
+            .as_ref()
+            .is_some_and(|c| c.id == p.connection_id);
+        let mut value = super::bank::payee_view(cx, &p, &accepters);
+        value["is_current_connection"] = json!(is_current);
+        if p.status == "proposed" {
+            value["change_notice_to"] =
+                json!(super::portal_payee::notice_recipients(cx, &p).await?);
+        }
+        payee_views.push(value);
+    }
+    let payees = payee_views;
     let card = super::cards::on_file(cx, v.id).await?;
     let (od_count, od_total) = store::open_dispute_totals(&mut cx.tx, v.id).await?;
     let open_disputes = json!({ "count": od_count, "total_cents": od_total });

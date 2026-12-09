@@ -17,6 +17,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { Page } from '../Page';
 import { run } from '../api/client';
+import { ChangeNoticeCheckbox } from '../inbox/ChangeNotice';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill, type BillItem, type Inbox as InboxData, type PayeeChange, type WorkflowProposal } from '../inbox/types';
@@ -214,9 +215,9 @@ export function Inbox() {
               key={c.proposal.id}
               change={c}
               names={names}
-              onAccept={() =>
+              onAccept={(notify) =>
                 act(
-                  () => run('vendor.accept_payee', { proposal_id: c.proposal.id }),
+                  () => run('vendor.accept_payee', { proposal_id: c.proposal.id, notify_vendor: notify }),
                   `${c.vendor_name} will be paid to ${c.proposal.recipient_name} ${c.proposal.destination}`,
                 )
               }
@@ -500,12 +501,13 @@ function PayeeCard({
 }: {
   change: PayeeChange;
   names: Names;
-  onAccept: () => Promise<void>;
+  onAccept: (notify: boolean) => Promise<void>;
   onDecline: () => void;
 }) {
   const p = change.proposal;
   const cur = change.current;
   const canAccept = p.can_accept !== false;
+  const [notify, setNotify] = useState(true);
   return (
     <Card>
       <VStack gap={3}>
@@ -531,9 +533,10 @@ function PayeeCard({
           />
         )}
         {!canAccept && p.accept_refusal && <Text type="supporting">{p.accept_refusal}</Text>}
+        {canAccept && change.is_current_connection && <ChangeNoticeCheckbox to={p.change_notice_to} value={notify} onChange={setNotify} />}
         <HStack gap={2} hAlign="end">
           <Button label="Decline" variant="ghost" onClick={onDecline} />
-          {canAccept && <Button label="Accept" variant="primary" isDisabled={!change.is_current_connection} clickAction={onAccept} />}
+          {canAccept && <Button label="Accept" variant="primary" isDisabled={!change.is_current_connection} clickAction={() => onAccept(notify)} />}
         </HStack>
       </VStack>
     </Card>

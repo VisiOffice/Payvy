@@ -1346,6 +1346,9 @@ pub async fn create_recipient(
 pub struct DecidePayee {
     proposal_id: Uuid,
     reason: Option<String>,
+    /// Accepting only: email the vendor that its payment details changed.
+    /// On unless set to false.
+    notify_vendor: Option<bool>,
 }
 
 pub async fn decide_payee(
@@ -1418,12 +1421,14 @@ pub async fn decide_payee(
             "method": p.method, "destination": p.destination, "origin": p.origin(),
             "replaced": if accept { previous.map(|x| json!({ "recipient_name": x.recipient_name, "method": x.method, "destination": x.destination })) } else { None },
             "reason": text(input.reason) });
+    let notify = input.notify_vendor.unwrap_or(true);
     if accept {
         event["sole_approver"] = json!(sole_approver);
+        event["notify_vendor"] = json!(notify);
     }
     cx.emit(kind, p.vendor_id, event).await?;
     if accept {
-        super::portal_payee::accepted(cx, &p).await?;
+        super::portal_payee::accepted(cx, &p, notify).await?;
     }
     let payees: Vec<Value> = store::vendor_payees(&mut cx.tx, p.vendor_id)
         .await?

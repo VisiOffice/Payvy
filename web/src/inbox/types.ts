@@ -41,6 +41,7 @@ export interface Payee {
   origin: string;
   can_accept?: boolean;
   sole_approver?: boolean;
+  change_notice_to?: string[];
   accept_refusal?: string;
   /** The vendor gave these details in the vendor portal (#184). */
   from_vendor_portal?: boolean;

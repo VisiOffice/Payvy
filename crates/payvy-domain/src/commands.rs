@@ -705,7 +705,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["proposal_id"],"properties":{"proposal_id":{"type":"string","format":"uuid"},"reason":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["proposal_id"],"properties":{"proposal_id":{"type":"string","format":"uuid"},"reason":{"type":"string"},"notify_vendor":{"type":"boolean","description":"Email the vendor's portal contacts and remittance address that its payment details changed (change_notice_to on the proposal lists them). Defaults to true."}}}"#,
     },
     CommandSpec {
         name: "vendor.decline_payee",

@@ -25,7 +25,8 @@
 //! Every portal read and write goes through the vendor contact's scope
 //! (`portal_commands::enter`). Submissions are limited per vendor per day.
 //! When a person accepts any payee, the vendor's other portal contacts and
-//! its remittance address are told, with no link ([`accepted`]).
+//! its remittance address are told, with no link ([`accepted`]), unless the
+//! person unticks "Email the vendor" when accepting.
 
 use std::collections::BTreeMap;
 
@@ -439,9 +440,14 @@ pub(super) async fn decline(cx: &mut Cx<'_>, input: Decline) -> Result<Value, Co
 /// After a person accepts payee `p` (in `vendor.accept_payee`'s
 /// transaction): closes held portal details with the same fingerprint as
 /// accepted, and tells the vendor's other portal contacts and its
-/// remittance address that its payment details changed. The mail goes out
-/// only after the commit, and carries no link.
-pub(crate) async fn accepted(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandError> {
+/// remittance address that its payment details changed, unless the person
+/// accepting unticked `notify`. The mail goes out only after the commit,
+/// and carries no link.
+pub(crate) async fn accepted(
+    cx: &mut Cx<'_>,
+    p: &store::Payee,
+    notify: bool,
+) -> Result<(), CommandError> {
     if let Some(fingerprint) = p.destination_fingerprint.as_deref()
         && let Some(id) = details::settle_held(
             &mut cx.tx,
@@ -461,15 +467,24 @@ pub(crate) async fn accepted(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), Co
         )
         .await?;
     }
-    change_notice(cx, p).await
+    if notify {
+        change_notice(cx, p).await?;
+    }
+    Ok(())
 }
 
-async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandError> {
+/// Who would hear that payee `p` was accepted: the vendor's portal
+/// contacts other than the one the details came from, and its remittance
+/// address. Empty when the portal is off.
+pub(crate) async fn notice_recipients(
+    cx: &mut Cx<'_>,
+    p: &store::Payee,
+) -> Result<Vec<String>, CommandError> {
     if cx.portal.is_none() || cx.auth.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if !store::portal::settings(&mut cx.tx, cx.org).await?.enabled {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // The contact the details came from already knows.
     let origin = p
@@ -491,6 +506,11 @@ async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandE
             to.push(remit);
         }
     }
+    Ok(to)
+}
+
+async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandError> {
+    let to = notice_recipients(cx, p).await?;
     if to.is_empty() {
         return Ok(());
     }
