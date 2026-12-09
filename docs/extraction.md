@@ -175,3 +175,7 @@ document and its expected answer to `fixtures/invoices/make.py` and run it.
   `again: true`, or enter the bill from the draft yourself).
 - Multi-page statements split into their invoices, and currencies other than US dollars.
 - Learning a vendor's layout from corrections. The corrections are recorded, so this can come later.
+
+## Currency
+
+The reader keeps the invoice's printed currency (ISO 4217). Amounts are converted to integer minor units with that currency's exponent — JPY totals stay whole yen, KWD keeps three decimals — and the suggested `bill_input` carries the currency into `bill.create`. An unknown code fails the `currency` check. See [bill-currencies.md](bill-currencies.md).

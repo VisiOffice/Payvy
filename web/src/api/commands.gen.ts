@@ -830,6 +830,10 @@ export interface CreditCreateInput {
   credit_number: string;
   credit_date: string;
   amount_cents: number;
+  /**
+   * ISO 4217 currency of amount_cents (minor units for that currency); defaults to USD
+   */
+  currency?: string;
   names_invoice_number?: string;
   /**
    * Source memo. Files an inbox document when its reading shows no visible invoice and every listed memo has a live credit from the document.
@@ -875,6 +879,10 @@ export interface BillCreateInput {
    */
   due_date?: string;
   amount_cents: number;
+  /**
+   * ISO 4217 currency of amount_cents, in minor units for that currency (JPY has no decimals, KWD has 3); defaults to USD, or to the extraction/review currency when entered from a reading
+   */
+  currency?: string;
   memo?: string;
   /**
    * Your own id for this bill (a PO or order number), so other systems can signal it
@@ -1146,6 +1154,10 @@ export interface PoConfigureInput {
 export interface PoCreateInput {
   vendor_id: string;
   po_number: string;
+  /**
+   * ISO 4217 currency of authorized amounts; defaults to USD. A bill only matches purchase orders in its own currency.
+   */
+  currency?: string;
   owner?: string;
   authorized_cents?: number;
   service_address?: string;
@@ -1340,6 +1352,10 @@ export interface PoSourceRemoveVendorsInput {
 export interface PoImportInput {
   vendor_id: string;
   po_number: string;
+  /**
+   * ISO 4217 currency of authorized amounts; defaults to USD. A bill only matches purchase orders in its own currency.
+   */
+  currency?: string;
   owner?: string;
   authorized_cents?: number;
   opening_consumed_cents?: number;
@@ -3829,14 +3845,14 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "credit.create": { tier: "routine", personOnly: false, summary: "Record a vendor credit memo. A live credit with the same normalized number is refused." },
   "credit.get": { tier: "read", personOnly: false, summary: "Read a credit with its live applications and remaining balance." },
   "credit.list": { tier: "read", personOnly: false, summary: "List visible vendor credits. Open credits have a remaining balance and have not been voided." },
-  "credit.apply": { tier: "routine", personOnly: true, summary: "Apply a positive amount of a vendor credit to an open bill of that vendor, leaving at least one cent payable." },
+  "credit.apply": { tier: "routine", personOnly: true, summary: "Apply a positive amount of a vendor credit to an open bill of that vendor in the same currency, leaving at least one minor unit payable. A credit in another currency is refused." },
   "credit.unapply": { tier: "routine", personOnly: true, summary: "Remove one live application before release or payment and restore the bill’s payable amount." },
   "credit.void": { tier: "confirmed", personOnly: true, summary: "Void a credit with no live applications. A document filed with it moves to the earliest remaining live credit from that document, or returns to the inbox. Requires a reason and confirmation." },
-  "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill, optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
+  "bill.create": { tier: "routine", personOnly: false, summary: "Enter a bill in its ISO 4217 currency (default USD; amounts are integer minor units for that currency), optionally from an inbox document, or from some of its pages (pages): those are split into a new document filed with the bill, atomically, and the rest stays in the inbox. It follows the vendor's current workflow from now on. If this vendor already has a bill with the same invoice number (ignoring case, spaces, punctuation and leading zeros), the copy stacks on that bill instead of becoming a second payable one: same amount is a recorded resend, a different amount is a revision that blocks payment until a person accepts or rejects it. allow_duplicate instead makes a separate bill, and that choice is recorded." },
   "bill.attach_document": { tier: "routine", personOnly: false, summary: "File an inbox document beside a bill as supporting evidence. Its pages and readings stay separate from the approved invoice. Refused for void and rejected bills." },
   "bill.detach_document": { tier: "routine", personOnly: true, summary: "Return a supporting document to the inbox and record who removed it." },
   "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
-  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches; counts adds totals per workflow tab. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, waiting_until, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
+  "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches grouped by currency (total_by_currency; total_cents only when one currency); counts adds totals per workflow tab, also grouped by currency (tabs_by_currency). Each bill carries its currency. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, waiting_until, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can. visible_to_vendor is the public status and label the vendor portal shows for this bill." },
   "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },

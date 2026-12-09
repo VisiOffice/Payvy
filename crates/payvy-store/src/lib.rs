@@ -29,7 +29,7 @@ mod columns {
     macro_rules! bill_cols {
         () => {
             "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_key, b.invoice_date,
-    b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
+    b.due_date, b.amount_cents, b.currency, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
     b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
     b.po_reference, b.service_address, b.custom"
         };
@@ -54,7 +54,7 @@ use payvy_domain::Cents;
 use payvy_domain::bills::{Line, State};
 use payvy_domain::pages::PageRef;
 use payvy_domain::workflow::{Approval, Signal, Workflow};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -603,12 +603,22 @@ pub async fn set_vendor_remittance_mode(
     Ok(row.as_ref().map(vendor))
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OpenTotal {
+    pub currency: String,
+    pub count: i64,
+    pub total_cents: Cents,
+}
+
 #[derive(Debug, Serialize)]
 pub struct VendorSummary {
     #[serde(flatten)]
     pub vendor: Vendor,
     pub open_bills: i64,
     pub open_cents: Cents,
+    /// Open totals grouped by currency; `open_cents` is the USD total only
+    /// (kept for existing readers) and is never a cross-currency sum.
+    pub open_by_currency: Vec<OpenTotal>,
     /// True when the vendor has its own active workflow rather than the
     /// organization default.
     pub own_workflow: bool,
@@ -634,12 +644,14 @@ pub async fn list_vendors_filtered(
 ) -> anyhow::Result<Vec<VendorSummary>> {
     let rows = sqlx::query(
         "SELECT v.id, v.name, v.email, v.terms_days, v.remittance_email, v.remittance_mode, v.owner_actor, v.custom,
-                count(b.id) AS open_bills, coalesce(sum(b.amount_cents), 0)::bigint AS open_cents,
+                count(b.id) AS open_bills, coalesce(sum(b.amount_cents) FILTER (WHERE b.currency = 'USD'), 0)::bigint AS open_cents,
+                coalesce((SELECT jsonb_agg(x) FROM (SELECT b2.currency AS currency, count(*) AS count, sum(b2.amount_cents)::bigint AS total_cents FROM bills b2 WHERE b2.vendor_id = v.id AND b2.state = 'open' GROUP BY b2.currency ORDER BY b2.currency) x), '[]'::jsonb) AS open_by_currency,
                 EXISTS (SELECT 1 FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'active')
                     AS own_workflow,
                 (SELECT count(*) FROM workflows w WHERE w.vendor_id = v.id AND w.status = 'proposed')
                     AS workflow_proposals
          FROM vendors v LEFT JOIN bills b ON b.vendor_id = v.id AND b.state = 'open'
+         -- open_cents below is USD-only; see open_by_currency for the rest
          WHERE ($1::text IS NULL OR strpos(lower(v.name), lower($1)) > 0
                 OR strpos(lower(coalesce(v.email, '')), lower($1)) > 0
                 OR EXISTS (
@@ -668,6 +680,10 @@ pub async fn list_vendors_filtered(
             vendor: vendor(r),
             open_bills: r.get("open_bills"),
             open_cents: r.get("open_cents"),
+            open_by_currency: serde_json::from_value(
+                r.get::<serde_json::Value, _>("open_by_currency"),
+            )
+            .unwrap_or_default(),
             own_workflow: r.get("own_workflow"),
             workflow_proposals: r.get("workflow_proposals"),
         })
@@ -912,6 +928,8 @@ pub struct Bill {
     pub invoice_date: NaiveDate,
     pub due_date: Option<NaiveDate>,
     pub amount_cents: Cents,
+    /// ISO 4217 currency of `amount_cents` (minor units for that currency).
+    pub currency: String,
     pub memo: Option<String>,
     pub external_ref: Option<String>,
     pub state: State,
@@ -953,6 +971,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
         invoice_date: r.get("invoice_date"),
         due_date: r.get("due_date"),
         amount_cents: r.get("amount_cents"),
+        currency: r.get("currency"),
         memo: r.get("memo"),
         external_ref: r.get("external_ref"),
         state: State::parse(&state).ok_or_else(|| anyhow::anyhow!("unknown bill state {state}"))?,
@@ -982,6 +1001,7 @@ pub struct NewBill<'a> {
     pub invoice_date: NaiveDate,
     pub due_date: Option<NaiveDate>,
     pub amount_cents: Cents,
+    pub currency: &'a str,
     pub memo: Option<&'a str>,
     pub external_ref: Option<&'a str>,
     pub lines: &'a [Line],
@@ -1034,9 +1054,9 @@ pub async fn insert_bill(
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO bills (id, org_id, vendor_id, workflow_id, invoice_number, invoice_key, invoice_date, due_date,
-                            amount_cents, memo, external_ref, created_by, received_at, arrangement_id, policy_version_id,
+                            amount_cents, currency, memo, external_ref, created_by, received_at, arrangement_id, policy_version_id,
                             po_reference, service_address)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
     )
     .bind(id)
     .bind(org_id)
@@ -1047,6 +1067,7 @@ pub async fn insert_bill(
     .bind(new.invoice_date)
     .bind(new.due_date)
     .bind(new.amount_cents)
+    .bind(new.currency)
     .bind(new.memo)
     .bind(new.external_ref)
     .bind(new.created_by)
@@ -1166,9 +1187,9 @@ pub async fn open_vendor_bills_before(
     vendor_id: Uuid,
     before_date: NaiveDate,
     exclude_bill_id: Option<Uuid>,
-) -> anyhow::Result<Vec<(Uuid, String, i64)>> {
+) -> anyhow::Result<Vec<(Uuid, String, i64, String)>> {
     let rows = sqlx::query(
-        "SELECT id, invoice_number, amount_cents
+        "SELECT id, invoice_number, amount_cents, currency
          FROM bills
          WHERE vendor_id = $1
            AND state = 'open'
@@ -1183,7 +1204,14 @@ pub async fn open_vendor_bills_before(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|r| (r.get("id"), r.get("invoice_number"), r.get("amount_cents")))
+        .map(|r| {
+            (
+                r.get("id"),
+                r.get("invoice_number"),
+                r.get("amount_cents"),
+                r.get("currency"),
+            )
+        })
         .collect())
 }
 

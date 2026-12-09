@@ -581,3 +581,7 @@ Cover, matching and declaration pairing judge a bill by what it will pay (the pa
 ## Service sites
 
 A PO may name a vendor site explicitly or acquire one by its exact normalized street address. A missing address allows an exact, unique vendor reference. A bill derives its site from all its live allocations. A site provides context in match diagnoses and can flag missing, extra or unexpectedly priced invoices. Person-set policy can enforce bill findings through the existing override gate. [Recurring sites](sites.md)
+
+## Currency
+
+A purchase order has a currency (`po.create { currency }`, default USD). A bill only ever matches purchase orders in its own currency: automatic matching, located-hint checks, the not-matched diagnosis and `po.match_apply` all ignore or refuse the rest, so amounts are never compared across currencies. See [bill-currencies.md](bill-currencies.md).

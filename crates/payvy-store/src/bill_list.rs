@@ -122,11 +122,11 @@ pub async fn totals(
     f: &Filter,
     states: Option<&[String]>,
     open_ids: Option<&[Uuid]>,
-) -> anyhow::Result<Vec<(String, i64, i64)>> {
+) -> anyhow::Result<Vec<(String, String, i64, i64)>> {
     Ok(bind_filter!(
         sqlx::query_as(concat!(
             matching!(),
-            "SELECT state,count(*),sum(payable)::bigint FROM matches GROUP BY state"
+            "SELECT state,currency,count(*),sum(payable)::bigint FROM matches GROUP BY state,currency"
         )),
         f,
         states,

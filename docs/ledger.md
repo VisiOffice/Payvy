@@ -145,3 +145,7 @@ receipts.
   cutover. See `docs/visibooks-adapter.md` for the wire contract and
   the Allied brief for the rollout gates (statement reconciliation
   before any live Allied payment).
+
+## Currency
+
+A bill posts only into books in its own currency. Payvy holds no exchange rates and converts nothing, so a bill or payment whose currency differs from the connection's currency is refused (`currency`) instead of posting at a made-up rate; FX gain or loss arrives with multi-currency payments. See [bill-currencies.md](bill-currencies.md).

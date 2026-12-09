@@ -179,8 +179,11 @@ fn initial(ex: Option<&store::Extraction>) -> Review {
         })
         .collect();
     let tax = field("tax");
+    let seed_currency =
+        payvy_domain::currency::normalize(&field("currency")).unwrap_or_else(|| "USD".into());
     // No automatic claim about whether printed tax is already included.
-    let tax_basis = if tax.is_empty() || extraction::parse_money(&tax) == Ok(0) {
+    let tax_basis = if tax.is_empty() || extraction::parse_money_for(&seed_currency, &tax) == Ok(0)
+    {
         TaxBasis::Included
     } else {
         TaxBasis::Unknown
@@ -192,7 +195,10 @@ fn initial(ex: Option<&store::Extraction>) -> Review {
         invoice_date: field("invoice_date").parse().ok(),
         due_date: field("due_date").parse().ok(),
         total: field("total"),
-        currency: field("currency"),
+        currency: {
+            let c = field("currency");
+            if c.trim().is_empty() { "USD".into() } else { c }
+        },
         memo: if po.is_empty() {
             String::new()
         } else {

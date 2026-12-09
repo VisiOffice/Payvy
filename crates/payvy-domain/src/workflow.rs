@@ -345,6 +345,11 @@ pub struct PoPeriodEnd {
 #[derive(Debug, Clone)]
 pub struct Facts<'a> {
     pub amount_cents: Cents,
+    /// ISO 4217 currency of `amount_cents`/`payable_cents`. Approval
+    /// thresholds (`min_amount_cents`) and auto-pay limits are USD amounts:
+    /// they apply only to USD bills and are never applied to another
+    /// currency (no rate is guessed).
+    pub currency: String,
     pub received_at: DateTime<Utc>,
     pub approvals: &'a [Approval],
     pub signals: &'a [Signal],
@@ -591,7 +596,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                 require,
                 min_amount_cents,
             } => {
-                if let Some(min) = min_amount_cents
+                // USD thresholds never skip an approval for another currency.
+                if facts.currency == crate::currency::USD
+                    && let Some(min) = min_amount_cents
                     && facts.amount_cents < *min
                 {
                     steps.push(progress(StepState::Skipped {
@@ -753,6 +760,15 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                 }
                 None => {
                     status = Some(match release {
+                        Release::Auto if facts.currency != crate::currency::USD => {
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: Some(format!(
+                                    "Paying in {} is not supported yet; a person releases it to pay outside Payvy",
+                                    facts.currency
+                                )),
+                            }
+                        }
                         Release::Auto if facts.credited.is_some() => Status::AwaitingRelease {
                             by: by.clone(), reason: facts.credited.clone(),
                         },
@@ -839,6 +855,7 @@ mod tests {
     ) -> Facts<'a> {
         Facts {
             amount_cents: amount,
+            currency: "USD".into(),
             payable_cents: amount,
             received_at: t(0),
             approvals,
@@ -1123,6 +1140,7 @@ mod tests {
         fn make_facts(pos: &[PoPeriodEnd], now: DateTime<Utc>) -> Facts<'_> {
             Facts {
                 amount_cents: 10_000,
+                currency: "USD".into(),
                 payable_cents: 10_000,
                 received_at: at_date(2026, 12, 1),
                 approvals: &[],

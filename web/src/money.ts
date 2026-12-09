@@ -5,6 +5,20 @@ export function money(cents: number): string {
   return usd.format(cents / 100);
 }
 
+const formatters = new Map<string, Intl.NumberFormat>();
+/** Minor units in their own currency (JPY has no decimals, KWD has 3). */
+export function moneyIn(minor: number, currency: string | null | undefined): string {
+  const code = (currency ?? 'USD').toUpperCase();
+  if (code === 'USD') return money(minor);
+  let f = formatters.get(code);
+  if (!f) {
+    f = new Intl.NumberFormat('en-US', { style: 'currency', currency: code });
+    formatters.set(code, f);
+  }
+  const digits = f.resolvedOptions().maximumFractionDigits ?? 2;
+  return f.format(minor / 10 ** digits);
+}
+
 export function date(iso: string | null | undefined): string {
   if (!iso) return '';
   // Dates without a time are calendar dates: don't shift them by time zone.

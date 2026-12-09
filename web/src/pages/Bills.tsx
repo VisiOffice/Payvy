@@ -17,7 +17,7 @@ import { typing as typingIn } from '../documents/InboxViews';
 import { FilterChips, ListFilters, type Vendor } from '../bills/ListFilters';
 import { readView, sorts, tabs, type TabId, type Update } from '../bills/view';
 import type { CustomFieldDef } from '../customFields/CustomFields';
-import { money } from '../money';
+import { moneyIn } from '../money';
 
 interface Total {
   count: number;
@@ -27,6 +27,7 @@ interface Result {
   bills: Listed[];
   tabs?: Record<TabId, Total>;
   total: Total;
+  total_by_currency?: { currency: string; count: number; total_cents: number }[];
   next_cursor: string | null;
   truncated: boolean;
 }
@@ -227,7 +228,9 @@ function AllBills() {
           <>
             <div className="payvy-list-caption">
               {data.total.count.toLocaleString()} {data.total.count === 1 ? 'bill' : 'bills'} ·{' '}
-              {money(data.total.total_cents)}
+              {data.total_by_currency && data.total_by_currency.length > 1
+                ? data.total_by_currency.map((r) => moneyIn(r.total_cents, r.currency)).join(' · ')
+                : moneyIn(data.total.total_cents, data.total_by_currency?.[0]?.currency)}
             </div>
             {data.truncated && (
               <p>

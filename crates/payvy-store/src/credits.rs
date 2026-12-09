@@ -21,6 +21,7 @@ pub struct Credit {
     pub credit_number: String,
     pub credit_date: NaiveDate,
     pub amount_cents: i64,
+    pub currency: String,
     pub names_invoice_number: Option<String>,
     pub document_id: Option<Uuid>,
     pub memo: Option<String>,
@@ -116,13 +117,14 @@ pub async fn read(
 pub struct AvailableCredit {
     pub credit_id: Uuid,
     pub credit_number: String,
+    pub currency: String,
     pub names_invoice_number: Option<String>,
     pub remaining_cents: i64,
 }
 
 macro_rules! available_credits {
     () => {
-        "SELECT c.vendor_id,c.id AS credit_id,c.credit_number,c.names_invoice_number,
+        "SELECT c.vendor_id,c.id AS credit_id,c.credit_number,c.currency,c.names_invoice_number,
                 c.amount_cents-coalesce(sum(a.amount_cents),0)::bigint AS remaining_cents
          FROM vendor_credits c
          LEFT JOIN vendor_credit_applications a ON a.credit_id=c.id AND a.removed_at IS NULL
@@ -213,6 +215,10 @@ pub async fn paid_applications(
     )).bind(bill).fetch_optional(&mut **tx).await?)
 }
 
+fn default_usd() -> String {
+    "USD".into()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewCredit {
@@ -220,6 +226,8 @@ pub struct NewCredit {
     pub credit_number: String,
     pub credit_date: NaiveDate,
     pub amount_cents: i64,
+    #[serde(default = "default_usd")]
+    pub currency: String,
     pub names_invoice_number: Option<String>,
     pub document_id: Option<Uuid>,
     pub memo: Option<String>,
@@ -236,9 +244,9 @@ pub async fn insert(
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO vendor_credits
-         (id,org_id,vendor_id,credit_number,credit_key,credit_date,amount_cents,
+         (id,org_id,vendor_id,credit_number,credit_key,credit_date,amount_cents,currency,
           names_invoice_number,document_id,memo,created_by,created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
     )
     .bind(id)
     .bind(org)
@@ -247,6 +255,7 @@ pub async fn insert(
     .bind(key)
     .bind(credit.credit_date)
     .bind(credit.amount_cents)
+    .bind(&credit.currency)
     .bind(&credit.names_invoice_number)
     .bind(credit.document_id)
     .bind(&credit.memo)

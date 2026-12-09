@@ -54,6 +54,18 @@ pub(super) fn plan_for(
     })
 }
 
+/// Paying in another currency waits for #216: every provider refuses it
+/// clearly rather than sending minor units as if they were USD.
+pub(super) fn require_usd_bill(bill: &Bill) -> Result<(), CommandError> {
+    if bill.currency != "USD" {
+        return Err(CommandError::Conflict(format!(
+            "Paying in {} is not supported yet: Payvy can't pay this bill through any bank yet. Release it with pay_elsewhere: true and pay it outside Payvy, then record it with bill.mark_paid",
+            bill.currency
+        )));
+    }
+    Ok(())
+}
+
 /// Checks a bank payment can go where the payee says, at release preview
 /// and again at commit: Airwallex re-reads the beneficiary and refuses a
 /// changed or missing one (and validates the transfer on preview). What
@@ -87,6 +99,7 @@ pub(super) async fn within_auto_pay_limit(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<(), CommandError> {
+    require_usd_bill(bill)?;
     let (company, vendor) =
         store::auto_pay_limits_for_payment(&mut cx.tx, cx.org, bill.vendor_id).await?;
     let limit = AutoPayLimit::effective(company, vendor);
@@ -129,6 +142,7 @@ pub(super) async fn submit(
 ) -> Result<PaymentRow, CommandError> {
     // Every new payment, however it was asked for, needs the plan.
     cx.require(crate::entitlements::Need::Payments).await?;
+    require_usd_bill(bill)?;
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     let amounts = super::bills::payable(cx, bill.id, bill.amount_cents).await?;
     if authority == Authority::Workflow {
@@ -182,7 +196,7 @@ pub(super) async fn submit(
     cx.emit(
         "payment.created",
         bill.id,
-        json!({ "payment_id": row.id, "bill_id": bill.id, "amount_cents": row.amount_cents,
+        json!({ "payment_id": row.id, "bill_id": bill.id, "amount_cents": row.amount_cents, "currency": bill.currency,
                 "to": payee.recipient_name, "destination": payee.destination, "method": payee.method }),
     )
     .await?;
@@ -229,6 +243,14 @@ pub(super) async fn submit_group(
     remittance_suppressed_by: Option<&str>,
 ) -> Result<store::PaymentGroup, CommandError> {
     cx.require(crate::entitlements::Need::Payments).await?;
+    for b in bills {
+        require_usd_bill(b)?;
+    }
+    if bills.windows(2).any(|w| w[0].currency != w[1].currency) {
+        return Err(CommandError::Conflict(
+            "these bills are in different currencies and can't be paid as one payment".into(),
+        ));
+    }
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     // Per-bill payable amounts, re-read now; every submit gate again.
     let mut payables: Vec<(Bill, payvy_domain::Cents)> = Vec::new();

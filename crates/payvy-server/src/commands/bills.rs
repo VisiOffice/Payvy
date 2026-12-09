@@ -71,6 +71,7 @@ async fn evaluate_with_outside(
         workflow,
         &Facts {
             amount_cents: bill.amount_cents,
+            currency: bill.currency.clone(),
             received_at: bill.received_at,
             approvals,
             signals,
@@ -194,6 +195,7 @@ fn turn(
             workflow,
             status: &progress.status,
             amount_cents: bill.amount_cents,
+            currency: &bill.currency,
             approvals,
             entered_by: &bill.created_by,
             uploaded_by: &uploaded_by,
@@ -437,7 +439,11 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "visible_to_vendor": visible_to_vendor,
     });
     if bill.state == State::Open && bill.released_at.is_none() {
-        let available = store::credits::available(&mut cx.tx, bill.vendor_id).await?;
+        let available: Vec<_> = store::credits::available(&mut cx.tx, bill.vendor_id)
+            .await?
+            .into_iter()
+            .filter(|c| c.currency == bill.currency)
+            .collect();
         out["vendor_unapplied_credit_cents"] = json!(store::credits::total(&available)?);
         out["suggested_credits"] = json!(
             available
@@ -493,6 +499,8 @@ pub struct Create {
     invoice_date: NaiveDate,
     due_date: Option<NaiveDate>,
     amount_cents: i64,
+    /// ISO 4217 currency of `amount_cents`; defaults to USD.
+    currency: Option<String>,
     memo: Option<String>,
     external_ref: Option<String>,
     #[serde(default)]
@@ -557,6 +565,13 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
             || p.invoice_date != Some(input.invoice_date)
             || p.due_date != input.due_date
             || v.total_cents != Some(input.amount_cents)
+            || input
+                .currency
+                .as_deref()
+                .and_then(payvy_domain::currency::normalize)
+                .is_some_and(|c| {
+                    Some(c.as_str()) != payvy_domain::currency::normalize(&p.currency).as_deref()
+                })
             || p.memo.trim() != input.memo.as_deref().unwrap_or("").trim()
         {
             return Err(CommandError::Conflict(
@@ -609,6 +624,17 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
             .terms_days
             .map(|d| input.invoice_date + Duration::days(i64::from(d)))
     });
+    let currency = match &input.currency {
+        Some(c) => payvy_domain::currency::normalize(c).ok_or_else(|| {
+            CommandError::Invalid(format!(
+                "currency {c:?} isn't an ISO 4217 code Payvy knows (USD, EUR, GBP, JPY, ...)"
+            ))
+        })?,
+        None => review
+            .as_ref()
+            .and_then(|r| payvy_domain::currency::normalize(&r.payload.currency))
+            .unwrap_or_else(|| "USD".to_owned()),
+    };
     rules::validate(
         input.amount_cents,
         &invoice_number,
@@ -654,6 +680,17 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         ),
         None => None,
     };
+    // With an extraction and no explicit currency, keep the invoice's currency.
+    let currency = if input.currency.is_none() && review.is_none() {
+        reading
+            .as_ref()
+            .and_then(|r| r.draft.as_ref())
+            .and_then(|d| d["currency"].as_str())
+            .and_then(payvy_domain::currency::normalize)
+            .unwrap_or(currency)
+    } else {
+        currency
+    };
     let corrected = match &reading {
         Some(row) => {
             let entered = json!({
@@ -662,6 +699,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 "invoice_date": input.invoice_date,
                 "due_date": input.due_date,
                 "amount_cents": input.amount_cents,
+                "currency": currency,
                 "lines": (!input.lines.is_empty()).then_some(&input.lines),
             });
             Some(extract::corrections(row, input.document_id, &entered)?)
@@ -759,6 +797,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         invoice_date: input.invoice_date,
         due_date,
         amount_cents: input.amount_cents,
+        currency: &currency,
         memo: memo.as_deref(),
         external_ref: external_ref.as_deref(),
         lines: &input.lines,
@@ -776,6 +815,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 cx,
                 existing,
                 input.amount_cents,
+                &currency,
                 &input.lines,
                 input.extraction_id,
                 &invoice_number,
@@ -798,7 +838,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         store::custom_fields::set_bill_custom(&mut cx.tx, id, &custom_outcome.merged).await?;
     }
     let mut created_payload = json!({ "bill_id": id, "vendor_id": vendor.id, "invoice_number": invoice_number,
-                "amount_cents": input.amount_cents, "workflow_id": workflow_id, "duplicate_allowed": input.allow_duplicate,
+                "amount_cents": input.amount_cents, "currency": currency, "workflow_id": workflow_id, "duplicate_allowed": input.allow_duplicate,
                 "extraction_id": input.extraction_id, "corrected": corrected, "review_id": input.review_id,
                 "arrangement_id": arrangement_id, "document_id": document_id,
                 "split_from": split_from });
@@ -818,6 +858,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         id,
         document_id,
         input.amount_cents,
+        &currency,
         &invoice_number,
         &input.lines,
         &cx.actor.name,
@@ -851,6 +892,7 @@ async fn stack_arrival(
     cx: &mut Cx<'_>,
     existing: Uuid,
     amount_cents: i64,
+    currency: &str,
     lines: &[Line],
     extraction_id: Option<Uuid>,
     invoice_number: &str,
@@ -863,12 +905,14 @@ async fn stack_arrival(
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
     let current_lines = store::bill_lines(&mut cx.tx, bill.id).await?;
-    let kind =
-        if amount_cents == bill.amount_cents && !rules::quantities_differ(&current_lines, lines) {
-            rules::ArrivalKind::Resend
-        } else {
-            rules::ArrivalKind::Revision
-        };
+    let kind = if amount_cents == bill.amount_cents
+        && currency == bill.currency
+        && !rules::quantities_differ(&current_lines, lines)
+    {
+        rules::ArrivalKind::Resend
+    } else {
+        rules::ArrivalKind::Revision
+    };
     let revised = kind == rules::ArrivalKind::Revision;
     let pending = revised && bill.state == State::Open;
     if pending {
@@ -884,6 +928,7 @@ async fn stack_arrival(
         bill.id,
         document_id,
         amount_cents,
+        currency,
         invoice_number,
         lines,
         &cx.actor.name,
@@ -896,8 +941,8 @@ async fn stack_arrival(
         .len();
     let mut payload = json!({ "bill_id": bill.id, "invoice_number": invoice_number,
                 "received_count": received_count, "arrival_id": arrival_id,
-                "amount_cents": amount_cents,
-                "current_amount_cents": bill.amount_cents,
+                "amount_cents": amount_cents, "currency": currency,
+                "current_amount_cents": bill.amount_cents, "current_currency": bill.currency,
                 "kind": if revised { "revision" } else { "resend" },
                 "pending": pending, "document_id": document_id,
                 "extraction_id": extraction_id, "corrected": corrected });
@@ -1179,6 +1224,14 @@ pub(super) fn credit_release_reason(number: &str) -> String {
     format!("vendor credit {number} is applied to this bill; a person releases it")
 }
 
+fn money_str(cents: i64, currency: &str) -> String {
+    if currency == "USD" {
+        workflow::dollars(cents)
+    } else {
+        payvy_domain::currency::format_money(cents, currency)
+    }
+}
+
 pub(super) async fn ensure_no_pending_revision(
     cx: &mut Cx<'_>,
     bill: &Bill,
@@ -1188,8 +1241,8 @@ pub(super) async fn ensure_no_pending_revision(
             "invoice {} was revised to {} and the bill still carries {}; \
              accept or reject the revision (bill.revision_accept / bill.revision_reject) before paying",
             bill.invoice_number,
-            workflow::dollars(a.amount_cents),
-            workflow::dollars(bill.amount_cents)
+            money_str(a.amount_cents, &a.currency),
+            money_str(bill.amount_cents, &bill.currency)
         )));
     }
     Ok(())
@@ -1205,6 +1258,20 @@ async fn decide_revision(
         CommandError::Conflict("no revised invoice is waiting for a decision".into())
     })?;
     if accept {
+        if arrival.currency != bill.currency {
+            let amounts0 = payable(cx, bill.id, bill.amount_cents).await?;
+            let allocated0: i64 = store::purchase_orders::allocations_for_bill(&mut cx.tx, bill.id)
+                .await?
+                .iter()
+                .map(|a| a.amount_cents)
+                .sum();
+            if amounts0.disputed_cents > 0 || amounts0.credited_cents > 0 || allocated0 > 0 {
+                return Err(CommandError::Conflict(format!(
+                    "this revision changes the currency from {} to {}; settle the dispute, remove credit applications and reverse purchase-order allocations first, so amounts in different currencies are never netted",
+                    bill.currency, arrival.currency
+                )));
+            }
+        }
         // A dispute must stay partial: accepting an amount at or below
         // what is disputed can't stand over the dispute.
         // The dispute that reduces this bill: the open one, or one
@@ -1261,6 +1328,7 @@ async fn decide_revision(
             cx.org,
             bill.id,
             arrival.amount_cents,
+            &arrival.currency,
             &arrival.lines,
         )
         .await?;
@@ -1302,8 +1370,8 @@ async fn decide_revision(
             "bill.revision_accepted",
             bill.id,
             json!({ "bill_id": bill.id, "arrival_id": arrival.id,
-                    "old_amount_cents": bill.amount_cents,
-                    "new_amount_cents": arrival.amount_cents }),
+                    "old_amount_cents": bill.amount_cents, "old_currency": bill.currency,
+                    "new_amount_cents": arrival.amount_cents, "new_currency": arrival.currency }),
         )
         .await?;
     } else {
@@ -1510,6 +1578,7 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
                 invoice_date: cx.today(),
                 due_date: None,
                 amount_cents: dispute.disputed_cents,
+                currency: Some(bill.currency.clone()),
                 memo: Some(format!(
                     "Balance of invoice {} after a withdrawn dispute",
                     bill.invoice_number
@@ -1794,8 +1863,16 @@ async fn bank_target(
     Ok(Some((c, payee)))
 }
 
-async fn credit_warnings(cx: &mut Cx<'_>, vendor: Uuid) -> Result<Vec<Value>, CommandError> {
-    let available = store::credits::available(&mut cx.tx, vendor).await?;
+async fn credit_warnings(
+    cx: &mut Cx<'_>,
+    vendor: Uuid,
+    currency: &str,
+) -> Result<Vec<Value>, CommandError> {
+    let available: Vec<_> = store::credits::available(&mut cx.tx, vendor)
+        .await?
+        .into_iter()
+        .filter(|c| c.currency == currency)
+        .collect();
     if available.is_empty() {
         return Ok(Vec::new());
     }
@@ -1886,6 +1963,9 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         super::cards::limits::release_checks(cx, &bill, false).await?;
         super::cards::refresh_for_release(cx, k.id).await?;
     }
+    if !input.pay_elsewhere && outside_decl.is_none() && (connection.is_some() || card.is_some()) {
+        payments::require_usd_bill(&bill)?;
+    }
     let pay = match (&connection, input.pay_elsewhere, &card, &outside_decl) {
         (Some(_), false, None, None) => {
             // A new payment through the bank needs the plan; releasing to pay
@@ -1957,7 +2037,7 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     }
     let mut out = detail(cx, bill.id).await?;
     if cx.preview {
-        out["warnings"] = json!(credit_warnings(cx, bill.vendor_id).await?);
+        out["warnings"] = json!(credit_warnings(cx, bill.vendor_id, &bill.currency).await?);
     }
     out["payment_plan"] = json!(plan);
     out["card_plan"] = json!(card_plan);
@@ -2085,6 +2165,14 @@ pub async fn release_together(
             )));
         }
     }
+    if bills.iter().any(|b| b.currency != bills[0].currency) {
+        return Err(CommandError::Conflict(
+            "these bills are in different currencies and can't be paid as one payment; release them separately".into(),
+        ));
+    }
+    if let Some(b) = bills.first() {
+        payments::require_usd_bill(b).map_err(|e| named_refusal(b, e))?;
+    }
     let mut target: Option<(store::BankConnection, Payee)> = None;
     for bill in &bills {
         check_multi_bill_bank_release(cx, bill).await?;
@@ -2139,7 +2227,7 @@ pub async fn release_together(
             "payment": plan,
             "bills": summaries,
             "group": null,
-            "warnings": credit_warnings(cx, vendor_id).await?,
+            "warnings": credit_warnings(cx, vendor_id, &bills[0].currency).await?,
             "next": "one payment for the total; the bank is asked once, on commit",
         }));
     }
@@ -2266,6 +2354,9 @@ pub(super) async fn settle_by_card(
     let bill = store::get_bill(&mut cx.tx, bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
+    if bill.currency != "USD" {
+        return Ok(false);
+    }
     // Matched while pending and posted for a different amount: a person looks.
     // The charge pays what the bill will pay (the payable amount).
     let payable_now = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
@@ -2368,6 +2459,7 @@ pub struct AutoPay {
 pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandError> {
     store::purchase_orders::lock_outside_payments(&mut cx.tx, cx.org).await?;
     let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
+    payments::require_usd_bill(&bill)?;
     if progress.status != Status::ReadyToPay {
         let why = match &progress.status {
             Status::AwaitingRelease {
@@ -2703,6 +2795,7 @@ pub(super) async fn notification_targets(
                             workflow: &wf,
                             status: &progress.status,
                             amount_cents: bill.amount_cents,
+                            currency: &bill.currency,
                             approvals: &approvals,
                             entered_by: &bill.created_by,
                             uploaded_by: &uploaded_by,

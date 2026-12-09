@@ -839,11 +839,14 @@ pub(super) async fn carried_balance_notice(
         store::open_vendor_bills_before(&mut cx.tx, vendor_id, invoice_date, exclude_bill_id)
             .await?
             .into_iter()
-            .map(|(id, invoice_number, amount_cents)| rules::OpenBillRef {
-                id: id.to_string(),
-                invoice_number,
-                amount_cents,
-            })
+            .map(
+                |(id, invoice_number, amount_cents, currency)| rules::OpenBillRef {
+                    id: id.to_string(),
+                    invoice_number,
+                    amount_cents,
+                    currency,
+                },
+            )
             .collect();
     Ok(rules::carried_balance_notice(draft, open))
 }
@@ -1046,6 +1049,7 @@ fn bill_input(row: &Extraction, d: &Draft, matched: Option<&VendorMatch<Uuid>>) 
         "invoice_number": d.invoice_number.as_ref()?,
         "invoice_date": invoice_date,
         "amount_cents": d.total_cents.filter(|t| *t > 0)?,
+        "currency": d.currency.clone().and_then(|c| payvy_domain::currency::normalize(&c)).unwrap_or_else(|| "USD".into()),
         "document_id": row.document_id,
         "extraction_id": row.id,
     });
@@ -1104,6 +1108,7 @@ pub(super) fn corrections(
         "invoice_date",
         "due_date",
         "amount_cents",
+        "currency",
         "lines",
     ]
     .into_iter()

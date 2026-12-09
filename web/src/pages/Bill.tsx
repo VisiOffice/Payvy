@@ -34,7 +34,7 @@ import { cardFunding, type FundingMode } from '../cards/funding';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill as BillT } from '../inbox/types';
 import { DueText } from '../Due';
-import { date, money, cents as toCents, dollars } from '../money';
+import { date, money, moneyIn, cents as toCents, dollars } from '../money';
 import { DocumentViewer, type PageRef, type SourceFiles } from '../viewer/DocumentViewer';
 import { highlightsOf, type CarriedBalanceNotice, type DocumentDetail, type Read } from '../documents/types';
 import { ReadFields } from '../documents/ReadFields';
@@ -417,7 +417,7 @@ export function BillPage() {
           </HStack>
         )}
         <Text size="xl" weight="semibold" hasTabularNumbers>
-          {money(b.amount_cents)}
+          {moneyIn(b.amount_cents, b.currency)}
         </Text>
       </VStack>
 
@@ -534,10 +534,10 @@ export function BillPage() {
               {b.memo && <MetadataListItem label="Memo">{b.memo}</MetadataListItem>}
               {(detail.dispute || !!detail.credited_cents) && (
                 <>
-                  <MetadataListItem label="Invoiced">{money(detail.invoiced_cents ?? b.amount_cents)}</MetadataListItem>
-                  {!!detail.credited_cents && <MetadataListItem label="Credited">{money(detail.credited_cents)}</MetadataListItem>}
-                  {!!detail.disputed_cents && <MetadataListItem label="Withheld">{money(detail.disputed_cents)}</MetadataListItem>}
-                  <MetadataListItem label="Payable">{money(detail.payable_cents ?? b.amount_cents)}</MetadataListItem>
+                  <MetadataListItem label="Invoiced">{moneyIn(detail.invoiced_cents ?? b.amount_cents, b.currency)}</MetadataListItem>
+                  {!!detail.credited_cents && <MetadataListItem label="Credited">{moneyIn(detail.credited_cents, b.currency)}</MetadataListItem>}
+                  {!!detail.disputed_cents && <MetadataListItem label="Withheld">{moneyIn(detail.disputed_cents, b.currency)}</MetadataListItem>}
+                  <MetadataListItem label="Payable">{moneyIn(detail.payable_cents ?? b.amount_cents, b.currency)}</MetadataListItem>
                 </>
               )}
               {detail.card_on_file?.card && (
@@ -635,7 +635,7 @@ export function BillPage() {
                 {detail.lines.map((l, i) => (
                   <HStack key={i} hAlign="between" gap={3}>
                     <Text>{l.description}</Text>
-                    <Text hasTabularNumbers>{money(l.amount_cents)}</Text>
+                    <Text hasTabularNumbers>{moneyIn(l.amount_cents, b.currency)}</Text>
                   </HStack>
                 ))}
               </VStack>

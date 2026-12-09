@@ -73,6 +73,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   lines) or rejects it. `Sent N×`/`Revised` show on the bill, in lists and in Waiting
   on you. `allow_duplicate` remains the recorded override for a separate bill. See
   `docs/duplicate-invoices.md`.
+- **A bill carries its currency; amounts never mix currencies** (`payvy_domain::currency`,
+  migration 0077, `docs/bill-currencies.md`). `bills.currency` is ISO 4217 (default USD;
+  existing rows USD) and amounts stay integer minor units with that currency's exponent
+  (JPY 0, KWD 3; no floats). The reader keeps the invoice's currency. Credits, PO matching
+  and grouped payments only ever net amounts in one currency, list totals group by
+  currency, and USD approval thresholds and auto-pay limits are never applied to another
+  currency. No provider pays a non-USD bill until #216: every payment path refuses it
+  clearly, and the ledger refuses a bill whose currency differs from the books'. No FX.
 - **A disputed bill pays the payable amount, derived, never stored** (`bill_disputes`,
   `bill.dispute`/`bill.dispute_close`, person-only Approve). The bill keeps the invoiced
   amount; `payable_cents` (one pure function, one server helper) is what transfers, limits,

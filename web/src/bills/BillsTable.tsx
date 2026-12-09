@@ -4,7 +4,7 @@ import { Link } from '@astryxdesign/core/Link';
 import { Table, pixel, proportional, useTableSelection, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { DueText } from '../Due';
-import { date, money } from '../money';
+import { date, moneyIn } from '../money';
 import { billStatus, type ReleaseContext } from '../status';
 
 interface BillRow extends Record<string, unknown> {
@@ -36,6 +36,7 @@ export interface Listed extends ReleaseContext {
     paid_on?: string | null;
     due_date: string | null;
     amount_cents: number;
+    currency?: string;
     state: string;
   };
   progress: unknown;
@@ -146,7 +147,7 @@ export function rows(bills: Listed[]): BillRow[] {
     invoice: l.bill.invoice_number,
     due: date(l.bill.due_date),
     dueIso: l.bill.due_date,
-    amount: money(l.payable_cents),
+    amount: moneyIn(l.payable_cents, l.bill.currency),
     status: statusOf(l),
     badge: billStatus(statusOf(l), l),
     paidDate: date(l.bill.paid_on),

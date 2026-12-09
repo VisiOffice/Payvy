@@ -414,6 +414,7 @@ async fn null_invoice_number_reading_guard_allows_single_exclusive_matching_tota
         other_bill_id,
         Some(doc4_uuid),
         15_000,
+        "USD",
         "OTHER-4",
         &[],
         "robert",

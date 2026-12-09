@@ -364,6 +364,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 workflow: wf,
                 status: &progress.status,
                 amount_cents: bill.amount_cents,
+                currency: &bill.currency,
                 approvals: &a,
                 entered_by: &bill.created_by,
                 uploaded_by: &uploaded_by,

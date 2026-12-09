@@ -179,9 +179,17 @@ pub fn format_micro(micro: i64) -> String {
 }
 
 pub fn product_cents(quantity: &str, rate: &str) -> Option<i64> {
+    product_minor(quantity, rate, "USD")
+}
+
+/// Quantity × unit price in the currency's minor units, rounded to the
+/// nearest minor unit (ties away from zero).
+pub fn product_minor(quantity: &str, rate: &str, currency: &str) -> Option<i64> {
+    let exp = crate::currency::exponent(currency)?;
     let (q, qs) = decimal(quantity)?;
     let (r, rs) = decimal(rate)?;
-    let v = q.checked_mul(r)?.checked_mul(100)?;
+    let scale_up: i128 = 10i128.pow(exp as u32);
+    let v = q.checked_mul(r)?.checked_mul(scale_up)?;
     let scale = qs.checked_mul(rs)?;
     let abs = v.checked_abs()?;
     let rounded = abs.checked_add(scale / 2)?.checked_div(scale)?;

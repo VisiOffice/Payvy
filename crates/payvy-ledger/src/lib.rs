@@ -129,6 +129,34 @@ pub fn payment_key(id: Uuid) -> String {
     format!("payvy:payment:{id}")
 }
 
+/// Minor units to a decimal string for `currency`, by its exponent.
+/// Never a binary float.
+pub fn minor_to_amount(minor: i64, currency: &str) -> String {
+    // Exponent without depending on payvy-domain: USD/EUR/etc 2, JPY 0, KWD 3.
+    let exp: u32 = match currency {
+        "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "BIF" | "DJF" | "GNF" | "KMF" | "PYG" | "RWF"
+        | "UGX" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "KWD" | "BHD" | "OMR" | "JOD" | "TND" | "IQD" | "LYD" => 3,
+        _ => 2,
+    };
+    let value = i128::from(minor);
+    let negative = value < 0;
+    let value = value.unsigned_abs();
+    let scale = 10u128.pow(exp);
+    let (whole, rem) = (value / scale, value % scale);
+    if exp == 0 {
+        if negative {
+            format!("-{whole}")
+        } else {
+            format!("{whole}")
+        }
+    } else if negative {
+        format!("-{whole}.{rem:0exp$}", exp = exp as usize)
+    } else {
+        format!("{whole}.{rem:0exp$}", exp = exp as usize)
+    }
+}
+
 /// Two decimal places, from integer cents. Never a binary float.
 pub fn cents_to_amount(cents: i64) -> String {
     let value = i128::from(cents);
@@ -233,6 +261,8 @@ pub struct BillDraft {
     pub due_date: Option<NaiveDate>,
     pub memo: String,
     pub amount_cents: i64,
+    /// ISO 4217 currency of the amounts; must match the books (no FX).
+    pub currency: String,
     pub lines: Vec<DraftLine>,
 }
 
@@ -240,6 +270,7 @@ pub struct BillDraft {
 pub struct PaymentDraft {
     pub payment_id: Uuid,
     pub amount_cents: i64,
+    pub currency: String,
     pub tran_date: NaiveDate,
     /// The payment method only. A bank reference that arrives later is not
     /// part of the hash or the body sent to the ledger.
@@ -857,7 +888,7 @@ fn compose_bill(books: &Books, draft: &BillDraft) -> (BillBody, String) {
         invoice_date: draft.invoice_date.to_string(),
         due_date: draft.due_date.map(|date| date.to_string()),
         memo: draft.memo.clone(),
-        currency: "USD".to_owned(),
+        currency: draft.currency.clone(),
         lines: compose_lines(books, draft),
     };
     let hash = body_hash(&body);
@@ -886,7 +917,7 @@ fn compose_lines(books: &Books, draft: &BillDraft) -> Vec<BillLineBody> {
                     .or_else(|| filled(&books.vendor_default_account))
                     .or_else(|| books.defaults.expense_account_id.clone())
                     .unwrap_or_default(),
-                amount: cents_to_amount(line.amount_cents),
+                amount: minor_to_amount(line.amount_cents, &draft.currency),
                 memo: line.memo.clone(),
                 department_id: segment(line, &books.defaults, "department"),
                 class_id: segment(line, &books.defaults, "class"),
@@ -929,6 +960,15 @@ fn compose_lines(books: &Books, draft: &BillDraft) -> Vec<BillLineBody> {
 
 fn validate_bill(books: &Books, draft: &BillDraft, body: &BillBody) -> Result<(), PrepareError> {
     check_books(books)?;
+    if draft.currency != books.currency {
+        return Err(ledger(
+            Code::Currency,
+            format!(
+                "this bill is in {} and the books are in {}; Payvy does not convert currencies, so it can't post this bill yet",
+                draft.currency, books.currency
+            ),
+        ));
+    }
     if body.vendor_external_id.is_empty() {
         return Err(ledger(
             Code::VendorUnlinked,
@@ -980,8 +1020,8 @@ fn compose_payment(books: &Books, draft: &PaymentDraft) -> (PaymentBody, String)
         subsidiary_id: books.subsidiary_id.trim().to_owned(),
         tran_date: draft.tran_date.to_string(),
         memo: draft.memo.clone(),
-        currency: "USD".to_owned(),
-        amount: cents_to_amount(draft.amount_cents),
+        currency: draft.currency.clone(),
+        amount: minor_to_amount(draft.amount_cents, &draft.currency),
     };
     let hash = body_hash(&identity);
     let body = PaymentBody {
@@ -1000,6 +1040,15 @@ fn compose_payment(books: &Books, draft: &PaymentDraft) -> (PaymentBody, String)
 
 fn validate_payment(books: &Books, draft: &PaymentDraft) -> Result<(), PrepareError> {
     check_books(books)?;
+    if draft.currency != books.currency {
+        return Err(ledger(
+            Code::Currency,
+            format!(
+                "this payment is in {} and the books are in {}; Payvy does not convert currencies, so it can't post this payment yet",
+                draft.currency, books.currency
+            ),
+        ));
+    }
     if draft.vendor_external_id.trim().is_empty() {
         return Err(ledger(
             Code::VendorUnlinked,
@@ -1313,6 +1362,7 @@ mod tests {
             due_date: None,
             memo: memo.into(),
             amount_cents: 1_250,
+            currency: "USD".into(),
             lines: vec![],
         }
     }
@@ -1520,6 +1570,7 @@ mod tests {
         let draft = PaymentDraft {
             payment_id: Uuid::from_u128(9),
             amount_cents: 1_250,
+            currency: "USD".into(),
             tran_date: NaiveDate::from_ymd_opt(2027, 1, 20).unwrap(),
             memo: "ach txn".into(),
             bank_account_id: String::new(),
@@ -1561,6 +1612,7 @@ mod tests {
         PaymentDraft {
             payment_id: Uuid::from_u128(id),
             amount_cents: 1_250,
+            currency: "USD".into(),
             tran_date: NaiveDate::from_ymd_opt(2027, 1, 20).unwrap(),
             memo: "ach".into(),
             bank_account_id: bank.into(),

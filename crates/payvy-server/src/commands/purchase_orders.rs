@@ -239,6 +239,7 @@ pub struct Create {
     vendor_reference: Option<String>,
     vendor_id: Uuid,
     po_number: String,
+    currency: Option<String>,
     owner: Option<String>,
     authorized_cents: Option<Cents>,
     service_address: Option<String>,
@@ -317,6 +318,14 @@ pub async fn create(cx: &mut Cx<'_>, input: Create) -> Result<Value, CommandErro
         &po_store::NewPo {
             vendor_id: input.vendor_id,
             po_number: &number,
+            currency: &match &input.currency {
+                Some(c) => payvy_domain::currency::normalize(c).ok_or_else(|| {
+                    CommandError::Invalid(format!(
+                        "currency {c:?} isn't an ISO 4217 code Payvy knows"
+                    ))
+                })?,
+                None => "USD".to_owned(),
+            },
             owner: text(input.owner).as_deref(),
             external_source: external_source.as_deref(),
             external_id: external_id.as_deref(),
@@ -962,6 +971,7 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
             vendor_reference: None,
             vendor_id: input.vendor_id,
             po_number: input.po_number,
+            currency: None,
             owner: input.owner,
             authorized_cents: input.authorized_cents,
             service_address: input.service_address,
@@ -1901,6 +1911,12 @@ pub async fn match_apply(cx: &mut Cx<'_>, input: Apply) -> Result<Value, Command
             return Err(CommandError::Conflict(format!(
                 "Purchase order {} belongs to a different vendor than this bill.",
                 po.po_number
+            )));
+        }
+        if po.currency != bill.currency {
+            return Err(CommandError::Conflict(format!(
+                "Purchase order {} is in {} and this bill is in {}; a bill only matches purchase orders in its own currency.",
+                po.po_number, po.currency, bill.currency
             )));
         }
         let amounts = po_store::amounts(&mut cx.tx, po).await?;
@@ -3244,7 +3260,12 @@ async fn place_bill(
     };
     let locked: Vec<_> = locked
         .into_iter()
-        .filter(|p| p.status == "active" && p.vendor_id == bill.vendor_id && p.revision.is_some())
+        .filter(|p| {
+            p.status == "active"
+                && p.vendor_id == bill.vendor_id
+                && p.revision.is_some()
+                && p.currency == bill.currency
+        })
         .collect();
     let mut unbilled = Vec::with_capacity(locked.len());
     for po in &locked {
@@ -5295,7 +5316,7 @@ async fn diagnose_bill(
     let active: Vec<_> = po_store::list_pos(&mut cx.tx, Some(bill.vendor_id))
         .await?
         .into_iter()
-        .filter(|p| p.status == "active" && p.revision.is_some())
+        .filter(|p| p.status == "active" && p.revision.is_some() && p.currency == bill.currency)
         .collect();
     let mut unbilled = Vec::with_capacity(active.len());
     for po in &active {
@@ -6185,7 +6206,10 @@ pub async fn match_suggest(cx: &mut Cx<'_>, input: MatchSuggest) -> Result<Value
             .await?
             .into_iter()
             .filter(|p| {
-                p.status == "active" && p.vendor_id == bill.vendor_id && p.revision.is_some()
+                p.status == "active"
+                    && p.vendor_id == bill.vendor_id
+                    && p.revision.is_some()
+                    && p.currency == bill.currency
             })
             .collect()
     };

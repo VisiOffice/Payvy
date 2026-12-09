@@ -17,6 +17,7 @@ pub struct Arrival {
     pub bill_id: Uuid,
     pub document_id: Option<Uuid>,
     pub amount_cents: Cents,
+    pub currency: String,
     pub invoice_number: String,
     #[serde(skip)]
     pub lines: Vec<Line>,
@@ -35,6 +36,7 @@ fn arrival(r: &PgRow) -> anyhow::Result<Arrival> {
         bill_id: r.get("bill_id"),
         document_id: r.get("document_id"),
         amount_cents: r.get("amount_cents"),
+        currency: r.get("currency"),
         invoice_number: r.get("invoice_number"),
         lines: serde_json::from_value(lines)?,
         received_by: r.get("received_by"),
@@ -47,7 +49,7 @@ fn arrival(r: &PgRow) -> anyhow::Result<Arrival> {
 
 macro_rules! arrival_cols {
     () => {
-        "id, bill_id, document_id, amount_cents, invoice_number, \
+        "id, bill_id, document_id, amount_cents, currency, invoice_number, \
          lines, received_by, received_at, decision, decided_by, decided_at"
     };
 }
@@ -59,6 +61,7 @@ pub async fn insert_arrival(
     bill_id: Uuid,
     document_id: Option<Uuid>,
     amount_cents: Cents,
+    currency: &str,
     invoice_number: &str,
     lines: &[Line],
     received_by: &str,
@@ -67,15 +70,16 @@ pub async fn insert_arrival(
 ) -> anyhow::Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO bill_arrivals (id, org_id, bill_id, document_id, amount_cents, \
+        "INSERT INTO bill_arrivals (id, org_id, bill_id, document_id, amount_cents, currency, \
          invoice_number, lines, received_by, received_at, decision) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
     .bind(org_id)
     .bind(bill_id)
     .bind(document_id)
     .bind(amount_cents)
+    .bind(currency)
     .bind(invoice_number)
     .bind(serde_json::to_value(lines)?)
     .bind(received_by)
@@ -156,11 +160,13 @@ pub async fn set_bill_amount(
     org_id: Uuid,
     bill_id: Uuid,
     amount_cents: Cents,
+    currency: &str,
     lines: &[Line],
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE bills SET amount_cents = $2 WHERE id = $1")
+    sqlx::query("UPDATE bills SET amount_cents = $2, currency = $3 WHERE id = $1")
         .bind(bill_id)
         .bind(amount_cents)
+        .bind(currency)
         .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM bill_lines WHERE bill_id = $1")
