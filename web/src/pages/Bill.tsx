@@ -30,6 +30,7 @@ import { matchCheckCount, matchCheckInterval, shouldCheckCreditBill } from '../c
 import { ApplyCredit, CreditCard } from '../credits/BillCredits';
 import type { BillCredits } from '../credits/types';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
+import { cardFunding, type FundingMode } from '../cards/funding';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill as BillT } from '../inbox/types';
 import { DueText } from '../Due';
@@ -92,7 +93,7 @@ interface Detail extends ReleaseContext, BillCredits {
   payable_cents?: number;
   card_funding?: { state:string; created_at:string } | null;
   card_on_file?: {
-    card: { last_four: string; nickname: string | null } | null;
+    card: { last_four: string; nickname: string | null; funding?: FundingMode } | null;
     ambiguous_cards: { last_four: string; nickname: string | null }[];
   };
   group?: {
@@ -539,6 +540,7 @@ export function BillPage() {
                 <MetadataListItem label="Card on file">
                   ••{detail.card_on_file.card.last_four}
                   {detail.card_on_file.card.nickname ? ` · ${detail.card_on_file.card.nickname}` : ''}
+                  {detail.card_on_file.card.funding && <Text type="supporting" display="block">{cardFunding[detail.card_on_file.card.funding].name}</Text>}
                 </MetadataListItem>
               )}
               {detail.card_funding && b.state === 'open' && <MetadataListItem label="Card funding">

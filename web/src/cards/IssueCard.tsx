@@ -8,6 +8,7 @@ import { MultiSelector } from '@astryxdesign/core/MultiSelector';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
+import { cardFunding } from './funding';
 import { preview, run } from '../api/client';
 import type { CommandInputs } from '../api/commands.gen';
 
@@ -147,6 +148,12 @@ export function IssueCard({
                 {review.replaces && (
                   <MetadataListItem label="Replaces">General card ••{review.replaces}</MetadataListItem>
                 )}
+                <MetadataListItem label="Funding">
+                  <VStack gap={0}>
+                    <Text>{cardFunding.per_bill.name}</Text>
+                    <Text type="supporting">{cardFunding.per_bill.description}</Text>
+                  </VStack>
+                </MetadataListItem>
                 <MetadataListItem label="Starting limit">$0.00 daily</MetadataListItem>
               </MetadataList>
             ) : (

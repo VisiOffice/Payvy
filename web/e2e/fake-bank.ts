@@ -59,13 +59,14 @@ export function startFakeBank(port: number): Promise<http.Server> {
   let rampTokenTtl = 3600;
   let rampTokenRequests = 0;
   let rampWrites = 0;
+  const cardHolder = { userId: '00000000-0000-4000-8000-000000000042', firstName: 'Test', lastName: 'Cardholder' };
   const cards = new Map<string, Record<string, unknown>>(
     MERCURY_CARDS.map(card => [card.id, {
-      ...card, spendLimitType: 'cardLimit', isAgentCard: false, isSingleUse: false,
+      ...card, userId: cardHolder.userId, accountId: '00000000-0000-4000-8000-000000000007',
+      spendLimitType: 'cardLimit', isAgentCard: false, isSingleUse: false,
       spendLimit: { amountCents: 100_000, interval: 'yearly' },
     }]),
   );
-  const cardHolder = { userId: '00000000-0000-4000-8000-000000000042', firstName: 'Test', lastName: 'Cardholder' };
   const cardTransactions: Record<string, unknown>[] = [];
   const transfers: Record<string, unknown>[] = [];
   let approved = false;

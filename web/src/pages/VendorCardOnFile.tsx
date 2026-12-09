@@ -22,6 +22,7 @@ import { preview, run } from '../api/client';
 import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
+import { cardFunding, type FundingMode } from '../cards/funding';
 import { IssueCard } from '../cards/IssueCard';
 import { Allowed, useCan } from '../permissions';
 
@@ -39,7 +40,7 @@ export interface CardOnFile extends Record<string, unknown> {
   kind: string;
   charges_from: string;
   general: boolean;
-  funding?: string;
+  funding?: FundingMode;
   last_limit_cents?: number | null;
   limit_pending?: boolean;
   limit_state?: string;
@@ -84,6 +85,38 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const label = (c: { last_four: string; nickname: string | null; kind: string }) =>
   `••${c.last_four}${c.nickname ? ` · ${c.nickname}` : ''} · ${c.kind}`;
 
+type FundingCard = Pick<CardOnFile, 'id' | 'last_four' | 'funding'>;
+interface Limit { amountCents: number; interval: string }
+interface FundingPreview {
+  before: Limit;
+  after: Limit;
+  released_bill_count?: number | null;
+  released_waiting_cents?: number | null;
+}
+interface FundingReview extends FundingPreview {
+  card: FundingCard;
+  mode: FundingMode;
+  token?: string;
+  newlyLinked: boolean;
+}
+
+function fundingExplanation(review: FundingReview, vendor: string) {
+  if (review.mode === 'open') {
+    return "Payvy will stop changing this card's limit. Releasing a bill will not make room on the card; set the limit yourself at the bank.";
+  }
+  const count = review.released_bill_count;
+  if (review.after.amountCents === 0) {
+    if (count) return "Earlier charges use up what's been released for this card, so its limit becomes $0.00.";
+    return "Nothing is released for this card right now, so its limit becomes $0.00 until you release a bill.";
+  }
+  const follows = 'Payvy lowers the limit as each charge pays its bill, and raises it when you release another.';
+  // An older server sends neither figure; say only what the limit itself shows.
+  if (count == null || review.released_waiting_cents == null)
+    return `${vendor} will be able to charge what you've released and they haven't charged yet. ${follows}`;
+  const released = count === 1 ? "the bill you've released" : `the ${count} bills you've released`;
+  return `${vendor} will be able to charge ${money(review.released_waiting_cents)}: ${released} that they haven't charged yet. ${follows}`;
+}
+
 export function VendorCardOnFile({
   vendorId,
   vendorName,
@@ -101,16 +134,23 @@ export function VendorCardOnFile({
   bills: Listed[] | null;
   onChanged: () => Promise<void>;
 }) {
-  const [fundingReview, setFundingReview] = useState<{card:string; mode:'open'|'per_bill'; token?: string; before:string; after:string} | null>(null);
-  async function reviewFunding(card:CardOnFile) {
+  const [showAll, setShowAll] = useState(false);
+  const [fundingReview, setFundingReview] = useState<FundingReview | null>(null);
+
+  async function reviewFunding(card: FundingCard, newlyLinked = false) {
     const mode = card.funding === 'per_bill' ? 'open' : 'per_bill';
     setError(null);
+    setBusy(true);
     try {
-      type Limit = {amountCents:number;interval:string};
-      const p = await preview<{before:Limit;after:Limit}>('vendor.card_set_funding', {vendor_card_id:card.id,funding:mode});
-      const labelLimit = (limit:Limit) => `${money(limit.amountCents)} ${limit.interval}`;
-      setFundingReview({card:card.id,mode,token:p.confirm_token,before:labelLimit(p.result.before),after:labelLimit(p.result.after)});
-    } catch(e) { setError(message(e)); }
+      // Only the return to the bank is confirmed, so only it carries a token.
+      const p = await preview<FundingPreview>('vendor.card_set_funding', { vendor_card_id: card.id, funding: mode });
+      setShowAll(false);
+      setFundingReview({ ...p.result, card, mode, token: p.confirm_token, newlyLinked });
+    } catch (e) {
+      if (!newlyLinked) { setShowAll(false); setError(message(e)); }
+    } finally {
+      setBusy(false);
+    }
   }
   const [scope, setScope] = useState<CardScope>();
   const [limits, setLimits] = useState<string | null>(null);
@@ -188,39 +228,48 @@ export function VendorCardOnFile({
   const editingCard = cardsOnFile.find(card => card.id === editing);
   const limitCard = cardsOnFile.find(card => card.id === limits);
   const columns: TableColumn<CardOnFile>[] = [
-    { key: 'card', header: 'Card', width: proportional(2, { minWidth: 130 }), renderCell: k => [`••${k.last_four}`, k.nickname].filter(Boolean).join(' · ') },
-    { key: 'scope', header: 'For', width: proportional(2, { minWidth: 125 }), renderCell: k =>
+    { key: 'card', header: 'Card', width: proportional(2, { minWidth: 0 }), renderCell: k => [`••${k.last_four}`, k.nickname].filter(Boolean).join(' · ') },
+    { key: 'scope', header: 'For', width: proportional(2, { minWidth: 0 }), renderCell: k =>
       k.general ? 'General' : k.sites?.length ? k.sites.map(s => s.name).join(', ') :
         <details>
           <summary>{k.pos.length} {k.pos.length === 1 ? 'purchase order' : 'purchase orders'}</summary>
           <ul>{k.pos.map(po => <li key={po.po_id}>{[po.po_number, po.service_address].filter(Boolean).join(' · ')}</li>)}</ul>
         </details> },
-    { key: 'funding', header: 'Funding', width: proportional(2, { minWidth: 160 }), renderCell: k => (
+    { key: 'funding', header: 'Funding', width: proportional(3, { minWidth: 0 }), renderCell: k => (
       <VStack gap={0}>
-        <Text>{k.funding === 'per_bill' ? 'Funded by bill' : 'Managed at the bank'}</Text>
+        <Text>{cardFunding[k.funding ?? 'open'].name}</Text>
+        <Text type="supporting">{cardFunding[k.funding ?? 'open'].description}</Text>
         {k.target && <Button size="sm" variant="ghost" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}
-          onClick={() => setLimits(k.id)} />}
+          onClick={() => { setShowAll(false); setLimits(k.id); }} />}
         {k.limit_pending && <Text type="supporting">Update pending</Text>}
         {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
+        {can('vendor.card_set_funding') && <Button label="Change" size="sm" variant="ghost" isDisabled={busy} onClick={() => void reviewFunding(k)} />}
       </VStack>) },
-    { key: 'linked', header: 'Linked', width: proportional(2, { minWidth: 130 }), renderCell: k =>
+    { key: 'linked', header: 'Linked', width: proportional(2, { minWidth: 0 }), renderCell: k =>
       <VStack gap={0}><Text>{k.linked_by}</Text><Text type="supporting">{date(k.linked_at)}</Text></VStack> },
+    { key: 'charges_from', header: 'Match charges from', width: proportional(2, { minWidth: 0 }),
+      renderCell: k => date(k.charges_from) },
     { key: 'actions', header: '', width: pixel(64), renderCell: k => {
       const items = [
         ...(can('vendor.card_set_funding') ? [{label: 'Change funding…', onClick: () => void reviewFunding(k)}] : []),
         ...(can('vendor.card_set_pos') ? [{label: 'Change scope…', onClick: () => {
+          setShowAll(false);
           void loadScopes().catch(e => setError(message(e)));
           setEditing(k.id);
           setEditScope(k.general ? 'general' : k.site_ids?.length ? 'sites' : 'pos');
           setEditSites(k.site_ids ?? []);
           setEditPos(k.pos.map(po => po.po_id));
         }}] : []),
-        ...(can('vendor.unlink_card') ? [{label: 'Remove card', onClick: () => { setRemoving(k.id); setReason(''); }}] : []),
+        ...(can('vendor.unlink_card') ? [{label: 'Remove card', onClick: () => { setShowAll(false); setRemoving(k.id); setReason(''); }}] : []),
       ];
       return items.length > 0 && <DropdownMenu items={items} hasChevron={false} menuWidth={190}
         button={{label: '•••', 'aria-label': `Actions for card ${k.last_four}`, variant: 'ghost', size: 'sm', isDisabled: busy}} />;
     } },
   ];
+
+  // The panel's columns shrink to fit it. The full table keeps readable widths and scrolls on a phone.
+  const fullColumns = columns.map(c => c.key === 'actions' ? c
+    : { ...c, width: proportional(c.key === 'funding' ? 3 : 2, { minWidth: c.key === 'funding' ? 180 : 120 }) });
 
   return (
     <VStack gap={3}>
@@ -285,14 +334,17 @@ export function VendorCardOnFile({
                 label={pendingIssue ? "Recover card" : "Link card"}
                 isDisabled={busy || !chosen || (!pendingIssue && !scope) || (scope === 'sites' && !linkSites.length) || (scope === 'pos' && linkPos.length === 0)}
                 clickAction={async () => {
-                  await act(() =>
-                    run('vendor.link_card', {
+                  let linked: FundingCard | undefined;
+                  const ok = await act(async () => {
+                    const response = await run<{ card: FundingCard }>('vendor.link_card', {
                       vendor_id: vendorId, card_id: chosen!,
                       ...(pendingIssue ? {issue_attempt_id:pendingIssue} : from ? { charges_from: from } : {}),
                       ...(scope === 'sites' ? { site_ids: linkSites } : {}),
                       ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
-                    }), () => setChoosing(false),
-                  );
+                    });
+                    linked = response.result.card;
+                  }, () => setChoosing(false));
+                  if (ok && linked && !pendingIssue && can('vendor.card_set_funding')) await reviewFunding(linked, true);
                 }}
               />
               <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setChoosing(false)} />
@@ -301,9 +353,20 @@ export function VendorCardOnFile({
         </Dialog>
       )}
 
-      {cardsOnFile.length > 0 && <div className="payvy-table payvy-grid">
-        <Table density="compact" columns={columns} data={cardsOnFile} idKey="id" />
-      </div>}
+      {cardsOnFile.length > 0 && <>
+        <div className="payvy-table payvy-grid payvy-card-table">
+          <Table density="compact" columns={columns.filter(c => c.key !== 'linked' && c.key !== 'charges_from')}
+            data={cardsOnFile.slice(-5)} idKey="id" />
+        </div>
+        <Button label={cardsOnFile.length > 5 ? `View all ${cardsOnFile.length} cards` : 'View all cards'}
+          variant="ghost" size="sm" isDisabled={busy} onClick={() => setShowAll(true)} />
+      </>}
+      {showAll && <Dialog isOpen onOpenChange={setShowAll} width={1000} purpose="info">
+        <DialogHeader title="All cards on file" onOpenChange={setShowAll} />
+        <div className="payvy-table payvy-grid payvy-card-table payvy-card-table-full">
+          <Table density="compact" columns={fullColumns} data={cardsOnFile} idKey="id" />
+        </div>
+      </Dialog>}
       {limitCard?.target && <Dialog isOpen onOpenChange={open => !open && setLimits(null)} purpose="form">
         <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
         <MetadataList>
@@ -315,17 +378,22 @@ export function VendorCardOnFile({
           {limitCard.last_drift && <MetadataListItem label="Bank limit differed">{money(limitCard.last_drift.payload.observed.amountCents)} on {date(limitCard.last_drift.at)}</MetadataListItem>}
         </MetadataList>
       </Dialog>}
-      {fundingReview && <Dialog isOpen onOpenChange={open => !open && setFundingReview(null)} purpose="form">
-        <DialogHeader title={`Change funding for ••${cardsOnFile.find(k => k.id === fundingReview.card)?.last_four}`} />
+      {fundingReview && <Dialog isOpen onOpenChange={open => !open && !busy && setFundingReview(null)} purpose="form" width={480}>
+        <DialogHeader title={cardFunding[fundingReview.mode].title(fundingReview.card.last_four)} />
         <VStack gap={2} padding={3}>
-          <Text>{fundingReview.mode === 'open' ? 'Return control of this limit to the bank' : 'Fund this card only for released bills'}</Text>
-          <Text type="supporting">{fundingReview.before} → {fundingReview.after}</Text>
+          {fundingReview.newlyLinked && <Text weight="semibold">How should this card's limit work?</Text>}
+          <Text>{fundingExplanation(fundingReview, vendorName)}</Text>
+          <Text type="supporting">
+            At the bank: {money(fundingReview.before.amountCents)} {fundingReview.before.interval} now, {money(fundingReview.after.amountCents)} {fundingReview.after.interval} after.
+            {fundingReview.mode === 'per_bill' && ' The limit is daily so that older charges stop counting against it; it is not a daily allowance.'}
+          </Text>
           {error && <Banner status="error" title={error} />}
-          <HStack gap={2}>
-            <Button label="Cancel" variant="ghost" onClick={() => setFundingReview(null)} />
-            <Button label="Confirm funding change" isDisabled={busy} clickAction={async () => {
+          <HStack gap={2} wrap="wrap">
+            <Button label={fundingReview.newlyLinked ? 'Leave the limit at the bank' : 'Cancel'} variant="secondary"
+              isDisabled={busy} onClick={() => setFundingReview(null)} />
+            <Button label={cardFunding[fundingReview.mode].confirm} isDisabled={busy} clickAction={async () => {
               await act(() => run('vendor.card_set_funding', {
-                vendor_card_id: fundingReview.card, funding: fundingReview.mode,
+                vendor_card_id: fundingReview.card.id, funding: fundingReview.mode,
               }, fundingReview.token), () => setFundingReview(null));
             }} />
           </HStack>

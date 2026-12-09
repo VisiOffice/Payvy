@@ -25,10 +25,20 @@ pub(crate) enum Change {
     },
 }
 pub(crate) async fn target(cx: &mut Cx<'_>, card: Uuid) -> Result<FundingTarget, CommandError> {
+    Ok(target_with_count(cx, card).await?.0)
+}
+
+async fn target_with_count(
+    cx: &mut Cx<'_>,
+    card: Uuid,
+) -> Result<(FundingTarget, usize), CommandError> {
     let amounts = db::waiting(&mut cx.tx, card).await?;
-    funding_target(amounts, db::charges(&mut cx.tx, card).await?, (cx.clock)()).ok_or_else(|| {
-        CommandError::Conflict("Card funding amounts exceed the supported range".into())
-    })
+    let count = amounts.len();
+    let target = funding_target(amounts, db::charges(&mut cx.tx, card).await?, (cx.clock)())
+        .ok_or_else(|| {
+            CommandError::Conflict("Card funding amounts exceed the supported range".into())
+        })?;
+    Ok((target, count))
 }
 
 pub(crate) async fn release_checks(
@@ -458,6 +468,8 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
     let bank = client(cx, &k).await?;
     let old = bank.get_card(&k.card_id).await?;
     let mut after = old.limit;
+    let mut released_bill_count = None;
+    let mut released_waiting_cents = None;
     if input.funding == "per_bill" {
         let feed = feed
             .filter(|f| f.connection == k.connection_id && f.links.contains(&k.id))
@@ -474,7 +486,10 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
                 db::released_to(&mut cx.tx, id, k.id).await?;
             }
         }
-        after = daily(target(cx, k.id).await?.limit_cents);
+        let (target, count) = target_with_count(cx, k.id).await?;
+        after = daily(target.limit_cents);
+        released_bill_count = Some(count);
+        released_waiting_cents = Some(target.waiting_cents);
         if after.amount_cents > 0 {
             cx.require(Need::Payments).await?
         }
@@ -493,7 +508,11 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
     .await?;
     let mut card = super::shown(&k);
     card["funding"] = json!(input.funding);
-    Ok(json!({"card":card,"funding":input.funding,"before":old.limit,"after":after}))
+    Ok(
+        json!({"card":card,"funding":input.funding,"before":old.limit,"after":after,
+              "released_bill_count":released_bill_count,
+              "released_waiting_cents":released_waiting_cents}),
+    )
 }
 
 #[derive(Deserialize)]

@@ -22,6 +22,7 @@ import { ApiError, preview, run } from '../api/client';
 import { date, money } from '../money';
 import { useCan } from '../permissions';
 import { billStatus } from '../status';
+import { cardFunding } from '../cards/funding';
 import { BillingLink, describeRelease, NO_PAYMENTS_TITLE, planRefusedPayments, type CardPlan, type OutsidePlan, type OutsideWarning, type Plan } from '../inbox/ReleaseDialog';
 import { SELECTION_CAP, statusOf, type Listed } from './BillsTable';
 import { RemittanceToggle } from '../notifications/RemittanceChoice';
@@ -215,6 +216,9 @@ function VendorReleaseReview({ rows, members, onePayment, onChange, groupPreview
             <td>
               {r.listed.bill.invoice_number}
               {!shared && <span className="payvy-release-detail" data-phase={r.phase}>{rowDetail(r)}</span>}
+              {r.phase === 'ready' && r.cardPlan && r.cardPlan.funding !== 'per_bill' && (
+                <span className="payvy-release-detail">{cardFunding.open.releaseNote(name)}</span>
+              )}
               {r.phase === 'ready' && r.plan && (r.cardPlan || r.outsidePlan || r.outsideWarning) && (
                 <span className="payvy-release-detail">Separate payment · {r.cardPlan ? 'Card on file' : 'Outside payment declaration'}</span>
               )}

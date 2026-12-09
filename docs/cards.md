@@ -2,8 +2,8 @@
 
 Many vendors keep one of the company's cards and charge it themselves: a
 hauler bills each job to the card it holds. Payvy never moves money, and here
-it doesn't instruct the bank either. The vendor pulls the money. Payvy's part
-is to know which card each vendor keeps, read that card's charges from the
+the vendor charges the card itself. Payvy can change its limit when a bill
+is released. Payvy also needs to know which card each vendor keeps, read that card's charges from the
 bank, say which bill each charge paid when the answer is plain, and show a
 person the rest. Commands are `bank.cards`, `vendor.link_card`,
 `vendor.unlink_card`, `card.sync`, `card.charges`, `card.match_charge` and
@@ -28,7 +28,14 @@ card charge with the card's id ([cards](https://docs.mercury.com/reference/listc
    `vendor.unlink_card`), and each change is an event naming the card it
    replaced.
 
-The Payment tab lists each card’s scope, funding and linking history in one row. Expand the PO count to see its orders. The row menu changes funding or scope, or removes that card. When linking a card for a vendor with live sites or multiple active PO addresses, choose its scope explicitly. The general card takes every bill no other card claims. If the dialog cannot load the cards, sites or purchase orders, choose **Retry** to reload the choices.
+The Payment tab shows up to five cards, each with its scope and funding mode.
+Choose **Change** in the Funding column to review how a card’s limit works.
+Expand a PO count to see its orders. **View all cards** opens the full list,
+including who linked each card, when they linked it, and the date Payvy starts
+matching charges. Both tables have the same row menu for changing funding,
+changing scope or removing a card.
+
+When linking a card for a vendor with live sites or multiple active PO addresses, choose its scope explicitly. The general card takes every bill no other card claims. If the dialog cannot load the cards, sites or purchase orders, choose **Retry** to reload the choices.
 
 Payvy keeps Mercury's card id and the last four digits, never a card number;
 Mercury's API doesn't return one. A card is on file with one vendor at a
@@ -65,9 +72,8 @@ allocations re-resolves its card; nothing else follows from that in itself.
 
 ## What changes for the vendor's bills
 
-- **Release sends nothing.** Releasing a bill (or reaching an automatic pay
-  step) clears it for the vendor to charge. The preview says
-  "••4242 … charges the card on file". This holds even if the vendor also has
+- **Release sends no transfer.** Releasing a bill (or reaching an automatic pay
+  step) clears it for the vendor to charge. The preview identifies the card and says whether its limit will change. This holds even if the vendor also has
   an accepted payee: with a card on file, a transfer would pay twice. Remove
   the card to pay the payee again.
 - **The charge marks it paid.** When a charge on the card pays a bill and has
@@ -124,7 +130,7 @@ A card can also be scoped to a vendor’s service sites with `vendor.card_set_si
 
 ## Mercury controls for funded cards
 
-On the vendor’s Payment tab, choose **Issue a virtual card**, select the Mercury cardholder and account, then choose a site, purchase orders, or the vendor’s general scope. Review the nickname, scope and zero daily limit before confirming. Give the vendor its card details from Mercury. Existing linked cards keep their bank-managed limit.
+On the vendor’s Payment tab, choose **Issue a virtual card**, select the Mercury cardholder and account, then choose a site, purchase orders, or the vendor’s general scope. Review the nickname, scope and zero daily limit before confirming. Give the vendor its card details from Mercury. An issued card starts with **Limit follows released bills**.
 
 Issuance uses `vendor.issue_card`, a person-only confirmed command. Payvy commits the attempt and consumes the confirmation before asking Mercury to issue the card. If the answer is uncertain, the vendor page offers **Recover issued card**. Pick the card after checking it at Mercury. Recovery uses the original vendor and scope, checks the cardholder and account, and records the link without repeating the issuance request.
 
@@ -136,9 +142,26 @@ Only reusable virtual cards with `spendLimitType: cardLimit` qualify. Mercury ca
 
 ### Funding and releasing a bill
 
-On the vendor’s Payment tab, **Change funding** previews the existing limit and interval alongside the proposed ones. Per-bill funding sets a daily limit immediately, including on a card previously limited yearly. Returning the card to bank management requires a person’s confirmation. Mercury keeps its last limit until someone changes it there.
+A newly linked card starts with **Limit set at the bank**. Payvy doesn't
+change this card's limit. Releasing a bill sends no transfer and leaves the
+amount the vendor can charge alone. Set the limit yourself at the bank.
 
-Releasing a bill authorizes its payable amount on the resolved card. The release preview shows the card, the bill amount and the resulting daily limit. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization. Voiding, rejecting, disputing or receiving a revised invoice recalls the affected release. A person can release a disputed bill for its payable amount after the usual checks.
+If you can change funding and the linked card qualifies, Payvy asks **How
+should this card's limit work?** Choose **Leave the limit at the bank** to
+keep the current setting, or review the proposed limit and choose **Change
+limit**. You can also choose **Change** in the Funding column later.
+
+With **Limit follows released bills**, the vendor can charge only what you've
+released. The preview shows the amount and the number of released bills still
+waiting for a charge. With nothing released, the limit becomes $0.00 until
+you release a bill. The bank uses a daily limit so that older charges stop
+counting against it. It is not a new allowance each day. **Stop following
+bills** needs a person's confirmation and leaves the last limit in place at the
+bank. Following bills sets a daily limit immediately, including on a card
+previously limited yearly.
+
+Releasing a bill in this mode authorizes its payable amount on the resolved
+card. The release preview shows the card and the bill amount. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization. Voiding, rejecting, disputing or receiving a revised invoice recalls the affected release. A person can release a disputed bill for its payable amount after the usual checks.
 
 ### How much the vendor can spend
 
