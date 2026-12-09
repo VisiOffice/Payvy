@@ -6,6 +6,7 @@ pub mod bills;
 pub mod calendar;
 pub mod cards;
 pub mod commands;
+pub mod currency;
 pub mod custom_fields;
 pub mod documents;
 pub mod duties;

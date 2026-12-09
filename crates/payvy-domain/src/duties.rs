@@ -38,6 +38,8 @@ pub struct Context<'a> {
     pub workflow: &'a Workflow,
     pub status: &'a Status,
     pub amount_cents: Cents,
+    /// Bill currency; USD `min_amount_cents` thresholds apply only to USD.
+    pub currency: &'a str,
     pub approvals: &'a [Approval],
     /// Who entered the bill (`bill.create`).
     pub entered_by: &'a str,
@@ -280,7 +282,8 @@ fn refusal(
             require,
             min_amount_cents,
         } = &later.kind
-            && min_amount_cents.is_none_or(|m| cx.amount_cents >= m)
+            && (cx.currency != crate::currency::USD
+                || min_amount_cents.is_none_or(|m| cx.amount_cents >= m))
         {
             slots.extend(slots_of(&later.id, approvers, *require));
         }
@@ -506,6 +509,7 @@ mod tests {
                 &self.workflow,
                 &Facts {
                     amount_cents: self.amount,
+                    currency: "USD".into(),
                     received_at: at(),
                     approvals: &self.approvals,
                     signals: &[],
@@ -531,6 +535,7 @@ mod tests {
                     workflow: &self.workflow,
                     status: &status,
                     amount_cents: self.amount,
+                    currency: "USD",
                     approvals: &self.approvals,
                     entered_by: &self.entered_by,
                     uploaded_by: &self.uploaded_by,
@@ -676,6 +681,7 @@ mod tests {
                 workflow: &b.workflow,
                 status: &status,
                 amount_cents: 1,
+                currency: "USD",
                 approvals: &[],
                 entered_by: "claude-ap",
                 uploaded_by: &[],

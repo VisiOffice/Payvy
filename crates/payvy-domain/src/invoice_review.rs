@@ -1,5 +1,5 @@
 //! Durable preparation, separate from immutable model output and bill approval.
-use crate::{bills::Line, extraction::parse_money};
+use crate::{bills::Line, extraction::parse_money_for};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -122,15 +122,17 @@ pub fn validate(r: &Review) -> Validation {
             detail: detail.into(),
         })
     };
-    let total = parse_money(&r.total).ok().filter(|v| *v > 0);
+    let currency =
+        crate::currency::normalize(&r.currency).unwrap_or_else(|| crate::currency::USD.to_owned());
+    let total = parse_money_for(&currency, &r.total).ok().filter(|v| *v > 0);
     if total.is_none() {
         issue("total_unreadable", None, "Enter a positive invoice total.");
     }
-    if r.currency != "USD" {
+    if !crate::currency::is_valid(&r.currency) {
         issue(
             "currency_unresolved",
             None,
-            "Confirm USD from the original. Other currencies are not supported.",
+            "Enter an ISO 4217 currency code from the original (USD, EUR, JPY, ...).",
         );
     }
     if r.invoice_number.trim().is_empty() {
@@ -165,15 +167,15 @@ pub fn validate(r: &Review) -> Validation {
     for row in r.rows.iter().filter(|r| r.excluded_reason.is_none()) {
         if let Some(details) = &row.details {
             if let (Some(q), Some(rate)) = (&details.quantity, &details.unit_price) {
-                let calculated = crate::invoice_evidence::product_cents(q, rate);
-                let printed = parse_money(&row.amount).ok();
+                let calculated = crate::invoice_evidence::product_minor(q, rate, &currency);
+                let printed = parse_money_for(&currency, &row.amount).ok();
                 if (calculated.is_none() || calculated != printed)
                     && row
                         .quantity_resolution
                         .as_ref()
                         .is_none_or(|s| s.trim().is_empty())
                 {
-                    issues.push(Issue{code:"quantity_amount_mismatch",row_id:Some(row.id.clone()),detail:"Quantity × rate differs from the printed amount (USD rounded to cents, ties away from zero). Correct the fields or explain the printed discount, tax, bundle or rounding; the amount is never rewritten.".into()});
+                    issues.push(Issue{code:"quantity_amount_mismatch",row_id:Some(row.id.clone()),detail:"Quantity × rate differs from the printed amount (rounded to the currency's minor unit, ties away from zero). Correct the fields or explain the printed discount, tax, bundle or rounding; the amount is never rewritten.".into()});
                 }
             }
             let mut values = vec![
@@ -208,7 +210,7 @@ pub fn validate(r: &Review) -> Validation {
                 detail: "Enter a description or exclude this row with a reason.".into(),
             });
         }
-        match parse_money(&row.amount) {
+        match parse_money_for(&currency, &row.amount) {
             Ok(amount_cents) => {
                 sum = sum.and_then(|s| s.checked_add(amount_cents));
                 lines.push(Line {
@@ -225,7 +227,7 @@ pub fn validate(r: &Review) -> Validation {
                         .details
                         .as_ref()
                         .and_then(|d| d.unit_price.as_deref())
-                        .and_then(|p| parse_money(p).ok()),
+                        .and_then(|p| parse_money_for(&currency, p).ok()),
                 });
             }
             Err(_) => {
@@ -252,7 +254,7 @@ pub fn validate(r: &Review) -> Validation {
             row_id: None,
             detail: "Choose whether tax is included in the rows or added once.".into(),
         }),
-        TaxBasis::Additional => match parse_money(&r.tax) {
+        TaxBasis::Additional => match parse_money_for(&currency, &r.tax) {
             Ok(tax) if tax >= 0 => {
                 sum = sum.and_then(|s| s.checked_add(tax));
                 if tax > 0 {

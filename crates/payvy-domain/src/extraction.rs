@@ -374,10 +374,13 @@ fn validated_credit_groups(
         }
         mine.sort_by_key(|p| pages.iter().position(|q| q == p));
         let total = clean(&g.total);
+        let cur = clean(&read.currency)
+            .and_then(|v| crate::currency::normalize(&v))
+            .unwrap_or_else(|| crate::currency::USD.to_owned());
         let amount_cents = total
             .as_deref()
-            .and_then(|t| parse_credit_amount(t).ok())
-            .filter(|&c| c > 0);
+            .and_then(|t| parse_credit_amount_for(&cur, t).ok())
+            .filter(|&v| v > 0);
         out.push(SuggestedCredit {
             pages: mine,
             credit_number: clean(&g.credit_number),
@@ -687,10 +690,23 @@ fn strip_cr_suffix(s: &str) -> Option<&str> {
     }
 }
 
+/// Parses a printed amount into integer minor units for `currency`.
+/// USD form: see `parse_money`. The fraction may have at most the
+/// currency's exponent digits (JPY 0, KWD 3); no floats are involved.
+pub fn parse_money_for(currency: &str, s: &str) -> Result<Cents, String> {
+    let exp = crate::currency::exponent(currency)
+        .ok_or_else(|| format!("unknown currency {currency:?}"))?;
+    parse_money_exp(s, exp)
+}
+
 /// "1,234.56", "$1,234.56", "-12.00", "12.00-", "(12.00)", "($12.00)",
-/// "12.00 CR" or "12" to cents. Refuses more than two decimals and anything
-/// that isn't plainly a number, rather than guessing.
+/// "12.00 CR" or "12" to cents (USD, exponent 2). Refuses more than two
+/// decimals and anything that isn't plainly a number, rather than guessing.
 pub fn parse_money(s: &str) -> Result<Cents, String> {
+    parse_money_exp(s, 2)
+}
+
+fn parse_money_exp(s: &str, exp: u8) -> Result<Cents, String> {
     let original = s;
     let bad = || format!("\"{original}\" isn't an amount Payvy can read");
     let s = s.trim();
@@ -708,7 +724,7 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
     let mut s = cr_amount.unwrap_or(s);
     // Currency can precede an accounting sign, as in $(20.00) or $-20.00.
     let outer_currency = s
-        .strip_prefix(['$', '€', '£'])
+        .strip_prefix(['$', '€', '£', '¥'])
         .map(str::trim)
         .filter(|rest| rest.starts_with(['(', '-']));
     if let Some(rest) = outer_currency {
@@ -729,7 +745,7 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
         s = rest.trim();
     }
     if outer_currency.is_none() {
-        s = s.trim_start_matches(['$', '€', '£']).trim();
+        s = s.trim_start_matches(['$', '€', '£', '¥']).trim();
     }
     if !outer_usd {
         s = s.strip_suffix("USD").unwrap_or(s).trim();
@@ -745,7 +761,12 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
         Some((w, f)) => (w, f),
         None => (s, ""),
     };
-    if frac.len() > 2 || !frac.chars().all(|c| c.is_ascii_digit()) {
+    if frac.len() > exp as usize || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return Err(bad());
+    }
+    // Exponent 0: a fraction of zeros ("5000.00") reads as the whole amount;
+    // any non-zero fraction can't be represented and is refused.
+    if exp == 0 && frac.chars().any(|ch| ch != '0') {
         return Err(bad());
     }
     // Thousands separators only between groups of three.
@@ -759,10 +780,19 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
         return Err(bad());
     }
     let whole: i64 = digits.parse().map_err(|_| bad())?;
-    let frac: i64 = format!("{frac:0<2}").parse().map_err(|_| bad())?;
+    let scale: i64 = 10i64.pow(exp as u32);
+    let frac_val: i64 = if exp == 0 || frac.is_empty() {
+        0
+    } else {
+        let mut padded = frac.to_owned();
+        while padded.len() < exp as usize {
+            padded.push('0');
+        }
+        padded.parse().map_err(|_| bad())?
+    };
     let cents = whole
-        .checked_mul(100)
-        .and_then(|w| w.checked_add(frac))
+        .checked_mul(scale)
+        .and_then(|w| w.checked_add(frac_val))
         .ok_or_else(bad)?;
     Ok(if negative { -cents } else { cents })
 }
@@ -774,6 +804,14 @@ pub fn parse_money(s: &str) -> Result<Cents, String> {
 pub fn parse_credit_amount(s: &str) -> Result<Cents, String> {
     parse_money(s).and_then(|c| {
         c.checked_abs()
+            .ok_or_else(|| format!("\"{s}\" isn't an amount Payvy can read"))
+    })
+}
+
+/// Credit magnitude in the given currency's minor units.
+pub fn parse_credit_amount_for(currency: &str, s: &str) -> Result<Cents, String> {
+    parse_money_for(currency, s).and_then(|v| {
+        v.checked_abs()
             .ok_or_else(|| format!("\"{s}\" isn't an amount Payvy can read"))
     })
 }
@@ -962,12 +1000,21 @@ pub fn interpret(read: &Read, pages: &[u32]) -> (Draft, Vec<Check>) {
 
 fn interpret_invoice(read: &Read) -> (Draft, Vec<Check>) {
     let mut checks = Vec::new();
-    fn money(name: &str, s: &Option<String>, checks: &mut Vec<Check>) -> Option<Cents> {
+    // The invoice's own currency drives how every printed amount is read.
+    // Absent means USD, as before; an unknown code fails its check and the
+    // amounts are still read as USD only so other checks can run.
+    let raw_currency = clean(&read.currency).map(|v| v.to_uppercase());
+    let currency = raw_currency
+        .as_deref()
+        .and_then(crate::currency::normalize)
+        .unwrap_or_else(|| crate::currency::USD.to_owned());
+    let parse_currency = currency.clone();
+    let money = |name: &str, s: &Option<String>, checks: &mut Vec<Check>| -> Option<Cents> {
         let v = clean(s)?;
-        parse_money(&v)
+        parse_money_for(&parse_currency, &v)
             .map_err(|e| check(checks, &format!("{name}_readable"), false, e))
             .ok()
-    }
+    };
     let subtotal = money("subtotal", &read.subtotal, &mut checks);
     let tax = money("tax", &read.tax, &mut checks);
     let total = money("total", &read.total, &mut checks);
@@ -977,7 +1024,7 @@ fn interpret_invoice(read: &Read) -> (Draft, Vec<Check>) {
     let mut lines = Vec::new();
     let mut lines_ok = true;
     for (i, l) in read.lines.iter().enumerate() {
-        match parse_money(&l.amount) {
+        match parse_money_for(&currency, &l.amount) {
             Ok(c) => lines.push(Line {
                 description: l.description.trim().to_owned(),
                 amount_cents: c,
@@ -992,7 +1039,7 @@ fn interpret_invoice(read: &Read) -> (Draft, Vec<Check>) {
                     .details
                     .as_ref()
                     .and_then(|d| d.unit_price.as_deref())
-                    .and_then(|p| parse_money(p).ok()),
+                    .and_then(|p| parse_money_for(&currency, p).ok()),
             }),
             Err(e) => {
                 lines_ok = false;
@@ -1021,7 +1068,7 @@ fn interpret_invoice(read: &Read) -> (Draft, Vec<Check>) {
         invoice_number: clean(&read.invoice_number),
         invoice_date,
         due_date,
-        currency: clean(&read.currency).map(|c| c.to_uppercase()),
+        currency: raw_currency.clone(),
         po_number: clean(&read.po_number),
         vendor_reference: clean(&read.vendor_reference),
         service_address: clean(&read.service_address),
@@ -1094,12 +1141,20 @@ fn interpret_invoice(read: &Read) -> (Draft, Vec<Check>) {
         );
     }
     match draft.currency.as_deref() {
-        None | Some("USD") => {}
+        None => check(
+            &mut checks,
+            "currency",
+            true,
+            "USD (not printed; read as USD)",
+        ),
+        Some(c) if crate::currency::is_valid(c) => {
+            check(&mut checks, "currency", true, c.to_owned())
+        }
         Some(c) => check(
             &mut checks,
             "currency",
             false,
-            format!("in {c}; Payvy handles US dollars only so far"),
+            format!("{c:?} isn't an ISO 4217 currency code Payvy knows"),
         ),
     }
     if let (Some(t), true) = (draft.total_cents, lines_ok) {
@@ -1259,6 +1314,12 @@ pub struct OpenBillRef {
     pub id: String,
     pub invoice_number: String,
     pub amount_cents: Cents,
+    #[serde(default = "default_usd_currency")]
+    pub currency: String,
+}
+
+fn default_usd_currency() -> String {
+    "USD".into()
 }
 
 /// Advisory notice comparing a printed carried balance against the vendor's
@@ -1279,6 +1340,16 @@ pub fn carried_balance_notice(
     open_before: Vec<OpenBillRef>,
 ) -> Option<CarriedBalanceNotice> {
     let carried_cents = carried_balance_cents(draft).filter(|&c| c > 0)?;
+    // Only bills in the draft's own currency can explain its carried balance.
+    let draft_currency = draft
+        .currency
+        .as_deref()
+        .and_then(crate::currency::normalize)
+        .unwrap_or_else(|| "USD".into());
+    let open_before: Vec<OpenBillRef> = open_before
+        .into_iter()
+        .filter(|b| b.currency == draft_currency)
+        .collect();
     let open_before_cents: Cents = open_before.iter().map(|b| b.amount_cents).sum();
     let explained = open_before_cents == carried_cents;
     let detail = if explained {
@@ -1607,11 +1678,14 @@ fn credit_groups_for_drafts(
             .or_else(|| clean(&read.invoice_date));
         if group.total.is_none() {
             group.total = clean(&read.total);
+            let cur = clean(&read.currency)
+                .and_then(|v| crate::currency::normalize(&v))
+                .unwrap_or_else(|| crate::currency::USD.to_owned());
             group.amount_cents = group
                 .total
                 .as_deref()
-                .and_then(|t| parse_credit_amount(t).ok())
-                .filter(|&c| c > 0);
+                .and_then(|t| parse_credit_amount_for(&cur, t).ok())
+                .filter(|&v| v > 0);
         }
     }
     groups
@@ -1646,9 +1720,12 @@ fn credit_lines_check(read: &Read, parsed_total: Option<Cents>) -> Option<Check>
     if read.lines.is_empty() {
         return None;
     }
+    let cur = clean(&read.currency)
+        .and_then(|v| crate::currency::normalize(&v))
+        .unwrap_or_else(|| crate::currency::USD.to_owned());
     let mut sum: Cents = 0;
     for (i, l) in read.lines.iter().enumerate() {
-        match parse_money(&l.amount) {
+        match parse_money_for(&cur, &l.amount) {
             Ok(c) => {
                 sum = match sum.checked_add(c) {
                     Some(next) => next,
@@ -1672,7 +1749,7 @@ fn credit_lines_check(read: &Read, parsed_total: Option<Cents>) -> Option<Check>
     }
     let m = parsed_total?;
     let tax = clean(&read.tax)
-        .and_then(|t| parse_money(&t).ok())
+        .and_then(|t| parse_money_for(&cur, &t).ok())
         .unwrap_or(0);
     let neg_m = -m;
     let matches_direct = sum == m || sum == neg_m;
@@ -1729,13 +1806,16 @@ fn build_credit_draft<Id>(
         input.is_credit_detail,
     );
 
+    let credit_currency = clean(&input.read.currency)
+        .and_then(|v| crate::currency::normalize(&v))
+        .unwrap_or_else(|| crate::currency::USD.to_owned());
     let mut parsed_total: Option<Cents> = None;
     let amount_cents = match input.total_raw.as_deref() {
         None => {
             check(&mut checks, "total", false, "no credit total found");
             None
         }
-        Some(raw) => match parse_credit_amount(raw) {
+        Some(raw) => match parse_credit_amount_for(&credit_currency, raw) {
             Ok(c) if c > 0 => {
                 parsed_total = Some(c);
                 check(&mut checks, "total", true, dollars(c));
@@ -2563,6 +2643,7 @@ mod tests {
             id: n.into(),
             invoice_number: n.into(),
             amount_cents: c,
+            currency: "USD".into(),
         };
         let one = carried_balance_notice(&draft, vec![b("189900", 11_109)]).unwrap();
         assert!(one.explained);
