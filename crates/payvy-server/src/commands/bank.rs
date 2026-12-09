@@ -633,6 +633,30 @@ pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value
         "note": "payees and cards on file keep applying: they belong to this connection" }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AirwallexWebhookSecret {
+    secret: Option<String>,
+}
+
+pub async fn airwallex_webhook_secret(
+    cx: &mut Cx<'_>,
+    input: AirwallexWebhookSecret,
+) -> Result<Value, CommandError> {
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    let c = live(cx).await?;
+    match Provider::of(&c)? {
+        Provider::Airwallex => {}
+        p @ (Provider::Mercury | Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(CommandError::Conflict(format!(
+                "this connection is {}, not Airwallex",
+                p.name()
+            )));
+        }
+    }
+    super::airwallex::set_webhook_secret(cx, &c, input.secret.as_deref()).await
+}
+
 pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let paying = store::live_paying_connection(&mut cx.tx).await?;
     let all = store::live_connections(&mut cx.tx).await?;

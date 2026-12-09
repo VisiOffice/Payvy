@@ -45,6 +45,7 @@ struct State0 {
     forbidden: HashSet<&'static str>,
     beneficiaries: HashMap<String, Value>,
     transfers: Vec<Value>,
+    transfer_gets: usize,
     creates: Vec<Value>,
     validates: usize,
     next: Option<Next>,
@@ -108,6 +109,9 @@ impl Fake {
     }
     fn creates(&self) -> usize {
         self.0.lock().unwrap().creates.len()
+    }
+    fn transfer_gets(&self) -> usize {
+        self.0.lock().unwrap().transfer_gets
     }
     fn transfers(&self) -> Vec<Value> {
         self.0.lock().unwrap().transfers.clone()
@@ -319,6 +323,7 @@ async fn one_transfer(State(f): State<Fake>, h: HeaderMap, Path(id): Path<String
     if let Some(r) = f.authed(&h, "/transfers") {
         return r;
     }
+    f.0.lock().unwrap().transfer_gets += 1;
     match f.0.lock().unwrap().transfers.iter().find(|t| t["id"] == id) {
         Some(t) => (StatusCode::OK, Json(t.clone())),
         None => (
@@ -1558,6 +1563,133 @@ async fn the_form_is_asked_for_by_rail_and_refreshed_after_a_month() {
     db.drop().await;
 }
 
+// ── Webhooks (#211) ─────────────────────────────────────────────────────────
+
+const WEBHOOK_SECRET: &str = "fake-webhook-secret-do-not-log";
+
+async fn set_webhook_secret(db: &TestDb) -> Value {
+    commit(
+        &db.state,
+        &person("robert"),
+        "bank.airwallex_webhook_secret",
+        json!({ "secret": WEBHOOK_SECRET }),
+    )
+    .await
+    .unwrap()
+}
+
+fn now_ms(db: &TestDb) -> i64 {
+    db.clock.lock().unwrap().timestamp_millis()
+}
+
+fn transfer_event(id: &str, name: &str, transfer: &str, request: &str) -> String {
+    json!({
+        "id": id, "name": name, "account_id": "acct-fake",
+        "data": { "id": transfer, "request_id": request, "status": "PAID" },
+        "created_at": "2027-01-20T08:00:00+0000", "version": "2025-06-30"
+    })
+    .to_string()
+}
+
+async fn deliver(
+    db: &TestDb,
+    connection: &str,
+    timestamp_ms: i64,
+    signature: &str,
+    body: &str,
+) -> StatusCode {
+    use tower::ServiceExt;
+    let req = axum::http::Request::post(format!("/webhooks/airwallex/{connection}"))
+        .header("content-type", "application/json")
+        .header("x-timestamp", timestamp_ms.to_string())
+        .header("x-signature", signature)
+        .body(axum::body::Body::from(body.to_owned()))
+        .unwrap();
+    payvy_server::router(db.state.clone())
+        .oneshot(req)
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn deliver_signed(db: &TestDb, connection: &str, body: &str) -> StatusCode {
+    let ts = now_ms(db);
+    let sig = payvy_server::airwallex_webhook::sign(WEBHOOK_SECRET, ts, body.as_bytes());
+    deliver(db, connection, ts, &sig, body).await
+}
+
+/// Polls the bill until its payment reaches `want` (the webhook refresh
+/// runs after the 200, like Mercury's).
+async fn wait_payment(db: &TestDb, bill_id: &str, want: &str) {
+    for _ in 0..50 {
+        let got = get_bill(db, bill_id).await;
+        if got["payments"][0]["status"] == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let got = get_bill(db, bill_id).await;
+    assert_eq!(got["payments"][0]["status"], want, "{got:#}");
+}
+
+#[tokio::test]
+async fn webhook_secret_is_person_only_sealed_and_never_shown() {
+    let Some((db, _fake)) = db().await else {
+        return;
+    };
+    connect(&db).await;
+
+    // An agent can't set it.
+    let err = commit(
+        &db.state,
+        &agent("claude-ap"),
+        "bank.airwallex_webhook_secret",
+        json!({ "secret": WEBHOOK_SECRET }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        payvy_server::commands::CommandError::PersonOnly(_)
+    ));
+
+    let out = set_webhook_secret(&db).await;
+    assert_eq!(out["result"]["webhook_status"]["configured"], true);
+    assert!(!out.to_string().contains(WEBHOOK_SECRET));
+
+    // The same secret again changes nothing, so it errors; an empty one too.
+    let err = commit(
+        &db.state,
+        &person("robert"),
+        "bank.airwallex_webhook_secret",
+        json!({ "secret": WEBHOOK_SECRET }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("already set"), "{err}");
+    assert!(
+        commit(
+            &db.state,
+            &person("robert"),
+            "bank.airwallex_webhook_secret",
+            json!({ "secret": "  " }),
+        )
+        .await
+        .is_err()
+    );
+
+    let got = bank_get(&db).await;
+    assert_eq!(
+        got["connection"]["airwallex"]["webhook_status"]["configured"],
+        true
+    );
+    assert!(got["connection"]["airwallex"]["webhook_status"]["last_event_at"].is_null());
+    clean(&got.to_string());
+    assert!(!got.to_string().contains(WEBHOOK_SECRET));
+    assert!(!events(&db).await.contains(WEBHOOK_SECRET));
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn an_unclear_create_is_never_retried() {
     let Some((db, fake)) = db().await else { return };
@@ -1603,6 +1735,86 @@ async fn an_unclear_create_is_never_retried() {
     .unwrap_err();
     assert!(err.to_string().contains("vendor.propose_payee"), "{err}");
     assert_eq!(fake.0.lock().unwrap().ben_creates.len(), 2);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_signed_webhook_refreshes_once_and_bad_ones_change_nothing() {
+    let Some((db, fake)) = db().await else { return };
+    let conn = connect(&db).await;
+    let connection = conn["connection"]["id"].as_str().unwrap().to_owned();
+    set_webhook_secret(&db).await;
+    let v = king_vendor(&db).await;
+    let b = bill(&db, &v).await;
+    let out = release(&db, &b).await.unwrap();
+    let payment = out["payments"][0].clone();
+    assert_eq!(payment["status"], "pending");
+    let request = payment["idempotency_key"].as_str().unwrap().to_owned();
+    let body = transfer_event("evt-1", "payout.transfer.paid", "tr-1", &request);
+    fake.set_status("PAID");
+
+    // A bad signature: refused, nothing is asked of Airwallex, nothing moves.
+    let ts = now_ms(&db);
+    let bad = payvy_server::airwallex_webhook::sign("the-wrong-secret", ts, body.as_bytes());
+    assert_eq!(
+        deliver(&db, &connection, ts, &bad, &body).await,
+        StatusCode::BAD_REQUEST
+    );
+    // An old timestamp, correctly signed: also refused.
+    let old = now_ms(&db) - 10 * 60 * 1000;
+    let stale = payvy_server::airwallex_webhook::sign(WEBHOOK_SECRET, old, body.as_bytes());
+    assert_eq!(
+        deliver(&db, &connection, old, &stale, &body).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(fake.transfer_gets(), 0);
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "pending");
+    assert!(
+        bank_get(&db).await["connection"]["airwallex"]["webhook_status"]["last_event_at"].is_null()
+    );
+
+    // The good delivery moves the payment by asking Airwallex, not from
+    // the body (the body already said PAID before these refusals).
+    assert_eq!(
+        deliver_signed(&db, &connection, &body).await,
+        StatusCode::OK
+    );
+    wait_payment(&db, &b, "sent").await;
+    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
+    let got = bank_get(&db).await;
+    assert!(got["connection"]["airwallex"]["webhook_status"]["last_event_at"].is_string());
+    assert!(!got.to_string().contains(WEBHOOK_SECRET));
+    assert!(!events(&db).await.contains(WEBHOOK_SECRET));
+
+    // The same event again is accepted but processed once.
+    let gets = fake.transfer_gets();
+    assert!(gets >= 1);
+    assert_eq!(
+        deliver_signed(&db, &connection, &body).await,
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(fake.transfer_gets(), gets);
+
+    // An out-of-order, earlier event for the same transfer can't regress it.
+    let earlier = transfer_event("evt-2", "payout.transfer.scheduled", "tr-1", &request);
+    assert_eq!(
+        deliver_signed(&db, &connection, &earlier).await,
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(get_bill(&db, &b).await["payments"][0]["status"], "sent");
+    assert_eq!(get_bill(&db, &b).await["bill"]["state"], "paid");
+
+    // A transfer Payvy doesn't know is accepted and ignored.
+    let unknown = transfer_event("evt-3", "payout.transfer.paid", "tr-nope", "payvy-nope-1");
+    let gets = fake.transfer_gets();
+    assert_eq!(
+        deliver_signed(&db, &connection, &unknown).await,
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(fake.transfer_gets(), gets);
     db.drop().await;
 }
 
@@ -1658,5 +1870,21 @@ async fn a_key_without_beneficiaries_write_is_refused_clearly() {
     assert!(err.to_string().contains("Beneficiaries Write"), "{err}");
     clean_typed(&err.to_string());
     assert_eq!(write_ability(&bank_get(&db).await), "refused");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_webhook_for_an_unknown_connection_is_refused() {
+    let Some((db, _fake)) = db().await else {
+        return;
+    };
+    connect(&db).await;
+    set_webhook_secret(&db).await;
+    let body = transfer_event("evt-9", "payout.transfer.paid", "tr-1", "payvy-x-1");
+    let unknown = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        deliver_signed(&db, &unknown, &body).await,
+        StatusCode::BAD_REQUEST
+    );
     db.drop().await;
 }
