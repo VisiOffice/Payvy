@@ -35,6 +35,7 @@ mod columns {
         };
     }
 }
+pub mod bill_messages;
 pub mod portal;
 pub mod portal_uploads;
 mod reader_keys;

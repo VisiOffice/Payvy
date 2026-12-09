@@ -8,6 +8,7 @@ mod approval_rules;
 mod auto_pay;
 mod bank;
 mod bill_batches;
+mod bill_messages;
 mod billing;
 mod bills;
 mod cards;
@@ -40,6 +41,7 @@ mod payee_invites;
 mod payments;
 mod people;
 mod portal_commands;
+mod portal_messages;
 mod portal_uploads;
 pub(crate) mod provider;
 mod purchase_orders;
@@ -475,6 +477,9 @@ where
         "portal.whoami" => Box::pin(portal_commands::whoami(cx, parse(input)?)),
         "portal.invoices" => Box::pin(portal_commands::invoices(cx, parse(input)?)),
         "portal.invoice" => Box::pin(portal_commands::invoice(cx, parse(input)?)),
+        "portal.messages" => Box::pin(portal_messages::messages(cx, parse(input)?)),
+        "portal.reply" => Box::pin(portal_messages::reply(cx, parse(input)?)),
+        "portal.attachment" => Box::pin(portal_messages::attachment(cx, parse(input)?)),
         "portal.upload" => Box::pin(portal_uploads::upload(cx, parse(input)?)),
         "portal.uploads" => Box::pin(portal_uploads::uploads(cx, parse(input)?)),
         "vendor_portal.configure_uploads" => Box::pin(portal_uploads::configure(cx, parse(input)?)),
@@ -606,6 +611,10 @@ where
         "bill.dispute" => Box::pin(bills::dispute(cx, parse(input)?)),
         "bill.dispute_close" => Box::pin(bills::dispute_close(cx, parse(input)?)),
         "bill.disputes" => Box::pin(bills::disputes(cx, parse(input)?)),
+        "bill.message_draft" => Box::pin(bill_messages::draft(cx, parse(input)?)),
+        "bill.message_send" => Box::pin(bill_messages::send(cx, parse(input)?)),
+        "bill.messages" => Box::pin(bill_messages::list(cx, parse(input)?)),
+        "bill.message_deliver" => Box::pin(bill_messages::deliver(cx, parse(input)?)),
         "bill.revision_reject" => Box::pin(bills::revision_reject(cx, parse(input)?)),
         "bill.approve" => Box::pin(bills::approve(cx, parse(input)?)),
         "bill.reject" => Box::pin(bills::reject(cx, parse(input)?)),

@@ -471,6 +471,17 @@ Conventions follow Visirent (`~/Code/visirent`).
   answers the same for any address and is rate-limited per address and client. Company-side
   settings are `vendor_portal.*` (off by default; off ends every session and link). Agents
   never email a vendor. See `docs/vendor-portal.md`.
+- **The only company text a vendor sees is written for the vendor** (`bill_messages`,
+  `bill.dispute`'s `vendor_note`, migration 0081). What a person types on `bill.reject`,
+  `bill.void`, or a dispute's `reason` is internal and is never copied into a message, a
+  vendor note, a portal response, or a remittance. A message (`bill.message_send`, person-only;
+  an agent may only `bill.message_draft`) and `vendor_note` are the exceptions, each stored as
+  text. A vendor's reply is untrusted text too: stored as written, shown escaped, never
+  interpreted. An open question is the latest `bill_messages` row on the bill having direction
+  `to_vendor`; that drives the portal's `question` flag ("Needs your attention"), as does an
+  open dispute. The notice email names the company and the invoice and links to the portal
+  sign-in page; it does not contain the message, and a cancelled notice is not sent later.
+  See `docs/vendor-portal.md`.
 - **The README compares Payvy with Bill.com.** Keep every Bill.com figure sourced and dated, and
   keep the "what Bill.com has that Payvy doesn't" list honest.
 - SQL is static strings (`concat!` with the column macros); sqlx 0.9 refuses runtime-built SQL.

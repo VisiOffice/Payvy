@@ -85,8 +85,8 @@ is provided in this first version.
 
 A remittance tells a vendor what was paid, how, when, and for which invoice.
 For a short payment it shows the invoiced amount, each applied credit memo's
-number and amount, any amount withheld as disputed and its reason, and the
-amount paid. For a grouped payment, each invoice has its own breakdown and the
+number and amount, any amount withheld as disputed, the vendor note a person
+wrote for that dispute (never the internal reason), and the amount paid. For a grouped payment, each invoice has its own breakdown and the
 invoice payments sum to the group total. Both the text and HTML contain the
 same figures.
 The remittance uses the dispute and live credits at delivery time, and vendor
@@ -149,6 +149,26 @@ or PDFs (the portal's remittance PDF is a separate download, not part of this
 mail), follow-up or correction emails, and any recipient, subject, or body
 supplied through a command — agents can read the settings and history but can
 never set an address, change the switch or the override, or cause a send.
+
+## Messages to vendors
+
+A message on a bill (`bill.message_send`, person-only) tells each vendor
+contact who can sign in that a message is waiting. The email names the
+company and the invoice and links to the portal's sign-in page. It does
+not contain the message, and it does not carry a one-time token. The words
+stay in the portal until the contact signs in.
+
+The notice is a durable outbox row (`bill_message_notices`), one per
+contact, queued in the same transaction as the message. Delivery follows
+the remittance discipline: the worker rechecks that the portal is on and
+the contact can still sign in, commits `sending` before the provider call,
+and never replays an uncertain delivery. Only an explicit rate limit is
+retried. If the portal is off, not offered, or the contact is gone, the
+notice is cancelled and is not sent later; the message itself remains, and
+a person can send again. A preview never sends.
+
+Drafts (`bill.message_draft`) are not emailed and do not require the portal.
+An agent may draft. Sending is a person.
 
 ## Commands and storage
 

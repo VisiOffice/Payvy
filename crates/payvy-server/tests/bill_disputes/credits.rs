@@ -970,7 +970,7 @@ async fn grouped_warning_and_remittance_explain_each_bill() {
     let other = bill(&db.state, &agent("intake"), &v, "GROUP-B", 750).await;
     let credit = create(db, &v, "Memo-A", 125).await;
     apply(db, &credit, &first, 125).await.unwrap();
-    dispute(db, &first, 75, "Missing part").await;
+    dispute_noted(db, &first, 75, "INTERNAL-REASON", "Missing part").await;
     let voided = create(db, &v, "Retired", 54).await;
     confirm(
         &db.state,
@@ -1065,7 +1065,7 @@ async fn an_outside_remittance_itemizes_multiple_credits_and_a_dispute() {
         let memo = create(db, &v, number, cents).await;
         apply(db, &memo, &b, cents).await.unwrap();
     }
-    dispute(db, &b, 700, "Short <delivery>").await;
+    dispute_noted(db, &b, 700, "INTERNAL-REASON", "Short <delivery>").await;
     let payer = person("payer");
     confirm(&db.state, &payer, "bill.release", json!({"bill_id":b}))
         .await
@@ -1101,6 +1101,9 @@ async fn an_outside_remittance_itemizes_multiple_credits_and_a_dispute() {
             .unwrap()
             .contains("Short &lt;delivery&gt;")
     );
+    for part in [&sent[0].text, sent[0].html.as_ref().unwrap()] {
+        assert!(!part.contains("INTERNAL-REASON"), "{part}");
+    }
     s.db.drop().await;
 }
 

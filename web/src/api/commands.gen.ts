@@ -273,6 +273,66 @@ export interface PortalInvoiceInput {
   id: string;
 }
 
+export interface PortalMessagesInput {
+  id: string;
+}
+
+export interface PortalReplyInput {
+  id: string;
+  body: string;
+  /**
+   * @maxItems 3
+   */
+  attachments?:
+    | []
+    | [
+        {
+          filename: string;
+          content_base64: string;
+          kind: "file" | "credit_memo" | "corrected_invoice";
+          amount_cents?: number;
+        }
+      ]
+    | [
+        {
+          filename: string;
+          content_base64: string;
+          kind: "file" | "credit_memo" | "corrected_invoice";
+          amount_cents?: number;
+        },
+        {
+          filename: string;
+          content_base64: string;
+          kind: "file" | "credit_memo" | "corrected_invoice";
+          amount_cents?: number;
+        }
+      ]
+    | [
+        {
+          filename: string;
+          content_base64: string;
+          kind: "file" | "credit_memo" | "corrected_invoice";
+          amount_cents?: number;
+        },
+        {
+          filename: string;
+          content_base64: string;
+          kind: "file" | "credit_memo" | "corrected_invoice";
+          amount_cents?: number;
+        },
+        {
+          filename: string;
+          content_base64: string;
+          kind: "file" | "credit_memo" | "corrected_invoice";
+          amount_cents?: number;
+        }
+      ];
+}
+
+export interface PortalAttachmentInput {
+  document_id: string;
+}
+
 export interface PortalUploadInput {
   filename: string;
   /**
@@ -1025,7 +1085,14 @@ export interface BillDisputeInput {
    * Cents withheld: part of the bill, never all of it
    */
   disputed_cents: number;
+  /**
+   * Internal. The vendor never sees this.
+   */
   reason: string;
+  /**
+   * Shown to the vendor with the amount withheld. Blank means the vendor sees only the amount.
+   */
+  vendor_note?: string;
   /**
    * A document of this company, as evidence
    */
@@ -1042,6 +1109,36 @@ export interface BillDisputesInput {
   vendor_id?: string;
   status?: "open" | "closed";
   limit?: number;
+}
+
+export interface BillMessageDraftInput {
+  bill_id: string;
+  body: string;
+}
+
+export interface BillMessageSendInput {
+  bill_id: string;
+  body: string;
+  /**
+   * Documents of this company to attach. At most 5.
+   *
+   * @maxItems 5
+   */
+  document_ids?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string];
+}
+
+export interface BillMessagesInput {
+  bill_id: string;
+}
+
+export interface BillMessageDeliverInput {
+  notice_id: string;
 }
 
 export interface BillRevisionAcceptInput {
@@ -3506,6 +3603,9 @@ export interface CommandInputs {
   "portal.whoami": PortalWhoamiInput;
   "portal.invoices": PortalInvoicesInput;
   "portal.invoice": PortalInvoiceInput;
+  "portal.messages": PortalMessagesInput;
+  "portal.reply": PortalReplyInput;
+  "portal.attachment": PortalAttachmentInput;
   "portal.upload": PortalUploadInput;
   "portal.uploads": PortalUploadsInput;
   "portal.payments": PortalPaymentsInput;
@@ -3569,6 +3669,10 @@ export interface CommandInputs {
   "bill.dispute": BillDisputeInput;
   "bill.dispute_close": BillDisputeCloseInput;
   "bill.disputes": BillDisputesInput;
+  "bill.message_draft": BillMessageDraftInput;
+  "bill.message_send": BillMessageSendInput;
+  "bill.messages": BillMessagesInput;
+  "bill.message_deliver": BillMessageDeliverInput;
   "bill.revision_accept": BillRevisionAcceptInput;
   "bill.revision_reject": BillRevisionRejectInput;
   "bill.approve": BillApproveInput;
@@ -3794,6 +3898,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "portal.whoami": { tier: "read", personOnly: false, summary: "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands." },
   "portal.invoices": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's invoices, newest first. Each shows its number, date, invoiced amount, payable amount when a dispute or credit withholds part, site or account when there is exactly one, and a public status (received, in review, approved, scheduled, paid, partly paid, needs your attention, not payable, or duplicate). Never the company's workflow, an approver, a hold, or a field that is not vendor-visible. Search q matches the invoice number or the invoiced amount in dollars." },
   "portal.invoice": { tier: "read", personOnly: false, summary: "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist." },
+  "portal.messages": { tier: "read", personOnly: false, summary: "Vendor portal: the messages on one invoice of this vendor, oldest first, and the amount withheld by a dispute with the note a person wrote for the vendor. An id that is not this vendor's is not found, the same as an id that does not exist. Nothing a person wrote as an internal reason is included." },
+  "portal.reply": { tier: "routine", personOnly: false, summary: "Vendor portal: reply on one invoice of this vendor. The words are stored as text. An optional file, credit memo, or corrected invoice (one, with its amount) is filed with the bill; a corrected invoice at a different amount waits for a person and does not become the amount owed by itself. A credit memo does not record a credit." },
+  "portal.attachment": { tier: "read", personOnly: false, summary: "Vendor portal: a download link for a file attached to a message on this vendor's invoice. A document that is not on such a message is not found, the same as one that does not exist. The link lasts 15 minutes." },
   "portal.upload": { tier: "routine", personOnly: false, summary: "Vendor portal: send the company an invoice, a PDF or image as base64, when the company takes uploads. It becomes a document in the company's inbox, read, matched and duplicate-checked like an emailed invoice, with this vendor as a hint a person checks when the invoice names another. The answer is received, duplicate (the same file arrived earlier from this vendor, with the date), or not accepted (refused by the malware scan). An optional PO number is only a hint for matching. Limited in size and in files a day per vendor." },
   "portal.uploads": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's uploads, newest first, each received, duplicate (with the date the earlier copy arrived) or not accepted; whether the company takes uploads, its file size limit, and how many more files may be sent today." },
   "portal.payments": { tier: "read", personOnly: false, summary: "Vendor portal: payments this vendor has been sent, newest first, at most 200. A bank payment once the bank says it was sent, a posted card charge, or a payment recorded as paid another way. One row per payment, so invoices paid together are one row. Submitting and pending payments are not listed. Each row has the date, amount, method, the last four of the account when that is all the destination is, the bank memo, and the invoices it covered with the amount applied to each. A returned payment is marked returned. Never an approver, an internal note, a rejection or dispute reason, a bank id, or a failure reason." },
@@ -3854,13 +3961,17 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.update": { tier: "routine", personOnly: false, summary: "Update company-defined custom field values on a bill. Send null for a key to clear it; leave a key out to keep its stored value. Emits bill.custom_changed with old and new values." },
   "bill.list": { tier: "read", personOnly: false, summary: "List bills, newest first by default. Search, filter by payable amount, date or up to 3 custom fields, and page with next_cursor. Total covers all matches grouped by currency (total_by_currency; total_cents only when one currency); counts adds totals per workflow tab, also grouped by currency (tabs_by_currency). Each bill carries its currency. Filter by state (open, rejected, void, paid), by where open bills stand (status: awaiting_approval, held, waiting_for, waiting_until, awaiting_release, ready_to_pay, released), by vendor, by invoice_number (compared the way duplicates are: ignoring case, spaces, punctuation and leading zeros), or to bills waiting on you (mine). Each bill says received_count (how many copies of its invoice arrived) and pending_revision_amount_cents when a revised copy awaits a decision." },
   "bill.get": { tier: "read", personOnly: false, summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can. visible_to_vendor is the public status and label the vendor portal shows for this bill." },
-  "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment." },
+  "bill.dispute": { tier: "routine", personOnly: true, summary: "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and internal: the vendor never sees it. vendor_note, when set, is what the vendor sees with the amount withheld; leave it blank and the vendor sees only the amount." },
   "bill.dispute_close": { tier: "routine", personOnly: true, summary: "Close a bill's dispute (person only): withdrawn (the full amount is owed again; after a short payment a balance bill is created for the rest; refused while the bill is released and not yet paid), credited (the vendor credited it; a note is required), or written_off (the vendor let it go; a note is required). A corrected invoice closes the dispute itself when it is accepted (bill.revision_accept). Closing a closed dispute is an error." },
   "bill.disputes": { tier: "read", personOnly: false, summary: "Disputes across bills, newest first: who opened each, why, and how it closed. Filter by vendor and open/closed status." },
+  "bill.message_draft": { tier: "routine", personOnly: false, summary: "Save a draft of a message to the vendor on this bill. An agent may draft; sending is separate and person-only. The same words as the current draft are an error. Drafting does not email anyone and does not require the vendor portal to be on." },
+  "bill.message_send": { tier: "routine", personOnly: true, summary: "Send a message to the vendor on this bill (person only): it is the text the vendor sees, and each contact who can sign in to the portal is emailed that a message is waiting. The email does not contain the message. Requires the portal on and at least one such contact. A second send of the same words is a new message." },
+  "bill.messages": { tier: "read", personOnly: false, summary: "Messages on a bill, oldest first, the unsent draft, and the email notices (status only; a notice does not carry the message). Company read." },
+  "bill.message_deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued notice that a message is waiting in the vendor portal, after rechecking that the portal is on and the contact can still sign in. The email names the company and the invoice and links to the sign-in page; it does not contain the message. Uncertain delivery is never automatically retried. A notice cancelled because the portal is off is not sent later." },
   "bill.revision_accept": { tier: "routine", personOnly: true, summary: "Accept a revised invoice stacked on this bill (person only): the latest copy's amount and lines become the payable ones, and the bill can be paid again. The prior version stays in the bill's stack, not payable. This prepares the bill; it is not approval." },
   "bill.revision_reject": { tier: "routine", personOnly: true, summary: "Reject a revised invoice stacked on this bill (person only): the bill keeps the amount it already carries, the revised copy stays in its stack, and the bill can be paid again." },
   "bill.approve": { tier: "routine", personOnly: true, summary: "Approve a bill at its current approval step. You must be one of that step's approvers. One person gives a bill one approval, so you can't approve a second step, or a step a later one needs you for; and when approval_rules has submitter_cannot_approve on, whoever entered the bill or uploaded its document can't approve it. A refusal says who else can. bill.get shows it in approval before you try." },
-  "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final. The reason is shown to the vendor in the portal." },
+  "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final. The reason is internal and is never shown to the vendor." },
   "bill.signal": { tier: "routine", personOnly: false, summary: "Report that something outside Payvy happened for a bill, e.g. customer_funded when the customer has paid for this cost. A workflow's wait_for step waits for its signal. Name the bill by bill_id or by the external_ref it was created with." },
   "bill.release_together": { tier: "confirmed", personOnly: true, summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group." },
   "bill.release": { tier: "confirmed", personOnly: true, summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent. Preview first; commit with the returned token." },

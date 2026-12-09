@@ -41,7 +41,10 @@ test('a person disputes part of a bill and sees it everywhere it matters', async
 
     // It shows on the bill everywhere it matters.
     await expect(page.getByText('Part of this bill is disputed')).toBeVisible();
-    await expect(page.getByText(/withheld/)).toBeVisible();
+    await expect(page.getByText('$20.00 of $455.00 withheld', { exact: true })).toBeVisible();
+    // The reason is internal; with no note the vendor is shown only the amount.
+    await expect(page.getByText('Internal. The vendor never sees this: Delivery fee above the quote')).toBeVisible();
+    await expect(page.getByText('The vendor sees only the amount withheld.')).toBeVisible();
     await page.goto('/bills');
     await page.getByLabel('Search bills').fill('DSP-1');
     await expect(page.getByText('Disputed', { exact: true })).toBeVisible();

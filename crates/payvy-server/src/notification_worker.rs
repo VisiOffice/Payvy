@@ -131,6 +131,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
         let remittances = store::remittances_due(&mut tx, now).await?;
         let bills = store::notifications_due(&mut tx, now).await?;
         let requests = store::request_notifications_due(&mut tx, now).await?;
+        let messages = store::bill_messages::notices_due(&mut tx, now).await?;
         tx.rollback().await?;
         changed += deliver_due(
             state,
@@ -149,6 +150,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
             "notification_id",
         )
         .await;
+        changed += deliver_due(state, org, messages, "bill.message_deliver", "notice_id").await;
     }
     Ok(changed)
 }

@@ -723,22 +723,28 @@ impl PortalScope {
             .collect())
     }
 
-    /// Open disputes on these bills: the reason a person wrote for the
-    /// vendor, and how much is withheld. Who opened it is not selected.
-    pub async fn open_disputes(
+    /// Disputes that still withhold money on these bills. `open` is the
+    /// public "needs your attention" flag. The internal reason is not
+    /// selected; `vendor_note` is the note a person wrote for the vendor.
+    /// An open row wins over a later closed one on the same bill.
+    pub async fn vendor_disputes(
         &self,
         tx: &mut Tx,
         ids: &[Uuid],
-    ) -> anyhow::Result<Vec<OpenDispute>> {
+    ) -> anyhow::Result<Vec<VendorDispute>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT d.bill_id, d.reason, d.disputed_cents
+            "SELECT DISTINCT ON (d.bill_id)
+                    d.bill_id, d.disputed_cents, d.vendor_note, (d.status = 'open') AS open
                FROM bill_disputes d
                JOIN bills b ON b.id = d.bill_id AND b.org_id = d.org_id
-              WHERE d.org_id = $1 AND b.vendor_id = $2 AND d.status = 'open'
-                AND d.bill_id = ANY($3)",
+              WHERE d.org_id = $1 AND b.vendor_id = $2 AND d.bill_id = ANY($3)
+                AND (d.status = 'open'
+                     OR d.outcome IN ('written_off', 'credited')
+                     OR d.remainder_bill_id IS NOT NULL)
+              ORDER BY d.bill_id, (d.status = 'open') DESC, d.opened_at DESC",
         )
         .bind(self.org_id)
         .bind(self.vendor_id)
@@ -747,12 +753,164 @@ impl PortalScope {
         .await?;
         Ok(rows
             .iter()
-            .map(|r| OpenDispute {
+            .map(|r| VendorDispute {
                 bill_id: r.get("bill_id"),
-                reason: r.get("reason"),
                 disputed_cents: r.get("disputed_cents"),
+                vendor_note: r.get("vendor_note"),
+                open: r.get("open"),
             })
             .collect())
+    }
+
+    /// Bills whose latest message was written to the vendor: an open
+    /// question. A reply makes the latest row `from_vendor` and drops the
+    /// bill from this list.
+    pub async fn open_questions(&self, tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT bill_id FROM (
+                SELECT DISTINCT ON (m.bill_id) m.bill_id, m.direction
+                  FROM bill_messages m
+                  JOIN bills b ON b.id = m.bill_id AND b.org_id = m.org_id
+                 WHERE m.org_id = $1 AND b.vendor_id = $2 AND m.bill_id = ANY($3)
+                 ORDER BY m.bill_id, m.seq DESC
+             ) latest
+             WHERE direction = 'to_vendor'",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?)
+    }
+
+    /// Messages on one bill of this vendor, oldest first. Drafts are a
+    /// different table and are not selected. None of the columns is the
+    /// company's internal dispute or rejection reason.
+    pub async fn messages(
+        &self,
+        tx: &mut Tx,
+        bill_id: Uuid,
+        limit: i64,
+    ) -> anyhow::Result<Vec<PortalMessage>> {
+        let rows = sqlx::query(
+            "SELECT m.id, m.direction, m.body, m.author_actor, m.created_at
+               FROM bill_messages m
+               JOIN bills b ON b.id = m.bill_id AND b.org_id = m.org_id
+              WHERE m.org_id = $1 AND b.vendor_id = $2 AND m.bill_id = $3
+              ORDER BY m.seq ASC
+              LIMIT $4",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(bill_id)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| PortalMessage {
+                id: r.get("id"),
+                direction: r.get("direction"),
+                body: r.get("body"),
+                author_actor: r.get("author_actor"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn message_attachments(
+        &self,
+        tx: &mut Tx,
+        bill_id: Uuid,
+    ) -> anyhow::Result<Vec<PortalAttachment>> {
+        let rows = sqlx::query(
+            "SELECT a.message_id, a.document_id, a.kind, d.filename
+               FROM bill_message_documents a
+               JOIN bill_messages m ON m.id = a.message_id AND m.org_id = a.org_id
+               JOIN bills b ON b.id = m.bill_id AND b.org_id = a.org_id
+               JOIN documents d ON d.id = a.document_id AND d.org_id = a.org_id
+              WHERE a.org_id = $1 AND b.vendor_id = $2 AND m.bill_id = $3
+              ORDER BY a.id",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(bill_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| PortalAttachment {
+                message_id: r.get("message_id"),
+                document_id: r.get("document_id"),
+                filename: r.get("filename"),
+                kind: r.get("kind"),
+            })
+            .collect())
+    }
+
+    /// A file attached to a message on this vendor's bill. A company
+    /// document that is not on such a message is absent, the same as a
+    /// missing id. The storage key is selected only so the server can sign
+    /// a download link; the command does not return it.
+    pub async fn attachment(
+        &self,
+        tx: &mut Tx,
+        document_id: Uuid,
+    ) -> anyhow::Result<Option<PortalFile>> {
+        let row = sqlx::query(
+            "SELECT d.id, d.filename, d.content_type, d.storage_key, a.kind
+               FROM bill_message_documents a
+               JOIN bill_messages m ON m.id = a.message_id AND m.org_id = a.org_id
+               JOIN bills b ON b.id = m.bill_id AND b.org_id = a.org_id
+               JOIN documents d ON d.id = a.document_id AND d.org_id = a.org_id
+              WHERE a.org_id = $1 AND b.vendor_id = $2 AND d.id = $3
+              LIMIT 1",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(document_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.map(|r| PortalFile {
+            id: r.get("id"),
+            filename: r.get("filename"),
+            content_type: r.get("content_type"),
+            storage_key: r.get("storage_key"),
+            kind: r.get("kind"),
+        }))
+    }
+
+    /// Inserts the vendor's reply only when the bill is this vendor's.
+    /// None when it is not, and nothing is written.
+    pub async fn insert_reply(
+        &self,
+        tx: &mut Tx,
+        bill_id: Uuid,
+        body: &str,
+        author: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let id = Uuid::new_v4();
+        let row = sqlx::query(
+            "INSERT INTO bill_messages (id, org_id, bill_id, direction, body, author_actor, created_at)
+             SELECT $1, b.org_id, b.id, 'from_vendor', $4, $5, $6
+               FROM bills b
+              WHERE b.org_id = $2 AND b.vendor_id = $3 AND b.id = $7
+             RETURNING id",
+        )
+        .bind(id)
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(body)
+        .bind(author)
+        .bind(now)
+        .bind(bill_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.map(|r| r.get("id")))
     }
 
     /// Payable adjustments for these bills, after checking each id is this
@@ -1185,11 +1343,43 @@ fn scoped_payment(r: &PgRow) -> anyhow::Result<ScopedPayment> {
     })
 }
 
+/// A dispute the vendor may see: the amount withheld and the note a person
+/// wrote for them. `open` is true only while the dispute itself is open.
+/// The internal reason is not a field.
 #[derive(Debug, Clone)]
-pub struct OpenDispute {
+pub struct VendorDispute {
     pub bill_id: Uuid,
-    pub reason: String,
     pub disputed_cents: i64,
+    pub vendor_note: Option<String>,
+    pub open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortalMessage {
+    pub id: Uuid,
+    pub direction: String,
+    pub body: String,
+    pub author_actor: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortalAttachment {
+    pub message_id: Uuid,
+    pub document_id: Uuid,
+    pub filename: String,
+    pub kind: String,
+}
+
+/// A file on a message. `storage_key` is how the server signs a download
+/// link; it is not returned to the vendor.
+#[derive(Debug, Clone)]
+pub struct PortalFile {
+    pub id: Uuid,
+    pub filename: String,
+    pub content_type: String,
+    pub storage_key: String,
+    pub kind: String,
 }
 
 /// A vendor-visible bill field. The key selects the value; the portal
