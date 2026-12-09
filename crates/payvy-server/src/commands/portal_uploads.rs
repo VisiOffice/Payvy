@@ -124,7 +124,6 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
         .decode(input.content_base64.trim())
         .map_err(|_| CommandError::Invalid("the file didn't arrive whole; try again".into()))?;
     portal_upload::check_size(bytes.len(), settings.max_mb).map_err(CommandError::Invalid)?;
-    let kind = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
     let filename = rules::clean_filename(&input.filename);
     cx.storage()?;
 
@@ -181,7 +180,7 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
         vendor: scope.vendor_id(),
         contact: scope.contact_id(),
     };
-    let (outcome, document_id) = match receive_from(cx, bytes, kind, &filename, origin).await? {
+    let (outcome, document_id) = match receive_from(cx, bytes, &filename, origin).await? {
         Received::New(doc) => (Outcome::Received, doc.id),
         // The same file is here already: no second document. A different
         // file with the same invoice number is a new document, and the

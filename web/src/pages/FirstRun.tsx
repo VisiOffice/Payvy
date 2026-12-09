@@ -195,7 +195,7 @@ export function FirstRun() {
               ? <Text type="supporting">No email-in address yet. Create one to have vendors send bills straight to Payvy.</Text>
               : <Text type="supporting">No email-in address yet. Ask an admin to create one.</Text>)}
             <HStack gap={2} wrap="wrap">
-              {can('document.upload') && <Button label="Upload a bill" variant={setup.bill ? 'secondary' : 'primary'} tooltip="PDFs, scans, or photos, up to 25 MB each" isDisabled={!!uploading} onClick={() => file.current?.click()} />}
+              {can('document.upload') && <Button label="Upload a bill" variant={setup.bill ? 'secondary' : 'primary'} tooltip="PDFs, scans, photos, Word or Excel files, up to 25 MB each" isDisabled={!!uploading} onClick={() => file.current?.click()} />}
               {address.kind === 'known' && !address.address && can('email.new_address') && <Button label="Create email-in address" variant="secondary" isLoading={creating} onClick={() => void createAddress()} />}
             </HStack>
             <input ref={file} type="file" className="payvy-sr-only" accept={ACCEPT} multiple tabIndex={-1} aria-hidden="true" onChange={(e) => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} />

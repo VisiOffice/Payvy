@@ -93,7 +93,7 @@ function AddInvoices({ busy, onFiles }: { busy: boolean; onFiles: (files: File[]
   usePageAction('upload', () => { if (!busy) input.current?.click(); });
   return (
     <div className="payvy-add-invoices">
-      <Button label="Add invoices" tooltip="PDFs, scans, or photos, up to 25 MB each" onClick={() => input.current?.click()} isDisabled={busy} />
+      <Button label="Add invoices" tooltip="PDFs, scans, photos, Word or Excel files, up to 25 MB each" onClick={() => input.current?.click()} isDisabled={busy} />
       <span className="payvy-add-hint">or drop files anywhere on this page</span>
       <input ref={input} type="file" className="payvy-sr-only" accept={ACCEPT} multiple tabIndex={-1} aria-hidden="true" onChange={e => { onFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
     </div>
@@ -244,7 +244,7 @@ export function Documents() {
         <Button label="Refresh" variant="ghost" onClick={refresh} />
       </div>
     </div>
-    {dragging && <div className="payvy-drop-overlay" role="status"><strong>Drop to add invoices</strong><p>PDFs, scans, or photos · up to 25 MB each</p></div>}
+    {dragging && <div className="payvy-drop-overlay" role="status"><strong>Drop to add invoices</strong><p>PDFs, scans, photos, Word or Excel files · up to 25 MB each</p></div>}
     {uploading && <div role="status" className="payvy-upload-progress"><Spinner size="sm" /><div><strong>{uploading.title}</strong><p>{uploading.detail}</p></div></div>}
     {readerOff && status === 'inbox' && <Banner
       status="info"

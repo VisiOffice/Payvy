@@ -123,12 +123,29 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
     let mut skipped = parsed.skipped;
     let mut document_ids = Vec::new();
     for a in parsed.attachments {
-        match documents::receive(cx, a.bytes, a.kind, &a.filename, Some(id)).await? {
+        match documents::receive(cx, a.bytes, &a.filename, Some(id)).await? {
             Received::New(doc) => document_ids.push(doc.id),
             Received::AlreadyHere(existing) => skipped.push(Skipped {
                 filename: a.filename,
                 reason: format!("already here as {}", documents::where_is(&existing)),
             }),
+        }
+    }
+    // Word and Excel attachments are converted to PDF by `receive`; a file
+    // that can't be converted is skipped, like any other refused attachment,
+    // and the rest of the email still comes in.
+    for a in parsed.office_attachments {
+        match documents::receive(cx, a.bytes, &a.filename, Some(id)).await {
+            Ok(Received::New(doc)) => document_ids.push(doc.id),
+            Ok(Received::AlreadyHere(existing)) => skipped.push(Skipped {
+                filename: a.filename,
+                reason: format!("already here as {}", documents::where_is(&existing)),
+            }),
+            Err(CommandError::Invalid(reason)) => skipped.push(Skipped {
+                filename: a.filename,
+                reason,
+            }),
+            Err(e) => return Err(e),
         }
     }
     if !skipped.is_empty() {

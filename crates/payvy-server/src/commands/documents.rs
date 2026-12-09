@@ -33,9 +33,8 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(input.content_base64.trim())
         .map_err(|e| CommandError::Invalid(format!("content_base64 isn't valid base64: {e}")))?;
-    let kind = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
     let filename = rules::clean_filename(&input.filename);
-    match receive(cx, bytes, kind, &filename, None).await? {
+    match receive(cx, bytes, &filename, None).await? {
         Received::New(doc) => {
             if input.vendor_document {
                 let doc = store::mark_vendor_document(&mut cx.tx, doc.id).await?;
@@ -77,28 +76,120 @@ impl Origin {
     }
 }
 
+/// The original of a converted document, kept beside its PDF.
+struct Original {
+    kind: rules::OfficeKind,
+    sha256: String,
+    filename: String,
+    size_bytes: i64,
+    bytes: Vec<u8>,
+}
+
+/// A file as it will be filed: PDF and image files as they arrived, a Word
+/// or Excel file as the PDF it became (with its original kept).
+struct Prepared {
+    bytes: Vec<u8>,
+    kind: rules::Kind,
+    filename: String,
+    original: Option<Original>,
+}
+
+/// Checks a file from its bytes and converts a Word or Excel file to PDF.
+/// Duplicate detection for a converted file is by the original's hash, so
+/// the same file sent twice is not converted again. Conversion is an effect
+/// outside the database, so a preview skips it and files a placeholder PDF
+/// in the rolled-back transaction.
+async fn prepare(
+    cx: &mut Cx<'_>,
+    bytes: Vec<u8>,
+    filename: &str,
+) -> Result<Result<Prepared, Received>, CommandError> {
+    if bytes.is_empty() {
+        return Err(CommandError::Invalid(
+            rules::DocumentError::Empty.to_string(),
+        ));
+    }
+    if bytes.len() > rules::MAX_BYTES {
+        return Err(CommandError::Invalid(
+            rules::DocumentError::TooLarge(bytes.len()).to_string(),
+        ));
+    }
+    match rules::sniff_office(&bytes) {
+        Some(rules::Office::Refused(refusal)) => {
+            Err(CommandError::Invalid(refusal.message().into()))
+        }
+        Some(rules::Office::Convertible(office)) => {
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            if let Some(existing) = store::document_by_original_hash(&mut cx.tx, &sha256).await? {
+                return Ok(Err(Received::AlreadyHere(existing)));
+            }
+            let pdf = if cx.preview {
+                b"%PDF-1.4\n%%EOF\n".to_vec()
+            } else {
+                let converted = cx
+                    .converter()?
+                    .convert(&bytes, office)
+                    .await
+                    .map_err(|e| CommandError::Invalid(e.to_string()))?;
+                crate::convert::check_pdf(converted)
+                    .await
+                    .map_err(|e| CommandError::Invalid(e.to_string()))?
+            };
+            Ok(Ok(Prepared {
+                bytes: pdf,
+                kind: rules::Kind::Pdf,
+                filename: rules::pdf_filename(filename),
+                original: Some(Original {
+                    kind: office,
+                    sha256,
+                    filename: filename.to_owned(),
+                    size_bytes: bytes.len() as i64,
+                    bytes,
+                }),
+            }))
+        }
+        None => {
+            let kind = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
+            Ok(Ok(Prepared {
+                bytes,
+                kind,
+                filename: filename.to_owned(),
+                original: None,
+            }))
+        }
+    }
+}
+
 /// Stores a checked file and puts it in the inbox, unless this organization
 /// already has it. `email_id` is set for an email attachment.
 pub(super) async fn receive(
     cx: &mut Cx<'_>,
     bytes: Vec<u8>,
-    kind: rules::Kind,
     filename: &str,
     email_id: Option<Uuid>,
 ) -> Result<Received, CommandError> {
     let origin = email_id.map_or(Origin::Upload, Origin::Email);
-    receive_from(cx, bytes, kind, filename, origin).await
+    receive_from(cx, bytes, filename, origin).await
 }
 
 /// [`receive`], for any origin.
 pub(super) async fn receive_from(
     cx: &mut Cx<'_>,
     bytes: Vec<u8>,
-    kind: rules::Kind,
     filename: &str,
     origin: Origin,
 ) -> Result<Received, CommandError> {
     let storage = cx.storage()?;
+    let Prepared {
+        bytes,
+        kind,
+        filename,
+        original,
+    } = match prepare(cx, bytes, filename).await? {
+        Ok(prepared) => prepared,
+        Err(already) => return Ok(already),
+    };
+    let filename = filename.as_str();
     let sha = hex::encode(Sha256::digest(&bytes));
     if let Some(existing) = store::document_by_hash(&mut cx.tx, &sha).await? {
         return Ok(Received::AlreadyHere(existing));
@@ -112,6 +203,17 @@ pub(super) async fn receive_from(
         .map_or(0, |n| n as i32);
     if !cx.preview {
         storage.put(&key, bytes, kind.content_type()).await?;
+        if let Some(original) = &original {
+            let original_key =
+                rules::original_storage_key(&cx.org.to_string(), &original.sha256, original.kind);
+            storage
+                .put(
+                    &original_key,
+                    original.bytes.clone(),
+                    original.kind.content_type(),
+                )
+                .await?;
+        }
     }
     let email_id = match origin {
         Origin::Email(id) => Some(id),
@@ -141,11 +243,30 @@ pub(super) async fn receive_from(
             .ok_or_else(|| anyhow::anyhow!("document {sha} conflicted but can't be read"))?;
         return Ok(Received::AlreadyHere(existing));
     };
+    if let Some(original) = &original {
+        doc = store::set_document_original(
+            &mut cx.tx,
+            doc.id,
+            &store::NewOriginal {
+                kind: original.kind.as_str(),
+                sha256: &original.sha256,
+                filename: &original.filename,
+                size_bytes: original.size_bytes,
+            },
+        )
+        .await?;
+    }
     if let Origin::Portal { vendor, contact } = origin {
         doc = store::mark_portal_document(&mut cx.tx, doc.id, vendor, contact).await?;
     }
     let source = origin.source();
     let mut payload = json!({ "document_id": doc.id, "filename": doc.filename, "source": source, "email_id": email_id, "size_bytes": doc.size_bytes });
+    if let Some(original) = &original {
+        payload["converted_from"] = json!(original.kind.as_str());
+        payload["original_filename"] = json!(original.filename);
+        payload["original_sha256"] = json!(original.sha256);
+        payload["original_size_bytes"] = json!(original.size_bytes);
+    }
     if let Origin::Portal { vendor, contact } = origin {
         payload["vendor_id"] = json!(vendor);
         payload["contact_id"] = json!(contact);
@@ -372,6 +493,17 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
     // they typed (a matching hint only).
     if doc.source == "portal" {
         document["portal"] = json!(store::portal_uploads::origin(&mut cx.tx, doc.id).await?);
+    }
+    // Converted from Word or Excel: the kept original, downloaded through
+    // the document file route (same authorization as the PDF).
+    if let Some(kind) = doc
+        .original_kind
+        .as_deref()
+        .and_then(rules::OfficeKind::from_stored)
+    {
+        document["converted_from"] = json!(kind.label());
+        document["original_download_url"] =
+            json!(format!("/api/documents/{}/file?original=1", doc.id));
     }
     Ok(
         json!({ "document": document, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "download_url": url, "download_url_expires_in_seconds": 900,

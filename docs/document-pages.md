@@ -27,6 +27,37 @@ bill at any time through payment. Originals stay in storage and each bill pins i
 - **A bill pins the arrangement** it was entered from (`bills.arrangement_id`; NULL is version 0),
   as it pins its workflow version.
 
+## Word and Excel files
+
+A `.docx` or `.xlsx` that arrives by upload, the vendor portal or email is converted to PDF
+on the way in, and the PDF is filed as the document: pages, reading, checks and duplicates
+work as for any PDF. The type is read from the bytes — a ZIP whose `[Content_Types].xml`
+declares the wordprocessing or spreadsheet main part — never from the filename. A ZIP that
+is neither, a macro-enabled file (`.docm`, `.xlsm`) and the old binary `.doc` and `.xls` are
+refused, with a message that says to send a PDF.
+
+The original is kept: stored under its own content hash and recorded on the document
+(`original_kind`, `original_sha256`, `original_filename`, `original_size_bytes`, migration
+0085). The same file sent twice is recognised by the original's hash before it is converted
+again, so it stacks as a resend. Document review shows "Converted from Word" or "Converted
+from Excel" with a download of the original, served by the document file route
+(`/api/documents/{id}/file?original=1`) under the same authorization as the PDF. The PDF is
+the record of what Payvy read; the original is the record of what was sent. Converted pages
+can differ from what the vendor saw (fonts, page breaks), and a converted file often gains
+a nearly empty trailing page, which the page tools above can hide. For a spreadsheet the
+PDF is Payvy's rendering of it: every visible sheet in order, each fitted to the page;
+hidden sheets, comments and formulas are only in the original.
+
+Conversion is optional and isolated. It runs only when `PAYVY_OFFICE_CONVERTER` names a
+LibreOffice program; unset, Word and Excel files are refused with the PDFs-and-images
+message. It runs headless in a fresh temp directory with its own profile, a 60-second
+limit that kills the process group, a 200-page limit, a memory limit and no network where
+those platform tools exist, and with macros disabled: formulas are not recalculated and
+external links are not refreshed, so the PDF shows the values the file was saved with. For
+portal uploads the malware scan runs on the original before conversion. A conversion that
+fails or times out refuses the file and files nothing. Like every effect outside the
+database, conversion is skipped in preview.
+
 ## Filing a credit memo
 
 Recording a credit files its inbox document when the reading shows no invoice

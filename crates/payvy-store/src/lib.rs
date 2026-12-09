@@ -1454,11 +1454,17 @@ pub struct Document {
     pub portal_vendor_id: Option<Uuid>,
     /// Set exactly when `source` is "portal": the vendor contact who sent it.
     pub submitted_by_contact: Option<Uuid>,
+    /// For a document converted from Word or Excel: the original's kind
+    /// (`docx` or `xlsx`). All four original fields are set together.
+    pub original_kind: Option<String>,
+    pub original_sha256: Option<String>,
+    pub original_filename: Option<String>,
+    pub original_size_bytes: Option<i64>,
 }
 
 macro_rules! document_cols {
     () => {
-        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into, portal_vendor_id, submitted_by_contact"
+        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into, portal_vendor_id, submitted_by_contact, original_kind, original_sha256, original_filename, original_size_bytes"
     };
 }
 
@@ -1483,7 +1489,19 @@ fn document(r: &PgRow) -> Document {
         merged_into: r.get("merged_into"),
         portal_vendor_id: r.get("portal_vendor_id"),
         submitted_by_contact: r.get("submitted_by_contact"),
+        original_kind: r.get("original_kind"),
+        original_sha256: r.get("original_sha256"),
+        original_filename: r.get("original_filename"),
+        original_size_bytes: r.get("original_size_bytes"),
     }
+}
+
+/// The kept original of a converted document.
+pub struct NewOriginal<'a> {
+    pub kind: &'a str,
+    pub sha256: &'a str,
+    pub filename: &'a str,
+    pub size_bytes: i64,
 }
 
 pub struct NewDocument<'a> {
@@ -1513,6 +1531,44 @@ pub async fn document_by_hash(tx: &mut Tx, sha256: &str) -> anyhow::Result<Optio
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.as_ref().map(document))
+}
+
+/// The document a Word or Excel file became, by the original's hash.
+/// Split documents share the original and aren't counted.
+pub async fn document_by_original_hash(
+    tx: &mut Tx,
+    sha256: &str,
+) -> anyhow::Result<Option<Document>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        document_cols!(),
+        " FROM documents WHERE original_sha256 = $1 AND derived_from IS NULL"
+    ))
+    .bind(sha256)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(document))
+}
+
+/// Records the kept original on a document just inserted. Same transaction
+/// as the insert.
+pub async fn set_document_original(
+    tx: &mut Tx,
+    id: Uuid,
+    original: &NewOriginal<'_>,
+) -> anyhow::Result<Document> {
+    let row = sqlx::query(concat!(
+        "UPDATE documents SET original_kind = $2, original_sha256 = $3, original_filename = $4, original_size_bytes = $5 WHERE id = $1 RETURNING ",
+        document_cols!()
+    ))
+    .bind(id)
+    .bind(original.kind)
+    .bind(original.sha256)
+    .bind(original.filename)
+    .bind(original.size_bytes)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(document(&row))
 }
 
 /// None if this organization already has the file (a concurrent upload won).
@@ -1580,8 +1636,9 @@ pub async fn insert_derived_document(
     let row = sqlx::query(concat!(
         "INSERT INTO documents (id, org_id, sha256, content_type, size_bytes, filename, storage_key, source,
                                 email_id, received_at, created_by, page_count, derived_from,
-                                portal_vendor_id, submitted_by_contact)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING ",
+                                portal_vendor_id, submitted_by_contact,
+                                original_kind, original_sha256, original_filename, original_size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING ",
         document_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -1599,6 +1656,10 @@ pub async fn insert_derived_document(
     .bind(source.id)
     .bind(source.portal_vendor_id)
     .bind(source.submitted_by_contact)
+    .bind(&source.original_kind)
+    .bind(&source.original_sha256)
+    .bind(&source.original_filename)
+    .bind(source.original_size_bytes)
     .fetch_one(&mut **tx)
     .await?;
     Ok(document(&row))

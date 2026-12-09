@@ -115,6 +115,17 @@ Conventions follow Visirent (`~/Code/visirent`).
   (`documents::check`), never the filename or a claimed content type. Effects outside the
   database are skipped when `cx.preview`; the object is written before the row, so a failed
   transaction leaves only an unreferenced object.
+- **Word and Excel invoices become PDFs on the way in** (`documents::sniff_office`,
+  `convert.rs`, migration 0085). A `.docx`/`.xlsx` is a ZIP whose `[Content_Types].xml`
+  declares the wordprocessing or spreadsheet main part, again from the bytes; macro-enabled
+  and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. When
+  `PAYVY_OFFICE_CONVERTER` names a LibreOffice program, the file is converted headless
+  (isolated, timed, page-limited, macro-free, skipped in preview) and the PDF is filed as
+  the document; the original is stored under its own hash and recorded on the row
+  (`original_kind`/`original_sha256`/`original_filename`/`original_size_bytes`), duplicates
+  are caught by the original's hash before converting, and the original is downloaded
+  through `/api/documents/{id}/file?original=1` under the same authorization. Unset, Word
+  and Excel files are refused as PDFs-and-images only. Tests use a fake converter.
 - **Email arrives only through the signed webhook** (`/webhooks/email`, `inbound.rs`), which
   runs the `email.import` command as the agent `email`. Parsing is in `payvy-domain/src/email.rs`;
   the Cloudflare worker (`workers/email-inbound`) only signs and forwards raw bytes. Keep it that

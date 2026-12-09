@@ -110,7 +110,7 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
         {data && data.accepting && (
           <VStack gap={3}>
             <Text type="supporting">
-              PDFs or photos, up to {data.max_file_mb} MB each. {data.remaining_today} of {data.files_per_day} files left
+              PDFs, photos, Word or Excel files, up to {data.max_file_mb} MB each. {data.remaining_today} of {data.files_per_day} files left
               today. Each one reaches {me.company.name}&apos;s inbox and shows under Invoices once it has been read.
             </Text>
             <TextInput

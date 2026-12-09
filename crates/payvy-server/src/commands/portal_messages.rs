@@ -95,7 +95,6 @@ struct AttachmentIn {
 struct ReadyFile {
     filename: String,
     bytes: Vec<u8>,
-    kind: rules::Kind,
     label: String,
 }
 
@@ -145,11 +144,9 @@ fn prepare(raw: Vec<AttachmentIn>) -> Result<Vec<ReadyFile>, CommandError> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(file.content_base64.trim())
             .map_err(|_| CommandError::Invalid("a file didn't arrive whole; try again".into()))?;
-        let sniffed = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
         ready.push(ReadyFile {
             filename: rules::clean_filename(name),
             bytes,
-            kind: sniffed,
             label: file.kind,
         });
     }
@@ -278,7 +275,6 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
         let received = documents::receive_from(
             cx,
             file.bytes,
-            file.kind,
             &file.filename,
             Origin::Portal {
                 vendor: scope.vendor_id(),
