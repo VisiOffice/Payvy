@@ -40,13 +40,18 @@ pub struct PortalSettings {
     /// Print the portal address, as text and not a link, in the footer of
     /// remittance emails. Off by default.
     pub show_address_on_remittances: bool,
+    /// A person at the company accepts bank details a vendor contact
+    /// enters in the portal. Off by default: they take effect at once,
+    /// accepted by the contact, and the vendor is emailed (#234).
+    pub require_payee_approval: bool,
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<String>,
 }
 
 pub async fn settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<PortalSettings> {
     let row = sqlx::query(
-        "SELECT enabled, sender_name, show_due_dates, show_address_on_remittances, updated_at, updated_by
+        "SELECT enabled, sender_name, show_due_dates, show_address_on_remittances,
+                require_payee_approval, updated_at, updated_by
            FROM portal_settings WHERE org_id = $1",
     )
     .bind(org)
@@ -58,6 +63,7 @@ pub async fn settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<PortalSettings> 
             sender_name: r.get("sender_name"),
             show_due_dates: r.get("show_due_dates"),
             show_address_on_remittances: r.get("show_address_on_remittances"),
+            require_payee_approval: r.get("require_payee_approval"),
             updated_at: r.get("updated_at"),
             updated_by: r.get("updated_by"),
         })
@@ -89,6 +95,7 @@ pub struct PortalSettingsWrite<'a> {
     pub sender_name: Option<&'a str>,
     pub show_due_dates: bool,
     pub show_address_on_remittances: bool,
+    pub require_payee_approval: bool,
 }
 
 pub async fn set_settings(
@@ -100,17 +107,20 @@ pub async fn set_settings(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO portal_settings
-            (org_id, enabled, sender_name, show_due_dates, show_address_on_remittances, updated_at, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (org_id, enabled, sender_name, show_due_dates, show_address_on_remittances,
+             require_payee_approval, updated_at, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (org_id) DO UPDATE
             SET enabled = $2, sender_name = $3, show_due_dates = $4,
-                show_address_on_remittances = $5, updated_at = $6, updated_by = $7",
+                show_address_on_remittances = $5, require_payee_approval = $6,
+                updated_at = $7, updated_by = $8",
     )
     .bind(org)
     .bind(settings.enabled)
     .bind(settings.sender_name)
     .bind(settings.show_due_dates)
     .bind(settings.show_address_on_remittances)
+    .bind(settings.require_payee_approval)
     .bind(now)
     .bind(actor)
     .execute(&mut **tx)

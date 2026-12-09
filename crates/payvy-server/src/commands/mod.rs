@@ -543,6 +543,10 @@ where
         "portal.key_revoke" => Box::pin(vendor_api_keys::portal_revoke(cx, parse(input)?)),
         "vendor.key_list" => Box::pin(vendor_api_keys::company_list(cx, parse(input)?)),
         "vendor.key_revoke" => Box::pin(vendor_api_keys::company_revoke(cx, parse(input)?)),
+        "vendor.accept_portal_details" => Box::pin(portal_payee::accept(cx, parse(input)?)),
+        "vendor.acknowledge_payee_change" => {
+            Box::pin(portal_payee::acknowledge_change(cx, parse(input)?))
+        }
         "vendor.create" => Box::pin(vendors::create(cx, parse(input)?)),
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),

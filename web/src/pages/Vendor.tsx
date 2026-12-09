@@ -56,6 +56,7 @@ import {
 } from '../customFields/CustomFields';
 
 import { VendorSites } from './Sites';
+import { ChangeNoticeCheckbox } from '../inbox/ChangeNotice';
 type VendorTab = 'contacts' | 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
 interface VendorDetail {
@@ -89,6 +90,7 @@ interface VendorDetail {
     origin: string;
     can_accept?: boolean;
     sole_approver?: boolean;
+    change_notice_to?: string[];
     accept_refusal?: string;
     decided_by: string | null;
     created_at: string;
@@ -122,6 +124,7 @@ function CompanyVendorPage() {
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [decliningPayee, setDecliningPayee] = useState<VendorDetail['payees'][number] | null>(null);
+  const [noNotice, setNoNotice] = useState<Set<string>>(() => new Set());
   const toast = useToast();
 
   const loadVendor = useCallback(async () => {
@@ -409,6 +412,20 @@ function CompanyVendorPage() {
                         {!p.can_accept && p.accept_refusal && (
                           <Text type="supporting">{p.accept_refusal}</Text>
                         )}
+                        {p.can_accept && p.is_current_connection && (
+                          <ChangeNoticeCheckbox
+                            to={p.change_notice_to}
+                            value={!noNotice.has(p.id)}
+                            onChange={(on) =>
+                              setNoNotice((s) => {
+                                const next = new Set(s);
+                                if (on) next.delete(p.id);
+                                else next.add(p.id);
+                                return next;
+                              })
+                            }
+                          />
+                        )}
                         <HStack gap={2} vAlign="center" wrap="wrap">
                           {p.can_accept && (
                             <Button
@@ -418,7 +435,7 @@ function CompanyVendorPage() {
                               isDisabled={!p.is_current_connection}
                               clickAction={async () => {
                                 try {
-                                  await run('vendor.accept_payee', { proposal_id: p.id });
+                                  await run('vendor.accept_payee', { proposal_id: p.id, notify_vendor: !noNotice.has(p.id) });
                                   toast({ body: `${vendor.name} will be paid to ${p.recipient_name} ${p.destination}` });
                                   await loadVendor();
                                 } catch (e) {

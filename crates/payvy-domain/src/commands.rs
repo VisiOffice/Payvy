@@ -236,11 +236,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor_portal.configure",
-        summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), choose whether vendors see invoice due dates, and choose whether remittance emails print the portal address in the footer. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date. The footer address is off by default, written out and not linked.",
+        summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), choose whether vendors see invoice due dates, choose whether remittance emails print the portal address in the footer, and choose whether a person must accept bank details vendors enter. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date. The footer address is off by default, written out and not linked. Requiring a person to accept bank details is off by default: a vendor contact's details then become the vendor's payee at once, accepted by that contact, and the vendor's other contacts and remittance address are always emailed.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["enabled"],"properties":{"enabled":{"type":"boolean"},"sender_name":{"type":["string","null"],"maxLength":80,"description":"The name portal emails come from; null uses the company name"},"reply_to":{"type":["string","null"],"description":"Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it."},"show_due_dates":{"type":"boolean","description":"When true, vendors see each invoice's due date, labeled due. Off by default. Not a promised payment date. Omit to keep the current setting."},"show_address_on_remittances":{"type":"boolean","description":"When true, remittance emails print the vendor portal address in the footer, as text and not a link. Off by default. Omit to keep the current setting."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["enabled"],"properties":{"enabled":{"type":"boolean"},"sender_name":{"type":["string","null"],"maxLength":80,"description":"The name portal emails come from; null uses the company name"},"reply_to":{"type":["string","null"],"description":"Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it."},"show_due_dates":{"type":"boolean","description":"When true, vendors see each invoice's due date, labeled due. Off by default. Not a promised payment date. Omit to keep the current setting."},"show_address_on_remittances":{"type":"boolean","description":"When true, remittance emails print the vendor portal address in the footer, as text and not a link. Off by default. Omit to keep the current setting."},"require_payee_approval":{"type":"boolean","description":"When true, bank details a vendor contact enters in the portal wait for a person to accept them (vendor.accept_payee, or vendor.accept_portal_details for held details). Off by default: they take effect at once, accepted by the vendor contact, and the vendor is always emailed. Omit to keep the current setting."}}}"#,
     },
     CommandSpec {
         name: "portal.whoami",
@@ -356,7 +356,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "portal.payment_details_invite",
-        summary: "Vendor portal: when portal.payment_details says bank_invite, the company's bank emails the signed-in contact its own page to enter bank details for ACH. The details never pass through Payvy. When they are entered, a person at the company reviews them before anything is paid there. Limited per vendor per day.",
+        summary: "Vendor portal: when portal.payment_details says bank_invite, the company's bank emails the signed-in contact its own page to enter bank details for ACH. The details never pass through Payvy. When they are entered they become the vendor's payee, unless the company requires a person to accept them first; either way the vendor's other contacts are emailed. Limited per vendor per day.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Portal,
@@ -364,7 +364,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "portal.payment_details_submit",
-        summary: "Vendor portal: when portal.payment_details says form, send US bank details for ACH as the fields of portal.payment_details_form, keyed by path. They are checked with the company's bank, sealed, never shown back, and held for a person at the company to review; nothing is paid there until a person accepts them. A newer submission replaces an open one. Limited per vendor per day.",
+        summary: "Vendor portal: when portal.payment_details says form, send US bank details for ACH as the fields of portal.payment_details_form, keyed by path. They are checked with the company's bank and sealed, never shown back. Unless the company requires a person to accept them, the bank then creates the beneficiary and it becomes the vendor's payee at once; otherwise they are held for a person. A newer submission replaces an open one. Limited per vendor per day.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Portal,
@@ -417,6 +417,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: true,
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor.accept_portal_details",
+        summary: "Accept bank details a vendor contact gave in the vendor portal and Payvy holds for review (companies that require a person to accept them). Airwallex creates the beneficiary from them, once, and it becomes the vendor's payee in the same step; the held details are then deleted. Call the vendor at a number you already had on file first. An unclear answer from the bank is never retried: look in Airwallex, and if the beneficiary is there propose it with vendor.propose_payee.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["details_id"],"properties":{"details_id":{"type":"string","format":"uuid"},"notify_vendor":{"type":"boolean","description":"Email the vendor's other portal contacts and remittance address that its payment details changed. Defaults to true."}}}"#,
+    },
+    CommandSpec {
+        name: "vendor.acknowledge_payee_change",
+        summary: "Mark as seen that a vendor contact changed where the vendor is paid in the vendor portal (it took effect with no person accepting it). It leaves Waiting on you. If the change wasn't the vendor's, call the vendor at a number you already had on file and propose the right payee.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["notice_id"],"properties":{"notice_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
         name: "notification.queue",
@@ -621,7 +637,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor.refresh_payee_invite",
-        summary: "Check a Mercury invitation. Once completed, propose its recipient for the vendor without accepting it. Payvy also checks open invitations itself every few minutes. If delivery was uncertain, a person can recover it by supplying the invitation ID from Mercury; the email and method must match.",
+        summary: "Check a Mercury invitation. Once completed, propose its recipient for the vendor. An invitation a vendor contact started in the vendor portal is accepted at once, as that contact, unless the company requires a person to accept portal bank details. Payvy also checks open invitations itself every few minutes. If delivery was uncertain, a person can recover it by supplying the invitation ID from Mercury; the email and method must match.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Pay,
@@ -713,7 +729,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["proposal_id"],"properties":{"proposal_id":{"type":"string","format":"uuid"},"reason":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","required":["proposal_id"],"properties":{"proposal_id":{"type":"string","format":"uuid"},"reason":{"type":"string"},"notify_vendor":{"type":"boolean","description":"Email the vendor's portal contacts and remittance address that its payment details changed (change_notice_to on the proposal lists them). Defaults to true."}}}"#,
     },
     CommandSpec {
         name: "vendor.decline_payee",

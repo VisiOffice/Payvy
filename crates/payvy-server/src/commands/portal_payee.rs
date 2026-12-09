@@ -1,31 +1,47 @@
-//! Payment details from the vendor portal (#184).
+//! Payment details from the vendor portal (#184, #213, #234).
 //!
 //! Changing where a vendor is paid is the classic AP fraud, and a vendor's
-//! mailbox can be taken over. So the portal never changes payment details:
-//! a vendor contact only starts a payee proposal, which a person at the
-//! company accepts under the two-person payee rule (`vendor.accept_payee`).
+//! mailbox can be taken over. A vendor contact's details become a payee
+//! proposal. By default (#234) that proposal is accepted at once, in the
+//! same transaction, by the vendor contact itself: nobody at the company
+//! accepts it, so the two-person payee rule doesn't apply
+//! ([`bank::Acceptor::VendorContact`]). The safety net is that the vendor's
+//! other portal contacts and its remittance address are always emailed, and
+//! the company is told in Waiting on you ("<vendor> changed where it is
+//! paid", old and new last four). A company that turns on
+//! `require_payee_approval` (`vendor_portal.configure`) has a person accept
+//! them instead (`vendor.accept_payee` or `vendor.accept_portal_details`),
+//! under the two-person rule. Payments already released keep their payee.
 //! Which way the details go follows how the company pays:
 //!
 //! - **Mercury** (`bank_invite`): Mercury emails the signed-in contact its
 //!   own page for the details, through the same invitation a person sends
 //!   (`payee_invites::start`/`send`, never resent). The numbers never reach
 //!   Payvy. The invitation checker proposes the payee with `originated_by`
-//!   the vendor contact.
+//!   the vendor contact, and accepts it as that contact unless a person
+//!   must ([`accepts_invite_as`]).
 //! - **Airwallex** (`held`): the contact fills in Airwallex's own
 //!   beneficiary form (#212), Airwallex validates it (creating nothing),
 //!   and the values are sealed under `PAYVY_SECRETS_KEY`, bound to the
-//!   company and the submission, and held for a person. Only the masked
-//!   display, the last four and the destination fingerprint are kept in
-//!   the clear. A person declines them (deleted at once), or accepts a
-//!   payee with the same fingerprint (entered after a phone call, or
-//!   created from these details by #213), which closes them as accepted.
-//!   A newer submission replaces them; after 30 days they expire.
+//!   company and the submission. Only the masked display, the last four
+//!   and the destination fingerprint are kept in the clear. Payvy then
+//!   creates the beneficiary from them ([`create_from_held`], #213): at
+//!   once, or when a person accepts them if the company requires that.
+//!   Creating is sent once: the attempt is recorded and the sealed values
+//!   deleted, and committed, before Airwallex is asked, so an unclear
+//!   answer leaves the submission in Waiting on you and is never retried.
+//!   A person may decline held details (deleted at once), or accept a payee
+//!   with the same fingerprint (entered after a phone call), which closes
+//!   them as accepted. A newer submission replaces them; after 30 days they
+//!   expire.
 //! - Any other bank: unavailable; the vendor contacts the company.
 //!
 //! Every portal read and write goes through the vendor contact's scope
 //! (`portal_commands::enter`). Submissions are limited per vendor per day.
-//! When a person accepts any payee, the vendor's other portal contacts and
-//! its remittance address are told, with no link ([`accepted`]).
+//! When any payee is accepted, the vendor's other portal contacts and its
+//! remittance address are told, with no link ([`accepted`]), unless the
+//! person accepting unticks "Email the vendor". A vendor contact's own
+//! change always emails them.
 
 use std::collections::BTreeMap;
 
@@ -33,14 +49,20 @@ use chrono::Duration;
 use payvy_domain::portal_payee::{self, DetailsFacts, DetailsStatus, Route};
 use payvy_pay::Method;
 use payvy_store::portal::PortalScope;
-use payvy_store::portal_payment_details::{self as details, NewPaymentDetails, PaymentDetails};
-use payvy_store::{self as store, BankConnection};
+use payvy_store::portal_payment_details::{
+    self as details, NewChangeNotice, NewPaymentDetails, PaymentDetails,
+};
+use payvy_store::{self as store, BankConnection, PayeeInvite};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::provider::{Capability, Provider};
-use super::{CommandError, Cx, Empty, airwallex_beneficiaries, payee_invites, portal_commands};
+use super::airwallex_beneficiaries::HeldCreate;
+use super::bank::{self, Acceptor};
+use super::provider::{self, Capability, Provider};
+use super::{
+    CommandError, Cx, Empty, airwallex, airwallex_beneficiaries, payee_invites, portal_commands,
+};
 
 /// What sealed held details are bound to, with the company.
 pub(crate) fn sealed_as(id: Uuid) -> String {
@@ -97,11 +119,16 @@ fn status_of(d: &PaymentDetails) -> DetailsStatus {
     })
 }
 
-/// `••4821` from a masked destination (`…4821`, `USD ACH ••4821`): exactly
-/// four digits, else nothing.
-fn mask(destination: &str) -> Option<String> {
+/// The last four digits of a masked destination (`…4821`, `USD ACH
+/// ••4821`): exactly four digits, else nothing.
+fn last_four_of(destination: &str) -> Option<String> {
     let digits: String = destination.chars().filter(char::is_ascii_digit).collect();
-    (digits.len() == 4).then(|| format!("••{digits}"))
+    (digits.len() == 4).then_some(digits)
+}
+
+/// `••4821` from a masked destination.
+fn mask(destination: &str) -> Option<String> {
+    last_four_of(destination).map(|d| format!("••{d}"))
 }
 
 /// What the vendor sees: when, how, the public status, and the masked
@@ -141,7 +168,10 @@ pub(crate) fn company_view(d: &PaymentDetails) -> Value {
         "proposal_id": d.proposal_id, "proposal_status": d.proposal_status,
         "submitted_at": d.created_at, "submitted_by": d.created_by,
         "expires_at": d.expires_at, "closed_at": d.closed_at, "closed_by": d.closed_by,
+        "create_attempt": d.create_attempt,
         "can_decline": d.route == "held" && d.outcome.is_none(),
+        "can_accept": d.route == "held" && d.outcome.is_none() && d.holding
+            && d.create_attempt.is_none(),
     })
 }
 
@@ -329,6 +359,20 @@ pub(super) async fn submit(cx: &mut Cx<'_>, input: Submit) -> Result<Value, Comm
         )));
     }
     within_limit(cx, &scope).await?;
+    // Payvy already sent earlier details to the bank and has no clear
+    // answer: a person looks before anything more goes.
+    if scope
+        .payment_details(&mut cx.tx, LIST)
+        .await?
+        .iter()
+        .any(|d| {
+            d.route == Route::Held.as_str() && d.outcome.is_none() && d.create_attempt.is_some()
+        })
+    {
+        return Err(CommandError::Conflict(format!(
+            "{company} is checking your earlier details with its bank; contact them"
+        )));
+    }
     let vendor = store::get_vendor(&mut cx.tx, scope.vendor_id())
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
@@ -391,7 +435,294 @@ pub(super) async fn submit(cx: &mut Cx<'_>, input: Submit) -> Result<Value, Comm
                 "replaced": replaced }),
     )
     .await?;
+    // No person needs to accept them: the beneficiary is created now and
+    // becomes the vendor's payee, accepted as this contact.
+    let Some(contact) = accepts_as(cx, vendor.id, scope.contact_id()).await? else {
+        return Ok(json!({ "details": public_view(&row, &company) }));
+    };
+    let held = details::lock(&mut cx.tx, id)
+        .await?
+        .ok_or(CommandError::NotFound("payment details"))?;
+    match create_from_held(cx, &c, &held, Acceptor::VendorContact(&contact)).await? {
+        FromHeld::Accepted(_) | FromHeld::Unclear => {}
+        FromHeld::Refused { key: true, .. } => return Err(unavailable(&company)),
+        FromHeld::Refused { why, key: false } => return Err(CommandError::Invalid(why)),
+    }
+    let row = scope
+        .payment_details(&mut cx.tx, LIST)
+        .await?
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or(CommandError::NotFound("payment details"))?;
     Ok(json!({ "details": public_view(&row, &company) }))
+}
+
+/// Whose acceptance a vendor contact's details take effect by, with no
+/// person: the contact's own (`vendor_contact:<id>`), when the company has
+/// not turned on `require_payee_approval`, the portal is on and can email
+/// (the change email is the safety net), and the contact may still sign
+/// in. None: a person accepts them.
+pub(crate) async fn accepts_as(
+    cx: &mut Cx<'_>,
+    vendor: Uuid,
+    contact: Uuid,
+) -> Result<Option<String>, CommandError> {
+    if cx.portal.is_none() || cx.auth.is_none() {
+        return Ok(None);
+    }
+    let settings = store::portal::settings(&mut cx.tx, cx.org).await?;
+    if !settings.enabled || settings.require_payee_approval {
+        return Ok(None);
+    }
+    let live = details::notice_contacts(&mut cx.tx, vendor)
+        .await?
+        .iter()
+        .any(|(id, _, _)| *id == contact);
+    Ok(live.then(|| store::portal::actor_name(contact)))
+}
+
+/// [`accepts_as`] for a completed Mercury invitation, when a vendor
+/// contact started it in the portal.
+pub(crate) async fn accepts_invite_as(
+    cx: &mut Cx<'_>,
+    invite: &PayeeInvite,
+) -> Result<Option<String>, CommandError> {
+    let Some(d) = details::for_invite(&mut cx.tx, invite.id).await? else {
+        return Ok(None);
+    };
+    if d.vendor_id != invite.vendor_id {
+        return Ok(None);
+    }
+    accepts_as(cx, d.vendor_id, d.contact_id).await
+}
+
+/// What held details hold, sealed. No `Debug`: it is never printed.
+#[derive(Deserialize)]
+struct Held {
+    entity_type: String,
+    values: BTreeMap<String, String>,
+}
+
+/// What creating the beneficiary from held details came to.
+enum FromHeld {
+    /// It exists and is the vendor's payee.
+    Accepted(Box<store::Payee>),
+    /// No clear answer: the submission waits in Waiting on you. Committed.
+    Unclear,
+    /// Airwallex created nothing; the submission is closed as refused.
+    /// Committed. `key`: the company's key may not create beneficiaries.
+    Refused { why: String, key: bool },
+}
+
+/// Commits what this command wrote so far and carries on in a new
+/// transaction, as `payee_invites::send` does before a POST that must
+/// never be repeated.
+async fn commit_now(cx: &mut Cx<'_>) -> Result<(), CommandError> {
+    let next = cx.store.begin(cx.org).await?;
+    let previous = std::mem::replace(&mut cx.tx, next);
+    previous.commit().await.map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+/// #213: creates the Airwallex beneficiary from held details `d`, once,
+/// and has `by` accept it as the vendor's payee in the same step. The
+/// attempt is recorded, the sealed values deleted, and that committed
+/// before Airwallex is asked. An unclear answer, or a beneficiary that
+/// can't become the payee, is recorded as unclear and committed; Payvy
+/// never sends the values again.
+async fn create_from_held(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    d: &PaymentDetails,
+    by: Acceptor<'_>,
+) -> Result<FromHeld, CommandError> {
+    let vendor = store::get_vendor(&mut cx.tx, d.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let entity = d.entity_type.as_deref().unwrap_or("company");
+    let ready = airwallex_beneficiaries::held_ready(cx, c, entity).await?;
+    let sealed = details::take_sealed(&mut cx.tx, d.id)
+        .await?
+        .ok_or_else(|| {
+            CommandError::Conflict(
+                "these details are no longer held; ask the vendor to send them again".into(),
+            )
+        })?;
+    let held: Held = {
+        let opened = cx.bank()?.sealer.open(cx.org, &sealed_as(d.id), &sealed)?;
+        serde_json::from_str(&opened).map_err(|_| anyhow::anyhow!("held details don't read"))?
+    };
+    drop(sealed);
+    if held.entity_type != entity {
+        return Err(anyhow::anyhow!("held details don't match their submission").into());
+    }
+    cx.emit(
+        "vendor.portal_beneficiary_create_started",
+        d.vendor_id,
+        json!({ "vendor_id": d.vendor_id, "details_id": d.id, "destination": d.destination }),
+    )
+    .await?;
+    // From here the values are only in memory, and sent once.
+    commit_now(cx).await?;
+    let answer = airwallex_beneficiaries::create_held(cx, c, ready, held.values).await?;
+    details::lock(&mut cx.tx, d.id).await?;
+    let b = match answer {
+        HeldCreate::Made(b) => b,
+        HeldCreate::Unclear => return unclear(cx, d).await,
+        HeldCreate::Refused { why, key } => {
+            details::refuse_held(&mut cx.tx, d.id, cx.now, &cx.actor.name).await?;
+            cx.emit(
+                "vendor.portal_payment_details_refused",
+                d.vendor_id,
+                json!({ "vendor_id": d.vendor_id, "details_id": d.id, "reason": why }),
+            )
+            .await?;
+            commit_now(cx).await?;
+            return Ok(FromHeld::Refused { why, key });
+        }
+    };
+    let (events, mails) = (cx.events.len(), cx.mail_after_commit.len());
+    match link(cx, c, &vendor, d, &b, by).await {
+        Ok(p) => Ok(FromHeld::Accepted(Box::new(p))),
+        // Created, but it couldn't become the payee (say the beneficiary
+        // reads differently now): as unclear, a person looks.
+        Err(e) => {
+            tracing::warn!(details = %d.id, beneficiary = %b.id,
+                "created a beneficiary from portal details but couldn't make it the payee: {e}");
+            let fresh = cx.store.begin(cx.org).await?;
+            let failed = std::mem::replace(&mut cx.tx, fresh);
+            failed.rollback().await.map_err(anyhow::Error::from)?;
+            cx.events.truncate(events);
+            cx.mail_after_commit.truncate(mails);
+            details::lock(&mut cx.tx, d.id).await?;
+            unclear(cx, d).await
+        }
+    }
+}
+
+/// The created beneficiary `b` proposed as the vendor's payee, from the
+/// vendor contact, and accepted by `by`; `d` closes as accepted by it.
+async fn link(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    vendor: &store::Vendor,
+    d: &PaymentDetails,
+    b: &payvy_pay::airwallex::Beneficiary,
+    by: Acceptor<'_>,
+) -> Result<store::Payee, CommandError> {
+    details::set_create_attempt(&mut cx.tx, d.id, "created").await?;
+    cx.emit(
+        "vendor.recipient_created",
+        vendor.id,
+        json!({ "vendor_id": vendor.id, "provider": "airwallex", "recipient_id": b.id,
+                "recipient_name": b.name, "method": "ach", "destination": b.display,
+                "destination_fingerprint": b.fingerprint, "details_id": d.id }),
+    )
+    .await?;
+    let origin = store::portal::actor_name(d.contact_id);
+    let (p, _) = airwallex::propose_beneficiary(
+        cx,
+        c,
+        vendor,
+        Method::Ach,
+        b,
+        Some("Bank details the vendor entered in the vendor portal"),
+        Some(&origin),
+    )
+    .await?;
+    bank::accept_proposal(cx, &p, by, None, Some(d.id)).await?;
+    Ok(p)
+}
+
+/// Records that creating the beneficiary from `d` had no clear answer,
+/// and commits it.
+async fn unclear(cx: &mut Cx<'_>, d: &PaymentDetails) -> Result<FromHeld, CommandError> {
+    details::set_create_attempt(&mut cx.tx, d.id, "unclear").await?;
+    cx.emit(
+        "vendor.portal_beneficiary_unclear",
+        d.vendor_id,
+        json!({ "vendor_id": d.vendor_id, "details_id": d.id, "destination": d.destination }),
+    )
+    .await?;
+    commit_now(cx).await?;
+    Ok(FromHeld::Unclear)
+}
+
+/// What a person does about held details Payvy sent to Airwallex without a
+/// clear answer.
+pub(crate) const LOOK_IN_AIRWALLEX: &str = "Payvy sent these details to Airwallex to create the beneficiary and got no clear answer. It won't send them again. Look in Airwallex: if the beneficiary is there, propose it with vendor.propose_payee and accept it (these then close); if not, decline these and ask the vendor to send them again.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Accept {
+    details_id: Uuid,
+    notify_vendor: Option<bool>,
+}
+
+/// `vendor.accept_portal_details`: a person accepts held details (the
+/// company requires that). Airwallex creates the beneficiary from them,
+/// once, and it becomes the vendor's payee in the same step (#213).
+pub(super) async fn accept(cx: &mut Cx<'_>, input: Accept) -> Result<Value, CommandError> {
+    let d = details::lock(&mut cx.tx, input.details_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment details"))?;
+    if d.route != Route::Held.as_str() {
+        return Err(CommandError::Invalid(
+            "these details came through the bank's own page and are a payee proposal: accept it with vendor.accept_payee".into(),
+        ));
+    }
+    if let Some(outcome) = &d.outcome {
+        return Err(CommandError::Conflict(format!(
+            "these details are already {outcome}"
+        )));
+    }
+    if d.create_attempt.is_some() {
+        return Err(CommandError::Conflict(LOOK_IN_AIRWALLEX.into()));
+    }
+    if !d.holding {
+        return Err(CommandError::Conflict(
+            "these details are no longer held; ask the vendor to send them again".into(),
+        ));
+    }
+    let c = bank::live(cx).await?;
+    const WHAT: Capability = Capability::CreatePayees;
+    match provider::require(&c, WHAT)? {
+        Provider::Airwallex => {}
+        p @ (Provider::Mercury | Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(WHAT));
+        }
+    }
+    if c.id != d.connection_id {
+        return Err(CommandError::Conflict(
+            "these details were checked with a bank connection that has since been replaced; decline them and ask the vendor to send them again".into(),
+        ));
+    }
+    let notify_vendor = input.notify_vendor.unwrap_or(true);
+    if cx.preview {
+        let vendor = store::get_vendor(&mut cx.tx, d.vendor_id)
+            .await?
+            .ok_or(CommandError::NotFound("vendor"))?;
+        return Ok(json!({
+            "vendor_name": vendor.name, "destination": d.destination, "bank": c.account_name,
+            "notify_vendor": notify_vendor, "confirm_by_phone": CONFIRM_BY_PHONE,
+            "next": "Airwallex creates the beneficiary from these details, once, and it becomes this vendor's payee; the held details are then deleted",
+        }));
+    }
+    match create_from_held(cx, &c, &d, Acceptor::Person { notify_vendor }).await? {
+        FromHeld::Accepted(p) => {
+            let d = details::lock(&mut cx.tx, d.id)
+                .await?
+                .ok_or(CommandError::NotFound("payment details"))?;
+            let accepters = bank::payee_accepters(cx).await?;
+            Ok(
+                json!({ "details": company_view(&d), "payee": bank::payee_view(cx, &p, &accepters) }),
+            )
+        }
+        FromHeld::Unclear => Err(CommandError::Bank(LOOK_IN_AIRWALLEX.into())),
+        FromHeld::Refused { why, .. } => Err(CommandError::Bank(format!(
+            "{why}. Nothing was created, and the held details were deleted; the vendor can send them again"
+        ))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -436,24 +767,38 @@ pub(super) async fn decline(cx: &mut Cx<'_>, input: Decline) -> Result<Value, Co
     Ok(json!({ "details": company_view(&d) }))
 }
 
-/// After a person accepts payee `p` (in `vendor.accept_payee`'s
-/// transaction): closes held portal details with the same fingerprint as
-/// accepted, and tells the vendor's other portal contacts and its
-/// remittance address that its payment details changed. The mail goes out
-/// only after the commit, and carries no link.
-pub(crate) async fn accepted(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandError> {
-    if let Some(fingerprint) = p.destination_fingerprint.as_deref()
-        && let Some(id) = details::settle_held(
-            &mut cx.tx,
-            p.vendor_id,
-            p.connection_id,
-            fingerprint,
-            p.id,
-            cx.now,
-            &cx.actor.name,
-        )
-        .await?
-    {
+/// After payee `p` is accepted by `by` (in the accepting transaction):
+/// closes held portal details as accepted (`held`, the submission it was
+/// created from, else any with the same fingerprint), and tells the
+/// vendor's other portal contacts and its remittance address that its
+/// payment details changed, unless the person accepting unticked `notify`.
+/// The mail goes out only after the commit, and carries no link.
+pub(crate) async fn accepted(
+    cx: &mut Cx<'_>,
+    p: &store::Payee,
+    notify: bool,
+    by: &str,
+    held: Option<Uuid>,
+) -> Result<(), CommandError> {
+    let settled = match (held, p.destination_fingerprint.as_deref()) {
+        (Some(id), _) => details::settle_held_id(&mut cx.tx, id, p.id, cx.now, by)
+            .await?
+            .then_some(id),
+        (None, Some(fingerprint)) => {
+            details::settle_held(
+                &mut cx.tx,
+                p.vendor_id,
+                p.connection_id,
+                fingerprint,
+                p.id,
+                cx.now,
+                by,
+            )
+            .await?
+        }
+        (None, None) => None,
+    };
+    if let Some(id) = settled {
         cx.emit(
             "vendor.portal_payment_details_accepted",
             p.vendor_id,
@@ -461,15 +806,24 @@ pub(crate) async fn accepted(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), Co
         )
         .await?;
     }
-    change_notice(cx, p).await
+    if notify {
+        change_notice(cx, p).await?;
+    }
+    Ok(())
 }
 
-async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandError> {
+/// Who would hear that payee `p` was accepted: the vendor's portal
+/// contacts other than the one the details came from, and its remittance
+/// address. Empty when the portal is off.
+pub(crate) async fn notice_recipients(
+    cx: &mut Cx<'_>,
+    p: &store::Payee,
+) -> Result<Vec<String>, CommandError> {
     if cx.portal.is_none() || cx.auth.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if !store::portal::settings(&mut cx.tx, cx.org).await?.enabled {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // The contact the details came from already knows.
     let origin = p
@@ -491,6 +845,93 @@ async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandE
             to.push(remit);
         }
     }
+    Ok(to)
+}
+
+/// After a vendor contact's details took effect with no person (in that
+/// transaction): Waiting on you tells the company "<vendor> changed where
+/// it is paid", with the old and new last four, until a person has seen it.
+pub(crate) async fn tell_company(
+    cx: &mut Cx<'_>,
+    p: &store::Payee,
+    previous: Option<&store::Payee>,
+    by: &str,
+) -> Result<(), CommandError> {
+    let id = Uuid::new_v4();
+    let previous_last_four = previous.and_then(|x| last_four_of(&x.destination));
+    let new_last_four = last_four_of(&p.destination);
+    details::insert_change_notice(
+        &mut cx.tx,
+        &NewChangeNotice {
+            id,
+            org_id: cx.org,
+            vendor_id: p.vendor_id,
+            payee_id: p.id,
+            changed_by: by,
+            previous_last_four: previous_last_four.as_deref(),
+            new_last_four: new_last_four.as_deref(),
+            created_at: cx.now,
+        },
+    )
+    .await?;
+    cx.emit_as(
+        by,
+        "vendor.payee_change_noticed",
+        p.vendor_id,
+        json!({ "vendor_id": p.vendor_id, "notice_id": id, "proposal_id": p.id,
+                "previous_last_four": previous_last_four, "new_last_four": new_last_four }),
+    )
+    .await
+}
+
+/// Changes vendor contacts made with no person accepting them, not yet
+/// seen, for Waiting on you.
+pub(crate) async fn changes_to_see(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
+    if !cx.can("vendor.acknowledge_payee_change") {
+        return Ok(Vec::new());
+    }
+    Ok(details::unseen_change_notices(&mut cx.tx)
+        .await?
+        .into_iter()
+        .map(|n| {
+            json!({
+                "id": n.id, "vendor_id": n.vendor_id, "vendor_name": n.vendor_name,
+                "title": format!("{} changed where it is paid", n.vendor_name),
+                "payee_id": n.payee_id, "changed_by": n.changed_by,
+                "previous_last_four": n.previous_last_four, "new_last_four": n.new_last_four,
+                "changed_at": n.created_at,
+            })
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Acknowledge {
+    notice_id: Uuid,
+}
+
+/// `vendor.acknowledge_payee_change`: a person has seen it.
+pub(super) async fn acknowledge_change(
+    cx: &mut Cx<'_>,
+    input: Acknowledge,
+) -> Result<Value, CommandError> {
+    let vendor = details::see_change_notice(&mut cx.tx, input.notice_id, cx.now, &cx.actor.name)
+        .await?
+        .ok_or_else(|| {
+            CommandError::Conflict("this change is already marked seen, or doesn't exist".into())
+        })?;
+    cx.emit(
+        "vendor.payee_change_seen",
+        vendor,
+        json!({ "vendor_id": vendor, "notice_id": input.notice_id }),
+    )
+    .await?;
+    Ok(json!({ "notice_id": input.notice_id, "vendor_id": vendor, "seen": true }))
+}
+
+async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandError> {
+    let to = notice_recipients(cx, p).await?;
     if to.is_empty() {
         return Ok(());
     }
@@ -516,7 +957,8 @@ async fn change_notice(cx: &mut Cx<'_>, p: &store::Payee) -> Result<(), CommandE
     .await
 }
 
-/// Held details a person has yet to decide on, for Waiting on you.
+/// Held details a person has yet to decide on (or to look at in Airwallex),
+/// for Waiting on you.
 pub(crate) async fn waiting(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
     if !cx.can("vendor.decline_portal_details") {
         return Ok(Vec::new());
@@ -529,7 +971,11 @@ pub(crate) async fn waiting(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError>
             .unwrap_or_default();
         let mut view = company_view(&d);
         view["vendor_name"] = json!(vendor_name);
-        view["next"] = json!(CONFIRM_BY_PHONE);
+        view["next"] = json!(if d.create_attempt.is_some() {
+            LOOK_IN_AIRWALLEX
+        } else {
+            CONFIRM_BY_PHONE
+        });
         out.push(view);
     }
     Ok(out)

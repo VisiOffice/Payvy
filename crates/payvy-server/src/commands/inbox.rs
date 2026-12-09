@@ -23,6 +23,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "request_workflow_proposals": [],
             "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
             "stale_nacha_batches": [], "bank_notices": [], "portal_payment_details": [],
+            "vendor_payee_changes": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
         }));
@@ -74,7 +75,8 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     for p in open_payees {
         let vendor_name = name_of(&mut cx.tx, p.vendor_id).await?;
         let current = store::active_payee(&mut cx.tx, p.vendor_id).await?;
-        let proposal = super::bank::payee_view(cx, &p, &accepters);
+        let mut proposal = super::bank::payee_view(cx, &p, &accepters);
+        proposal["change_notice_to"] = json!(super::portal_payee::notice_recipients(cx, &p).await?);
         payees.push(json!({ "proposal": proposal, "vendor_name": vendor_name, "current": current,
             "is_current_connection": paying.as_ref().is_some_and(|c| c.id == p.connection_id),
             "current_is_current_connection": current.as_ref().is_some_and(|p| paying.as_ref().is_some_and(|c| c.id == p.connection_id)),
@@ -171,6 +173,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     };
     let site_notices = super::sites::waiting(cx).await?;
     let portal_payment_details = super::portal_payee::waiting(cx).await?;
+    let vendor_payee_changes = super::portal_payee::changes_to_see(cx).await?;
     Ok(
         json!({"uncharged_bills":uncharged_bills,"site_notices":site_notices,
             "bills": bills,
@@ -181,11 +184,12 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "stale_nacha_batches": stale_nacha_batches,
             "bank_notices": bank_notices,
             "portal_payment_details": portal_payment_details,
+            "vendor_payee_changes": vendor_payee_changes,
             "requests": requests,
             "requests_sent_back": requests_sent_back,
             "count": yours + actionable_payees + workflows.len()
                 + request_workflow_proposals.len() + funding_withdrawn.len()
-                + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + request_count,
+                + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + vendor_payee_changes.len() + request_count,
         }),
     )
 }

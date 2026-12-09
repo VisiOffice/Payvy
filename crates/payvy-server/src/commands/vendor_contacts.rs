@@ -78,6 +78,11 @@ pub struct Configure {
     /// emails print the portal address as text, not as a link.
     #[serde(default)]
     show_address_on_remittances: Option<bool>,
+    /// Omit to keep the current setting. Off by default: bank details a
+    /// vendor contact enters take effect at once, accepted by the contact,
+    /// and the vendor is always emailed (#234).
+    #[serde(default)]
+    require_payee_approval: Option<bool>,
 }
 
 fn not_offered() -> CommandError {
@@ -284,6 +289,7 @@ pub async fn settings(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> 
         "settings": { "enabled": s.enabled, "sender_name": s.sender_name, "reply_to": reply_to,
                       "show_due_dates": s.show_due_dates,
                       "show_address_on_remittances": s.show_address_on_remittances,
+                      "require_payee_approval": s.require_payee_approval,
                       "updated_at": s.updated_at, "updated_by": s.updated_by },
         "uploads": store::portal_uploads::settings(&mut cx.tx, cx.org).await?,
         "available": cx.portal.is_some() && cx.auth.is_some(),
@@ -330,11 +336,15 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     let show_address_on_remittances = input
         .show_address_on_remittances
         .unwrap_or(old.show_address_on_remittances);
+    let require_payee_approval = input
+        .require_payee_approval
+        .unwrap_or(old.require_payee_approval);
     if old.enabled == input.enabled
         && old.sender_name == new_sender
         && remit.reply_to == new_reply_to
         && old.show_due_dates == show_due_dates
         && old.show_address_on_remittances == show_address_on_remittances
+        && old.require_payee_approval == require_payee_approval
     {
         return Err(CommandError::Conflict(
             "vendor portal settings are already the same".into(),
@@ -348,6 +358,7 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
             sender_name: new_sender.as_deref(),
             show_due_dates,
             show_address_on_remittances,
+            require_payee_approval,
         },
         cx.now,
         &cx.actor.name,
@@ -377,10 +388,12 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         json!({
             "from": { "enabled": old.enabled, "sender_name": old.sender_name, "reply_to": remit.reply_to,
                       "show_due_dates": old.show_due_dates,
-                      "show_address_on_remittances": old.show_address_on_remittances },
+                      "show_address_on_remittances": old.show_address_on_remittances,
+                      "require_payee_approval": old.require_payee_approval },
             "to": { "enabled": input.enabled, "sender_name": new_sender, "reply_to": new_reply_to,
                     "show_due_dates": show_due_dates,
-                    "show_address_on_remittances": show_address_on_remittances },
+                    "show_address_on_remittances": show_address_on_remittances,
+                    "require_payee_approval": require_payee_approval },
             "sessions_ended": sessions_ended, "links_revoked": links_revoked,
             "keys_revoked": keys_revoked,
         }),

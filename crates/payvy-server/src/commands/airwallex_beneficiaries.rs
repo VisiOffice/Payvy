@@ -33,8 +33,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use payvy_pay::airwallex::{
-    AirwallexRail, BeneficiaryError, BeneficiaryForm, BeneficiarySchemaQuery, EntityType,
-    FIXED_PATHS, FieldError, NewBeneficiary,
+    Airwallex, AirwallexRail, Beneficiary, BeneficiaryError, BeneficiaryForm,
+    BeneficiarySchemaQuery, EntityType, FIXED_PATHS, FieldError, NewBeneficiary,
 };
 use payvy_pay::{BankError, Method};
 use payvy_store::{self as store, BankConnection};
@@ -207,11 +207,12 @@ fn field_views(form: &BeneficiaryForm) -> Vec<Value> {
 //
 // A vendor contact fills in the same form for its own bank details. The
 // values are checked against the form and validated by Airwallex (which
-// creates nothing), then sealed and held for a person: creating the
-// beneficiary when a person accepts them is #213, from the values these
-// return. Errors that only a person at the company can act on (the key's
-// permissions) come back as they are here; the portal command words them
-// for the vendor.
+// creates nothing), then sealed and held. The beneficiary is created from
+// them (#213) at once, or when a person accepts them if the company
+// requires that (#234): [`held_ready`] then [`create_held`], once. Errors
+// that only a person at the company can act on (the key's permissions)
+// come back as they are here; the portal command words them for the
+// vendor.
 
 /// The form a vendor fills in: ACH to a US account in USD.
 pub(super) async fn portal_form(
@@ -257,6 +258,95 @@ pub(super) async fn portal_check(
         ))),
         Err(BeneficiaryError::Bank(BankError::Unclear(m))) => Err(CommandError::Bank(m)),
     }
+}
+
+/// Everything creating a beneficiary from held portal values needs, got
+/// before the attempt is recorded: nothing that fails here spends the one
+/// attempt.
+pub(super) struct HeldReady {
+    form: Arc<BeneficiaryForm>,
+    client: Arc<Airwallex>,
+    rail: AirwallexRail,
+    entity: EntityType,
+}
+
+pub(super) async fn held_ready(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    entity_type: &str,
+) -> Result<HeldReady, CommandError> {
+    let entity = entity_of(Some(entity_type))?;
+    let rail = rail_of(Method::Ach)?;
+    refuse_if_known(cx, c).await?;
+    let (_, form) = form(cx, c, rail, entity).await?;
+    let client = airwallex::client(cx, c).await?;
+    Ok(HeldReady {
+        form,
+        client,
+        rail,
+        entity,
+    })
+}
+
+/// What Airwallex said to creating a beneficiary from held values.
+pub(super) enum HeldCreate {
+    /// Created, as a USD beneficiary paid by ACH.
+    Made(Beneficiary),
+    /// No clear answer (or a beneficiary Payvy can't pay): it may exist.
+    /// A person looks in Airwallex; Payvy never sends the values again.
+    Unclear,
+    /// Refused: nothing was created. Why, with no number in it; `key`
+    /// when the company's key may not create beneficiaries.
+    Refused { why: String, key: bool },
+}
+
+/// Sends a vendor's held values to Airwallex, once (#213). The caller has
+/// recorded the attempt and committed it, and deleted the sealed values,
+/// so a crash or an unclear answer never sends them again.
+pub(super) async fn create_held(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    ready: HeldReady,
+    values: BTreeMap<String, String>,
+) -> Result<HeldCreate, CommandError> {
+    let new = NewBeneficiary {
+        schema: query(ready.rail, ready.entity),
+        values,
+    };
+    let answer = ready.client.create_beneficiary(&new).await;
+    drop(new);
+    Ok(match answer {
+        Ok(b) => {
+            store::airwallex::set_beneficiaries_write(&mut cx.tx, c.id, "allowed").await?;
+            if airwallex::payable(&b) && airwallex::has_rail(&b, ready.rail) {
+                HeldCreate::Made(b)
+            } else {
+                tracing::warn!(connection = %c.id, beneficiary = %b.id,
+                    "Airwallex created a beneficiary from portal details that Payvy can't pay by ACH");
+                HeldCreate::Unclear
+            }
+        }
+        Err(BeneficiaryError::Fields(e)) => HeldCreate::Refused {
+            why: describe(&e, &ready.form),
+            key: false,
+        },
+        Err(BeneficiaryError::Bank(BankError::Unauthorized(_))) => {
+            record_refused(cx, c).await?;
+            HeldCreate::Refused {
+                why: WRITE_REFUSED.into(),
+                key: true,
+            }
+        }
+        Err(BeneficiaryError::Bank(BankError::Refused(m))) => HeldCreate::Refused {
+            why: format!("Airwallex refused the beneficiary: {m}"),
+            key: false,
+        },
+        Err(BeneficiaryError::Bank(BankError::Unclear(_))) => {
+            tracing::warn!(connection = %c.id,
+                "Airwallex gave no clear answer to creating a beneficiary from portal details; not retried");
+            HeldCreate::Unclear
+        }
+    })
 }
 
 /// What `vendor.create_recipient` takes for Airwallex.
@@ -460,7 +550,8 @@ pub(super) async fn create_recipient(
     )
     .await?;
     let reason = format!("Details entered in Payvy by {}", cx.actor.name);
-    let view = airwallex::propose_beneficiary(cx, c, &vendor, method, &made, Some(&reason)).await?;
+    let (_, view) =
+        airwallex::propose_beneficiary(cx, c, &vendor, method, &made, Some(&reason), None).await?;
     Ok(json!({
         "proposal": view, "recipient_id": made.id,
         "next": "a person accepts it with vendor.accept_payee, after checking the details with the vendor by phone",
