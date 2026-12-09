@@ -659,8 +659,33 @@ The approval mode (`on`, `off`, `unknown`) is what the latest created transfer s
 transfer that starts `IN_APPROVAL` means the company's Airwallex sends API transfers through its
 approval rules.
 
-Not yet: webhooks (the payment checker asks every minute), paying several currencies,
-beneficiaries outside the US, and FedNow's per-state restrictions.
+### Updates as they happen: webhooks
+
+A scoped API key can't register its own webhook, so a person sets one up in Airwallex:
+Settings → Bank shows this connection's address, `/webhooks/airwallex/{connection}`, with a
+Copy button. In Airwallex (Developer → Webhooks) the person adds that address, chooses the
+events `payout.transfer.*`, and pastes the endpoint secret it shows into the field beside it
+(`bank.airwallex_webhook_secret`, person-only). The secret is sealed like the API key and
+never appears in a result, event, error or log; `bank.get` shows only whether one is set and
+when the last verified event arrived (`airwallex.webhook_status`), so a broken setup can be
+seen.
+
+Each delivery must pass `payvy_pay::airwallex::verify_webhook`: `x-signature` is the hex
+HMAC-SHA256 of `x-timestamp` followed by the raw body, keyed with that secret, compared in
+constant time, and a timestamp more than 5 minutes old is refused. A bad signature, an old
+timestamp and an unknown connection all get the same refusal, and nothing changes. A verified
+event's `id` is stored once (`airwallex_webhook_events`), so repeats are accepted and ignored,
+and out-of-order deliveries are harmless.
+
+Like Mercury's, a webhook is only a nudge: for a `payout.transfer.*` event Payvy runs the
+same `payment.refresh` the checker runs, as the agent `bank`, for the payment whose
+`transaction_id` (or `request_id`) matches — it asks Airwallex where the transfer stands and
+never takes a state from the event body. An event for a transfer Payvy doesn't know is
+accepted and ignored. Polling stays and remains correct without webhooks: the payment checker
+still asks every minute, and webhooks for connections made through Airwallex's sign-in come
+with that work, not this.
+
+Not yet: paying several currencies, beneficiaries outside the US, and FedNow's per-state restrictions.
 
 ## Vendors that charge a card on file
 
@@ -671,7 +696,6 @@ a bill paid when one plainly pays it. See [cards.md](cards.md).
 ## Not yet
 
 - Bills in other currencies, and Wise and Airwallex for international payments.
-- Airwallex webhooks (transfers are checked every minute).
 - Ramp and Brex.
 - Paying through Rho (its current API doesn't offer it to us), and stored
   Rho transaction sync for reconciliation matching.
