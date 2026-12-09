@@ -18,7 +18,7 @@ import { useSession } from '../session';
 import { InboxBoard, InboxSide, InboxTable, typing, useInboxView, type Row, type View } from '../documents/InboxViews';
 import { PageRuleOfferBanner, type PageRuleOfferItem } from '../documents/PageRuleOffer';
 import { readWithin } from '../documents/Loading';
-import { ACCEPT, base64, chosen } from '../documents/upload';
+import { acceptFor, base64, chosen } from '../documents/upload';
 import { ReaderLocked } from '../documents/ReaderLocked';
 
 type Status = 'inbox' | 'filed' | 'trashed';
@@ -88,14 +88,14 @@ function useFileDrag(onDrop: (files: File[]) => void, enabled: boolean): boolean
 }
 
 /** The file picker. The drop target is the page itself. */
-function AddInvoices({ busy, onFiles }: { busy: boolean; onFiles: (files: File[]) => void }) {
+function AddInvoices({ busy, officeAvailable, onFiles }: { busy: boolean; officeAvailable: boolean; onFiles: (files: File[]) => void }) {
   const input = useRef<HTMLInputElement>(null);
   usePageAction('upload', () => { if (!busy) input.current?.click(); });
   return (
     <div className="payvy-add-invoices">
-      <Button label="Add invoices" tooltip="PDFs, scans, photos, Word or Excel files, up to 25 MB each" onClick={() => input.current?.click()} isDisabled={busy} />
+      <Button label="Add invoices" tooltip={officeAvailable ? 'PDFs, scans, photos, Word or Excel files, up to 25 MB each' : 'PDFs, scans and photos, up to 25 MB each'} onClick={() => input.current?.click()} isDisabled={busy} />
       <span className="payvy-add-hint">or drop files anywhere on this page</span>
-      <input ref={input} type="file" className="payvy-sr-only" accept={ACCEPT} multiple tabIndex={-1} aria-hidden="true" onChange={e => { onFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
+      <input ref={input} type="file" className="payvy-sr-only" accept={acceptFor(officeAvailable)} multiple tabIndex={-1} aria-hidden="true" onChange={e => { onFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
     </div>
   );
 }
@@ -115,7 +115,8 @@ function useRoomy(): boolean {
 }
 
 export function Documents() {
-  const { plan } = useSession().me;
+  const { plan, office_converter_available: officeAvailableFlag } = useSession().me;
+  const officeAvailable = !!officeAvailableFlag;
   const readerOff = !!plan?.hosted && !plan.reader;
   const [view, setView] = useInboxView();
   const [status, setStatus] = useState<Status>('inbox');
@@ -199,7 +200,7 @@ export function Documents() {
     if (status === 'inbox') load(); else setStatus('inbox');
   }
   accept.current = (list) => {
-    const { ok, problems } = chosen(list);
+    const { ok, problems } = chosen(list, officeAvailable);
     if (problems.length) toast({ body: `${problems.join('. ')}.`, type: 'error' });
     if (ok.length) void upload(ok);
   };
@@ -240,7 +241,7 @@ export function Documents() {
       <div className="payvy-documents-actions">
         <div className="payvy-documents-search"><TextInput label="Search documents" isLabelHidden placeholder="Search vendors, invoices, files…" value={search} onChange={setSearch} /></div>
         {status === 'inbox' && docs && <Allowed command="document.merge"><MergeDocuments docs={docs} reload={() => load(true)} /></Allowed>}
-        <Allowed command="document.upload"><AddInvoices busy={!!uploading} onFiles={(files) => accept.current(files)} /></Allowed>
+        <Allowed command="document.upload"><AddInvoices busy={!!uploading} officeAvailable={officeAvailable} onFiles={(files) => accept.current(files)} /></Allowed>
         <Button label="Refresh" variant="ghost" onClick={refresh} />
       </div>
     </div>

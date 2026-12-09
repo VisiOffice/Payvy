@@ -50,6 +50,9 @@ export interface Me {
   /** What the company's plan includes. Self-hosted: everything. Optional:
    *  a server older than the app doesn't send it, which means everything on. */
   plan?: { hosted: boolean; provisional?: boolean; reader: boolean; payments: boolean; sso?: boolean; billing?: boolean; own_reader_key?: boolean };
+  /** Whether this server converts Word and Excel files to PDF. Optional:
+   *  a server older than the app doesn't send it, which means it can't. */
+  office_converter_available?: boolean;
 }
 
 export interface Company {

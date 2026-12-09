@@ -120,7 +120,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   declares the wordprocessing or spreadsheet main part, again from the bytes; macro-enabled
   and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. When
   `PAYVY_OFFICE_CONVERTER` names a LibreOffice program, the file is converted headless
-  (isolated, timed, page-limited, macro-free, skipped in preview) and the PDF is filed as
+  (hostile archives refused from the bytes first; cleared environment; strict profile;
+  isolation decided once at start-up with no fallback; process group always killed;
+  bounded concurrency with a busy refusal; timed, page- and size-limited; macro-free;
+  spreadsheets on the workbook's saved page setup; skipped in preview but a preview with
+  no converter is refused) and the PDF is filed as
   the document; the original is stored under its own hash and recorded on the row
   (`original_kind`/`original_sha256`/`original_filename`/`original_size_bytes`), duplicates
   are caught by the original's hash before converting, and the original is downloaded

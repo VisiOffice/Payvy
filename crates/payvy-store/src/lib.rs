@@ -1601,6 +1601,66 @@ pub async fn insert_document(
     Ok(row.as_ref().map(document))
 }
 
+/// [`insert_document`] with its converted original recorded in the same
+/// insert. None when this organization already has the file: either the
+/// PDF hash conflicted, or a simultaneous upload of the same original
+/// won the original hash's unique index (the savepoint keeps the
+/// transaction usable so the caller can answer "already here").
+pub async fn insert_document_with_original(
+    tx: &mut Tx,
+    org_id: Uuid,
+    new: &NewDocument<'_>,
+    original: &NewOriginal<'_>,
+) -> anyhow::Result<Option<Document>> {
+    sqlx::query("SAVEPOINT doc_original_insert")
+        .execute(&mut **tx)
+        .await?;
+    let res = sqlx::query(concat!(
+        "INSERT INTO documents (id, org_id, sha256, content_type, size_bytes, filename, storage_key, source,
+                                email_id, received_at, created_by, page_count,
+                                original_kind, original_sha256, original_filename, original_size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT (org_id, sha256) WHERE derived_from IS NULL DO NOTHING RETURNING ",
+        document_cols!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(new.sha256)
+    .bind(new.content_type)
+    .bind(new.size_bytes)
+    .bind(new.filename)
+    .bind(new.storage_key)
+    .bind(new.source)
+    .bind(new.email_id)
+    .bind(new.received_at)
+    .bind(new.created_by)
+    .bind(new.page_count)
+    .bind(original.kind)
+    .bind(original.sha256)
+    .bind(original.filename)
+    .bind(original.size_bytes)
+    .fetch_optional(&mut **tx)
+    .await;
+    match res {
+        Ok(row) => {
+            sqlx::query("RELEASE SAVEPOINT doc_original_insert")
+                .execute(&mut **tx)
+                .await?;
+            Ok(row.as_ref().map(document))
+        }
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            sqlx::query("ROLLBACK TO SAVEPOINT doc_original_insert")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT doc_original_insert")
+                .execute(&mut **tx)
+                .await?;
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Marks a document just received as uploaded through the vendor portal:
 /// by `contact`, a contact of `vendor`. Same transaction as the insert.
 pub async fn mark_portal_document(

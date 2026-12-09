@@ -103,10 +103,36 @@ fn xlsx(marker: &str) -> Vec<u8> {
     )
 }
 
+/// A one-page PDF, countable by the page counter.
+fn blank_pdf(marker: &str) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_owned(),
+    ];
+    let mut out = format!("%PDF-1.4\n% {marker}\n");
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+    }
+    let xref = out.len();
+    out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for o in offsets {
+        out += &format!("{o:010} 00000 n \n");
+    }
+    out += &format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    );
+    out.into_bytes()
+}
+
 /// The fake converter's PDF: unique per original, so different files do not
 /// collide on the PDF hash.
 fn converted_pdf(original: &[u8]) -> Vec<u8> {
-    format!("%PDF-1.4\n% converted {}\n%%EOF\n", original.len()).into_bytes()
+    let sum: u64 = original.iter().map(|b| u64::from(*b)).sum();
+    blank_pdf(&format!("converted {} {sum}", original.len()))
 }
 
 async fn db_with(converter: Fake) -> Option<TestDb> {
@@ -433,5 +459,403 @@ async fn the_fake_uses_the_office_kind() {
     };
     upload(&db, "a.xlsx", &xlsx("k")).await.unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![OfficeKind::Xlsx]);
+    db.drop().await;
+}
+
+/// A ZIP whose central directory claims `declared` uncompressed bytes.
+fn zip_claiming(declared: u32) -> Vec<u8> {
+    let types = r#"<Types><Override PartName="/m.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let mut out = zip_of(&[("[Content_Types].xml", types.as_bytes())]);
+    let pos = out
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory");
+    out[pos + 24..pos + 28].copy_from_slice(&declared.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn hostile_archives_are_refused_on_upload() {
+    let Some(db) = converting_db().await else {
+        return;
+    };
+    // Zip bomb: a small file claiming gigabytes.
+    let e = upload(&db, "bomb.docx", &zip_claiming(u32::MAX))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, CommandError::Invalid(m) if m.contains("safely")),
+        "{e}"
+    );
+    // A macro part under a clean content type.
+    let types = r#"<Types><Override PartName="/m.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let vba = zip_of(&[
+        ("[Content_Types].xml", types.as_bytes()),
+        ("word/vbaProject.bin", b"MZ fake macros"),
+    ]);
+    let e = upload(&db, "macro.docx", &vba).await.unwrap_err();
+    assert!(
+        matches!(&e, CommandError::Invalid(m) if m.contains("safely")),
+        "{e}"
+    );
+    // Malformed ZIP: refused, no panic.
+    let e = upload(&db, "bad.docx", b"PK\x03\x04garbage")
+        .await
+        .unwrap_err();
+    assert!(matches!(e, CommandError::Invalid(_)), "{e}");
+    let list = commit(&db.state, &agent("claude-ap"), "document.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["documents"], json!([]));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn simultaneous_identical_uploads_are_already_here_not_a_500() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    let Some(db) = db_with(Fake::new(move |_, _| {
+        let n = calls2.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        Ok(blank_pdf(&format!("run {n}")))
+    }))
+    .await
+    else {
+        return;
+    };
+    let file = docx("same");
+    let input = json!({ "filename": "inv.docx", "content_base64": b64(&file) });
+    let who = agent("claude-ap");
+    let (a, b) = tokio::join!(
+        commit(&db.state, &who, "document.upload", input.clone()),
+        commit(&db.state, &who, "document.upload", input),
+    );
+    let oks = [&a, &b].iter().filter(|r| r.is_ok()).count();
+    let conflicts = [&a, &b]
+        .iter()
+        .filter(|r| matches!(r, Err(CommandError::Conflict(m)) if m.contains("already here")))
+        .count();
+    assert_eq!((oks, conflicts), (1, 1), "{a:?} {b:?}");
+    let list = commit(&db.state, &agent("claude-ap"), "document.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["documents"].as_array().unwrap().len(), 1);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_uncountable_pdf_is_refused() {
+    let Some(db) = db_with(Fake::pdf(b"%PDF-1.4\n%%EOF\n".to_vec())).await else {
+        return;
+    };
+    let e = upload(&db, "a.docx", &docx("u")).await.unwrap_err();
+    assert!(matches!(e, CommandError::Invalid(_)), "{e}");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn preview_without_a_converter_is_refused() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let input = json!({ "filename": "a.docx", "content_base64": b64(&docx("p")) });
+    let e = commands::run(
+        &db.state,
+        &person("robert"),
+        "document.upload",
+        input,
+        Mode::Preview,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&e, CommandError::Invalid(m) if m.contains("not a PDF, PNG, JPEG, GIF, WebP or TIFF")),
+        "{e}"
+    );
+    db.drop().await;
+}
+
+/// A portal vendor signed in as a contact actor: (db, contact).
+async fn portal_db(converter: Fake) -> Option<(TestDb, payvy_server::Actor)> {
+    use payvy_server::auth::Auth;
+    use payvy_server::mailer::Mailer;
+    use payvy_server::portal::Portal;
+    use payvy_store::DEFAULT_ORG;
+    let mut db = db_with(converter).await?;
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    db.state = db
+        .state
+        .clone()
+        .with_auth(Auth::new("https://app.example.com", Mailer::Memory(sent)))
+        .with_portal(Portal::new("https://vendors.example.com").unwrap());
+    let robert = person("robert");
+    commit(
+        &db.state,
+        &robert,
+        "vendor_portal.configure",
+        json!({ "enabled": true }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &robert,
+        "vendor_portal.configure_uploads",
+        json!({ "accept_uploads": true }),
+    )
+    .await
+    .unwrap();
+    let v = common::vendor(&db.state, &robert, "Portal Vendor").await;
+    let c = commit(
+        &db.state,
+        &robert,
+        "vendor.contact_add",
+        json!({ "vendor_id": v, "email": "pat@example.com", "name": "Pat" }),
+    )
+    .await
+    .unwrap()["result"]["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let contact =
+        payvy_server::Actor::vendor_contact(DEFAULT_ORG, v.parse().unwrap(), c.parse().unwrap());
+    Some((db, contact))
+}
+
+#[tokio::test]
+async fn a_failed_portal_conversion_is_not_accepted_and_counts() {
+    let Some((db, contact)) = portal_db(Fake::failing(ConvertError::TimedOut)).await else {
+        return;
+    };
+    let out = commit(
+        &db.state,
+        &contact,
+        "portal.upload",
+        json!({ "filename": "inv.docx", "content_base64": b64(&docx("portal-fail")) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["result"]["upload"]["status"], "not_accepted", "{out}");
+    let uploads = commit(&db.state, &contact, "portal.uploads", json!({}))
+        .await
+        .unwrap();
+    let result = &uploads["result"];
+    assert_eq!(result["uploads"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["remaining_today"].as_i64().unwrap(),
+        result["files_per_day"].as_i64().unwrap() - 1,
+        "{result}"
+    );
+    // Nothing reached the inbox.
+    let docs = commit(
+        &db.state,
+        &person("robert"),
+        "document.list",
+        json!({ "source": "portal" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(docs["result"]["documents"], json!([]));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn at_most_five_office_attachments_are_converted_per_email() {
+    use payvy_server::inbound::Inbound;
+    let Some(mut db) = converting_db().await else {
+        return;
+    };
+    db.state = db
+        .state
+        .clone()
+        .with_inbound(Inbound::new("in.example.com", "test-secret-0123456789abcdef0123").unwrap());
+    commit(&db.state, &person("robert"), "email.new_address", json!({}))
+        .await
+        .unwrap();
+    let mut raw = format!(
+        "From: V <v@example.com>\r\nTo: x@in.example.com\r\nSubject: Inv\r\n\
+         Message-ID: <{}@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+        uuid::Uuid::new_v4()
+    );
+    for i in 0..7 {
+        raw += &format!(
+            "--b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"inv{i}.docx\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            b64(&docx(&format!("m{i}")))
+        );
+    }
+    raw += "--b--\r\n";
+    let out = commit(
+        &db.state,
+        &agent("email"),
+        "email.import",
+        json!({ "raw_base64": b64(raw.as_bytes()) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out["result"]["documents"].as_array().unwrap().len(),
+        5,
+        "{out}"
+    );
+    let skipped = out["result"]["email"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2, "{out}");
+    assert!(
+        skipped
+            .iter()
+            .all(|s| s["reason"].as_str().is_some_and(|r| r.contains("first 5"))),
+        "{skipped:?}"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_original_route_refuses_vendor_owner_vendor_key_and_portal_cookie() {
+    use payvy_server::auth::Auth;
+    use payvy_server::mailer::{Mail, Mailer};
+    use payvy_server::portal::Portal;
+    use payvy_store::{ActorKind, DEFAULT_ORG};
+    let Some(mut db) = converting_db().await else {
+        return;
+    };
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<Mail>::new()));
+    db.state = db
+        .state
+        .clone()
+        .with_auth(Auth::new(
+            "https://app.example.com",
+            Mailer::Memory(sent.clone()),
+        ))
+        .with_portal(Portal::new("https://vendors.example.com").unwrap());
+    let robert = person("robert");
+    let doc = upload(&db, "Invoice 42.docx", &docx("route"))
+        .await
+        .unwrap()["result"]
+        .clone();
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let url = format!("/api/documents/{id}/file?original=1");
+    let get = |headers: &[(&str, String)]| {
+        let mut req = Request::get(&url);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    let call = |req: Request<Body>| {
+        let state = db.state.clone();
+        async move {
+            payvy_server::router(state)
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // A person with only the Vendor owner role: not found, as for a
+    // missing document.
+    commit(
+        &db.state,
+        &robert,
+        "person.add",
+        json!({ "name": "Owner", "actor": "owner", "email": "owner@example.com", "roles": ["vendor_owner"] }),
+    )
+    .await
+    .unwrap();
+    let (owner_key, owner_hash) = payvy_server::new_api_key().unwrap();
+    db.state
+        .store
+        .insert_api_key(DEFAULT_ORG, "owner", ActorKind::Person, &owner_hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(get(&[("authorization", format!("Bearer {owner_key}"))])).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A vendor contact and its read-only API key.
+    commit(
+        &db.state,
+        &robert,
+        "vendor_portal.configure",
+        json!({ "enabled": true }),
+    )
+    .await
+    .unwrap();
+    let v = common::vendor(&db.state, &robert, "Route Vendor").await;
+    let c = commit(
+        &db.state,
+        &robert,
+        "vendor.contact_add",
+        json!({ "vendor_id": v, "email": "pat@example.com", "name": "Pat" }),
+    )
+    .await
+    .unwrap()["result"]["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let contact =
+        payvy_server::Actor::vendor_contact(DEFAULT_ORG, v.parse().unwrap(), c.parse().unwrap());
+    let made = commit(
+        &db.state,
+        &contact,
+        "portal.key_create",
+        json!({ "name": "ar" }),
+    )
+    .await
+    .unwrap();
+    let secret = made["result"]["key"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call(get(&[("authorization", format!("Bearer {secret}"))])).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A portal session cookie, from a real sign-in.
+    commit(
+        &db.state,
+        &robert,
+        "vendor.portal_invite",
+        json!({ "contact_id": c }),
+    )
+    .await
+    .unwrap();
+    let mail = {
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(m) = sent.lock().unwrap().first().cloned() {
+                found = Some(m);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        found.unwrap()
+    };
+    let at = mail.text.find("#token=").unwrap() + "#token=".len();
+    let token = mail.text[at..at + 64].to_owned();
+    let res = payvy_server::router(db.state.clone())
+        .oneshot(
+            Request::post("/portal/auth/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": token }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        call(get(&[("cookie", cookie)])).await,
+        StatusCode::UNAUTHORIZED
+    );
     db.drop().await;
 }

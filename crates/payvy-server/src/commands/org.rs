@@ -24,7 +24,12 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         plan["reader"] = json!(true);
         plan["own_reader_key"] = json!(true);
     }
-    Ok(json!({ "organization": cx.company, "plan": plan, "today": cx.today() }))
+    Ok(json!({
+        "organization": cx.company,
+        "plan": plan,
+        "today": cx.today(),
+        "office_converter_available": cx.office_converter.is_some(),
+    }))
 }
 
 #[derive(Deserialize)]

@@ -83,6 +83,7 @@ pub async fn whoami(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
         "company": { "name": me.company },
         "vendor": { "name": me.vendor },
         "contact": { "name": me.contact_name, "email": me.contact_email },
+        "office_converter_available": cx.office_converter.is_some(),
     }))
 }
 

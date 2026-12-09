@@ -268,7 +268,7 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
                 ))}
               </MetadataList>
             )}
-            <Messages key={invoice.id} invoiceId={invoice.id} company={me.company.name} onChanged={() => setVersion((n) => n + 1)} />
+            <Messages key={invoice.id} invoiceId={invoice.id} company={me.company.name} officeAvailable={!!me.office_converter_available} onChanged={() => setVersion((n) => n + 1)} />
           </VStack>
         )}
       </VStack>

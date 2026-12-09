@@ -1202,7 +1202,7 @@ async fn document_file(
         (
             payvy_domain::documents::original_storage_key(&actor.org_id.to_string(), sha, kind),
             kind.content_type().to_owned(),
-            format!("attachment; filename=\"{filename}\""),
+            payvy_domain::documents::attachment_disposition(&filename),
         )
     } else {
         (

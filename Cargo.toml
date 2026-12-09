@@ -31,7 +31,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "serde"
 chrono-tz = { version = "0.10", features = ["serde"] }
 icu_time = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "process", "io-util", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "process", "io-util", "time", "sync", "fs"] }
 axum = "0.8"
 # Runtime queries only: don't use `query!` (it needs a live database or
 # offline data at build time). `macros` is on only for `migrate!`.
@@ -49,7 +49,8 @@ rusty-s3 = "0.11"
 url = "2"
 base64 = "0.22"
 mail-parser = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "4", default-features = false, features = ["deflate-flate2", "deflate-flate2-zlib-rs"] }
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

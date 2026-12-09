@@ -13,7 +13,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { ACCEPT, base64 } from '../documents/upload';
+import { acceptFor, base64, isOfficeFile } from '../documents/upload';
 import { date } from '../money';
 import { Frame } from './Invoices';
 import { PortalError, usePortal, type Whoami } from './api';
@@ -32,6 +32,7 @@ export interface PublicUpload {
 
 interface Uploads {
   accepting: boolean;
+  office_converter_available?: boolean;
   max_file_mb: number;
   files_per_day: number;
   remaining_today: number;
@@ -70,11 +71,17 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
   }, [run]);
   useEffect(load, [load]);
 
+  const officeAvailable = !!data?.office_converter_available;
+
   async function send(files: File[]) {
     if (!data || files.length === 0) return;
     const limit = data.max_file_mb * 1024 * 1024;
     const failed: string[] = [];
     for (const [index, file] of files.entries()) {
+      if (!officeAvailable && isOfficeFile(file)) {
+        failed.push(`${file.name} is a Word or Excel file, and this server can't convert them; send a PDF`);
+        continue;
+      }
       if (file.size > limit) {
         failed.push(`${file.name} is larger than ${data.max_file_mb} MB`);
         continue;
@@ -110,7 +117,7 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
         {data && data.accepting && (
           <VStack gap={3}>
             <Text type="supporting">
-              PDFs, photos, Word or Excel files, up to {data.max_file_mb} MB each. {data.remaining_today} of {data.files_per_day} files left
+              {officeAvailable ? 'PDFs, photos, Word or Excel files' : 'PDFs and photos'}, up to {data.max_file_mb} MB each. {data.remaining_today} of {data.files_per_day} files left
               today. Each one reaches {me.company.name}&apos;s inbox and shows under Invoices once it has been read.
             </Text>
             <TextInput
@@ -133,7 +140,7 @@ export function UploadPage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =>
               ref={input}
               type="file"
               className="payvy-sr-only"
-              accept={ACCEPT}
+              accept={acceptFor(officeAvailable)}
               multiple
               tabIndex={-1}
               aria-hidden="true"

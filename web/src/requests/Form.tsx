@@ -16,7 +16,8 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
-import { ACCEPT, base64, chosen } from '../documents/upload';
+import { acceptFor, base64, chosen } from '../documents/upload';
+import { useSession } from '../session';
 import { useDraft } from './draft';
 import {
   PAYMENT_METHODS, docKindLabel, type Answers, type Core, type Definition, type FormField, type Outcome,
@@ -169,6 +170,7 @@ function Field({ f, ...p }: { f: FormField } & FormProps) {
 
 /** Drop or choose files for a file field. Each is checked by the server. */
 function FileField({ f, ...p }: { f: Extract<FormField, { type: 'file' }> } & FormProps) {
+  const officeAvailable = !!useSession().me.office_converter_available;
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -177,7 +179,7 @@ function FileField({ f, ...p }: { f: Extract<FormField, { type: 'file' }> } & Fo
   const problem = p.problems.get(f.id);
 
   async function take(list: File[]) {
-    const { ok, problems } = chosen(list);
+    const { ok, problems } = chosen(list, officeAvailable);
     setError(problems[0] ?? null);
     if (!ok.length || !p.onUpload) return;
     setBusy(true);
@@ -203,7 +205,7 @@ function FileField({ f, ...p }: { f: Extract<FormField, { type: 'file' }> } & Fo
             isDisabled={busy} onClick={() => input.current?.click()} />
           <Text type="supporting">or drop a PDF or photo here</Text>
         </HStack>
-        <input ref={input} type="file" className="payvy-sr-only" accept={ACCEPT} multiple tabIndex={-1} aria-hidden="true"
+        <input ref={input} type="file" className="payvy-sr-only" accept={acceptFor(officeAvailable)} multiple tabIndex={-1} aria-hidden="true"
           onChange={e => { void take(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
       </div>
       {files.map(d => <DocumentLink key={d.id} d={d} />)}

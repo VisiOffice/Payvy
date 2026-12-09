@@ -87,55 +87,91 @@ struct Original {
 
 /// A file as it will be filed: PDF and image files as they arrived, a Word
 /// or Excel file as the PDF it became (with its original kept).
-struct Prepared {
+pub(super) struct Prepared {
     bytes: Vec<u8>,
     kind: rules::Kind,
     filename: String,
     original: Option<Original>,
 }
 
+/// Why preparing a file did not produce a file to store.
+pub(super) enum PrepareError {
+    /// This organization already has this file.
+    AlreadyHere(Box<store::Document>),
+    /// The converter refused: failed, timed out, over a limit, or busy.
+    Conversion(crate::convert::ConvertError),
+    /// The file itself is refused, with the reason.
+    Invalid(String),
+    /// A store failure while checking for a duplicate.
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for PrepareError {
+    fn from(e: anyhow::Error) -> Self {
+        PrepareError::Internal(e)
+    }
+}
+
+impl From<PrepareError> for CommandError {
+    fn from(e: PrepareError) -> Self {
+        match e {
+            PrepareError::Conversion(c) => CommandError::Invalid(c.to_string()),
+            PrepareError::Invalid(m) => CommandError::Invalid(m),
+            PrepareError::AlreadyHere(existing) => already_here(&existing),
+            PrepareError::Internal(e) => CommandError::Internal(e),
+        }
+    }
+}
+
 /// Checks a file from its bytes and converts a Word or Excel file to PDF.
-/// Duplicate detection for a converted file is by the original's hash, so
-/// the same file sent twice is not converted again. Conversion is an effect
-/// outside the database, so a preview skips it and files a placeholder PDF
-/// in the rolled-back transaction.
-async fn prepare(
+/// This does no locking: callers that hold locks convert first by calling
+/// this before they lock, then store with [`receive_prepared`]. Duplicate
+/// detection for a converted file is by the original's hash (a plain
+/// read), so the same file sent twice is not converted again. The
+/// converter must be configured even in preview, so a preview never
+/// succeeds where the commit must fail; the conversion itself is an
+/// effect outside the database, so a preview skips it and files a
+/// placeholder PDF in the rolled-back transaction.
+pub(super) async fn prepare_file(
     cx: &mut Cx<'_>,
     bytes: Vec<u8>,
     filename: &str,
-) -> Result<Result<Prepared, Received>, CommandError> {
+) -> Result<Box<Prepared>, PrepareError> {
     if bytes.is_empty() {
-        return Err(CommandError::Invalid(
+        return Err(PrepareError::Invalid(
             rules::DocumentError::Empty.to_string(),
         ));
     }
     if bytes.len() > rules::MAX_BYTES {
-        return Err(CommandError::Invalid(
+        return Err(PrepareError::Invalid(
             rules::DocumentError::TooLarge(bytes.len()).to_string(),
         ));
     }
     match rules::sniff_office(&bytes) {
         Some(rules::Office::Refused(refusal)) => {
-            Err(CommandError::Invalid(refusal.message().into()))
+            Err(PrepareError::Invalid(refusal.message().into()))
         }
         Some(rules::Office::Convertible(office)) => {
+            // Checked before the preview branch: no converter, no preview.
+            if cx.office_converter.is_none() {
+                return Err(PrepareError::Invalid(
+                    crate::convert::ConvertError::NotConfigured.to_string(),
+                ));
+            }
             let sha256 = hex::encode(Sha256::digest(&bytes));
             if let Some(existing) = store::document_by_original_hash(&mut cx.tx, &sha256).await? {
-                return Ok(Err(Received::AlreadyHere(existing)));
+                return Err(PrepareError::AlreadyHere(Box::new(existing)));
             }
             let pdf = if cx.preview {
                 b"%PDF-1.4\n%%EOF\n".to_vec()
             } else {
-                let converted = cx
-                    .converter()?
+                cx.converter()
+                    .map_err(|e| PrepareError::Invalid(e.to_string()))?
                     .convert(&bytes, office)
                     .await
-                    .map_err(|e| CommandError::Invalid(e.to_string()))?;
-                crate::convert::check_pdf(converted)
-                    .await
-                    .map_err(|e| CommandError::Invalid(e.to_string()))?
+                    .map_err(PrepareError::Conversion)?
             };
-            Ok(Ok(Prepared {
+            Ok(Box::new(Prepared {
                 bytes: pdf,
                 kind: rules::Kind::Pdf,
                 filename: rules::pdf_filename(filename),
@@ -149,8 +185,8 @@ async fn prepare(
             }))
         }
         None => {
-            let kind = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
-            Ok(Ok(Prepared {
+            let kind = rules::check(&bytes).map_err(|e| PrepareError::Invalid(e.to_string()))?;
+            Ok(Box::new(Prepared {
                 bytes,
                 kind,
                 filename: filename.to_owned(),
@@ -179,16 +215,32 @@ pub(super) async fn receive_from(
     filename: &str,
     origin: Origin,
 ) -> Result<Received, CommandError> {
+    let prepared = match prepare_file(cx, bytes, filename).await {
+        Ok(p) => p,
+        Err(PrepareError::AlreadyHere(existing)) => {
+            return Ok(Received::AlreadyHere(*existing));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    receive_prepared(cx, prepared, origin).await
+}
+
+/// Stores a prepared file and puts it in the inbox, unless this
+/// organization already has it. A simultaneous upload of the same
+/// original loses on the original hash's unique index and is answered
+/// as already here, not an error.
+pub(super) async fn receive_prepared(
+    cx: &mut Cx<'_>,
+    prepared: Box<Prepared>,
+    origin: Origin,
+) -> Result<Received, CommandError> {
     let storage = cx.storage()?;
     let Prepared {
         bytes,
         kind,
         filename,
         original,
-    } = match prepare(cx, bytes, filename).await? {
-        Ok(prepared) => prepared,
-        Err(already) => return Ok(already),
-    };
+    } = *prepared;
     let filename = filename.as_str();
     let sha = hex::encode(Sha256::digest(&bytes));
     if let Some(existing) = store::document_by_hash(&mut cx.tx, &sha).await? {
@@ -237,25 +289,37 @@ pub(super) async fn receive_from(
         created_by: &cx.actor.name,
         page_count: Some(page_count),
     };
-    let Some(mut doc) = store::insert_document(&mut cx.tx, cx.org, &new).await? else {
-        let existing = store::document_by_hash(&mut cx.tx, &sha)
+    // The original is recorded in the same insert, so two simultaneous
+    // uploads of one original cannot both land: the loser is already here.
+    let inserted = match &original {
+        Some(original) => {
+            store::insert_document_with_original(
+                &mut cx.tx,
+                cx.org,
+                &new,
+                &store::NewOriginal {
+                    kind: original.kind.as_str(),
+                    sha256: &original.sha256,
+                    filename: &original.filename,
+                    size_bytes: original.size_bytes,
+                },
+            )
             .await?
-            .ok_or_else(|| anyhow::anyhow!("document {sha} conflicted but can't be read"))?;
-        return Ok(Received::AlreadyHere(existing));
+        }
+        None => store::insert_document(&mut cx.tx, cx.org, &new).await?,
     };
-    if let Some(original) = &original {
-        doc = store::set_document_original(
-            &mut cx.tx,
-            doc.id,
-            &store::NewOriginal {
-                kind: original.kind.as_str(),
-                sha256: &original.sha256,
-                filename: &original.filename,
-                size_bytes: original.size_bytes,
-            },
-        )
-        .await?;
-    }
+    let Some(mut doc) = inserted else {
+        if let Some(existing) = store::document_by_hash(&mut cx.tx, &sha).await? {
+            return Ok(Received::AlreadyHere(existing));
+        }
+        if let Some(original) = &original
+            && let Some(existing) =
+                store::document_by_original_hash(&mut cx.tx, &original.sha256).await?
+        {
+            return Ok(Received::AlreadyHere(existing));
+        }
+        return Err(anyhow::anyhow!("document {sha} conflicted but can't be read").into());
+    };
     if let Origin::Portal { vendor, contact } = origin {
         doc = store::mark_portal_document(&mut cx.tx, doc.id, vendor, contact).await?;
     }

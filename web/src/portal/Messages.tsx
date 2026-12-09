@@ -11,7 +11,7 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { VStack } from '@astryxdesign/core/VStack';
-import { ACCEPT, base64 } from '../documents/upload';
+import { acceptFor, base64 } from '../documents/upload';
 import { money } from '../money';
 import { PortalError, usePortal } from './api';
 
@@ -56,10 +56,12 @@ const KIND: { value: Kind; label: string }[] = [
 export function Messages({
   invoiceId,
   company,
+  officeAvailable = false,
   onChanged,
 }: {
   invoiceId: string;
   company: string;
+  officeAvailable?: boolean;
   /** After a reply: the invoice's status may have changed. */
   onChanged: () => void;
 }) {
@@ -275,7 +277,7 @@ export function Messages({
         ref={input}
         type="file"
         className="payvy-sr-only"
-        accept={ACCEPT}
+        accept={acceptFor(officeAvailable)}
         multiple
         tabIndex={-1}
         aria-hidden="true"

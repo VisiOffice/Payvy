@@ -3,32 +3,33 @@
 //! LibreOffice program (for example `/usr/bin/soffice`); unset means Word
 //! and Excel files are refused, as before.
 //!
-//! The real converter runs LibreOffice headless in a fresh temp directory
-//! with its own profile, a wall-clock timeout that kills the process, no
-//! network and a memory limit where the platform tools exist, macros
-//! disabled, and removes the temp directory afterwards. Tests use a fake
-//! and never run LibreOffice; one ignored test runs the real one when the
-//! setting is present.
+//! The file being converted can be hostile, so the run is contained: the
+//! child's environment is cleared, a fresh profile carries the strict
+//! security settings, output goes nowhere, one run per file with the
+//! isolation decided once at start-up, the whole process group is killed
+//! on timeout, error or drop, concurrency is bounded, and the output is
+//! size- and page-checked like any other document. Hostile archives are
+//! refused in `payvy_domain::documents` before this runs. Tests use a
+//! fake and never run LibreOffice; ignored tests run the real one.
 //!
-//! Spreadsheets: LibreOffice prints every visible sheet in order; hidden
-//! sheets are left out, and saved values are shown (formulas are not
-//! recalculated and external links are not refreshed, because nothing
-//! opens the file for editing). Each sheet is fitted to one page wide by
-//! the `SinglePageSheets` export option.
+//! Spreadsheets use the workbook's own saved page setup. Calc does not
+//! print hidden sheets, so they are left to LibreOffice; formulas are
+//! not recalculated, so saved values are what print.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use payvy_domain::documents::{Kind, OfficeKind};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A converted file over this many pages is refused.
 pub const MAX_PAGES: u32 = 200;
 /// How long one conversion may run.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
-/// Virtual memory a conversion may use, where `prlimit` exists. LibreOffice
-/// reserves several GiB of address space, so this bounds runaway growth
-/// rather than its working set.
+/// How long a caller may wait for a conversion slot.
+pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Virtual memory and output-file limits where `prlimit` is used.
 const MEMORY_BYTES: u64 = 8 << 30;
 
 /// Why a conversion did not produce a PDF.
@@ -42,6 +43,8 @@ pub enum ConvertError {
     TooManyPages(u32),
     #[error("not a PDF, PNG, JPEG, GIF, WebP or TIFF file")]
     NotConfigured,
+    #[error("busy, try again in a minute")]
+    Busy,
 }
 
 /// Bytes and kind in, PDF bytes out.
@@ -55,29 +58,164 @@ pub trait OfficeConverter: Send + Sync {
     >;
 }
 
+/// A bounded number of conversions at once. A caller that cannot get a
+/// slot within the wait is refused as busy.
+pub struct Limiter {
+    sem: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl Limiter {
+    pub fn new(permits: usize, wait: Duration) -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(permits.max(1))),
+            wait,
+        }
+    }
+
+    async fn acquire(&self) -> Result<OwnedSemaphorePermit, ConvertError> {
+        match tokio::time::timeout(self.wait, self.sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(ConvertError::Busy),
+        }
+    }
+}
+
+/// Conversions at once: `PAYVY_OFFICE_CONVERTER_CONCURRENCY`, default 2.
+pub fn concurrency_from_env() -> usize {
+    match std::env::var("PAYVY_OFFICE_CONVERTER_CONCURRENCY") {
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "PAYVY_OFFICE_CONVERTER_CONCURRENCY is not a positive number; using 2"
+                );
+                2
+            }
+        },
+        Err(_) => 2,
+    }
+}
+
+/// The isolation in force for every conversion, decided once at start-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Isolation {
+    prefix: Vec<String>,
+    pub network: bool,
+    pub limits: bool,
+}
+
+/// Probes the platform tools once and picks the most isolated command
+/// prefix that works. There is no per-run fallback: this prefix is used
+/// for every conversion.
+pub fn decide_isolation() -> Isolation {
+    let prlimit = vec![
+        "/usr/bin/prlimit".to_owned(),
+        format!("--as={MEMORY_BYTES}"),
+        format!("--fsize={}", payvy_domain::documents::MAX_BYTES),
+        "--".to_owned(),
+    ];
+    let unshare = vec![
+        "/usr/bin/unshare".to_owned(),
+        "-n".to_owned(),
+        "--".to_owned(),
+    ];
+    let mut candidates: Vec<(Vec<String>, bool, bool)> = Vec::new();
+    if Path::new("/usr/bin/unshare").exists() && Path::new("/usr/bin/prlimit").exists() {
+        let mut both = unshare.clone();
+        both.extend(prlimit.clone());
+        candidates.push((both, true, true));
+    }
+    if Path::new("/usr/bin/prlimit").exists() {
+        candidates.push((prlimit, false, true));
+    }
+    if Path::new("/usr/bin/unshare").exists() {
+        candidates.push((unshare, true, false));
+    }
+    candidates.push((Vec::new(), false, false));
+    for (prefix, network, limits) in candidates {
+        if probe(&prefix) {
+            let decision = Isolation {
+                prefix,
+                network,
+                limits,
+            };
+            tracing::info!(
+                network = decision.network,
+                limits = decision.limits,
+                "office converter isolation decided"
+            );
+            if !decision.network {
+                tracing::warn!(
+                    "office converter has no network isolation: conversions can reach the network"
+                );
+            }
+            return decision;
+        }
+    }
+    unreachable!("the bare program candidate always probes as itself");
+}
+
+fn probe(prefix: &[String]) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    std::process::Command::new(&prefix[0])
+        .args(&prefix[1..])
+        .arg("/bin/true")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// LibreOffice headless (`soffice --headless --convert-to pdf`).
 pub struct LibreOffice {
     pub program: String,
     pub timeout: Duration,
+    limiter: Arc<Limiter>,
+    isolation: Isolation,
 }
 
 impl LibreOffice {
     /// From `PAYVY_OFFICE_CONVERTER`; None when unset or empty.
     pub fn from_env() -> anyhow::Result<Option<Self>> {
         match std::env::var("PAYVY_OFFICE_CONVERTER") {
-            Ok(program) if !program.trim().is_empty() => Ok(Some(Self {
-                program: program.trim().to_owned(),
-                timeout: TIMEOUT,
-            })),
+            Ok(program) if !program.trim().is_empty() => {
+                let program = program.trim().to_owned();
+                if !Path::new(&program).exists() {
+                    tracing::warn!(
+                        program,
+                        "the configured office converter program does not exist"
+                    );
+                }
+                Ok(Some(Self::with_decided_isolation(
+                    program,
+                    concurrency_from_env(),
+                )))
+            }
             _ => Ok(None),
         }
     }
 
     pub fn new(program: impl Into<String>) -> Self {
+        Self::with_decided_isolation(program.into(), 2)
+    }
+
+    fn with_decided_isolation(program: String, concurrency: usize) -> Self {
         Self {
-            program: program.into(),
+            program,
             timeout: TIMEOUT,
+            limiter: Arc::new(Limiter::new(concurrency, ACQUIRE_TIMEOUT)),
+            isolation: decide_isolation(),
         }
+    }
+
+    /// The isolation this converter runs every conversion with.
+    pub fn isolation(&self) -> &Isolation {
+        &self.isolation
     }
 }
 
@@ -93,222 +231,186 @@ impl OfficeConverter for LibreOffice {
     }
 }
 
-impl LibreOffice {
-    async fn convert_inner(&self, bytes: &[u8], kind: OfficeKind) -> Result<Vec<u8>, ConvertError> {
-        // A spreadsheet's hidden sheets are left out: LibreOffice exports
-        // every sheet in the workbook, so the copy it converts from has the
-        // hidden sheets removed from its workbook list. The kept original
-        // is untouched; formulas and saved values are as they arrived.
-        let bytes_owned;
-        let bytes = if kind == OfficeKind::Xlsx {
-            bytes_owned = strip_hidden_sheets(bytes).unwrap_or_else(|_| bytes.to_vec());
-            &bytes_owned
-        } else {
-            bytes
-        };
-        let dir = TempDir::new().map_err(|_| ConvertError::Failed)?;
-        let input = dir.path().join(format!("input.{}", kind.extension()));
-        std::fs::write(&input, bytes).map_err(|_| ConvertError::Failed)?;
-        let profile = dir.path().join("profile");
-        std::fs::create_dir_all(&profile).map_err(|_| ConvertError::Failed)?;
+/// The strict profile settings, written into every fresh profile: macro
+/// security at the highest level with macro execution disabled, no
+/// trusted locations (`SecureURL` empty), untrusted-link blocking on,
+/// and link updates never (0) in Writer and Calc.
+pub fn security_profile_xcu() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+ <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+ <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+ <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="SecureURL" oor:op="fuse"><value/></prop></item>
+ <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+ <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+ <item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+</oor:items>
+"#
+}
 
-        let convert_to = match kind {
-            OfficeKind::Docx => "pdf".to_owned(),
-            // Every visible sheet, in order, each fitted to the page.
-            OfficeKind::Xlsx => {
-                "pdf:calc_pdf_Export:{\"SinglePageSheets\":{\"type\":\"boolean\",\"value\":\"true\"}}"
-                    .to_owned()
-            }
-        };
-        // Most isolated first; a platform that refuses a wrapper (a
-        // container without unshare permission, say) falls back to the
-        // next, so isolation is used where the platform allows it.
-        let mut last = ConvertError::Failed;
-        for argv in converter_attempts(&self.program) {
-            let _ = std::fs::remove_file(dir.path().join("input.pdf"));
-            match self
-                .run_once(&argv, &convert_to, &input, &profile, dir.path())
-                .await
-            {
-                Ok(pdf) => return check_pdf(pdf).await,
-                Err(ConvertError::TimedOut) => return Err(ConvertError::TimedOut),
-                Err(e) => last = e,
+/// Builds the converter command. The environment is cleared: only the
+/// temp `HOME`, a minimal `PATH` and a locale are set, and the profile
+/// is the temp directory (the `-env:UserInstallation` argument).
+pub fn build_command(
+    prefix: &[String],
+    program: &str,
+    dir: &Path,
+    profile: &Path,
+    input: &Path,
+    convert_to: &str,
+    outdir: &Path,
+) -> tokio::process::Command {
+    let mut command = if prefix.is_empty() {
+        tokio::process::Command::new(program)
+    } else {
+        let mut c = tokio::process::Command::new(&prefix[0]);
+        c.args(&prefix[1..]).arg(program);
+        c
+    };
+    command
+        .env_clear()
+        .env("HOME", dir)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .arg("--headless")
+        .arg("--norestore")
+        .arg("--nologo")
+        .arg("--convert-to")
+        .arg(convert_to)
+        .arg("--outdir")
+        .arg(outdir)
+        .arg(format!(
+            "-env:UserInstallation=file://{}",
+            profile.display()
+        ))
+        .arg(input)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
+/// Kills the child's whole process group when dropped: on timeout, on
+/// error, and when the conversion future is dropped.
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // SAFETY: signalling our own child's process group.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
             }
         }
-        Err(last)
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl LibreOffice {
+    async fn convert_inner(&self, bytes: &[u8], kind: OfficeKind) -> Result<Vec<u8>, ConvertError> {
+        let _permit = self.limiter.acquire().await?;
+        if payvy_domain::documents::archive_is_hostile(bytes) {
+            return Err(ConvertError::Failed);
+        }
+        let dir = make_temp_dir().await?;
+        let result = self.convert_in_dir(&dir, bytes, kind).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        result
     }
 
-    async fn run_once(
+    async fn convert_in_dir(
         &self,
-        argv: &[String],
-        convert_to: &str,
-        input: &Path,
-        profile: &Path,
-        outdir: &Path,
+        dir: &Path,
+        bytes: &[u8],
+        kind: OfficeKind,
     ) -> Result<Vec<u8>, ConvertError> {
-        let mut command = tokio::process::Command::new(&argv[0]);
-        command.args(&argv[1..]);
-        command
-            .arg("--headless")
-            .arg("--norestore")
-            .arg("--nologo")
-            // Macros never run: nothing opens the file for editing, and the
-            // profile is fresh with the default high macro security.
-            .arg("--convert-to")
-            .arg(convert_to)
-            .arg("--outdir")
-            .arg(outdir)
-            .arg(format!(
-                "-env:UserInstallation=file://{}",
-                profile.display()
-            ))
-            .arg(input)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        // Own process group, so the timeout kills LibreOffice's children
-        // with it.
-        #[cfg(unix)]
-        command.process_group(0);
+        let input = dir.join(format!("input.{}", kind.extension()));
+        tokio::fs::write(&input, bytes)
+            .await
+            .map_err(|_| ConvertError::Failed)?;
+        let profile = dir.join("profile");
+        let user_dir = profile.join("user");
+        tokio::fs::create_dir_all(&user_dir)
+            .await
+            .map_err(|_| ConvertError::Failed)?;
+        tokio::fs::write(
+            user_dir.join("registrymodifications.xcu"),
+            security_profile_xcu(),
+        )
+        .await
+        .map_err(|_| ConvertError::Failed)?;
+
+        // The workbook's own saved page setup decides the pages. No
+        // SinglePageSheets: a long sheet on one giant page cannot be read.
+        let convert_to = "pdf";
+        let mut command = build_command(
+            &self.isolation.prefix,
+            &self.program,
+            dir,
+            &profile,
+            &input,
+            convert_to,
+            dir,
+        );
         let mut child = command.spawn().map_err(|_| ConvertError::Failed)?;
-        let pid = child.id();
-        let output = match tokio::time::timeout(self.timeout, child.wait()).await {
-            Ok(Ok(_)) => child
-                .wait_with_output()
-                .await
-                .map_err(|_| ConvertError::Failed)?,
+        let mut guard = ProcessGroupGuard(child.id());
+        let status = match tokio::time::timeout(self.timeout, child.wait()).await {
+            Ok(Ok(status)) => status,
             Ok(Err(_)) => return Err(ConvertError::Failed),
             Err(_) => {
-                // Kill the whole process group, not just the leader.
-                #[cfg(unix)]
-                if let Some(pid) = pid {
-                    kill_process_group(pid);
-                }
-                let _ = child.kill().await;
+                guard.kill();
+                let _ = child.wait().await;
                 return Err(ConvertError::TimedOut);
             }
         };
-        if !output.status.success() {
+        // The guard kills any children LibreOffice left in its group.
+        drop(guard);
+        if !status.success() {
             return Err(ConvertError::Failed);
         }
-        let pdf_path = outdir.join("input.pdf");
-        std::fs::read(&pdf_path).map_err(|_| ConvertError::Failed)
-    }
-}
-
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // No libc dependency: `kill` is the system tool in every base install.
-    // A failed kill is followed by killing the child directly in the caller.
-    let _ = std::process::Command::new("/bin/kill")
-        .arg("-KILL")
-        .arg(format!("-{pid}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-/// The command that runs the converter: no network (`unshare -n`) and a
-/// memory limit (`prlimit`), where those tools exist. Most isolated first.
-fn converter_attempts(program: &str) -> Vec<Vec<String>> {
-    let base = vec![program.to_owned()];
-    let with_prlimit = if Path::new("/usr/bin/prlimit").exists() {
-        let mut wrapped = vec![
-            "/usr/bin/prlimit".to_owned(),
-            format!("--as={MEMORY_BYTES}"),
-            "--".to_owned(),
-        ];
-        wrapped.extend(base.clone());
-        wrapped
-    } else {
-        base.clone()
-    };
-    let mut attempts = Vec::new();
-    if Path::new("/usr/bin/unshare").exists() {
-        let mut wrapped = vec![
-            "/usr/bin/unshare".to_owned(),
-            "-n".to_owned(),
-            "--".to_owned(),
-        ];
-        wrapped.extend(with_prlimit.clone());
-        attempts.push(wrapped);
-    }
-    attempts.push(with_prlimit);
-    if attempts.last().map(Vec::as_slice) != Some(base.as_slice()) {
-        attempts.push(base);
-    }
-    attempts
-}
-
-/// A copy of a workbook with its hidden sheets taken out of the workbook's
-/// sheet list, so the converter never prints them. The sheet files stay in
-/// the archive, unreferenced; nothing else changes.
-fn strip_hidden_sheets(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use std::io::{Read, Write};
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-    let mut workbook = String::new();
-    archive
-        .by_name("xl/workbook.xml")?
-        .read_to_string(&mut workbook)?;
-    let stripped = without_hidden_sheets(&workbook);
-    if stripped == workbook {
-        return Ok(bytes.to_vec());
-    }
-    let mut out = Vec::new();
-    {
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry.name().to_owned();
-            writer.start_file(&name, options)?;
-            if name == "xl/workbook.xml" {
-                writer.write_all(stripped.as_bytes())?;
-            } else {
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data)?;
-                writer.write_all(&data)?;
-            }
+        let pdf_path = dir.join("input.pdf");
+        let size = tokio::fs::metadata(&pdf_path)
+            .await
+            .map_err(|_| ConvertError::Failed)?
+            .len();
+        if size as usize > payvy_domain::documents::MAX_BYTES {
+            return Err(ConvertError::Failed);
         }
-        writer.finish()?;
+        let pdf = tokio::fs::read(&pdf_path)
+            .await
+            .map_err(|_| ConvertError::Failed)?;
+        check_pdf(pdf).await
     }
-    Ok(out)
 }
 
-/// `workbook.xml` without its `<sheet ... state="hidden" .../>` entries
-/// (and `veryHidden`).
-fn without_hidden_sheets(workbook: &str) -> String {
-    let mut out = String::with_capacity(workbook.len());
-    let mut rest = workbook;
-    while let Some(start) = rest.find("<sheet ") {
-        let Some(end) = rest[start..].find('>') else {
-            break;
-        };
-        let tag = &rest[start..start + end + 1];
-        out.push_str(&rest[..start]);
-        if !tag.contains("state=\"hidden\"")
-            && !tag.contains("state=\"veryHidden\"")
-            && !tag.contains("state='hidden'")
-            && !tag.contains("state='veryHidden'")
-        {
-            out.push_str(tag);
-        }
-        rest = &rest[start + end + 1..];
-    }
-    out.push_str(rest);
-    out
+async fn make_temp_dir() -> Result<PathBuf, ConvertError> {
+    let dir = std::env::temp_dir().join(format!("payvy-convert-{}", uuid::Uuid::new_v4().simple()));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| ConvertError::Failed)?;
+    Ok(dir)
 }
 
-/// Checks the result is a PDF within the page limit.
+/// Checks the result through the normal document check, with the page
+/// limit. Pages are counted once, here; a PDF whose page count cannot
+/// be determined is refused.
 pub async fn check_pdf(pdf: Vec<u8>) -> Result<Vec<u8>, ConvertError> {
-    if payvy_domain::documents::Kind::sniff(&pdf) != Some(Kind::Pdf) {
+    if payvy_domain::documents::check(&pdf).is_err() {
         return Err(ConvertError::Failed);
     }
     match crate::page_count::count(pdf.clone(), Kind::Pdf).await {
         Some(n) if n > MAX_PAGES => Err(ConvertError::TooManyPages(MAX_PAGES)),
-        _ => Ok(pdf),
+        Some(_) => Ok(pdf),
+        None => Err(ConvertError::Failed),
     }
 }
 
@@ -317,6 +419,7 @@ type FakeRule = dyn Fn(&[u8], OfficeKind) -> Result<Vec<u8>, ConvertError> + Sen
 /// A fake converter for tests: a fixed rule instead of LibreOffice.
 pub struct Fake {
     rule: Arc<FakeRule>,
+    limiter: Option<Arc<Limiter>>,
 }
 
 impl Fake {
@@ -325,6 +428,20 @@ impl Fake {
     ) -> Self {
         Self {
             rule: Arc::new(rule),
+            limiter: None,
+        }
+    }
+
+    /// A fake that allows `permits` conversions at once and refuses a
+    /// caller that cannot get a slot within `wait` as busy.
+    pub fn limited(
+        permits: usize,
+        wait: Duration,
+        rule: impl Fn(&[u8], OfficeKind) -> Result<Vec<u8>, ConvertError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            rule: Arc::new(rule),
+            limiter: Some(Arc::new(Limiter::new(permits, wait))),
         }
     }
 
@@ -347,29 +464,13 @@ impl OfficeConverter for Fake {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Vec<u8>, ConvertError>> + Send + 'a>,
     > {
-        Box::pin(async move { check_pdf((self.rule)(bytes, kind)?).await })
-    }
-}
-
-/// A fresh temp directory, removed when dropped.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> std::io::Result<Self> {
-        let dir =
-            std::env::temp_dir().join(format!("payvy-convert-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Box::pin(async move {
+            let _permit = match &self.limiter {
+                Some(limiter) => Some(limiter.acquire().await?),
+                None => None,
+            };
+            check_pdf((self.rule)(bytes, kind)?).await
+        })
     }
 }
 
@@ -378,7 +479,6 @@ mod tests {
     use super::*;
 
     fn blank_pdf(pages: usize) -> Vec<u8> {
-        // Reuse the page-count test's builder shape via a minimal PDF.
         let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", i + 3)).collect();
         let mut objects = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
@@ -408,14 +508,47 @@ mod tests {
         out.into_bytes()
     }
 
+    #[tokio::test]
+    async fn the_command_is_built_with_a_cleared_environment() {
+        // SAFETY: a marker the child must not inherit.
+        unsafe { std::env::set_var("PAYVY_TEST_SECRET_MARKER", "must-not-leak") };
+        let dir = Path::new("/tmp/payvy-test-convert");
+        let command = build_command(
+            &[],
+            "/usr/bin/soffice",
+            dir,
+            &dir.join("profile"),
+            &dir.join("input.docx"),
+            "pdf",
+            dir,
+        );
+        let text = format!("{:?}", command.as_std());
+        unsafe { std::env::remove_var("PAYVY_TEST_SECRET_MARKER") };
+        for key in ["HOME=", "PATH=", "LANG=", "LC_ALL="] {
+            assert!(text.contains(key), "{key} missing from {text}");
+        }
+        assert!(!text.contains("must-not-leak"), "{text}");
+        assert!(!text.contains("PAYVY_TEST_SECRET_MARKER"), "{text}");
+    }
+
     #[test]
-    fn hidden_sheets_leave_the_workbook_list() {
-        let workbook = r#"<workbook><sheets><sheet name="One" sheetId="1" r:id="rId1"/><sheet name="Two" sheetId="2" state="hidden" r:id="rId2"/><sheet name="Three" sheetId="3" state="veryHidden" r:id="rId3"/></sheets></workbook>"#;
-        let out = without_hidden_sheets(workbook);
-        assert!(out.contains("One"), "{out}");
-        assert!(!out.contains("Two"), "{out}");
-        assert!(!out.contains("Three"), "{out}");
-        assert_eq!(without_hidden_sheets("<workbook/>"), "<workbook/>");
+    fn the_security_profile_sets_the_strict_values() {
+        let xcu = security_profile_xcu();
+        assert!(xcu.contains("MacroSecurityLevel"), "{xcu}");
+        assert!(xcu.contains("<value>3</value>"), "{xcu}");
+        assert!(xcu.contains("SecureURL"), "{xcu}");
+        assert!(xcu.contains("BlockUntrustedRefererLinks"), "{xcu}");
+        assert!(xcu.contains("<value>true</value>"), "{xcu}");
+        // Link updates never, in Writer and in Calc.
+        assert!(
+            xcu.contains("/org.openoffice.Office.Writer/Content/Update"),
+            "{xcu}"
+        );
+        assert!(
+            xcu.contains("/org.openoffice.Office.Calc/Content/Update"),
+            "{xcu}"
+        );
+        assert!(xcu.contains("<value>0</value>"), "{xcu}");
     }
 
     #[tokio::test]
@@ -442,6 +575,36 @@ mod tests {
             not_pdf.convert(b"x", OfficeKind::Docx).await,
             Err(ConvertError::Failed)
         );
+        // A PDF whose page count cannot be determined is refused.
+        let uncountable = Fake::pdf(b"%PDF-1.4\n%%EOF\n".to_vec());
+        assert_eq!(
+            uncountable.convert(b"x", OfficeKind::Docx).await,
+            Err(ConvertError::Failed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_third_caller_is_refused_as_busy() {
+        let fake = Arc::new(Fake::limited(2, Duration::from_millis(200), |_, _| {
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(blank_pdf(1))
+        }));
+        let a = {
+            let fake = fake.clone();
+            tokio::spawn(async move { fake.convert(b"x", OfficeKind::Docx).await })
+        };
+        let b = {
+            let fake = fake.clone();
+            tokio::spawn(async move { fake.convert(b"x", OfficeKind::Docx).await })
+        };
+        // Let both take their slots.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            fake.convert(b"x", OfficeKind::Docx).await,
+            Err(ConvertError::Busy)
+        );
+        assert!(a.await.unwrap().is_ok());
+        assert!(b.await.unwrap().is_ok());
     }
 
     /// The real converter, only when `PAYVY_OFFICE_CONVERTER` is set.
@@ -451,7 +614,6 @@ mod tests {
         let Some(converter) = LibreOffice::from_env().unwrap() else {
             return;
         };
-        // A minimal docx LibreOffice can open.
         let dir =
             std::env::temp_dir().join(format!("payvy-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -463,8 +625,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The real converter on a spreadsheet: two visible sheets and one
-    /// hidden sheet become a two-page PDF with the visible sheets only.
+    /// Two visible sheets and one hidden give a two-page PDF without the
+    /// hidden sheet: Calc does not print hidden sheets.
     #[tokio::test]
     #[ignore = "runs LibreOffice; set PAYVY_OFFICE_CONVERTER"]
     async fn real_libreoffice_converts_an_xlsx_without_hidden_sheets() {
@@ -533,7 +695,6 @@ mod tests {
     }
 
     fn minimal_docx(dir: &Path) -> Vec<u8> {
-        // Built with the system zip tool in the ignored test only.
         let src = dir.join("src");
         std::fs::create_dir_all(src.join("word")).unwrap();
         std::fs::create_dir_all(src.join("_rels")).unwrap();

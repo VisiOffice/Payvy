@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::documents::{self, Origin, Received};
+use super::documents::{self, Origin, PrepareError, Received};
 use super::portal_commands::enter;
 use super::{CommandError, Cx};
 use crate::scan::Verdict;
@@ -172,35 +172,26 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
         .bill(&mut cx.tx, input.id)
         .await?
         .ok_or(CommandError::NotFound("invoice"))?;
-    // Locks the bill in this company. The scope check above is what keeps
-    // another vendor's bill out: get_bill is organization-scoped only.
-    let locked = store::get_bill(&mut cx.tx, bill.id)
-        .await?
-        .ok_or(CommandError::NotFound("invoice"))?;
-
-    // Words are small, but they are a row and an event each.
-    scope.lock_uploads(&mut cx.tx).await?;
-    let written = scope
-        .replies_since(&mut cx.tx, cx.now - Duration::hours(24))
-        .await?;
-    if written >= REPLIES_PER_DAY {
-        return Err(CommandError::RateLimited(format!(
-            "that's {REPLIES_PER_DAY} messages in a day; try again tomorrow"
-        )));
-    }
 
     // A file on a reply is a file from outside like any portal upload: the
-    // company's switch, size limit, daily limit and malware scan all apply.
+    // company's switch, size limit and malware scan all apply. Scans and
+    // conversions run before the bill and upload locks are taken, so a
+    // slow or hostile file does not hold them; the transaction is still
+    // open during a conversion, but no lock is.
     let mut not_accepted: Vec<String> = Vec::new();
-    let mut clean: Vec<ReadyFile> = Vec::with_capacity(ready.len());
+    enum Clean {
+        File(Box<documents::Prepared>),
+        AlreadyHere(Box<store::Document>),
+    }
+    struct CleanFile {
+        filename: String,
+        label: String,
+        size_bytes: i64,
+        sha: String,
+        clean: Clean,
+    }
+    let mut clean: Vec<CleanFile> = Vec::with_capacity(ready.len());
     if !ready.is_empty() {
-        // The same refusal bill.attach_document gives: nothing is filed on
-        // a bill that is closed for good.
-        if matches!(locked.state, State::Void | State::Rejected) {
-            return Err(CommandError::Conflict(
-                "this invoice is closed, so it takes no files; reply without one".into(),
-            ));
-        }
         let settings = scope.upload_settings(&mut cx.tx).await?;
         if !settings.accept_uploads {
             return Err(CommandError::Forbidden(
@@ -212,16 +203,9 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                 .map_err(CommandError::Invalid)?;
         }
         cx.storage()?;
-        let used = scope
-            .uploads_since(&mut cx.tx, cx.now - Duration::hours(24))
-            .await?;
-        if used + ready.len() as i64 > i64::from(settings.per_day) {
-            return Err(CommandError::RateLimited(format!(
-                "this company takes up to {} files a day from each vendor; try again tomorrow",
-                settings.per_day
-            )));
-        }
         for file in ready {
+            let size_bytes = file.bytes.len() as i64;
+            let sha = hex::encode(Sha256::digest(&file.bytes));
             let verdict = match cx.scanner {
                 Some(scanner) => scanner.scan(&file.bytes).await.map_err(|e| {
                     tracing::warn!(org = %cx.org, "portal reply scan: {e:#}");
@@ -231,13 +215,27 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                 })?,
                 None => Verdict::Clean,
             };
+            // A file the scan refuses, or whose conversion fails, times
+            // out or is over a limit, is recorded as not accepted and
+            // counted against the daily limit, as in portal.upload. The
+            // vendor is told only that it wasn't accepted; the words go.
+            let mut rejected: Option<serde_json::Value> = None;
+            let mut converted: Option<Clean> = None;
             if let Verdict::Infected(signature) = verdict {
-                // Kept out of storage and off the bill, recorded for the
-                // company and counted against the daily limit, as
-                // portal.upload does. The vendor is told only that it
-                // wasn't accepted; the words still go.
-                let size_bytes = file.bytes.len() as i64;
-                let sha = hex::encode(Sha256::digest(&file.bytes));
+                rejected = Some(json!({ "scan": signature }));
+            } else {
+                match documents::prepare_file(cx, file.bytes, &file.filename).await {
+                    Ok(p) => converted = Some(Clean::File(p)),
+                    Err(PrepareError::AlreadyHere(existing)) => {
+                        converted = Some(Clean::AlreadyHere(existing))
+                    }
+                    Err(PrepareError::Conversion(e)) => {
+                        rejected = Some(json!({ "conversion": e.to_string() }))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if let Some(reason) = rejected {
                 let row = scope
                     .record_upload(
                         &mut cx.tx,
@@ -252,36 +250,85 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                         },
                     )
                     .await?;
-                cx.emit(
-                    "portal.uploaded",
-                    scope.vendor_id(),
-                    json!({ "upload_id": row.id, "outcome": "rejected", "filename": file.filename,
-                            "size_bytes": size_bytes, "sha256": sha, "contact_id": scope.contact_id(),
-                            "scan": signature, "bill_id": bill.id }),
-                )
-                .await?;
+                let mut payload = json!({ "upload_id": row.id, "outcome": "rejected", "filename": file.filename,
+                        "size_bytes": size_bytes, "sha256": sha, "contact_id": scope.contact_id(),
+                        "bill_id": bill.id });
+                if let Some(scan) = reason.get("scan") {
+                    payload["scan"] = scan.clone();
+                }
+                if let Some(conversion) = reason.get("conversion") {
+                    payload["conversion"] = conversion.clone();
+                }
+                cx.emit("portal.uploaded", scope.vendor_id(), payload)
+                    .await?;
                 not_accepted.push(file.filename);
-            } else {
-                clean.push(file);
+            } else if let Some(converted) = converted {
+                clean.push(CleanFile {
+                    filename: file.filename,
+                    label: file.label,
+                    size_bytes,
+                    sha,
+                    clean: converted,
+                });
             }
+        }
+    }
+
+    // Locks the bill in this company. The scope check above is what keeps
+    // another vendor's bill out: get_bill is organization-scoped only.
+    let locked = store::get_bill(&mut cx.tx, bill.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    if !clean.is_empty() && matches!(locked.state, State::Void | State::Rejected) {
+        return Err(CommandError::Conflict(
+            "this invoice is closed, so it takes no files; reply without one".into(),
+        ));
+    }
+
+    // Words are small, but they are a row and an event each.
+    scope.lock_uploads(&mut cx.tx).await?;
+    let written = scope
+        .replies_since(&mut cx.tx, cx.now - Duration::hours(24))
+        .await?;
+    if written >= REPLIES_PER_DAY {
+        return Err(CommandError::RateLimited(format!(
+            "that's {REPLIES_PER_DAY} messages in a day; try again tomorrow"
+        )));
+    }
+    if !clean.is_empty() || !not_accepted.is_empty() {
+        let settings = scope.upload_settings(&mut cx.tx).await?;
+        // `used` already counts the files this reply had refused and
+        // recorded above; the clean ones are recorded below.
+        let used = scope
+            .uploads_since(&mut cx.tx, cx.now - Duration::hours(24))
+            .await?;
+        if used + clean.len() as i64 > i64::from(settings.per_day) {
+            return Err(CommandError::RateLimited(format!(
+                "this company takes up to {} files a day from each vendor; try again tomorrow",
+                settings.per_day
+            )));
         }
     }
 
     let mut stored: Vec<(Uuid, String)> = Vec::with_capacity(clean.len());
     let mut corrected_received = false;
     for file in clean {
-        let size_bytes = file.bytes.len() as i64;
-        let sha = hex::encode(Sha256::digest(&file.bytes));
-        let received = documents::receive_from(
-            cx,
-            file.bytes,
-            &file.filename,
-            Origin::Portal {
-                vendor: scope.vendor_id(),
-                contact: scope.contact_id(),
-            },
-        )
-        .await?;
+        let size_bytes = file.size_bytes;
+        let sha = file.sha.clone();
+        let received = match file.clean {
+            Clean::File(prepared) => {
+                documents::receive_prepared(
+                    cx,
+                    prepared,
+                    Origin::Portal {
+                        vendor: scope.vendor_id(),
+                        contact: scope.contact_id(),
+                    },
+                )
+                .await?
+            }
+            Clean::AlreadyHere(existing) => Received::AlreadyHere(*existing),
+        };
         let (outcome, document_id) = match &received {
             Received::New(doc) => (Outcome::Received, doc.id),
             Received::AlreadyHere(existing) => (Outcome::Duplicate, existing.id),

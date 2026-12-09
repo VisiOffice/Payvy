@@ -9,7 +9,8 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
-import { ACCEPT, base64, chosen } from '../documents/upload';
+import { acceptFor, base64, chosen } from '../documents/upload';
+import { useSession } from '../session';
 import { useCan } from '../permissions';
 
 export interface SupportingDocument {
@@ -26,6 +27,7 @@ type InboxFile = { id: string; filename: string };
 export function SupportingDocuments({ billId, closed, documents, changed }: {
   billId: string; closed: boolean; documents: SupportingDocument[]; changed: () => void;
 }) {
+  const officeAvailable = !!useSession().me.office_converter_available;
   const can = useCan();
   const file = useRef<HTMLInputElement>(null);
   const [inbox, setInbox] = useState<InboxFile[] | null>(null);
@@ -51,7 +53,7 @@ export function SupportingDocuments({ billId, closed, documents, changed }: {
   }
 
   async function upload(chosenFile: File) {
-    const { problems } = chosen([chosenFile]);
+    const { problems } = chosen([chosenFile], officeAvailable);
     if (problems.length) throw new Error(problems[0]);
     const { result } = await run<InboxFile>('document.upload', {
       supporting: true, filename: chosenFile.name, content_base64: await base64(chosenFile),
@@ -113,7 +115,7 @@ export function SupportingDocuments({ billId, closed, documents, changed }: {
               )}
               <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setInbox(null)} />
             </HStack>
-            <input ref={file} type="file" className="payvy-sr-only" accept={ACCEPT} tabIndex={-1} aria-hidden="true"
+            <input ref={file} type="file" className="payvy-sr-only" accept={acceptFor(officeAvailable)} tabIndex={-1} aria-hidden="true"
               onChange={e => {
                 const chosenFile = e.target.files?.[0];
                 e.target.value = '';
