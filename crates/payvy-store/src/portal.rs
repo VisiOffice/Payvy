@@ -37,13 +37,16 @@ pub struct PortalSettings {
     /// Vendors see each invoice's due date. Off by default. A due date, not
     /// a date the company promised to pay.
     pub show_due_dates: bool,
+    /// Print the portal address, as text and not a link, in the footer of
+    /// remittance emails. Off by default.
+    pub show_address_on_remittances: bool,
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<String>,
 }
 
 pub async fn settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<PortalSettings> {
     let row = sqlx::query(
-        "SELECT enabled, sender_name, show_due_dates, updated_at, updated_by
+        "SELECT enabled, sender_name, show_due_dates, show_address_on_remittances, updated_at, updated_by
            FROM portal_settings WHERE org_id = $1",
     )
     .bind(org)
@@ -54,6 +57,7 @@ pub async fn settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<PortalSettings> 
             enabled: r.get("enabled"),
             sender_name: r.get("sender_name"),
             show_due_dates: r.get("show_due_dates"),
+            show_address_on_remittances: r.get("show_address_on_remittances"),
             updated_at: r.get("updated_at"),
             updated_by: r.get("updated_by"),
         })
@@ -78,26 +82,35 @@ pub async fn lock_settings(tx: &mut Tx, org: Uuid, now: DateTime<Utc>) -> anyhow
     Ok(())
 }
 
+/// The settings a company is writing. `updated_at` and `updated_by` on a
+/// read are not part of this; the caller passes the clock and the actor.
+pub struct PortalSettingsWrite<'a> {
+    pub enabled: bool,
+    pub sender_name: Option<&'a str>,
+    pub show_due_dates: bool,
+    pub show_address_on_remittances: bool,
+}
+
 pub async fn set_settings(
     tx: &mut Tx,
     org: Uuid,
-    enabled: bool,
-    sender_name: Option<&str>,
-    show_due_dates: bool,
+    settings: &PortalSettingsWrite<'_>,
     now: DateTime<Utc>,
     actor: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO portal_settings
-            (org_id, enabled, sender_name, show_due_dates, updated_at, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
+            (org_id, enabled, sender_name, show_due_dates, show_address_on_remittances, updated_at, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (org_id) DO UPDATE
-            SET enabled = $2, sender_name = $3, show_due_dates = $4, updated_at = $5, updated_by = $6",
+            SET enabled = $2, sender_name = $3, show_due_dates = $4,
+                show_address_on_remittances = $5, updated_at = $6, updated_by = $7",
     )
     .bind(org)
-    .bind(enabled)
-    .bind(sender_name)
-    .bind(show_due_dates)
+    .bind(settings.enabled)
+    .bind(settings.sender_name)
+    .bind(settings.show_due_dates)
+    .bind(settings.show_address_on_remittances)
     .bind(now)
     .bind(actor)
     .execute(&mut **tx)
@@ -641,8 +654,14 @@ impl PortalScope {
 
     /// Payments on these bills, newest first. Destination is the payee's
     /// last four or a check address; the caller decides which of those a
-    /// vendor may see. Failure text is not selected.
-    pub async fn payments(&self, tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<PortalPayment>> {
+    /// vendor may see. Failure text is not selected. This is the invoice's
+    /// payment phase, including ones not yet sent. Settled payments a vendor
+    /// is told about are [`Self::payments`].
+    pub async fn bill_payments(
+        &self,
+        tx: &mut Tx,
+        ids: &[Uuid],
+    ) -> anyhow::Result<Vec<PortalPayment>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -850,6 +869,228 @@ impl PortalScope {
             })
             .collect())
     }
+
+    /// Payments this vendor can be told about: a bank payment the bank has
+    /// sent (or later returned), a posted card charge, or a bill recorded
+    /// paid another way. One row per payment, so a group is one row and its
+    /// member payments are the invoices. Submitting, pending, failed,
+    /// cancelled, rejected and exported payments are not returned. Failure
+    /// text, bank ids and connection fields are not selected.
+    ///
+    /// `only` is one id, looked up inside this vendor. Another vendor's id
+    /// and an id that is not a sent payment are both absent.
+    pub async fn payments(
+        &self,
+        tx: &mut Tx,
+        only: Option<Uuid>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ScopedPayment>> {
+        let mut rows = self.bank_payments(tx, only, limit).await?;
+        rows.extend(self.group_payments(tx, only, limit).await?);
+        rows.extend(self.card_payments(tx, only, limit).await?);
+        // A bill paid by a sent bank payment or a posted charge is that
+        // payment, never also an outside one. A returned payment reopens
+        // its bill, so a later record of paying another way can stand
+        // beside it.
+        if only.is_none() || rows.is_empty() {
+            rows.extend(self.outside_payments(tx, only, limit).await?);
+        }
+        rows.retain(|row| !row.invoices.is_empty());
+        Ok(rows)
+    }
+
+    /// Credit memos applied to these bills: the number and the amount only.
+    pub async fn applied_credits(
+        &self,
+        tx: &mut Tx,
+        ids: &[Uuid],
+    ) -> anyhow::Result<Vec<ScopedCredit>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT a.bill_id, c.credit_number AS number, a.amount_cents
+               FROM vendor_credit_applications a
+               JOIN vendor_credits c ON c.id = a.credit_id AND c.org_id = a.org_id
+               JOIN bills b ON b.id = a.bill_id AND b.org_id = a.org_id
+              WHERE a.org_id = $1 AND b.vendor_id = $2 AND a.removed_at IS NULL
+                AND a.bill_id = ANY($3)
+              ORDER BY a.applied_at, a.id",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| ScopedCredit {
+                bill_id: r.get("bill_id"),
+                number: r.get("number"),
+                amount_cents: r.get("amount_cents"),
+            })
+            .collect())
+    }
+
+    async fn bank_payments(
+        &self,
+        tx: &mut Tx,
+        only: Option<Uuid>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ScopedPayment>> {
+        let rows = sqlx::query(
+            "SELECT p.id, 'bank' AS kind, p.method, p.amount_cents,
+                    (p.status = 'returned' OR COALESCE(r.payment_later, '') = 'returned') AS returned,
+                    payee.destination, r.bank_memo, NULL::text AS reference, b.paid_on,
+                    r.created_at AS advised_at, p.updated_at,
+                    jsonb_build_array(jsonb_build_object(
+                      'id', b.id, 'number', b.invoice_number, 'date', b.invoice_date,
+                      'invoiced_cents', b.amount_cents, 'paid_cents', p.amount_cents
+                    )) AS invoices
+               FROM payments p
+               JOIN bills b ON b.id = p.bill_id AND b.org_id = p.org_id
+               JOIN vendor_payees payee
+                 ON payee.id = p.payee_id AND payee.org_id = p.org_id AND payee.vendor_id = b.vendor_id
+               LEFT JOIN remittances r
+                 ON r.org_id = p.org_id AND r.kind = 'bank' AND r.source_id = p.id AND r.group_id IS NULL
+              WHERE p.org_id = $1 AND b.vendor_id = $2 AND p.group_id IS NULL
+                AND p.status IN ('sent', 'returned')
+                AND ($3::uuid IS NULL OR p.id = $3)
+              ORDER BY COALESCE(b.paid_on, (r.created_at AT TIME ZONE 'UTC')::date,
+                                (p.updated_at AT TIME ZONE 'UTC')::date) DESC, p.id DESC
+              LIMIT $4",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(only)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.iter().map(scoped_payment).collect()
+    }
+
+    async fn group_payments(
+        &self,
+        tx: &mut Tx,
+        only: Option<Uuid>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ScopedPayment>> {
+        let rows = sqlx::query(
+            "SELECT g.id, 'bank' AS kind, g.method, g.amount_cents,
+                    (g.status = 'returned' OR COALESCE(r.payment_later, '') = 'returned') AS returned,
+                    payee.destination, r.bank_memo, NULL::text AS reference,
+                    (SELECT max(b.paid_on) FROM payments p
+                       JOIN bills b ON b.id = p.bill_id AND b.org_id = p.org_id
+                      WHERE p.org_id = g.org_id AND p.group_id = g.id AND b.vendor_id = g.vendor_id) AS paid_on,
+                    r.created_at AS advised_at, g.updated_at,
+                    COALESCE((
+                      SELECT jsonb_agg(jsonb_build_object(
+                               'id', b.id, 'number', b.invoice_number, 'date', b.invoice_date,
+                               'invoiced_cents', b.amount_cents, 'paid_cents', p.amount_cents
+                             ) ORDER BY b.invoice_number, b.id)
+                        FROM payments p
+                        JOIN bills b ON b.id = p.bill_id AND b.org_id = p.org_id
+                       WHERE p.org_id = g.org_id AND p.group_id = g.id AND b.vendor_id = g.vendor_id
+                         AND p.status IN ('sent', 'returned')
+                    ), '[]'::jsonb) AS invoices
+               FROM payment_groups g
+               JOIN vendor_payees payee
+                 ON payee.id = g.payee_id AND payee.org_id = g.org_id AND payee.vendor_id = g.vendor_id
+               LEFT JOIN remittances r
+                 ON r.org_id = g.org_id AND r.kind = 'bank' AND r.source_id = g.id
+              WHERE g.org_id = $1 AND g.vendor_id = $2
+                AND g.status IN ('sent', 'returned')
+                AND ($3::uuid IS NULL OR g.id = $3)
+              ORDER BY COALESCE(
+                         (SELECT max(b.paid_on) FROM payments p
+                            JOIN bills b ON b.id = p.bill_id AND b.org_id = p.org_id
+                           WHERE p.org_id = g.org_id AND p.group_id = g.id
+                             AND b.vendor_id = g.vendor_id),
+                         (r.created_at AT TIME ZONE 'UTC')::date,
+                         (g.updated_at AT TIME ZONE 'UTC')::date
+                       ) DESC, g.id DESC
+              LIMIT $4",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(only)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.iter().map(scoped_payment).collect()
+    }
+
+    async fn card_payments(
+        &self,
+        tx: &mut Tx,
+        only: Option<Uuid>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ScopedPayment>> {
+        let rows = sqlx::query(
+            "SELECT c.id, 'card' AS kind, 'card' AS method, c.amount_cents, false AS returned,
+                    k.last_four AS destination, NULL::text AS bank_memo, NULL::text AS reference,
+                    NULL::date AS paid_on, c.posted_at AS advised_at, c.updated_at,
+                    jsonb_build_array(jsonb_build_object(
+                      'id', b.id, 'number', b.invoice_number, 'date', b.invoice_date,
+                      'invoiced_cents', b.amount_cents, 'paid_cents', c.amount_cents
+                    )) AS invoices
+               FROM card_charges c
+               JOIN vendor_cards k
+                 ON k.id = c.vendor_card_id AND k.org_id = c.org_id AND k.vendor_id = c.vendor_id
+               JOIN bills b ON b.id = c.bill_id AND b.org_id = c.org_id AND b.vendor_id = c.vendor_id
+              WHERE c.org_id = $1 AND c.vendor_id = $2
+                AND c.status = 'posted' AND c.dismissed_at IS NULL AND c.bill_id IS NOT NULL
+                AND ($3::uuid IS NULL OR c.id = $3)
+              ORDER BY COALESCE((c.posted_at AT TIME ZONE 'UTC')::date,
+                                (c.updated_at AT TIME ZONE 'UTC')::date) DESC, c.id DESC
+              LIMIT $4",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(only)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.iter().map(scoped_payment).collect()
+    }
+
+    async fn outside_payments(
+        &self,
+        tx: &mut Tx,
+        only: Option<Uuid>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ScopedPayment>> {
+        let rows = sqlx::query(
+            "SELECT b.id, 'outside' AS kind, COALESCE(b.paid_method, 'other') AS method, b.amount_cents,
+                    false AS returned, NULL::text AS destination, NULL::text AS bank_memo,
+                    b.paid_reference AS reference, b.paid_on, NULL::timestamptz AS advised_at,
+                    (b.paid_on::timestamp AT TIME ZONE 'UTC') AS updated_at,
+                    jsonb_build_array(jsonb_build_object(
+                      'id', b.id, 'number', b.invoice_number, 'date', b.invoice_date,
+                      'invoiced_cents', b.amount_cents, 'paid_cents', b.amount_cents
+                    )) AS invoices
+               FROM bills b
+              WHERE b.org_id = $1 AND b.vendor_id = $2
+                AND b.state = 'paid' AND b.paid_on IS NOT NULL
+                AND NOT EXISTS (
+                      SELECT 1 FROM payments p
+                       WHERE p.org_id = b.org_id AND p.bill_id = b.id AND p.status = 'sent')
+                AND NOT EXISTS (
+                      SELECT 1 FROM card_charges c
+                       WHERE c.org_id = b.org_id AND c.bill_id = b.id
+                         AND c.status = 'posted' AND c.dismissed_at IS NULL)
+                AND ($3::uuid IS NULL OR b.id = $3)
+              ORDER BY b.paid_on DESC, b.id DESC
+              LIMIT $4",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(only)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.iter().map(scoped_payment).collect()
+    }
 }
 
 /// A search against this vendor's invoices. Built by the portal command
@@ -889,6 +1130,59 @@ pub struct PortalCard {
     pub status: String,
     pub last_four: String,
     pub posted_at: Option<DateTime<Utc>>,
+}
+
+/// A settled payment inside a portal scope. Not serialized: the command
+/// narrows it through `portal_payment::publish`.
+#[derive(Debug, Clone)]
+pub struct ScopedPayment {
+    pub id: Uuid,
+    /// `bank`, `card`, or `outside`.
+    pub kind: String,
+    pub method: String,
+    pub amount_cents: i64,
+    pub returned: bool,
+    pub destination: Option<String>,
+    pub bank_memo: Option<String>,
+    pub reference: Option<String>,
+    pub paid_on: Option<NaiveDate>,
+    pub advised_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+    pub invoices: Vec<ScopedPaymentInvoice>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScopedPaymentInvoice {
+    pub id: Uuid,
+    pub number: String,
+    pub date: NaiveDate,
+    pub invoiced_cents: i64,
+    pub paid_cents: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopedCredit {
+    pub bill_id: Uuid,
+    pub number: String,
+    pub amount_cents: i64,
+}
+
+fn scoped_payment(r: &PgRow) -> anyhow::Result<ScopedPayment> {
+    let invoices: Value = r.get("invoices");
+    Ok(ScopedPayment {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        method: r.get("method"),
+        amount_cents: r.get("amount_cents"),
+        returned: r.get("returned"),
+        destination: r.get("destination"),
+        bank_memo: r.get("bank_memo"),
+        reference: r.get("reference"),
+        paid_on: r.get("paid_on"),
+        advised_at: r.get("advised_at"),
+        updated_at: r.get("updated_at"),
+        invoices: serde_json::from_value(invoices)?,
+    })
 }
 
 #[derive(Debug, Clone)]

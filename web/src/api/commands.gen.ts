@@ -254,6 +254,10 @@ export interface VendorPortalConfigureInput {
    * When true, vendors see each invoice's due date, labeled due. Off by default. Not a promised payment date. Omit to keep the current setting.
    */
   show_due_dates?: boolean;
+  /**
+   * When true, remittance emails print the vendor portal address in the footer, as text and not a link. Off by default. Omit to keep the current setting.
+   */
+  show_address_on_remittances?: boolean;
 }
 
 export interface PortalWhoamiInput {}
@@ -283,6 +287,8 @@ export interface PortalUploadInput {
 
 export interface PortalUploadsInput {}
 
+export interface PortalPaymentsInput {}
+
 export interface VendorPortalConfigureUploadsInput {
   accept_uploads: boolean;
   /**
@@ -293,6 +299,14 @@ export interface VendorPortalConfigureUploadsInput {
    * Per vendor, over the last 24 hours. Omit to keep the current limit.
    */
   files_per_day?: number;
+}
+
+export interface PortalPaymentInput {
+  id: string;
+}
+
+export interface PortalPaymentPdfInput {
+  id: string;
 }
 
 export interface NotificationQueueInput {
@@ -3478,7 +3492,10 @@ export interface CommandInputs {
   "portal.invoice": PortalInvoiceInput;
   "portal.upload": PortalUploadInput;
   "portal.uploads": PortalUploadsInput;
+  "portal.payments": PortalPaymentsInput;
   "vendor_portal.configure_uploads": VendorPortalConfigureUploadsInput;
+  "portal.payment": PortalPaymentInput;
+  "portal.payment_pdf": PortalPaymentPdfInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "request_notification.list": RequestNotificationListInput;
@@ -3756,14 +3773,17 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.contact_set_access": { tier: "routine", personOnly: true, summary: "Allow or stop a vendor contact signing in to the vendor portal. Stopping it ends the contact's portal sessions and unused links at once." },
   "vendor.contact_remove": { tier: "routine", personOnly: true, summary: "Remove a vendor contact. Their portal sessions and unused links stop working at once." },
   "vendor.portal_invite": { tier: "routine", personOnly: true, summary: "Email a vendor contact an invitation to the vendor portal: a link that opens once and lasts 7 days. Person-only, because it emails someone outside the company. Needs the company's vendor portal on. A new invitation replaces the contact's earlier unused one." },
-  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), whether vendors may upload invoices and its limits (uploads), and whether this server offers the portal." },
-  "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), and choose whether vendors see invoice due dates. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date." },
+  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), whether vendors may upload invoices and its limits (uploads), whether remittance emails print the portal address in the footer (off by default; written out, not a link), and whether this server offers the portal." },
+  "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), choose whether vendors see invoice due dates, and choose whether remittance emails print the portal address in the footer. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date. The footer address is off by default, written out and not linked." },
   "portal.whoami": { tier: "read", personOnly: false, summary: "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands." },
   "portal.invoices": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's invoices, newest first. Each shows its number, date, invoiced amount, payable amount when a dispute or credit withholds part, site or account when there is exactly one, and a public status (received, in review, approved, scheduled, paid, partly paid, needs your attention, not payable, or duplicate). Never the company's workflow, an approver, a hold, or a field that is not vendor-visible. Search q matches the invoice number or the invoiced amount in dollars." },
   "portal.invoice": { tier: "read", personOnly: false, summary: "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist." },
   "portal.upload": { tier: "routine", personOnly: false, summary: "Vendor portal: send the company an invoice, a PDF or image as base64, when the company takes uploads. It becomes a document in the company's inbox, read, matched and duplicate-checked like an emailed invoice, with this vendor as a hint a person checks when the invoice names another. The answer is received, duplicate (the same file arrived earlier from this vendor, with the date), or not accepted (refused by the malware scan). An optional PO number is only a hint for matching. Limited in size and in files a day per vendor." },
   "portal.uploads": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's uploads, newest first, each received, duplicate (with the date the earlier copy arrived) or not accepted; whether the company takes uploads, its file size limit, and how many more files may be sent today." },
+  "portal.payments": { tier: "read", personOnly: false, summary: "Vendor portal: payments this vendor has been sent, newest first, at most 200. A bank payment once the bank says it was sent, a posted card charge, or a payment recorded as paid another way. One row per payment, so invoices paid together are one row. Submitting and pending payments are not listed. Each row has the date, amount, method, the last four of the account when that is all the destination is, the bank memo, and the invoices it covered with the amount applied to each. A returned payment is marked returned. Never an approver, an internal note, a rejection or dispute reason, a bank id, or a failure reason." },
   "vendor_portal.configure_uploads": { tier: "routine", personOnly: true, summary: "Choose whether vendors may upload invoices through the vendor portal (off by default), the largest file (1 to 25 MB, default 20) and how many files a vendor may send in 24 hours (1 to 500, default 50). Uploads become inbox documents read like emailed invoices; Payvy never makes a bill from one by itself." },
+  "portal.payment": { tier: "read", personOnly: false, summary: "Vendor portal: one payment of this vendor, with the same public fields as portal.payments. An id that is not this vendor's sent payment is not found, the same as an id that does not exist." },
+  "portal.payment_pdf": { tier: "read", personOnly: false, summary: "Vendor portal: a one-page PDF of one payment, the same facts as portal.payment, with the company and vendor names. No link, and no account number beyond the last four. An id that is not this vendor's is not found." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },

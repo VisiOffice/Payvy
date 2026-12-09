@@ -238,7 +238,9 @@ pub fn public_method(raw: &str) -> Option<&'static str> {
         "check" => Some("Check"),
         "wire" | "domestic_wire" => Some("Wire"),
         "real_time_payment" => Some("Real-time payment"),
+        "fednow" => Some("FedNow instant payment"),
         "card" => Some("Card"),
+        "cash" => Some("Cash"),
         "other" => Some("Other"),
         _ => None,
     }
@@ -539,7 +541,9 @@ mod tests {
             public_method("real_time_payment"),
             Some("Real-time payment")
         );
+        assert_eq!(public_method("fednow"), Some("FedNow instant payment"));
         assert_eq!(public_method("card"), Some("Card"));
+        assert_eq!(public_method("cash"), Some("Cash"));
         assert_eq!(public_method("other"), Some("Other"));
         assert_eq!(public_method("sepa"), None);
         assert_eq!(public_method("ACH"), None);

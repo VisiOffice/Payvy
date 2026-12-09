@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use payvy_domain::bills::{self, State};
 use payvy_domain::portal_invoice::{self, PaymentPhase, PublicFacts, PublicStatus, WorkflowStage};
+use payvy_domain::portal_payment;
 use payvy_domain::workflow::{Approval, Signal};
 use payvy_store::portal::{
     self, InvoiceSearch, OpenDispute, PortalCard, PortalPayment, PortalScope,
@@ -188,7 +190,7 @@ async fn decorate(
 ) -> Result<Decor, CommandError> {
     let ids: Vec<Uuid> = bills.iter().map(|bill| bill.id).collect();
     let mut payments: HashMap<Uuid, Vec<PortalPayment>> = HashMap::new();
-    for payment in scope.payments(&mut cx.tx, &ids).await? {
+    for payment in scope.bill_payments(&mut cx.tx, &ids).await? {
         payments.entry(payment.bill_id).or_default().push(payment);
     }
     let mut cards: HashMap<Uuid, Vec<PortalCard>> = HashMap::new();
@@ -468,4 +470,127 @@ fn custom_of(fields: &[portal::VisibleField], custom: &Value) -> Vec<PublicCusto
             })
         })
         .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PaymentId {
+    id: Uuid,
+}
+
+/// Payments this vendor has been sent, newest date first. Submitting and
+/// pending payments are not here; the invoice stays Scheduled.
+pub async fn payments(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
+    let scope = enter(cx).await?;
+    let rows = scope.payments(&mut cx.tx, None, PAGE).await?;
+    let mut shown = Vec::with_capacity(rows.len());
+    for row in &rows {
+        shown.push(settle(cx, &scope, row).await?);
+    }
+    shown.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
+    shown.truncate(PAGE as usize);
+    let payments = shown
+        .into_iter()
+        .map(|payment| serde_json::to_value(payment).map_err(anyhow::Error::from))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(json!({ "payments": payments }))
+}
+
+/// One payment of this vendor. Another vendor's id, another company's id,
+/// a payment the bank has not sent, and an id that does not exist are the
+/// same answer.
+pub async fn payment(cx: &mut Cx<'_>, input: PaymentId) -> Result<Value, CommandError> {
+    let scope = enter(cx).await?;
+    let body = one(cx, &scope, input.id).await?;
+    Ok(json!({ "payment": serde_json::to_value(body).map_err(anyhow::Error::from)? }))
+}
+
+/// A one-page PDF of that payment. Built only from the public payment and
+/// the company and vendor names `portal.whoami` already returns.
+pub async fn payment_pdf(cx: &mut Cx<'_>, input: PaymentId) -> Result<Value, CommandError> {
+    let scope = enter(cx).await?;
+    let body = one(cx, &scope, input.id).await?;
+    let me = scope
+        .whoami(&mut cx.tx)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let lines = portal_payment::advice_lines(&me.company, &me.vendor, &body);
+    let pdf_base64 = base64::engine::general_purpose::STANDARD.encode(portal_payment::pdf(&lines));
+    Ok(json!({
+        "filename": format!("remittance-{}.pdf", body.date),
+        "pdf_base64": pdf_base64,
+    }))
+}
+
+async fn one(
+    cx: &mut Cx<'_>,
+    scope: &portal::PortalScope,
+    id: Uuid,
+) -> Result<portal_payment::PublicPayment, CommandError> {
+    let row = scope
+        .payments(&mut cx.tx, Some(id), 1)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(CommandError::NotFound("payment"))?;
+    settle(cx, scope, &row).await
+}
+
+/// Narrows a scoped row to the public payment. An outside payment's amount
+/// is the current payable, the same figure the remittance email uses. A
+/// dispute's reason is never copied across.
+async fn settle(
+    cx: &mut Cx<'_>,
+    scope: &portal::PortalScope,
+    row: &portal::ScopedPayment,
+) -> Result<portal_payment::PublicPayment, CommandError> {
+    let ids: Vec<Uuid> = row.invoices.iter().map(|invoice| invoice.id).collect();
+    let adjustments = scope.adjustments(&mut cx.tx, &ids).await?;
+    let applied = scope.applied_credits(&mut cx.tx, &ids).await?;
+    let mut credits: HashMap<Uuid, Vec<(String, i64)>> = HashMap::new();
+    for credit in applied {
+        credits
+            .entry(credit.bill_id)
+            .or_default()
+            .push((credit.number, credit.amount_cents));
+    }
+    let date = row
+        .paid_on
+        .or_else(|| row.advised_at.map(|at| cx.date_of(at)))
+        .unwrap_or_else(|| cx.date_of(row.updated_at));
+    let mut amount_cents = row.amount_cents;
+    let mut invoices = Vec::with_capacity(row.invoices.len());
+    for invoice in &row.invoices {
+        let mut paid_cents = invoice.paid_cents;
+        if row.kind == "outside"
+            && let Some(adj) = adjustments.get(&invoice.id)
+        {
+            paid_cents = adj.payable_cents;
+            amount_cents = adj.payable_cents;
+        }
+        let withheld_cents = adjustments
+            .get(&invoice.id)
+            .and_then(|adj| (adj.disputed_cents > 0).then_some(adj.disputed_cents));
+        invoices.push(portal_payment::InvoiceFact {
+            id: invoice.id,
+            number: invoice.number.clone(),
+            date: invoice.date,
+            invoiced_cents: invoice.invoiced_cents,
+            paid_cents,
+            credits: credits.remove(&invoice.id).unwrap_or_default(),
+            withheld_cents,
+        });
+    }
+    Ok(portal_payment::publish(&portal_payment::PaymentFact {
+        id: row.id,
+        kind: row.kind.clone(),
+        method: row.method.clone(),
+        amount_cents,
+        date,
+        returned: row.returned,
+        destination: row.destination.clone(),
+        bank_memo: row.bank_memo.clone(),
+        reference: row.reference.clone(),
+        invoices,
+    }))
 }

@@ -21,6 +21,7 @@ interface Data {
     sender_name: string | null;
     reply_to: string | null;
     show_due_dates: boolean;
+    show_address_on_remittances: boolean;
     updated_by: string | null;
     updated_at: string | null;
   };
@@ -61,6 +62,7 @@ export function VendorPortalSettings() {
     sender_name?: string | null;
     reply_to?: string | null;
     show_due_dates?: boolean;
+    show_address_on_remittances?: boolean;
   }) {
     if (!data) return;
     setBusy(true);
@@ -106,6 +108,13 @@ export function VendorPortalSettings() {
                 isDisabled={busy || !canConfigure}
                 changeAction={(show_due_dates) => save({ show_due_dates })}
                 description="Vendors see each invoice's due date, labeled due. This is when the invoice is due, not a date you promise to pay. Off by default."
+              />
+              <Switch
+                label="Print the portal address on remittance emails"
+                value={data.settings.show_address_on_remittances}
+                isDisabled={busy || !canConfigure}
+                changeAction={(show_address_on_remittances) => save({ show_address_on_remittances })}
+                description="Written out in the footer, not as a link, so a payment email does not ask a vendor to click. Off by default. The email still has no account digits and no attachment."
               />
               {data.sign_in_page && (
                 <Text type="supporting">Vendors sign in at {data.sign_in_page}.</Text>

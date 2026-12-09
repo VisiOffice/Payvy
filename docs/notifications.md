@@ -133,17 +133,22 @@ the `sending` checkpoint commits before the provider call, locks come off
 first, an uncertain delivery is never replayed, and only explicit rate limits
 retry (Migration `0045_remittances.sql`).
 
-The email never contains any account or routing digits, a link into Payvy, an
-attachment, or an internal id. The bill's Activity tab shows the remittance:
+The email never contains any account or routing digits, an anchor, an
+attachment, or an internal id. A company may opt in to printing the vendor
+portal's sign-in address in the footer, written out and not as a link
+(`show_address_on_remittances`, off by default, set with `vendor_portal.configure`).
+The address is omitted when the portal is not offered on this server. Mail
+programs may still underline an address they recognize; the message itself has
+nothing to click and nothing attached. The bill's Activity tab shows the remittance:
 queued, sent, not sent with its reason, and "payment later failed" when that
 applies. It uses the same mail adapter as sign-in and the workflow notices, so
 a self-hoster needs no new provider credentials.
 
-Out of scope: one email covering several payments, attachments or PDFs, a
-vendor portal, follow-up or correction emails, and any recipient, subject, or
-body supplied through a command — agents can read the settings and history
-but can never set an address, change the switch or the override, or cause a
-send.
+Out of scope for the email: one email covering several payments, attachments
+or PDFs (the portal's remittance PDF is a separate download, not part of this
+mail), follow-up or correction emails, and any recipient, subject, or body
+supplied through a command — agents can read the settings and history but can
+never set an address, change the switch or the override, or cause a send.
 
 ## Commands and storage
 

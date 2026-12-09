@@ -103,7 +103,8 @@ vendor page see them.
 Admins (`vendor_portal.configure`, person-only) turn the portal on or off,
 set the name portal emails come from (default: the company name; the address
 is always the server's sender), the reply-to address (the same one remittance
-emails use), and whether vendors see invoice due dates. Turning the portal
+emails use), whether vendors see invoice due dates, and whether remittance
+emails print the portal address in the footer. Turning the portal
 off ends every portal session and revokes every unused link at once; turning
 it back on revives none of them. Anyone with company access can read the
 settings (`vendor_portal.settings`).
@@ -112,6 +113,15 @@ Due dates are off by default (`portal_settings.show_due_dates`, migration
 0075). When the setting is on, an invoice may include `due`, the invoice's
 due date, labeled "due". It is never a date the company promises to pay.
 When the setting is off, the field is omitted.
+
+Printing the portal address on remittance emails is off by default
+(`portal_settings.show_address_on_remittances`, migration 0079). When it is
+on, and this server offers the portal, the remittance email ends with the
+sign-in address written out (`Your vendor portal: https://…/portal/sign-in`).
+The mail does not make that a link: there is no anchor. It is still not an
+attachment, and it still has no account digits. A company turns this on so a
+vendor knows where the portal is without being trained to click a link in a
+payment email. Mail programs may still underline an address they recognize.
 
 A logo is not supported yet.
 
@@ -148,8 +158,9 @@ field. The first match wins:
 | In review | Waiting for approval, held, waiting for something, or waiting until a date. Purchase-order matching and holds are this status. The step is not shown. |
 
 A paid or partly paid invoice may also include the date it was paid, the
-method (`ACH`, `Check`, `Wire`, `Real-time payment`, `Card`, `Other`; an
-unknown method is omitted), and an account mask. The mask is shown only when
+method (`ACH`, `Check`, `Wire`, `Real-time payment`, `FedNow instant payment`,
+`Card`, `Cash`, `Other`; an unknown method is omitted), and an account mask.
+The mask is shown only when
 the destination is exactly four digits, or those four digits with mask
 characters around them (`••4821`). A check address and a longer run of digits
 are not a mask. Failure text, bank ids, and the reference recorded on
@@ -224,7 +235,7 @@ switch and the limits.
   outcome `received`, `duplicate` or `rejected`) in the same transaction, and
   a new document also `document.received` with `source: "portal"`. The
   vendor page's portal activity shows uploads. `portal_uploads` (migration
-  0077) has forced row-level security, and every read of it from the portal
+  0078) has forced row-level security, and every read of it from the portal
   is a method on the portal scope, bound to the company and the vendor.
 
 ### Malware scan
@@ -243,6 +254,59 @@ scanned.
 - Images are stored and read as images, like a phone photo uploaded in the
   app; there is no conversion to PDF, and PDFs aren't re-rendered before
   reading. Payvy has no such step for any intake yet.
+
+## Payments
+
+`portal.payments` lists payments this vendor has been sent, newest date first,
+at most 200. `portal.payment` is one of them. `portal.payment_pdf` is a
+one-page PDF of that payment, named `remittance-{date}.pdf`.
+
+A payment is listed once the bank says it was sent, a card charge has posted,
+or the company recorded it as paid another way (`bill.mark_paid` or a settled
+outside-payment declaration). One row per payment: invoices paid together as
+one bank payment are one row, and the row's id is the group's. A single bank
+payment's id is the payment, a card's id is the charge, and a payment recorded
+another way uses the bill's id. Submitting, pending, exported, failed,
+cancelled and rejected payments are not listed. On the invoice they stay
+Scheduled while the bank has not yet sent them. A payment the bank sent and
+later returned is listed, with `returned: true`, and the words say it was
+returned. They do not say why. A payment that fails after it was sent is not
+listed, and the failure text is not shown.
+
+The fields are the ones a remittance states:
+
+- the date (the day it was paid, or the day the remittance was recorded, in
+  the company's time zone), the amount, and the method, named the same way as
+  on an invoice
+- the last four of the account, masked, when the destination is nothing but
+  those four digits; a card shows the last four of the card that was charged
+- the bank memo, when there is one. If remittance emails were off and no memo
+  was stored, a bank payment still shows the words the email would have used
+  (`Invoice 100`, or `Invoices 100, 200`)
+- each invoice it covered: number, date, amount invoiced, and amount applied.
+  When the amount applied is less than the invoice, the line also shows each
+  credit memo's number and amount, and the amount withheld as disputed
+- for a payment recorded another way, the amount is the current payable (the
+  same figure the remittance email uses), and a reference a person typed, with
+  account-shaped numbers replaced by `[number]`
+
+An outside payment is not also listed when a sent bank payment or a posted
+card charge already pays that bill. A returned bank payment reopens the bill,
+so a later record of paying another way can stand beside it.
+
+The portal shows these payments whether or not a remittance email was queued.
+Emails stay off until the company turns them on, and turning them on never
+emails a payment that was already completed.
+
+Nothing else is on the payment. No approver, no internal note, no bill memo,
+no rejection, void or dispute reason (vendor-facing dispute notes are #186),
+no bank connection, no idempotency key, no bank transaction id, and no failure
+reason from the bank. The PDF is built only from those public fields plus the
+company and vendor names. It has no link.
+
+An id that is not this vendor's sent payment — another vendor's, another
+company's, a payment still pending, or one that does not exist — is not found,
+and those answers are the same.
 
 ## Self-hosting
 

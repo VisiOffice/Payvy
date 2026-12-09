@@ -408,7 +408,9 @@ Conventions follow Visirent (`~/Code/visirent`).
   email (agents and extraction can write that). A person's untick at payment time is kept on
   the payment (bank: `payments`, card: `card_charges`) and honoured whenever it settles; the
   worker rechecks switch, override and address before claiming, with the workflow notices'
-  discipline. No account digits, links or ids in the mail. See `docs/notifications.md`.
+  discipline. No account digits, anchors or ids in the mail. A company may print the portal
+  address in the footer as text (`show_address_on_remittances`, off by default); the mail
+  still has no anchor. See `docs/notifications.md`.
 - **Hosted plans are entitlements the core enforces** (`entitlements.rs`, `org_entitlements`,
   docs/hosted.md). `PAYVY_HOSTED=true` (needs `PAYVY_OPERATOR_KEY`) gates `reader` before every
   paid model call and `payments` before every new bank payment (`Cx::require`); no stored row
@@ -450,7 +452,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   (`payvy_domain::portal_invoice`, migration 0075) is `workflow::evaluate` mapped onto a fixed
   vocabulary and never carries an approver, a step, a hold reason, or any other internal field.
   Due dates appear only when `show_due_dates` is on (off by default) and are a due date, not a
-  promised payment date. A portal read includes a custom field only when that field is marked
+  promised payment date. A payment appears on `portal.payments`, `portal.payment` and
+  `portal.payment_pdf` once the bank has sent it, a card charge has posted, or it was recorded
+  paid another way. A payment still submitting or pending stays off that list and the invoice
+  shows Scheduled. The vendor sees the amount, date, method, last four, bank memo, invoices
+  covered, and what a dispute or credit withheld, and a returned payment is marked returned.
+  Approver names, internal notes, rejection or dispute reasons, bank ids and failure text are
+  not included. A portal read includes a custom field only when that field is marked
   vendor-visible; custom fields still never drive behaviour. Asking for a link
   answers the same for any address and is rate-limited per address and client. Company-side
   settings are `vendor_portal.*` (off by default; off ends every session and link). Agents
