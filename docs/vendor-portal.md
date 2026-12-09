@@ -287,7 +287,14 @@ released after the change use the new payee. The portal's **Payment details**
 page (`portal.payment_details`) says which way details can be given, and lists
 what was sent with a public status.
 
-Which way the details go follows how the company pays:
+Which way the details go follows the bank they are for: the vendor's
+preferred bank (`vendor.set_preferred_bank`), else the company's default
+paying bank (else, with no default chosen, the oldest paying bank). With
+several paying banks (#242) the details go to that one bank only; the payee
+they become is that bank's, and the vendor's payees at other banks stay.
+Waiting on you's change notice names the bank (`bank`, `connection_id`).
+Creating them at every connected bank that can pay the currency waits for
+the price-comparison work (#243).
 
 | The company pays through | The vendor | Payvy keeps |
 | --- | --- | --- |

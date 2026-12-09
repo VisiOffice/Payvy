@@ -28,6 +28,7 @@ test('vendor #workflow opens Workflow tab, and Add bank details link lands on Pa
     provider: 'mercury',
     environment: 'sandbox',
     token: 'fake-mercury-token',
+    replace: true,
   });
   try {
     // 1. /vendors/:id#workflow lands directly on the Workflow tab.

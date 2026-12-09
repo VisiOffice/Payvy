@@ -40,8 +40,13 @@ When linking a card for a vendor with live sites or multiple active PO addresses
 Payvy keeps Mercury's card id and the last four digits, never a card number;
 Mercury's API doesn't return one. A card is on file with one vendor at a
 time: a card shared by several vendors can't say which vendor a charge paid.
-A card linked under a bank connection that has since been replaced doesn't
-count.
+A card stays tied to the bank connection that issued or linked it (#242):
+it counts while that connection is live, whichever bank is the default, and
+the card checker reads each card-holding connection's charges against its
+own cards. A card under a connection that has been disconnected, or replaced
+by connecting the same account again, doesn't count; other banks' cards are
+untouched. Issuing or linking uses the default bank when it holds cards, else
+the first that does.
 
 ## Several cards, scoped to purchase orders
 

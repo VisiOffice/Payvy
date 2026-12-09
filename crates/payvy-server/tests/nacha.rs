@@ -1476,7 +1476,7 @@ async fn nacha_pre_and_post_settlement_returns_and_cancel_double_pay_guard() {
     db.state = db.state.clone().with_ledger(books.clone());
     ledger_fixture::connect(&db, &db.state, v.parse().unwrap(), "payment").await;
     let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
-    let bank = payvy_store::live_paying_connection(&mut tx)
+    let bank = payvy_store::default_paying_connection(&mut tx)
         .await
         .unwrap()
         .unwrap()

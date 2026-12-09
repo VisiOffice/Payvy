@@ -231,7 +231,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   declarations and live payments, takes bills in sorted id order under the advisory lock, and
   the confirm token binds the sorted set. One remittance per group. See `docs/payments.md`.
 - **Auto-pay is pre-authorization, not a bypass.** `bill.auto_pay` (the payment worker runs it as
-  agent `workflow`) pays only `ready_to_pay` bills, only through Mercury, only to an accepted payee,
+  agent `workflow`) pays only `ready_to_pay` bills, only through the vendor's preferred bank or
+  else the default (never another), only to an accepted payee there,
   via the same `payments::submit`. A payment that doesn't go sets `bills.release_by_person`, which
   turns the auto pay step into `awaiting_release` (`workflow::Facts`); auto-pay never retries.
   Above the auto-pay limit (`auto_pay_limits`: the company's, default $5,000, never unlimited;
@@ -352,8 +353,22 @@ Conventions follow Visirent (`~/Code/visirent`).
   the PO rate is `rate_mismatch`. The registry's `quantity_matching` policy (pinned like
   the rest) is `flag_only` by default and `enforce` to block payment. Amount-only lines
   are never quantity-checked. See `docs/purchase-orders.md`.
+- **Several paying banks at once; one is the default** (#242, migration 0086). Connecting a
+  bank adds it (the first live paying connection is the default, `bank.set_default` person-only
+  Admin); only the same account again (provider, environment, account) replaces its connection.
+  Never assume one live paying connection: a command that needs a capability names a
+  `connection_id` or uses `bank::pick` (default when it can, else the oldest that can), and a row
+  tied to a connection (payee, invitation, card, held portal details, payment) is checked against
+  *its* connection being live (`live_paying_connection_by_id`). One accepted payee per vendor
+  per connection; accepting supersedes only that bank's. Release pays through the vendor's
+  preferred bank (`vendor.set_preferred_bank`, person-only Pay) when it holds the vendor's payee,
+  else the default, else any bank that does (`bills::bank_routes`); the preview shows
+  `pays_through`/`bank_choices` and `connection_id` overrides. A pay-together group is one bank,
+  never split. Auto-pay uses the preferred bank, then the default, and never switches banks: the
+  bill waits for a person with a reason (`Facts::auto_pay_bank`). Disconnecting affects only that
+  connection's payees and cards and clears vendors' preference for it. See `docs/payments.md`.
 - **Rho is a read-only connection** (`payvy-pay`'s `Rho`, mode `read_only`): it coexists with
-  the paying bank (one live paying connection per org, plus one read-only connection per
+  the paying banks (any number of live paying connections, plus one read-only connection per
   provider), its client has no pay method, and `bill.release` with only Rho behaves exactly
   as with no paying bank — paid elsewhere, then `bill.mark_paid`. Never route a payment,
   recipient or payee through it; tests use a fake Rho (`tests/rho.rs`), never a real one.

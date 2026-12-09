@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::provider::{self, Capability};
+use super::provider::Capability;
 use super::{CommandError, Cx, bank, text};
 
 #[derive(Deserialize)]
@@ -18,6 +18,9 @@ pub struct Invite {
     vendor_id: Uuid,
     email: String,
     method: String,
+    /// Which Mercury connection, when several paying banks are live;
+    /// default: the default bank when it can invite, else one that can.
+    connection_id: Option<Uuid>,
 }
 
 pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandError> {
@@ -34,7 +37,8 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
     }
     let method = Method::parse(&input.method)
         .ok_or_else(|| CommandError::Invalid("choose a supported payment method".into()))?;
-    let Some(started) = start(cx, input.vendor_id, email, method).await? else {
+    let Some(started) = start(cx, input.vendor_id, email, method, input.connection_id).await?
+    else {
         let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
             .await?
             .ok_or(CommandError::NotFound("vendor"))?;
@@ -55,8 +59,9 @@ pub(super) struct Started {
     client: payvy_pay::Mercury,
 }
 
-/// Checks an invitation can go to `email` for this vendor on the live
-/// connection (Mercury, no other open invitation) and, outside a preview,
+/// Checks an invitation can go to `email` for this vendor on `connection`
+/// (else the paying bank that invites: the default first; Mercury, no
+/// other open invitation there) and, outside a preview,
 /// records it as an `unknown` attempt by the caller with its event. None in
 /// a preview. The caller may write more in the same transaction (the vendor
 /// portal records its submission) before [`send`] commits it.
@@ -65,6 +70,7 @@ pub(super) async fn start(
     vendor_id: Uuid,
     email: &str,
     method: Method,
+    connection: Option<Uuid>,
 ) -> Result<Option<Started>, CommandError> {
     if !store::lock_invite_vendor(&mut cx.tx, vendor_id).await? {
         return Err(CommandError::NotFound("vendor"));
@@ -72,8 +78,7 @@ pub(super) async fn start(
     let vendor = store::get_vendor(&mut cx.tx, vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
-    let c = bank::live(cx).await?;
-    provider::require(&c, Capability::InvitePayees)?;
+    let c = bank::pick(cx, connection, Capability::InvitePayees).await?;
     if method == Method::FedNow {
         return Err(CommandError::Invalid(
             "Mercury doesn't send FedNow; choose ach, check, domestic_wire or real_time_payment"
@@ -179,10 +184,11 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
     let mut invite = store::get_payee_invite(&mut cx.tx, input.invite_id)
         .await?
         .ok_or(CommandError::NotFound("invitation"))?;
-    let c = bank::live(cx).await?;
-    if c.id != invite.connection_id {
-        return Err(CommandError::Conflict("this invitation belongs to a replaced bank connection; invite the vendor on the current connection".into()));
-    }
+    // The invitation's own connection, while it is live (#242).
+    let Some(c) = store::live_paying_connection_by_id(&mut cx.tx, invite.connection_id).await?
+    else {
+        return Err(CommandError::Conflict("this invitation belongs to a bank connection that has been disconnected or replaced; invite the vendor again on a live one".into()));
+    };
     if invite.proposal_id.is_some()
         || matches!(invite.status.as_str(), "expired" | "declined" | "failed")
     {

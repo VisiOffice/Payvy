@@ -79,11 +79,16 @@ export interface VendorPayeeChange {
   previous_last_four: string | null;
   new_last_four: string | null;
   changed_at: string;
+  /** The bank the changed payee is at (#242). */
+  connection_id?: string;
+  bank?: string;
 }
 
 export interface PayeeChange {
   is_current_connection: boolean;
   current_is_current_connection: boolean;
+  /** The bank this proposal is for (#242); null when that connection is gone. */
+  bank?: { connection_id: string; account_name: string; provider: string; is_default: boolean } | null;
   proposal: Payee;
   vendor_name: string;
   current: Payee | null;

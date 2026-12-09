@@ -76,7 +76,7 @@ export function RampConnection({ available, onChanged }: { available: boolean; o
     try {
       const p = await preview('bank.activate', input);
       if (!p.confirm_token) throw new Error('Could not prepare activation. Try again.');
-      setPlan({ input, token: p.confirm_token, description: `${stage.business.business_name_legal} · ${stage.environment}. ${choice.entity_name} · ${choice.account_name} ${choice.destination}. ${stage.replacing ? `Replaces ${stage.replacing.provider}: ${stage.replacing.account_name}.` : 'No bank is currently selected.'} Ramp sending and auto-pay remain disabled. Existing vendor mappings must be proposed again. Payments already sent through Mercury continue to be tracked.` });
+      setPlan({ input, token: p.confirm_token, description: `${stage.business.business_name_legal} · ${stage.environment}. ${choice.entity_name} · ${choice.account_name} ${choice.destination}. ${stage.replacing ? `Replaces ${stage.replacing.provider}: ${stage.replacing.account_name}.` : 'It is added beside any bank already connected; nothing is replaced.'} Ramp sending and auto-pay remain disabled. Existing vendor mappings must be proposed again. Payments already sent through Mercury continue to be tracked.` });
     } catch (e) { setError(message(e)); } finally { setBusy(false); }
   }
   return <VStack gap={3}>

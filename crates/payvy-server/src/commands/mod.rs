@@ -327,6 +327,7 @@ pub async fn run(
         mail_after_commit: Vec::new(),
         extraction_claim: None,
         bill_inputs: None,
+        auto_pay_holds: None,
         preview,
         storage: state.storage.as_deref(),
         inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
@@ -586,6 +587,7 @@ where
         "nacha.payment_return" => Box::pin(nacha::payment_return(cx, parse(input)?)),
         "nacha.batch_cancel" => Box::pin(nacha::batch_cancel(cx, parse(input)?)),
         "vendor.accept_payee" => Box::pin(bank::decide_payee(cx, parse(input)?, true)),
+        "vendor.set_preferred_bank" => Box::pin(vendors::set_preferred_bank(cx, parse(input)?)),
         "vendor.decline_payee" => Box::pin(bank::decide_payee(cx, parse(input)?, false)),
         "auto_pay.limits" => Box::pin(auto_pay::limits(cx, parse(input)?)),
         "auto_pay.lower_limit" => Box::pin(auto_pay::set(cx, parse(input)?, auto_pay::Way::Lower)),
@@ -630,6 +632,7 @@ where
         }
         "bank.get" => Box::pin(bank::get(cx)),
         "bank.disconnect" => Box::pin(bank::disconnect(cx, parse(input)?)),
+        "bank.set_default" => Box::pin(bank::set_default(cx, parse(input)?)),
         "bank.recipients" => Box::pin(bank::recipients(cx, parse(input)?)),
         "bank.recipient_form" => {
             Box::pin(airwallex_beneficiaries::recipient_form(cx, parse(input)?))
@@ -827,6 +830,9 @@ pub(crate) struct Cx<'a> {
     extraction_claim: Option<(Uuid, Uuid)>,
     // Raw rows prefetched only during a bill list read. Writes read the transaction directly.
     bill_inputs: Option<store::purchase_orders::bill_inputs::BillInputs>,
+    /// Lists preload, set-based, why each vendor's automatic pay step
+    /// waits for a person over which bank pays (bills::auto_pay_holds).
+    auto_pay_holds: Option<std::collections::HashMap<Uuid, Option<String>>>,
     pub tx: Tx,
     pub roles: Vec<payvy_domain::permissions::Role>,
     pub store: &'a store::Store,

@@ -5,6 +5,7 @@ import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
@@ -20,6 +21,7 @@ import { METHOD, type Bill } from './types';
 
 export interface Plan {
   bank: string;
+  connection_id?: string;
   from_account: string;
   mode: string;
   to: string;
@@ -27,6 +29,23 @@ export interface Plan {
   method: string;
   amount_cents: number;
   then: string;
+}
+
+/** A paying bank a release can go through, with the vendor's payee there (#242). */
+export interface BankChoice {
+  connection_id: string;
+  provider: string;
+  provider_name: string;
+  account_name: string;
+  is_default: boolean;
+  is_preferred: boolean;
+  payee: { id: string; recipient_name: string; method: string; destination: string };
+}
+
+/** How a bank reads in a picker: "Airwallex · Airwallex USD wallet (default)". */
+export function bankLabel(b: BankChoice): string {
+  const tags = [b.is_preferred ? 'preferred' : null, b.is_default ? 'default' : null].filter(Boolean);
+  return `${b.provider_name} · ${b.account_name}${tags.length ? ` (${tags.join(', ')})` : ''}`;
 }
 
 export interface CardPlan {
@@ -89,6 +108,8 @@ type State =
       payable: number;
       warnings?: CreditWarning[];
       plan: Plan | null;
+      paysThrough: BankChoice | null;
+      choices: BankChoice[];
       cardPlan: CardPlan | null;
       outsidePlan: OutsidePlan | null;
       outsideWarning: OutsideWarning | null;
@@ -115,6 +136,8 @@ export function ReleaseDialog({
 }) {
   const [payElsewhere, setPayElsewhere] = useState(false);
   const [sendRemittance, setSendRemittance] = useState(true);
+  // A person's choice of bank, when the vendor can be paid through more than one.
+  const [connectionId, setConnectionId] = useState<string | null>(null);
   const [nachaOpen, setNachaOpen] = useState(false);
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [error, setError] = useState<string | null>(null);
@@ -126,12 +149,15 @@ export function ReleaseDialog({
       payable_cents: number;
       warnings?: CreditWarning[];
       payment_plan?: Plan;
+      pays_through?: BankChoice | null;
+      bank_choices?: BankChoice[];
       card_plan?: CardPlan;
       outside_declaration_plan?: OutsidePlan;
       outside_declaration_warning?: OutsideWarning;
     }>('bill.release', {
       bill_id: bill.id,
       ...(payElsewhere ? { pay_elsewhere: true } : {}),
+      ...(connectionId && !payElsewhere ? { connection_id: connectionId } : {}),
       send_remittance: sendRemittance,
     })
       .then((p) =>
@@ -141,6 +167,8 @@ export function ReleaseDialog({
           payable: p.result.payable_cents,
           warnings: p.result.warnings,
           plan: p.result.payment_plan ?? null,
+          paysThrough: p.result.pays_through ?? null,
+          choices: p.result.bank_choices ?? [],
           cardPlan: p.result.card_plan ?? null,
           outsidePlan: p.result.outside_declaration_plan ?? null,
           outsideWarning: p.result.outside_declaration_warning ?? null,
@@ -164,7 +192,7 @@ export function ReleaseDialog({
         }
       });
     return () => { current = false; };
-  }, [bill.id, payElsewhere, sendRemittance]);
+  }, [bill.id, payElsewhere, sendRemittance, connectionId]);
 
   async function release() {
     if (state.kind !== 'ready') return;
@@ -172,7 +200,12 @@ export function ReleaseDialog({
     try {
       const r = await run<{ payments?: { status: string }[]; card_plan?: CardPlan }>(
         'bill.release',
-        { bill_id: bill.id, ...(payElsewhere ? { pay_elsewhere: true } : {}), send_remittance: sendRemittance },
+        {
+          bill_id: bill.id,
+          ...(payElsewhere ? { pay_elsewhere: true } : {}),
+          ...(connectionId && !payElsewhere ? { connection_id: connectionId } : {}),
+          send_remittance: sendRemittance,
+        },
         state.token,
       );
       const status = r.result.payments?.[0]?.status;
@@ -299,7 +332,19 @@ export function ReleaseDialog({
                 <MetadataListItem label="Method">
                   {METHOD[state.plan.method] ?? state.plan.method}
                 </MetadataListItem>
-                <MetadataListItem label="From">{state.plan.from_account}</MetadataListItem>
+                <MetadataListItem label="Pays through">
+                  {state.choices.length > 1 ? (
+                    <Selector
+                      label="Pays through"
+                      isLabelHidden
+                      value={state.paysThrough?.connection_id ?? ''}
+                      onChange={(v) => setConnectionId(v || null)}
+                      options={state.choices.map((b) => ({ value: b.connection_id, label: bankLabel(b) }))}
+                    />
+                  ) : (
+                    state.paysThrough ? `${state.paysThrough.provider_name} · ${state.plan.from_account}` : state.plan.from_account
+                  )}
+                </MetadataListItem>
                 <MetadataListItem label="Then">{state.plan.then}</MetadataListItem>
               </MetadataList>
             ) : state.cardPlan ? (

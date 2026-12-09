@@ -60,7 +60,9 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         Ok(n)
     };
 
-    let paying = store::live_paying_connection(&mut cx.tx).await?;
+    // Several paying banks may be live (#242): each proposal is for its
+    // own bank, and replaces only that bank's payee.
+    let paying = store::live_paying_connections(&mut cx.tx).await?;
     let mut payees = Vec::new();
     let open_payees = if cx.can("vendor.accept_payee") {
         store::open_payee_proposals(&mut cx.tx).await?
@@ -74,13 +76,18 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     };
     for p in open_payees {
         let vendor_name = name_of(&mut cx.tx, p.vendor_id).await?;
-        let current = store::active_payee(&mut cx.tx, p.vendor_id).await?;
+        let current = store::active_payee_on(&mut cx.tx, p.vendor_id, p.connection_id).await?;
+        let bank = paying.iter().find(|c| c.id == p.connection_id);
         let mut proposal = super::bank::payee_view(cx, &p, &accepters);
         proposal["change_notice_to"] = json!(super::portal_payee::notice_recipients(cx, &p).await?);
-        payees.push(json!({ "proposal": proposal, "vendor_name": vendor_name, "current": current,
-            "is_current_connection": paying.as_ref().is_some_and(|c| c.id == p.connection_id),
-            "current_is_current_connection": current.as_ref().is_some_and(|p| paying.as_ref().is_some_and(|c| c.id == p.connection_id)),
-        }));
+        payees.push(
+            json!({ "proposal": proposal, "vendor_name": vendor_name, "current": current,
+                "is_current_connection": bank.is_some(),
+                "current_is_current_connection": current.is_some() && bank.is_some(),
+                "bank": bank.map(|c| json!({ "connection_id": c.id, "account_name": c.account_name,
+                                             "provider": c.provider, "is_default": c.is_default })),
+            }),
+        );
     }
     let actionable_payees = payees
         .iter()

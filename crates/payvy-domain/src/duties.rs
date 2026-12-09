@@ -518,6 +518,7 @@ mod tests {
                     payable_by_override: false,
                     declared_paid_outside: None,
                     card_conflict: None,
+                    auto_pay_bank: None,
                     disputed: None,
                     credited: None,
                     payable_cents: self.amount,

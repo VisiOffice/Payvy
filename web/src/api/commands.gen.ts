@@ -661,6 +661,10 @@ export interface VendorInvitePayeeInput {
   vendor_id: string;
   email: string;
   method: "ach" | "check" | "domestic_wire" | "real_time_payment";
+  /**
+   * Which Mercury connection, when several paying banks are live; default: the default bank when it invites
+   */
+  connection_id?: string;
 }
 
 export interface VendorRefreshPayeeInviteInput {
@@ -685,6 +689,9 @@ export interface VendorProposePayeeInput {
    * Why, for the person reviewing it, e.g. where the new details came from
    */
   reason?: string;
+  /**
+   * The paying bank the payee is at; default: the default bank. A vendor has one accepted payee per bank
+   */
   connection_id?: string;
   instrument_id?: string;
   instrument_fingerprint?: string;
@@ -743,6 +750,10 @@ export interface VendorCreateRecipientInput {
   fields?: {
     [k: string]: string | undefined;
   };
+  /**
+   * Which paying bank to create it at; default: the bank the fields are for (Airwallex fields, Mercury numbers), else the default
+   */
+  connection_id?: string;
 }
 
 export interface NachaRecipientCreateInput {
@@ -831,6 +842,15 @@ export interface VendorAcceptPayeeInput {
    * Email the vendor's portal contacts and remittance address that its payment details changed (change_notice_to on the proposal lists them). Defaults to true.
    */
   notify_vendor?: boolean;
+}
+
+export interface VendorSetPreferredBankInput {
+  vendor_id: string;
+  /**
+   * The paying bank, or null for the company's default
+   */
+  connection_id: string | null;
+  reason?: string;
 }
 
 export interface VendorDeclinePayeeInput {
@@ -1254,6 +1274,10 @@ export interface BillReleaseTogetherInput {
    * Set false to not email a remittance for this payment
    */
   send_remittance?: boolean;
+  /**
+   * The paying bank for the whole group, overriding Payvy's choice; every bill must be payable there
+   */
+  connection_id?: string;
 }
 
 export interface BillReleaseInput {
@@ -1266,6 +1290,10 @@ export interface BillReleaseInput {
    * Set false to not email a remittance for this payment
    */
   send_remittance?: boolean;
+  /**
+   * The paying bank to send it through, overriding Payvy's choice (the vendor's preferred bank, else the default, else any bank holding the vendor's accepted payee); must hold the vendor's accepted payee. The preview's bank_choices lists them
+   */
+  connection_id?: string;
 }
 
 export interface BillAutoPayInput {
@@ -1977,7 +2005,7 @@ export interface BankConnectInput {
    */
   account_id?: string;
   /**
-   * Retire the live connection for this same account and start clean; without it, use bank.replace_token to swap a token
+   * Retire the live connection for this same account and start clean (its payees and cards stop applying; other banks are untouched); without it, use bank.replace_token to swap a token
    */
   replace?: boolean;
   /**
@@ -2055,6 +2083,10 @@ export interface BankReplaceTokenInput {
    * Mercury: also change how payments are sent; omit to keep the current way
    */
   mode?: "request" | "direct";
+  /**
+   * Which connection, when several of that bank are live
+   */
+  connection_id?: string;
 }
 
 export interface BankAirwallexWebhookSecretInput {
@@ -2062,12 +2094,24 @@ export interface BankAirwallexWebhookSecretInput {
    * The webhook endpoint secret from Airwallex
    */
   secret: string;
+  /**
+   * Which Airwallex connection, when several are live
+   */
+  connection_id?: string;
 }
 
 export interface BankGetInput {}
 
 export interface BankDisconnectInput {
-  provider?: "mercury" | "rho" | "ramp" | "nacha";
+  provider?: "mercury" | "rho" | "ramp" | "nacha" | "airwallex";
+  /**
+   * The connection to disconnect (bank.get lists them); needed when several paying banks are live
+   */
+  connection_id?: string;
+}
+
+export interface BankSetDefaultInput {
+  connection_id: string;
 }
 
 export interface BankAccountsInput {}
@@ -2100,6 +2144,10 @@ export interface BankRecipientsInput {
    */
   search?: string;
   recipient_id?: string;
+  /**
+   * Which paying bank to list; default: the default bank when it can
+   */
+  connection_id?: string;
 }
 
 export interface BankRecipientFormInput {
@@ -2108,6 +2156,10 @@ export interface BankRecipientFormInput {
    * Default company
    */
   entity_type?: "company" | "personal";
+  /**
+   * Which Airwallex connection; default: the first
+   */
+  connection_id?: string;
 }
 
 export interface PaymentListInput {
@@ -3737,6 +3789,7 @@ export interface CommandInputs {
   "nacha.payment_return": NachaPaymentReturnInput;
   "nacha.batch_cancel": NachaBatchCancelInput;
   "vendor.accept_payee": VendorAcceptPayeeInput;
+  "vendor.set_preferred_bank": VendorSetPreferredBankInput;
   "vendor.decline_payee": VendorDeclinePayeeInput;
   "workflow.get": WorkflowGetInput;
   "workflow.propose": WorkflowProposeInput;
@@ -3850,6 +3903,7 @@ export interface CommandInputs {
   "bank.airwallex_webhook_secret": BankAirwallexWebhookSecretInput;
   "bank.get": BankGetInput;
   "bank.disconnect": BankDisconnectInput;
+  "bank.set_default": BankSetDefaultInput;
   "bank.accounts": BankAccountsInput;
   "bank.transactions": BankTransactionsInput;
   "bank.recipients": BankRecipientsInput;
@@ -4034,7 +4088,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.remove_account": { tier: "routine", personOnly: false, summary: "Remove an account number from a vendor, e.g. one recorded by mistake. Invoices quoting it no longer match this vendor by it." },
   "vendor.invite_payee": { tier: "confirmed", personOnly: true, summary: "Ask Mercury to email this vendor an invitation to supply payment details. Only a person may send it. Preview sends nothing. Completion proposes a payee; a person must still accept it. Uncertain delivery is never automatically retried." },
   "vendor.refresh_payee_invite": { tier: "routine", personOnly: false, summary: "Check a Mercury invitation. Once completed, propose its recipient for the vendor. An invitation a vendor contact started in the vendor portal is accepted at once, as that contact, unless the company requires a person to accept portal bank details. Payvy also checks open invitations itself every few minutes. If delivery was uncertain, a person can recover it by supplying the invitation ID from Mercury; the email and method must match." },
-  "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to: a recipient already set up in the connected bank (see bank.recipients) and a method. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
+  "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to at one paying bank (connection_id, default: the default bank): a recipient already set up in that bank (see bank.recipients) and a method. Accepting it replaces only that bank's payee. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
   "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a payee in the connected bank from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Mercury: name, email, account and routing numbers, address. Airwallex: the fields bank.recipient_form lists for the method and entity_type, as `fields` keyed by path; the preview has Airwallex check them (listing every field it refuses) and creates nothing. The numbers go to the bank and are never stored. Prefer vendor.invite_payee where the bank offers it. An unclear answer is never retried: check the bank's recipients first, and use vendor.propose_payee if it is there." },
   "nacha.recipient_create": { tier: "confirmed", personOnly: true, summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log." },
   "nacha.batch_create": { tier: "confirmed", personOnly: true, summary: "Export 1 to 500 approved bills into a standard 94-character NACHA .ach file for upload to your bank's commercial portal. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY and a live NACHA connection. Preview validates every bill via the shared release checks and flags first-time or recently accepted vendor bank details without writing a batch or consuming a daily File ID Modifier." },
@@ -4044,7 +4098,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "nacha.batch_mark_paid": { tier: "confirmed", personOnly: true, summary: "Record bank settlement for the remaining exported payments in a NACHA batch, marking those bills paid and queuing remittance advice for opted-in vendors. Refused if the .ach file has never been downloaded. Only a person with Pay permission may run it." },
   "nacha.payment_return": { tier: "confirmed", personOnly: true, summary: "Record an ACH return or bank rejection on a single payment in a NACHA batch (works while exported before settlement or after marked sent), reopening only that bill. Only a person with Pay permission may run it." },
   "nacha.batch_cancel": { tier: "confirmed", personOnly: true, summary: "Cancel an exported NACHA batch while all its payments are still exported, reopening every included bill. If the file was downloaded at least once, commit requires confirmed_not_uploaded: true to avoid paying twice. Only a person with Pay permission may run it." },
-  "vendor.accept_payee": { tier: "routine", personOnly: true, summary: "Accept a payee proposal: this vendor's bills are paid to it from now on. Check the destination with the vendor first; changed bank details are the most common way AP fraud happens." },
+  "vendor.accept_payee": { tier: "routine", personOnly: true, summary: "Accept a payee proposal: this vendor's bills paid through that proposal's bank go to it from now on (its payees at other banks stay). Check the destination with the vendor first; changed bank details are the most common way AP fraud happens." },
+  "vendor.set_preferred_bank": { tier: "routine", personOnly: true, summary: "Choose the paying bank this vendor is paid through (connection_id, a live bank that can send payments), or null to use the company's default. Release pays through it when the vendor has an accepted payee there and offers the others; auto-pay uses it, else the default, and never another bank. Setting the current value again is an error." },
   "vendor.decline_payee": { tier: "routine", personOnly: true, summary: "Decline a payee proposal." },
   "workflow.get": { tier: "read", personOnly: false, summary: "The workflow a vendor's bills follow (or, without vendor_id, the organization default): its steps, a Mermaid chart, where it comes from, and open proposals." },
   "workflow.propose": { tier: "routine", personOnly: false, summary: "Propose a workflow for a vendor, or without vendor_id for the organization default. Nothing changes until a person accepts it with workflow.accept. Steps run in order and the last is the only pay step. Bills already received keep the workflow they arrived under." },
@@ -4074,9 +4129,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bill.approve": { tier: "routine", personOnly: true, summary: "Approve a bill at its current approval step. You must be one of that step's approvers. One person gives a bill one approval, so you can't approve a second step, or a step a later one needs you for; and when approval_rules has submitter_cannot_approve on, whoever entered the bill or uploaded its document can't approve it. A refusal says who else can. bill.get shows it in approval before you try." },
   "bill.reject": { tier: "routine", personOnly: true, summary: "Reject a bill: it will not be paid. Final. The reason is internal and is never shown to the vendor." },
   "bill.signal": { tier: "routine", personOnly: false, summary: "Report that something outside Payvy happened for a bill, e.g. customer_funded when the customer has paid for this cost. A workflow's wait_for step waits for its signal. Name the bill by bill_id or by the external_ref it was created with." },
-  "bill.release_together": { tier: "confirmed", personOnly: true, summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it, and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group." },
-  "bill.release": { tier: "confirmed", personOnly: true, summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent. Preview first; commit with the returned token." },
-  "bill.auto_pay": { tier: "routine", personOnly: false, summary: "Pay a bill whose workflow pays automatically (status ready_to_pay) through the connected Mercury account, to the vendor's accepted payee. Payvy does this on its own within a minute of the bill getting there; run it to pay one now. A bill over the auto-pay limit (auto_pay.limits) is never paid this way; it waits for a person to release it. If the payment doesn't go, the bill waits for a person to release it and is never retried automatically." },
+  "bill.release_together": { tier: "confirmed", personOnly: true, summary: "Release 2 to 50 bills of one vendor as ONE bank payment for the sum of their payable amounts. Person only, confirmed tier: preview shows one payment and the bills in it and which bank pays (one bank for the whole group: a group is never split across banks), and the token is bound to the exact set of bills (order doesn't matter). All or nothing: every bill must be releasable through the bank by this person right now, with no card on file, no outside-payment declaration in play, and no live payment. Automatic payments never group." },
+  "bill.release": { tier: "confirmed", personOnly: true, summary: "Release a bill for payment at its pay step. With a bank connected, this sends the payment through it to the vendor's accepted payee; the preview shows exactly what will be sent, which bank pays (pays_through: the vendor's preferred bank, else the company's default, else any bank holding its accepted payee) and the other banks it could go through (bank_choices); pass connection_id to choose another. Preview first; commit with the returned token." },
+  "bill.auto_pay": { tier: "routine", personOnly: false, summary: "Pay a bill whose workflow pays automatically (status ready_to_pay) through the vendor's preferred bank, else the company's default bank, to the vendor's accepted payee there; it never switches to another bank (a bill whose payee is only at another bank waits for a person). Payvy does this on its own within a minute of the bill getting there; run it to pay one now. A bill over the auto-pay limit (auto_pay.limits) is never paid this way; it waits for a person to release it. If the payment doesn't go, the bill waits for a person to release it and is never retried automatically." },
   "bill.mark_paid": { tier: "confirmed", personOnly: false, summary: "Record that a released or ready bill was paid outside Payvy (a check, a payment made in the bank's own app). Payments sent through the connected bank are recorded on their own. Preview first; commit with the returned token." },
   "bill.void": { tier: "confirmed", personOnly: true, summary: "Void a bill entered by mistake. It no longer counts for duplicate detection. Preview first; commit with the returned token." },
   "auto_pay.limits": { tier: "read", personOnly: false, summary: "The ceiling on automatic payments: the company's limit (the $5,000.00 default until a person sets one) and each vendor's own limit, which overrides the company's in either direction. A bill over the limit in force (the vendor's if set, else the company's) never pays automatically: it waits for a person to release it, whatever its workflow says." },
@@ -4153,11 +4208,12 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.activate": { tier: "confirmed", personOnly: true, summary: "Select a staged Ramp connection for setup and payee mapping, explicitly replacing the current paying bank. Preview and confirm the exact account fingerprint and previous connection ID (null if none). Ramp sending and auto-pay remain disabled." },
   "bank.maintain": { tier: "routine", personOnly: false, summary: "Check or renew an existing Ramp grant when due. The background worker uses this command. It cannot authorize or activate connections, accept payees or send payments. Failures persist a bounded retry schedule or require reconnection. Preview sends nothing." },
   "bank.renew": { tier: "routine", personOnly: true, summary: "Check a live Ramp connection and renew access when needed. A person can resume checks paused after repeated temporary failures, once cooldown permits. Rejected grants require reconnecting. Preview sends nothing." },
-  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Airwallex pays bills from the company's USD wallet via client_id and api_key (scopes: Balances Read, Financial Transactions Read, Beneficiaries Read, Transfers Write), and also answers bank.accounts and bank.transactions. Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
+  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Airwallex pays bills from the company's USD wallet via client_id and api_key (scopes: Balances Read, Financial Transactions Read, Beneficiaries Read, Transfers Write), and also answers bank.accounts and bank.transactions. Rho is read-only via API token and never replaces the paying bank. A company may connect several paying banks: a new one is added beside the others (the first becomes the default; bank.set_default changes it), and only connecting the same account again replaces its connection. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
   "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token (token) or Airwallex connection's key (client_id and api_key) with a new one, on the same connection: accepted payees and cards on file keep applying, and Mercury's webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
   "bank.airwallex_webhook_secret": { tier: "routine", personOnly: true, summary: "Set (or replace) the Airwallex webhook endpoint secret on the live Airwallex connection, from Airwallex's Developer > Webhooks page for the URL Settings > Bank shows. The secret is sealed and never shown again; bank.get reports only when the last verified event arrived. Setting the same secret again is an error." },
-  "bank.get": { tier: "read", personOnly: false, summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
-  "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank (the paying one by default, or provider rho for the read-only one). No new payments are sent through a disconnected paying bank; ones already sent are still tracked." },
+  "bank.get": { tier: "read", personOnly: false, summary: "Every live connection with its capabilities (pay, read_only, setup); paying lists the paying banks, default first (is_default), and connection is the default one. Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
+  "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank: one by connection_id, or the only live paying one (of provider, when named), or provider rho for the read-only one. No new payments are sent through a disconnected paying bank; ones already sent are still tracked. Only its own payees and cards stop applying, and vendors that preferred it go back to the default; other banks are untouched. Disconnecting the default leaves a sole remaining paying bank as the default, else none until bank.set_default." },
+  "bank.set_default": { tier: "routine", personOnly: true, summary: "Make a live paying bank the company's default: vendors without a preferred bank are paid through it, by release and by auto-pay. Payments already sent keep their bank. Setting the current default again is an error." },
   "bank.accounts": { tier: "read", personOnly: false, summary: "Accounts with balances in cents: the paying Airwallex connection's wallets (one per currency), or else the read-only Rho connection's accounts. Empty object input; refuses when neither is live." },
   "bank.transactions": { tier: "read", personOnly: false, summary: "Transactions from the paying Airwallex connection, or else the read-only Rho connection: signed amounts in cents (negative is money out), counterparty, status and posted time. Filter by account, date and search text." },
   "bank.recipients": { tier: "read", personOnly: false, summary: "Discover existing bank payees. Airwallex lists its saved beneficiaries (display and fingerprint, never an account number; the rail belongs to the beneficiary). Ramp lists vendors first; pass recipient_id to list specific ACH instruments, masked destinations and fingerprints for vendor.propose_payee. Never guess an instrument or enter bank numbers here." },

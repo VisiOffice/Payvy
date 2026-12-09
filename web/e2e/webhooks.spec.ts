@@ -37,7 +37,7 @@ test('an admin adds a webhook and a signed delivery names the bill events', asyn
   try {
     // A vendor and a payee, so a bill can be released and events flow.
     const v = await vendor('Webhook E2E Vendor');
-    await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+    await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
     const proposal = await agent<{ proposal: { id: string } }>('vendor.propose_payee', {
       vendor_id: v, recipient_id: 'recipient-1', method: 'ach',
     });

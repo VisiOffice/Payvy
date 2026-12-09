@@ -146,7 +146,10 @@ pub async fn issue(cx: &mut Cx<'_>, input: Issue) -> Result<Value, CommandError>
         .map_err(anyhow::Error::from)?;
     store::cards::funding::lock_mode_change(&mut cx.tx, cx.org).await?;
     lock(cx).await?;
-    if mercury_connection(cx).await?.id != c.id {
+    if store::live_paying_connection_by_id(&mut cx.tx, c.id)
+        .await?
+        .is_none()
+    {
         return Err(CommandError::Conflict(
             "The Mercury connection changed before issuance".into(),
         ));

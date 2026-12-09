@@ -243,7 +243,9 @@ pub async fn authorization(cx: &mut Cx<'_>, input: Authorization) -> Result<Valu
     let a = stage(cx, input.authorization_id).await?;
     let client = stage_credentials(cx, &a)?.client(cx)?;
     let (business, choices) = choices(&client).await?;
-    let previous = store::live_paying_connection(&mut cx.tx).await?;
+    // A new Ramp grant replaces the live Ramp connection, if any; other
+    // banks stay beside it (#242).
+    let previous = store::live_paying_of_provider(&mut cx.tx, "ramp").await?;
     Ok(
         json!({"authorization_id":a.id,"environment":a.environment,"business":business,"choices":choices,"replacing":previous,"expires_at":a.expires_at,"payments_enabled":false}),
     )
@@ -278,7 +280,7 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
         .ok_or_else(|| {
             conflict("Ramp funding details changed or this account is ineligible; choose again")
         })?;
-    let previous = store::live_paying_connection(&mut cx.tx).await?;
+    let previous = store::live_paying_of_provider(&mut cx.tx, "ramp").await?;
     if previous.as_ref().map(|c| c.id) != input.replacing_connection_id {
         return Err(conflict(
             "The current bank connection changed; review the replacement again",
@@ -286,8 +288,15 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
     }
     let id = Uuid::new_v4();
     let sealed = credentials.seal(cx, &bank_purpose(id))?;
-    super::bank::ensure_card_limits_can_disconnect(cx).await?;
-    store::retire_paying_connection(&mut cx.tx, cx.now, &cx.actor.name).await?;
+    let replaced = match &previous {
+        Some(old) => {
+            super::bank::ensure_card_limits_can_disconnect(cx, old).await?;
+            let (_, cleared) =
+                store::retire_connection(&mut cx.tx, old.id, cx.now, &cx.actor.name).await?;
+            cleared
+        }
+        None => Vec::new(),
+    };
     let account_name = format!(
         "{} · {} {}",
         selected["entity_name"].as_str().unwrap_or(""),
@@ -324,9 +333,10 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
     if let Some(old) = &previous {
         super::bank::remove_webhook(cx, old).await;
     }
-    cx.emit("bank.connected",id,json!({"provider":"ramp","connection_id":id,"details":selected,"replaced":input.replacing_connection_id,"payments_enabled":false})).await?;
+    let c = store::get_connection(&mut cx.tx, id).await?.unwrap_or(c);
+    cx.emit("bank.connected",id,json!({"provider":"ramp","connection_id":id,"details":selected,"replaced":input.replacing_connection_id,"preferred_cleared_for":replaced,"is_default":c.is_default,"payments_enabled":false})).await?;
     Ok(
-        json!({"connection":c,"details":selected,"replacing":previous,"payments_enabled":false,"note":"Ramp is selected for setup and payee mapping. Sending and auto-pay are disabled. Existing payees must be mapped again for this connection."}),
+        json!({"connection":c,"details":selected,"replacing":previous,"payments_enabled":false,"note":"Ramp is connected for setup and payee mapping, beside any other banks. Sending and auto-pay through Ramp are disabled. Payees of a replaced Ramp connection must be mapped again for this one."}),
     )
 }
 

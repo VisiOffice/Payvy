@@ -187,6 +187,8 @@ interface GroupPreview {
   warnings?: CreditWarning[];
   error?: string;
   total?: number;
+  /** The one bank the combined payment goes through, when several pay (#242). */
+  bank?: string;
 }
 
 function VendorReleaseReview({ rows, members, onePayment, onChange, groupPreview, onLeave }: {
@@ -239,7 +241,7 @@ function VendorReleaseReview({ rows, members, onePayment, onChange, groupPreview
             value={onePayment ? 'one' : 'separate'}
             onChange={(v) => onChange(v === 'one')}
             options={[
-              { value: 'one', label: `One payment of ${money(total)}` },
+              { value: 'one', label: `One payment of ${money(total)}${groupPreview?.bank ? ` through ${groupPreview.bank}` : ''}` },
               { value: 'separate', label: 'Separate payments' },
             ]}
           />
@@ -307,10 +309,14 @@ function BulkReleaseDialog({ bills: picked, onClose, onDone }: { bills: Listed[]
         if (ids.length < 2) continue;
         let group: GroupPreview;
         try {
-          const p = await preview<{ payment: Plan; warnings?: CreditWarning[] }>('bill.release_together', {
+          const p = await preview<{ payment: Plan; warnings?: CreditWarning[]; pays_through?: { provider_name: string; account_name: string } | null; bank_choices?: unknown[] }>('bill.release_together', {
             bill_ids: ids as [string, string, ...string[]], send_remittance: sendRemittance,
           });
-          group = { token: p.confirm_token, warnings: p.result.warnings, total: p.result.payment.amount_cents };
+          const through = p.result.pays_through;
+          group = {
+            token: p.confirm_token, warnings: p.result.warnings, total: p.result.payment.amount_cents,
+            bank: through && (p.result.bank_choices?.length ?? 0) > 1 ? `${through.provider_name} · ${through.account_name}` : undefined,
+          };
         } catch (e) {
           group = { error: e instanceof Error ? e.message : String(e) };
         }

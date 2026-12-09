@@ -39,7 +39,7 @@ pub(super) fn plan_for(
     payable_cents: payvy_domain::Cents,
 ) -> Value {
     json!({
-        "bank": c.provider, "from_account": c.account_name, "mode": c.mode,
+        "bank": c.provider, "connection_id": c.id, "from_account": c.account_name, "mode": c.mode,
         "to": p.recipient_name, "destination": p.destination, "method": p.method,
         "amount_cents": payable_cents,
         "then": match Provider::of(c) {

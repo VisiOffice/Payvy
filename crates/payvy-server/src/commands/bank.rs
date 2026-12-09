@@ -123,14 +123,70 @@ pub(super) fn mercury(
     Ok(Mercury::new(base, &token)?)
 }
 
-pub(super) async fn live(cx: &mut Cx<'_>) -> Result<BankConnection, CommandError> {
-    store::live_paying_connection(&mut cx.tx)
+fn none_connected() -> CommandError {
+    CommandError::Conflict(
+        "no paying bank is connected; a person connects one with bank.connect".into(),
+    )
+}
+
+/// A live paying connection by id: the one a command or a stored row
+/// (a payee, an invitation, a card) names.
+pub(super) async fn live_by_id(cx: &mut Cx<'_>, id: Uuid) -> Result<BankConnection, CommandError> {
+    store::live_paying_connection_by_id(&mut cx.tx, id)
         .await?
         .ok_or_else(|| {
             CommandError::Conflict(
-                "no paying bank is connected; a person connects one with bank.connect".into(),
+                "that bank connection is disconnected or isn't a paying bank; bank.get lists the live ones".into(),
             )
         })
+}
+
+/// The paying connection a command that needs `what` uses (#242): the one
+/// it names, else the default when it can, else the oldest that can. With
+/// none that can, the "not supported by <bank>" refusal of the default (or
+/// the only one), as with a single bank.
+pub(super) async fn pick(
+    cx: &mut Cx<'_>,
+    named: Option<Uuid>,
+    what: Capability,
+) -> Result<BankConnection, CommandError> {
+    if let Some(id) = named {
+        let c = live_by_id(cx, id).await?;
+        provider::require(&c, what)?;
+        return Ok(c);
+    }
+    let all = store::live_paying_connections(&mut cx.tx).await?;
+    let Some(first) = all.first().cloned() else {
+        return Err(none_connected());
+    };
+    for c in all {
+        if Provider::of(&c)?.can(what) {
+            return Ok(c);
+        }
+    }
+    provider::require(&first, what)?;
+    Ok(first)
+}
+
+/// [`pick`], but when no connection is named and a live connection of
+/// `kind` can do `what`, that one: the input's shape says which bank it is
+/// for (Airwallex form fields, a Mercury token).
+pub(super) async fn pick_kind(
+    cx: &mut Cx<'_>,
+    named: Option<Uuid>,
+    what: Capability,
+    kind: Option<Provider>,
+) -> Result<BankConnection, CommandError> {
+    if named.is_none()
+        && let Some(kind) = kind
+    {
+        for c in store::live_paying_connections(&mut cx.tx).await? {
+            if Provider::of(&c)? == kind && kind.can(what) {
+                return Ok(c);
+            }
+        }
+    }
+    pick(cx, named, what).await
 }
 
 /// A Rho client for this connection, with its token unsealed, for
@@ -169,14 +225,14 @@ async fn live_read_only(cx: &mut Cx<'_>, p: Provider) -> Result<BankConnection, 
         })
 }
 
-/// The connection that answers `what`: the paying bank when it can
-/// (Airwallex reads its own wallet), otherwise a live read-only one
-/// beside it.
+/// The connection that answers `what`: a paying bank when one can
+/// (Airwallex reads its own wallet; the default first), otherwise a live
+/// read-only one beside them.
 async fn live_reader(cx: &mut Cx<'_>, what: Capability) -> Result<BankConnection, CommandError> {
-    if let Some(c) = store::live_paying_connection(&mut cx.tx).await?
-        && Provider::of(&c)?.can(what)
-    {
-        return Ok(c);
+    for c in store::live_paying_connections(&mut cx.tx).await? {
+        if Provider::of(&c)?.can(what) {
+            return Ok(c);
+        }
     }
     let mut readers = Provider::ALL
         .into_iter()
@@ -316,9 +372,13 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
         "how_it_works": "Rho is read-only in Payvy: it shows accounts, balances and transactions (bank.accounts, bank.transactions). It cannot pay bills — releases still go through a paying bank such as Mercury." }))
 }
 
-pub(super) async fn ensure_card_limits_can_disconnect(cx: &mut Cx<'_>) -> Result<(), CommandError> {
-    if let Some(c) = store::live_paying_connection(&mut cx.tx).await?
-        && Provider::of(&c)?.can(Capability::Cards)
+/// Refuses to retire `c` while it manages a funded or unconfirmed card
+/// limit. Only that connection's cards count.
+pub(super) async fn ensure_card_limits_can_disconnect(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+) -> Result<(), CommandError> {
+    if Provider::of(c)?.can(Capability::Cards)
         && store::cards::funding::needs_connection(&mut cx.tx, c.id).await?
     {
         return Err(CommandError::Conflict("This connection is managing a funded or unconfirmed card limit. Settle the release, reconcile the card, or confirm a return to bank-managed funding before disconnecting.".into()));
@@ -326,14 +386,42 @@ pub(super) async fn ensure_card_limits_can_disconnect(cx: &mut Cx<'_>) -> Result
     Ok(())
 }
 
+/// What re-connecting the same account detaches: its accepted payees and
+/// cards on file (they belong to the old row). Refuses while one of its
+/// cards manages a funded limit.
+pub(super) async fn detaches(
+    cx: &mut Cx<'_>,
+    prev: &BankConnection,
+) -> Result<Value, CommandError> {
+    ensure_card_limits_can_disconnect(cx, prev).await?;
+    let (payees, cards) = store::connection_dependents(&mut cx.tx, prev.id).await?;
+    Ok(
+        json!({ "connection_id": prev.id, "accepted_payees": payees, "cards_on_file": cards,
+               "note": "retiring this connection stops its payees and cards applying; bank.replace_token keeps them. Other banks' payees are untouched" }),
+    )
+}
+
+/// Retires `old`, the connection a re-connect of the same account
+/// replaces, and removes its webhook. What it did, for the event: the old
+/// id, and the vendors whose preferred bank it was (now cleared).
+pub(super) async fn retire_replaced(
+    cx: &mut Cx<'_>,
+    old: &BankConnection,
+) -> Result<Value, CommandError> {
+    let (_, cleared) = store::retire_connection(&mut cx.tx, old.id, cx.now, &cx.actor.name).await?;
+    remove_webhook(cx, old).await;
+    Ok(
+        json!({ "connection_id": old.id, "was_default": old.is_default,
+               "preferred_cleared_for": cleared }),
+    )
+}
+
 pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
     let provider = Provider::parse(&input.provider);
-    // A read-only connection never replaces the paying bank; anything
-    // else (an unknown name too, before it is refused) would.
-    if !provider.is_some_and(Provider::read_only) {
-        ensure_card_limits_can_disconnect(cx).await?;
-    }
+    // Connecting another bank adds it beside the others (#242); only
+    // re-connecting the same account replaces a connection, and each
+    // provider's connect checks that one's card limits before retiring it.
     if provider == Some(Provider::Nacha) {
         if input.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             return Err(CommandError::Invalid(
@@ -440,32 +528,31 @@ async fn connect_mercury(cx: &mut Cx<'_>, input: Connect) -> Result<Value, Comma
             )));
         }
     };
-    let previous = store::live_paying_connection(&mut cx.tx).await?;
-    let same_account = previous.as_ref().is_some_and(|prev| {
-        Provider::of(prev).ok() == Some(Provider::Mercury)
-            && prev.environment == environment
-            && prev.account_id == account.id
-    });
-    if same_account && !input.replace {
+    // Another bank, or another Mercury account, is added beside the live
+    // ones (#242). Only this same account again replaces its connection.
+    let previous = store::live_paying_for_account(
+        &mut cx.tx,
+        Provider::Mercury.as_str(),
+        &environment,
+        &account.id,
+    )
+    .await?;
+    if previous.is_some() && !input.replace {
         return Err(CommandError::Conflict(format!(
             "{} is already connected. To swap its token for a new one without detaching its payees and cards, use bank.replace_token; pass replace: true only to retire this connection and start clean",
             account.name
         )));
     }
     let detaches = match &previous {
-        Some(prev) => {
-            let (payees, cards) = store::connection_dependents(&mut cx.tx, prev.id).await?;
-            Some(json!({ "accepted_payees": payees, "cards_on_file": cards,
-                         "note": "retiring this connection stops those payees and cards applying; bank.replace_token keeps them" }))
-        }
+        Some(prev) => Some(detaches(cx, prev).await?),
         None => None,
     };
     let id = Uuid::new_v4();
     let sealed = bank.sealer.seal(cx.org, &sealed_as(id), token)?;
-    let replaced = store::retire_paying_connection(&mut cx.tx, cx.now, &cx.actor.name).await?;
-    if let Some(old) = &previous {
-        remove_webhook(cx, old).await;
-    }
+    let replaced = match &previous {
+        Some(old) => retire_replaced(cx, old).await?,
+        None => json!(null),
+    };
     let c = store::insert_connection(
         &mut cx.tx,
         cx.org,
@@ -486,7 +573,9 @@ async fn connect_mercury(cx: &mut Cx<'_>, input: Connect) -> Result<Value, Comma
         "bank.connected",
         c.id,
         json!({ "connection_id": c.id, "provider": "mercury", "environment": environment,
-                "mode": mode.as_str(), "account_name": account.name, "replaced_previous": replaced }),
+                "mode": mode.as_str(), "account_name": account.name,
+                "replaced_previous": !replaced.is_null(), "replaced": replaced,
+                "is_default": c.is_default }),
     )
     .await?;
     let updates = if cx.preview {
@@ -503,11 +592,21 @@ async fn connect_mercury(cx: &mut Cx<'_>, input: Connect) -> Result<Value, Comma
             "Mercury sends payments as soon as a person releases them in Payvy. The token must allow this server's IP address."
         }
     };
-    let mut out = json!({ "connection": c, "how_payments_work": how, "payment_updates": updates });
+    let mut out = json!({ "connection": c, "how_payments_work": how, "payment_updates": updates,
+                          "default": default_note(&c) });
     if let Some(d) = detaches {
         out["detaches"] = d;
     }
     Ok(out)
+}
+
+/// What a new paying connection means for the default bank.
+pub(super) fn default_note(c: &BankConnection) -> &'static str {
+    if c.is_default {
+        "This is the default paying bank: vendors without a preferred bank are paid through it."
+    } else {
+        "Added beside the company's other paying banks; the default stays as it was. Make this one the default with bank.set_default, or set a vendor's preferred bank with vendor.set_preferred_bank."
+    }
 }
 
 #[derive(Deserialize)]
@@ -520,6 +619,42 @@ pub struct ReplaceToken {
     api_key: Option<String>,
     /// Change how payments are sent (request/direct) with the token.
     mode: Option<String>,
+    /// Which connection, when several could take this credential.
+    connection_id: Option<Uuid>,
+}
+
+/// The connection a new credential is for: the one named, else the only
+/// live connection of the bank whose kind of credential was given (a token
+/// is Mercury's, a client ID and key Airwallex's), else the usual pick.
+async fn token_target(
+    cx: &mut Cx<'_>,
+    input: &ReplaceToken,
+) -> Result<BankConnection, CommandError> {
+    if input.connection_id.is_some() {
+        return pick(cx, input.connection_id, Capability::ReplaceToken).await;
+    }
+    let kind = if input.token.is_some() {
+        Some(Provider::Mercury)
+    } else if input.client_id.is_some() || input.api_key.is_some() {
+        Some(Provider::Airwallex)
+    } else {
+        None
+    };
+    let mut of_kind = Vec::new();
+    for c in store::live_paying_connections(&mut cx.tx).await? {
+        if Some(Provider::of(&c)?) == kind {
+            of_kind.push(c);
+        }
+    }
+    match of_kind.len() {
+        0 => pick(cx, None, Capability::ReplaceToken).await,
+        1 => Ok(of_kind.remove(0)),
+        _ => Err(CommandError::Invalid(format!(
+            "{} {} accounts are connected; say which with connection_id",
+            of_kind.len(),
+            kind.map(Provider::name).unwrap_or_default()
+        ))),
+    }
 }
 
 /// Swap the live paying connection's Mercury token for a new one, on
@@ -530,13 +665,7 @@ pub struct ReplaceToken {
 pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
     let bank = cx.bank()?;
-    let current = store::live_paying_connection(&mut cx.tx)
-        .await?
-        .ok_or_else(|| {
-            CommandError::Conflict(
-                "no paying bank is connected; connect one with bank.connect".into(),
-            )
-        })?;
+    let current = token_target(cx, &input).await?;
     match provider::require(&current, Capability::ReplaceToken)? {
         Provider::Mercury => {}
         Provider::Airwallex => {
@@ -637,6 +766,8 @@ pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value
 #[serde(deny_unknown_fields)]
 pub struct AirwallexWebhookSecret {
     secret: Option<String>,
+    /// Which Airwallex connection, when several are live.
+    connection_id: Option<Uuid>,
 }
 
 pub async fn airwallex_webhook_secret(
@@ -644,7 +775,15 @@ pub async fn airwallex_webhook_secret(
     input: AirwallexWebhookSecret,
 ) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
-    let c = live(cx).await?;
+    let c = match input.connection_id {
+        Some(id) => live_by_id(cx, id).await?,
+        None => {
+            match store::live_paying_of_provider(&mut cx.tx, Provider::Airwallex.as_str()).await? {
+                Some(c) => c,
+                None => pick(cx, None, Capability::Webhooks).await?,
+            }
+        }
+    };
     match Provider::of(&c)? {
         Provider::Airwallex => {}
         p @ (Provider::Mercury | Provider::Rho | Provider::Ramp | Provider::Nacha) => {
@@ -658,13 +797,13 @@ pub async fn airwallex_webhook_secret(
 }
 
 pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
-    let paying = store::live_paying_connection(&mut cx.tx).await?;
     let all = store::live_connections(&mut cx.tx).await?;
     let mut connections = Vec::new();
     for c in &all {
         let mut v = serde_json::to_value(c).map_err(anyhow::Error::from)?;
         let p = Provider::of(c)?;
         v["capability"] = json!(p.label());
+        v["provider_name"] = json!(p.name());
         match p {
             Provider::Ramp => v["health"] = super::ramp_health::get(cx, c).await?,
             Provider::Nacha => {
@@ -677,16 +816,23 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
         connections.push(v);
     }
-    let paying = paying.and_then(|c| {
-        connections
-            .iter()
-            .find(|v| v["id"] == c.id.to_string())
-            .cloned()
-    });
+    // Every live paying connection, the default first (#242).
+    let paying_ids: Vec<String> = store::live_paying_connections(&mut cx.tx)
+        .await?
+        .iter()
+        .map(|c| c.id.to_string())
+        .collect();
+    let paying: Vec<Value> = paying_ids
+        .iter()
+        .filter_map(|id| connections.iter().find(|v| v["id"] == *id).cloned())
+        .collect();
+    let default = paying.iter().find(|v| v["is_default"] == true).cloned();
 
     let bank = cx.bank().ok();
     Ok(json!({
-        "connection": paying,
+        // The default paying connection (kept under its old name).
+        "connection": default,
+        "paying": paying,
         "connections": connections,
         "ramp_available": bank.is_some_and(|b| b.ramp.is_some()),
         "nacha_available": cx.nacha_vault().is_ok(),
@@ -694,46 +840,120 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetDefault {
+    connection_id: Uuid,
+}
+
+/// `bank.set_default`: which paying bank pays a vendor that has no
+/// preferred bank (and auto-pays it). Person-only, Admin.
+pub async fn set_default(cx: &mut Cx<'_>, input: SetDefault) -> Result<Value, CommandError> {
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    let c = live_by_id(cx, input.connection_id).await?;
+    let before = store::default_paying_connection(&mut cx.tx).await?;
+    if !store::set_default_connection(&mut cx.tx, c.id).await? {
+        return Err(CommandError::Conflict(format!(
+            "{} is already the default paying bank",
+            c.account_name
+        )));
+    }
+    cx.emit(
+        "bank.default_set",
+        c.id,
+        json!({ "connection_id": c.id, "provider": c.provider, "account_name": c.account_name,
+                "previous": before.as_ref().map(|b| json!({ "connection_id": b.id, "account_name": b.account_name })) }),
+    )
+    .await?;
+    let c = store::get_connection(&mut cx.tx, c.id).await?.unwrap_or(c);
+    Ok(json!({ "connection": c,
+               "note": "Vendors without a preferred bank are paid through this one from now on, by release and by auto-pay. Payments already sent keep their bank." }))
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct Disconnect {
     provider: Option<String>,
+    /// Which connection; needed when several paying banks are live.
+    connection_id: Option<Uuid>,
 }
 
 pub async fn disconnect(cx: &mut Cx<'_>, input: Disconnect) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
     let named = input.provider.as_deref().map(Provider::parse);
-    let c = match named {
-        None => live(cx).await?,
-        Some(Some(p)) if p.read_only() => live_read_only(cx, p).await?,
-        Some(p) => {
-            let paying = live(cx).await?;
-            if p != Some(Provider::of(&paying)?) {
+    let c = match (input.connection_id, named) {
+        (Some(id), _) => {
+            let c = match store::get_connection(&mut cx.tx, id).await? {
+                Some(c) if c.retired_at.is_none() => c,
+                _ => return Err(CommandError::NotFound("live bank connection")),
+            };
+            if named.is_some_and(|p| p != Provider::of(&c).ok()) {
                 return Err(CommandError::NotFound("live bank connection"));
             }
-            paying
+            c
+        }
+        (None, Some(Some(p))) if p.read_only() => live_read_only(cx, p).await?,
+        (None, named) => {
+            // Without an id, the one live paying connection (of that
+            // provider, when named). Several: say which.
+            let mut found = Vec::new();
+            for c in store::live_paying_connections(&mut cx.tx).await? {
+                if named.is_none_or(|p| p == Provider::of(&c).ok()) {
+                    found.push(c);
+                }
+            }
+            match found.len() {
+                0 if named.is_some() => {
+                    return Err(CommandError::NotFound("live bank connection"));
+                }
+                0 => return Err(none_connected()),
+                1 => found.remove(0),
+                _ => {
+                    return Err(CommandError::Invalid(
+                        "several paying banks are connected; say which with connection_id".into(),
+                    ));
+                }
+            }
         }
     };
     let p = Provider::of(&c)?;
-    if p.can(Capability::Cards) {
-        ensure_card_limits_can_disconnect(cx).await?;
-    }
-    store::retire_connection_by_id(&mut cx.tx, c.id, cx.now, &cx.actor.name).await?;
+    ensure_card_limits_can_disconnect(cx, &c).await?;
+    let (_, cleared) = store::retire_connection(&mut cx.tx, c.id, cx.now, &cx.actor.name).await?;
     remove_webhook(cx, &c).await;
+    // Only this connection's payees and cards stop applying. A sole
+    // remaining paying bank becomes the default, as it pays everything
+    // anyway; with several left, a person chooses (bank.set_default).
+    let mut promoted = None;
+    if c.is_default {
+        let left = store::live_paying_connections(&mut cx.tx).await?;
+        if let [only] = left.as_slice()
+            && store::set_default_connection(&mut cx.tx, only.id).await?
+        {
+            promoted = Some(json!({ "connection_id": only.id, "account_name": only.account_name }));
+        }
+    }
     cx.emit(
         "bank.disconnected",
         c.id,
-        json!({ "connection_id": c.id, "provider": c.provider, "account_name": c.account_name }),
+        json!({ "connection_id": c.id, "provider": c.provider, "account_name": c.account_name,
+                "was_default": c.is_default, "default_now": promoted,
+                "preferred_cleared_for": cleared }),
     )
     .await?;
+    let remaining = store::live_paying_connections(&mut cx.tx).await?;
+    let note = if p.read_only() {
+        "This read-only connection stops reporting. Nothing about payments changes.".to_owned()
+    } else if c.is_default && promoted.is_none() && !remaining.is_empty() {
+        "No new payments are sent through it; payments already sent are still tracked until they finish. Its payees and cards stop applying; the other banks' don't. There is no default paying bank now: choose one with bank.set_default. Until then automatic payments wait unless the vendor has a preferred bank.".to_owned()
+    } else {
+        "No new payments are sent through it; payments already sent are still tracked until they finish. Its payees and cards stop applying; the other banks' don't.".to_owned()
+    };
     Ok(json!({
         "disconnected": c.id,
         "provider": c.provider,
-        "note": if p.read_only() {
-            "This read-only connection stops reporting. Nothing about payments changes."
-        } else {
-            "No new payments are sent. Payments already sent are still tracked until they finish."
-        },
+        "default_now": promoted,
+        "preferred_cleared_for": cleared,
+        "note": note,
     }))
 }
 
@@ -809,11 +1029,13 @@ pub async fn transactions(cx: &mut Cx<'_>, input: Transactions) -> Result<Value,
 pub struct Recipients {
     search: Option<String>,
     recipient_id: Option<Uuid>,
+    /// Which paying bank to list; default: the default bank when it can.
+    connection_id: Option<Uuid>,
 }
 
 pub async fn recipients(cx: &mut Cx<'_>, input: Recipients) -> Result<Value, CommandError> {
     const WHAT: Capability = Capability::ListPayees;
-    let c = live(cx).await?;
+    let c = pick(cx, input.connection_id, WHAT).await?;
     match provider::require(&c, WHAT)? {
         Provider::Mercury => mercury_recipients(cx, &c, input).await,
         Provider::Ramp => ramp_recipients(cx, &c, input).await,
@@ -877,7 +1099,7 @@ async fn mercury_recipients(
                 .is_none_or(|n| r.name.to_lowercase().contains(n))
         })
         .collect();
-    Ok(json!({ "recipients": found }))
+    Ok(json!({ "connection_id": c.id, "recipients": found }))
 }
 
 // ── Payees ──────────────────────────────────────────────────────────────────
@@ -957,7 +1179,8 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     const WHAT: Capability = Capability::ListPayees;
-    let c = live(cx).await?;
+    // The bank the payee is for: named, else the default when it can (#242).
+    let c = pick(cx, input.connection_id, WHAT).await?;
     match provider::require(&c, WHAT)? {
         Provider::Mercury if method == Method::FedNow => Err(CommandError::Invalid(
             "Mercury doesn't send FedNow; choose ach, check, domestic_wire or real_time_payment"
@@ -1135,6 +1358,9 @@ pub struct CreateRecipient {
     entity_type: Option<String>,
     /// Airwallex: values keyed by the path `bank.recipient_form` gives.
     fields: Option<std::collections::BTreeMap<String, String>>,
+    /// Which paying bank to create it at; default: the default bank when
+    /// it can.
+    connection_id: Option<Uuid>,
 }
 
 /// ABA routing numbers carry a check digit: 3·(d1+d4+d7) + 7·(d2+d5+d8) +
@@ -1162,7 +1388,14 @@ pub async fn create_recipient(
     input: CreateRecipient,
 ) -> Result<Value, CommandError> {
     const WHAT: Capability = Capability::CreatePayees;
-    let c = live(cx).await?;
+    let kind = if input.fields.is_some() || input.entity_type.is_some() {
+        Some(Provider::Airwallex)
+    } else if input.address.is_some() || !input.account_number.is_empty() {
+        Some(Provider::Mercury)
+    } else {
+        None
+    };
+    let c = pick_kind(cx, input.connection_id, WHAT, kind).await?;
     match provider::require(&c, WHAT)? {
         Provider::Mercury => {}
         Provider::Airwallex => {
@@ -1376,6 +1609,7 @@ pub async fn decide_payee(
             "vendor.payee_declined",
             p.vendor_id,
             json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
+                    "connection_id": p.connection_id,
                     "method": p.method, "destination": p.destination, "origin": p.origin(),
                     "replaced": null, "reason": reason }),
         )
@@ -1449,35 +1683,34 @@ pub(crate) async fn accept_proposal(
             (contact.to_owned(), true, false, true)
         }
     };
-    let live = store::live_paying_connection(&mut cx.tx).await?;
-    if live.as_ref().map(|c| c.id) != Some(p.connection_id) {
+    // The proposal's own connection must still be live; accepting it
+    // touches only that bank's payee, never another bank's (#242).
+    let Some(c) = store::live_paying_connection_by_id(&mut cx.tx, p.connection_id).await? else {
         return Err(CommandError::Conflict(
-            "this was proposed for a bank connection that has since been replaced; propose it again".into(),
+            "this was proposed for a bank connection that has since been disconnected or replaced; propose it again".into(),
         ));
-    }
+    };
     // Banks whose payee is a destination Payvy fingerprinted read it
     // again: a change since the proposal needs a new one.
-    // (`live` is the proposal's connection, checked just above.)
-    if let Some(c) = live {
-        match Provider::of(&c)? {
-            Provider::Ramp => {
-                let instrument = p.instrument_id.ok_or_else(|| {
-                    CommandError::Conflict("Propose a specific Ramp account again".into())
-                })?;
-                let vendor = Uuid::parse_str(&p.recipient_id)
-                    .map_err(|_| CommandError::Conflict("Invalid Ramp vendor mapping".into()))?;
-                let details = super::ramp::destination(cx, &c, vendor, instrument).await?;
-                if details["fingerprint"].as_str() != p.instrument_fingerprint.as_deref() {
-                    return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
-                }
+    match Provider::of(&c)? {
+        Provider::Ramp => {
+            let instrument = p.instrument_id.ok_or_else(|| {
+                CommandError::Conflict("Propose a specific Ramp account again".into())
+            })?;
+            let vendor = Uuid::parse_str(&p.recipient_id)
+                .map_err(|_| CommandError::Conflict("Invalid Ramp vendor mapping".into()))?;
+            let details = super::ramp::destination(cx, &c, vendor, instrument).await?;
+            if details["fingerprint"].as_str() != p.instrument_fingerprint.as_deref() {
+                return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
             }
-            Provider::Airwallex => super::airwallex::check_accept(cx, &c, p).await?,
-            Provider::Mercury | Provider::Nacha | Provider::Rho => {}
         }
+        Provider::Airwallex => super::airwallex::check_accept(cx, &c, p).await?,
+        Provider::Mercury | Provider::Nacha | Provider::Rho => {}
     }
-    let previous = store::active_payee(&mut cx.tx, p.vendor_id).await?;
+    let previous = store::active_payee_on(&mut cx.tx, p.vendor_id, c.id).await?;
     store::decide_payee(&mut cx.tx, p.id, p.vendor_id, true, &actor, cx.now).await?;
     let event = json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
+            "connection_id": c.id, "bank": c.account_name,
             "method": p.method, "destination": p.destination, "origin": p.origin(),
             "replaced": previous.as_ref().map(|x| json!({ "recipient_name": x.recipient_name, "method": x.method, "destination": x.destination })),
             "reason": reason, "sole_approver": sole_approver, "notify_vendor": notify,

@@ -479,6 +479,9 @@ pub struct ChangeNotice {
     pub previous_last_four: Option<String>,
     pub new_last_four: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// The bank the changed payee is at (#242).
+    pub connection_id: Uuid,
+    pub bank: String,
 }
 
 pub struct NewChangeNotice<'a> {
@@ -515,9 +518,12 @@ pub async fn insert_change_notice(tx: &mut Tx, n: &NewChangeNotice<'_>) -> anyho
 pub async fn unseen_change_notices(tx: &mut Tx) -> anyhow::Result<Vec<ChangeNotice>> {
     let rows = sqlx::query(
         "SELECT n.id, n.vendor_id, v.name AS vendor_name, n.payee_id, n.changed_by,
-                n.previous_last_four, n.new_last_four, n.created_at
+                n.previous_last_four, n.new_last_four, n.created_at,
+                p.connection_id, c.account_name AS bank
            FROM payee_change_notices n
            JOIN vendors v ON v.id = n.vendor_id AND v.org_id = n.org_id
+           JOIN vendor_payees p ON p.id = n.payee_id
+           JOIN bank_connections c ON c.id = p.connection_id
           WHERE n.seen_at IS NULL
           ORDER BY n.created_at, n.id",
     )
@@ -534,6 +540,8 @@ pub async fn unseen_change_notices(tx: &mut Tx) -> anyhow::Result<Vec<ChangeNoti
             previous_last_four: r.get("previous_last_four"),
             new_last_four: r.get("new_last_four"),
             created_at: r.get("created_at"),
+            connection_id: r.get("connection_id"),
+            bank: r.get("bank"),
         })
         .collect())
 }

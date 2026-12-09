@@ -20,6 +20,7 @@ test('a site keeps its card across periods and shows the invoice that is missing
     provider: 'mercury',
     environment: 'sandbox',
     token: 'fake-mercury-token',
+    replace: true,
   });
   let id = '';
   try {

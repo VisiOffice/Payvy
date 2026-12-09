@@ -31,9 +31,11 @@ export function RampPayee({ vendorId, vendorName, onChanged }: { vendorId: strin
   useEffect(() => {
     let active = true;
     const load = async () => {
-      const b = await run<{ connection: { id: string; provider: string; health?: RampHealthState } | null }>('bank.get', {});
+      type Conn = { id: string; provider: string; health?: RampHealthState };
+      const b = await run<{ connection: Conn | null; paying?: Conn[] }>('bank.get', {});
       if (!active) return;
-      const c = b.result.connection?.provider === 'ramp' ? b.result.connection : null;
+      // Ramp may sit beside other paying banks (#242), not only as the default.
+      const c = (b.result.paying ?? (b.result.connection ? [b.result.connection] : [])).find((x) => x.provider === 'ramp') ?? null;
       if (connectionRef.current !== (c?.id ?? null)) {
         generation.current++;
         setVendors([]); setRecipient(undefined); setDestinations([]); setInstrument(undefined); setSearched(false); setSent(false); setBusy(false);
@@ -50,7 +52,7 @@ export function RampPayee({ vendorId, vendorName, onChanged }: { vendorId: strin
     setDestinations([]); setInstrument(undefined); setSent(false);
     if (!recipient) return;
     setBusy(true); setError(null);
-    run<{ connection_id: string; destinations: Destination[] }>('bank.recipients', { recipient_id: recipient })
+    run<{ connection_id: string; destinations: Destination[] }>('bank.recipients', { recipient_id: recipient, connection_id: connectionRef.current })
       .then(r => {
         if (!active) return;
         if (r.result.connection_id !== connectionRef.current) throw new Error('The bank connection changed. Reload this vendor and choose the account again.');
@@ -73,7 +75,7 @@ export function RampPayee({ vendorId, vendorName, onChanged }: { vendorId: strin
       const request = ++generation.current;
       setBusy(true); setError(null); setRecipient(undefined); setDestinations([]); setInstrument(undefined); setSent(false); setVendors([]); setSearched(false);
       try {
-        const r = await run<{ connection_id: string; vendors: { id: string; name: string }[] }>('bank.recipients', { search: search.trim() });
+        const r = await run<{ connection_id: string; vendors: { id: string; name: string }[] }>('bank.recipients', { search: search.trim(), connection_id: connectionRef.current });
         if (request !== generation.current) return;
         if (r.result.connection_id !== connectionRef.current) throw new Error('The bank connection changed. Reload this vendor and search again.');
         setVendors(r.result.vendors); setSearched(true);

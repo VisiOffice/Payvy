@@ -31,7 +31,7 @@ test('the panel shows five cards and the full table can change the scope of one 
   const settings = await personCommand<{ enabled: boolean }>(page, 'po.settings', {});
   if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: true });
   const v = await vendor('Scoped Card Vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     const poA = await activePo(page, v, 'PO-SCA', '22 Maple Road');
     await activePo(page, v, 'PO-SCB', '17 Birch Road');
@@ -119,7 +119,7 @@ test('the panel shows five cards and the full table can change the scope of one 
 test('replacing the token keeps the accepted payee', async ({ page }) => {
   test.setTimeout(90_000);
   const v = await vendor('Token Swap Vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     const proposal = await agent<{ proposal: { id: string } }>('vendor.propose_payee', {
       vendor_id: v, recipient_id: 'recipient-1', method: 'ach',
@@ -148,7 +148,7 @@ test('an ambiguous bill can be released to pay another way', async ({ page }) =>
   const settings = await personCommand<{ enabled: boolean }>(page, 'po.settings', {});
   if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: true });
   const v = await vendor('Ambiguous Card Vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     const poA = await activePo(page, v, 'PO-AMB-A');
     const poB = await activePo(page, v, 'PO-AMB-B');

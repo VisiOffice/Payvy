@@ -12,7 +12,7 @@ async function personCommand(page: Page, command: string, input: object) {
 
 test('a person enters bank details, sees the sole-approver warning when alone, and accepts', async ({ page }) => {
   const id = await vendor('Typed-in vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     await page.goto(`/vendors/${id}`);
     await page.getByRole('tab', { name: /^Payment/ }).click();
@@ -50,7 +50,7 @@ test('a person enters bank details, sees the sole-approver warning when alone, a
 
 test('choosing a recipient from the bank proposes it and respects the sole-approver warning', async ({ page }) => {
   const id = await vendor('Already-paid vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     await page.goto(`/vendors/${id}`);
     await page.getByRole('tab', { name: /^Payment/ }).click();
@@ -78,7 +78,7 @@ test('choosing a recipient from the bank proposes it and respects the sole-appro
 test('two people: proposer waits for someone else, and the second person accepts', async ({ page, browser }) => {
   test.setTimeout(60_000);
   const id = await vendor('Two-person payee vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   await personCommand(page, 'person.add', {
     email: 'second-releaser@example.com',
     name: 'Sam Releaser',
