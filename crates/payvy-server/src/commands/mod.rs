@@ -38,6 +38,7 @@ mod payee_invites;
 mod payments;
 mod people;
 mod portal_commands;
+pub(crate) mod provider;
 mod purchase_orders;
 mod ramp;
 mod ramp_health;
