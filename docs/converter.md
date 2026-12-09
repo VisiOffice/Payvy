@@ -192,7 +192,7 @@ access, and nothing needs to reach it except the Payvy server.
 - No links to anywhere but the configured storage host. It refuses
   them itself, but callers must only ever sign storage links for it:
   the original's read link and a write link for a temporary key under
-  the calling company's prefix.
+  `converter-temp/`, which carries the calling company's id.
 - No trust in its verdict. The caller (Payvy) reads the PDF back,
   runs it through the normal document check and page count, and
   verifies the size and SHA-256 the verdict reported before filing
@@ -222,7 +222,7 @@ access, and nothing needs to reach it except the Payvy server.
   commit must fail.
 
 The original the service reads is a temporary copy under
-`orgs/{org}/converter-temp/`, never the content-addressed key a
+`converter-temp/{org}/`, never the content-addressed key a
 document row points at, so a file that has not been scanned is
 never at a key a row could reference. Both temporary objects, the
 original and the PDF, are deleted on every outcome; each removal
@@ -231,8 +231,12 @@ Payvy file the original under its own hash. If Payvy is killed between the servi
 uploading the PDF and Payvy deleting it, one temporary object
 can be left behind; the storage layer cannot list objects, so
 Payvy cannot sweep them itself. Put a bucket lifecycle rule on
-the converter-temp prefix (expire objects as soon as the store
-allows, one day at most) to clear those leftovers.
+the prefix `converter-temp/` (expire objects after one day) to
+clear those leftovers. Temporary keys sit under that one
+top-level prefix, apart from every company's documents under
+`orgs/`, precisely so that one rule can cover them: lifecycle
+rules match a key prefix, and a rule on `orgs/` would expire
+documents. Never write such a rule on a broader prefix.
 
 Payvy never reads an unbounded answer back: the PDF is fetched
 with a streaming size cap at the normal document limit (a larger

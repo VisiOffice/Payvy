@@ -120,7 +120,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   declares the wordprocessing or spreadsheet main part, again from the bytes; macro-enabled
   and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. Conversion
   normally runs in the separate converter service (`payvy-convert`, `docs/converter.md`):
-  Payvy puts the original under a temporary key in the company's prefix (never the
+  Payvy puts the original under a temporary key (`converter-temp/{org}/…`, one top-level
+  prefix so a storage lifecycle rule can expire leftovers without reaching `orgs/`; never the
   content-addressed key, so an unscanned file is never where a document row could point),
   signs a two-minute read link for it and a write link for a second temporary key, and calls `POST /convert` inside the
   command's transaction but bounded (at most `PAYVY_OFFICE_CONVERTER_CONCURRENCY`
