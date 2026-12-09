@@ -1097,6 +1097,8 @@ const PUBLIC_KEYS: &[&str] = &[
     "reason",
     "duplicate_of",
     "custom",
+    "currency",
+    "currency",
     "value",
     "invoices",
     "invoice",
