@@ -200,8 +200,13 @@ test('releasing on a card with its limit set at the bank explains what the vendo
     const funding = page.getByRole('cell').filter({hasText: 'Limit set at the bank'});
     await funding.getByRole('button', {name: 'Change', exact: true}).click();
     await expect(dialog.getByRole('heading', {name: "Let ••4242's limit follow released bills"})).toBeVisible();
-    await expect(dialog.getByText(/will be able to charge \$229\.95: the bill you've released that they haven't charged yet/)).toBeVisible();
-    await expect(dialog.getByText(/At the bank: .* yearly now, \$229\.95 daily after/)).toBeVisible();
+    await expect(dialog.getByText(/will be able to charge$/)).toBeVisible();
+    await expect(dialog.getByText('1 released bill')).toBeVisible();
+    await expect(dialog.getByText('Not charged yet')).toBeVisible();
+    await expect(dialog.getByText(/yearly$/)).toBeVisible();
+    await expect(dialog.getByText('$229.95 daily')).toBeVisible();
+    if (process.env.PAYVY_E2E_SHOTS) await page.waitForTimeout(600);
+    if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/funding-dialog.png` });
     // Following bills is routine, so the preview carries no confirmation token.
     await dialog.getByRole('button', {name: 'Change limit'}).click();
     await expect(dialog).toHaveCount(0);
