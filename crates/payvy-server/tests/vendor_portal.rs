@@ -15,14 +15,14 @@ use payvy_server::commands::{self, CommandError, Mode};
 use payvy_server::mailer::{Mail, Mailer};
 use payvy_server::portal::Portal;
 use payvy_server::{Actor, hash_key, new_api_key};
-use payvy_store::{ActorKind, DEFAULT_ORG};
+use payvy_store::{self as store, ActorKind, DEFAULT_ORG, ExtractionRead, NewExtraction};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 mod common;
-use common::{TestDb, agent, commit, person, vendor};
+use common::{TestDb, agent, bill, commit, confirm, person, set_workflow, vendor};
 
 const APP: &str = "https://app.example.com";
 const PORTAL: &str = "https://vendors.example.com";
@@ -697,6 +697,8 @@ async fn agents_read_contacts_but_never_add_remove_or_invite() {
         "vendor.contact_add",
         "vendor.portal_invite",
         "portal.whoami",
+        "portal.invoices",
+        "portal.invoice",
     ] {
         assert!(!names.contains(&hidden), "{hidden} offered to an agent");
     }
@@ -1071,5 +1073,644 @@ async fn contacts_are_checked_when_added() {
         .map(|c| c["email"].as_str().unwrap())
         .collect();
     assert_eq!(emails, ["pat@quarry.example"]);
+    db.drop().await;
+}
+
+const PUBLIC_KEYS: &[&str] = &[
+    "id",
+    "invoice_number",
+    "invoice_date",
+    "amount_cents",
+    "payable_cents",
+    "status",
+    "label",
+    "due",
+    "site",
+    "account",
+    "paid_on",
+    "method",
+    "account_mask",
+    "reason",
+    "duplicate_of",
+    "custom",
+    "value",
+    "invoices",
+    "invoice",
+    "company",
+    "vendor",
+    "contact",
+    "name",
+    "email",
+];
+
+/// Every object key in a portal result is on the public list. A shared
+/// serializer that added a bill field would fail here.
+fn assert_public_keys(value: &Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                assert!(
+                    PUBLIC_KEYS.contains(&key.as_str()),
+                    "portal response has key {key}"
+                );
+                assert_public_keys(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_public_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn invoice_numbers(body: &Value) -> Vec<&str> {
+    body["result"]["invoices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["invoice_number"].as_str().unwrap())
+        .collect()
+}
+
+async fn portal_invoices(db: &TestDb, cookie: &str, q: Option<&str>) -> Res {
+    let input = match q {
+        Some(q) => json!({ "q": q }),
+        None => json!({}),
+    };
+    call(db, portal_call(cookie, "portal.invoices", input)).await
+}
+
+async fn portal_invoice(db: &TestDb, cookie: &str, id: &str) -> Res {
+    call(
+        db,
+        portal_call(cookie, "portal.invoice", json!({ "id": id })),
+    )
+    .await
+}
+
+fn not_found_body() -> Value {
+    json!({ "error": { "code": "not_found", "message": "invoice not found" } })
+}
+
+/// An inbox reading. The draft is only what the portal's glance reads.
+async fn plant_inbox(
+    db: &TestDb,
+    vendor_match: Value,
+    draft: Value,
+    invoices: Option<Value>,
+) -> Uuid {
+    let now = *db.clock.lock().unwrap();
+    let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    let doc_id = Uuid::new_v4();
+    let hash = format!("hash-{doc_id}");
+    sqlx::query(
+        "INSERT INTO documents (id, org_id, sha256, content_type, size_bytes, filename, storage_key, source, status, received_at, created_by, supporting_upload) \
+         VALUES ($1, $2, $3, 'application/pdf', 100, 'invoice.pdf', $3, 'upload', 'inbox', $4, 'robert', false)",
+    )
+    .bind(doc_id)
+    .bind(DEFAULT_ORG)
+    .bind(&hash)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    store::insert_extraction(
+        &mut tx,
+        DEFAULT_ORG,
+        &NewExtraction {
+            document_id: doc_id,
+            provider: "fake",
+            model: "fake-model",
+            outcome: Ok(ExtractionRead {
+                answer: &json!({}),
+                draft: &draft,
+                checks: &json!([]),
+                vendor_match: &vendor_match,
+                invoices: invoices.as_ref(),
+                page_kinds: None,
+            }),
+            created_at: now,
+            created_by: "reader",
+            arrangement_version: 0,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    doc_id
+}
+
+fn matched(vendor_id: &str, confidence: &str) -> Value {
+    json!({
+        "result": "matched",
+        "vendor_id": vendor_id,
+        "name": "Quarry Supply",
+        "confidence": confidence,
+        "reasons": ["SECRET"]
+    })
+}
+
+fn glance(kind: &str, number: &str, date: Option<&str>, cents: i64) -> Value {
+    let mut draft = json!({
+        "kind": kind,
+        "invoice_number": number,
+        "total_cents": cents,
+        "lines": []
+    });
+    if let Some(date) = date {
+        draft["invoice_date"] = json!(date);
+    }
+    draft
+}
+
+#[tokio::test]
+async fn a_vendor_sees_only_its_own_invoices_with_a_public_status() {
+    let Some((db, sent)) = db().await else { return };
+    portal_on(&db).await;
+    let settings = commit(
+        &db.state,
+        &person("robert"),
+        "vendor_portal.settings",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settings["result"]["settings"]["show_due_dates"], false);
+
+    let (a, _, cookie) = signed_in(&db, &sent, "Quarry Supply", "pat@quarry.example").await;
+    let (b, _, _) = signed_in(&db, &sent, "Granite Co", "lee@granite.example").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.add_account",
+        json!({ "vendor_id": a, "account_number": "CUST-441" }),
+    )
+    .await
+    .unwrap();
+    let job = commit(
+        &db.state,
+        &person("robert"),
+        "custom_field.define",
+        json!({
+            "key": "job_code",
+            "label": "Job code",
+            "applies_to": ["bill"],
+            "kind": "text"
+        }),
+    )
+    .await
+    .unwrap();
+    let job_id = job["result"]["custom_field"]["id"].as_str().unwrap();
+    assert_eq!(job["result"]["custom_field"]["vendor_visible"], false);
+    commit(
+        &db.state,
+        &person("robert"),
+        "custom_field.define",
+        json!({
+            "key": "internal_note",
+            "label": "Internal note",
+            "applies_to": ["bill"],
+            "kind": "text"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let old = bill(&db.state, &person("robert"), &a, "OLD-1", 100).await;
+    minutes(&db, 5);
+    let new_id = bill(&db.state, &person("robert"), &a, "NEW-1", 200).await;
+    bill(&db.state, &person("robert"), &a, "QX-189727", 45_900).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.update",
+        json!({
+            "bill_id": new_id,
+            "custom": { "job_code": "JOB-44", "internal_note": "HIDDEN-FIELD-77" }
+        }),
+    )
+    .await
+    .unwrap();
+
+    set_workflow(
+        &db.state,
+        &person("robert"),
+        Some(&a),
+        json!([
+            {"id":"cooling-step","type":"hold","days":14},
+            {"id":"pay","type":"pay","release":"manual","by":["Ada Approver"]}
+        ]),
+    )
+    .await;
+    let hold = commit(
+        &db.state,
+        &person("robert"),
+        "bill.create",
+        json!({
+            "vendor_id": a,
+            "invoice_number": "HOLD-1",
+            "invoice_date": "2027-01-15",
+            "amount_cents": 2200,
+            "memo": "INTERNAL-MEMO-77",
+            "external_ref": "SECRET-EXT-77"
+        }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rejected = bill(&db.state, &person("robert"), &a, "REJECT-1", 3300).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.reject",
+        json!({ "bill_id": rejected, "reason": "This invoice is not ours" }),
+    )
+    .await
+    .unwrap();
+    let voided = bill(&db.state, &person("robert"), &a, "VOID-1", 4400).await;
+    confirm(
+        &db.state,
+        &person("robert"),
+        "bill.void",
+        json!({ "bill_id": voided, "reason": "VOID-REASON-XYZ" }),
+    )
+    .await
+    .unwrap();
+    let theirs = bill(&db.state, &person("robert"), &b, "GRANITE-SECRET-9", 5500).await;
+    let other = db.add_org().await;
+    let them = Actor::administrator(other, "admin");
+    let other_vendor = vendor(&db.state, &them, "Elsewhere Supply").await;
+    let other_bill = bill(&db.state, &them, &other_vendor, "OTHER-CO-1", 6600).await;
+
+    let listed = portal_invoices(&db, &cookie, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let numbers = invoice_numbers(&listed.body);
+    let at = |name| numbers.iter().position(|n| *n == name).unwrap();
+    assert!(at("NEW-1") < at("OLD-1"), "{numbers:?}");
+    for hidden in ["GRANITE-SECRET-9", "OTHER-CO-1"] {
+        assert!(!numbers.contains(&hidden), "{numbers:?}");
+    }
+    assert_eq!(
+        listed.body["result"]["invoices"][at("QX-189727")]["account"],
+        "CUST-441"
+    );
+    assert!(
+        listed.body["result"]["invoices"][at("NEW-1")]
+            .get("due")
+            .is_none()
+    );
+    assert!(!listed.body.to_string().contains("JOB-44"));
+    assert_public_keys(&listed.body["result"]);
+
+    let hold_row = portal_invoice(&db, &cookie, &hold).await;
+    assert_eq!(hold_row.status, StatusCode::OK, "{}", hold_row.body);
+    assert_eq!(hold_row.body["result"]["invoice"]["status"], "in_review");
+    assert_eq!(hold_row.body["result"]["invoice"]["label"], "In review");
+    assert!(hold_row.body["result"]["invoice"].get("reason").is_none());
+    let company = commit(
+        &db.state,
+        &person("robert"),
+        "bill.get",
+        json!({ "bill_id": hold }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        company["result"]["visible_to_vendor"]["status"],
+        "in_review"
+    );
+    assert_eq!(
+        company["result"]["visible_to_vendor"]["label"],
+        hold_row.body["result"]["invoice"]["label"]
+    );
+    let company_text = company.to_string();
+    for leaked in [
+        "Ada Approver",
+        "cooling-step",
+        "INTERNAL-MEMO-77",
+        "SECRET-EXT-77",
+        "robert",
+    ] {
+        assert!(
+            company_text.contains(leaked),
+            "{leaked} missing from the company bill"
+        );
+        assert!(
+            !hold_row.body.to_string().contains(leaked),
+            "{leaked} leaked to the portal"
+        );
+    }
+
+    let rejected_row = portal_invoice(&db, &cookie, &rejected).await;
+    assert_eq!(
+        rejected_row.body["result"]["invoice"]["status"],
+        "not_payable"
+    );
+    assert_eq!(
+        rejected_row.body["result"]["invoice"]["label"],
+        "Not payable"
+    );
+    assert_eq!(
+        rejected_row.body["result"]["invoice"]["reason"],
+        "This invoice is not ours"
+    );
+    let void_row = portal_invoice(&db, &cookie, &voided).await;
+    assert_eq!(void_row.body["result"]["invoice"]["status"], "not_payable");
+    assert!(void_row.body["result"]["invoice"].get("reason").is_none());
+    assert!(!void_row.body.to_string().contains("VOID-REASON-XYZ"));
+
+    let by_number = portal_invoices(&db, &cookie, Some("QX-189727")).await;
+    assert_eq!(invoice_numbers(&by_number.body), ["QX-189727"]);
+    let by_amount = portal_invoices(&db, &cookie, Some("459")).await;
+    assert_eq!(invoice_numbers(&by_amount.body), ["QX-189727"]);
+    let by_theirs = portal_invoices(&db, &cookie, Some("GRANITE-SECRET-9")).await;
+    assert_eq!(invoice_numbers(&by_theirs.body), Vec::<&str>::new());
+
+    let missing = portal_invoice(&db, &cookie, &Uuid::new_v4().to_string()).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.body, not_found_body());
+    for id in [&theirs, &other_bill] {
+        let res = portal_invoice(&db, &cookie, id).await;
+        assert_eq!(res.status, missing.status);
+        assert_eq!(res.body, missing.body, "{id}");
+    }
+    let own = portal_invoice(&db, &cookie, &old).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["result"]["invoice"]["status"], "approved");
+
+    let due = company_due(&db, &new_id).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor_portal.configure",
+        json!({ "enabled": true, "show_due_dates": true }),
+    )
+    .await
+    .unwrap();
+    let with_due = portal_invoice(&db, &cookie, &new_id).await;
+    assert_eq!(with_due.body["result"]["invoice"]["due"], due);
+    assert!(with_due.body["result"]["invoice"].get("custom").is_none());
+
+    commit(
+        &db.state,
+        &person("robert"),
+        "custom_field.update",
+        json!({ "field_id": job_id, "vendor_visible": true }),
+    )
+    .await
+    .unwrap();
+    let shown = portal_invoice(&db, &cookie, &new_id).await;
+    assert_eq!(
+        shown.body["result"]["invoice"]["custom"],
+        json!([{ "label": "Job code", "value": "JOB-44" }])
+    );
+    let shown_text = shown.body.to_string();
+    assert!(!shown_text.contains("job_code"));
+    assert!(!shown_text.contains("internal_note"));
+    assert!(!shown_text.contains("HIDDEN-FIELD-77"));
+
+    for who in [person("robert"), agent("bot")] {
+        for (name, input) in [
+            ("portal.invoices", json!({})),
+            ("portal.invoice", json!({ "id": hold })),
+        ] {
+            assert!(
+                matches!(
+                    commit(&db.state, &who, name, input).await,
+                    Err(CommandError::Forbidden(_))
+                ),
+                "{name} allowed for {}",
+                who.name
+            );
+        }
+    }
+
+    let me = whoami(&db, &cookie).await;
+    assert_public_keys(&me.body["result"]);
+    assert_public_keys(&with_due.body["result"]);
+    assert_public_keys(&shown.body["result"]);
+    assert_public_keys(&portal_invoices(&db, &cookie, None).await.body["result"]);
+    db.drop().await;
+}
+
+async fn company_due(db: &TestDb, bill_id: &str) -> String {
+    let got = commit(
+        &db.state,
+        &person("robert"),
+        "bill.get",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    got["result"]["bill"]["due_date"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_short_payment_under_a_dispute_is_partly_paid() {
+    let Some((db, sent)) = db().await else { return };
+    portal_on(&db).await;
+    let (vendor_id, _, cookie) = signed_in(&db, &sent, "Quarry Supply", "pat@quarry.example").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "person.add",
+        json!({ "email": "ada@acme.example", "name": "Ada", "actor": "ada", "roles": ["admin"] }),
+    )
+    .await
+    .unwrap();
+    let id = bill(&db.state, &person("robert"), &vendor_id, "SHORT-1", 10_000).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute",
+        json!({
+            "bill_id": id,
+            "disputed_cents": 2500,
+            "reason": "Short the liner by a roll"
+        }),
+    )
+    .await
+    .unwrap();
+    let ada = Actor::person(DEFAULT_ORG, "ada");
+    confirm(
+        &db.state,
+        &ada,
+        "bill.release",
+        json!({ "bill_id": id, "pay_elsewhere": true, "send_remittance": false }),
+    )
+    .await
+    .unwrap();
+    confirm(
+        &db.state,
+        &ada,
+        "bill.mark_paid",
+        json!({
+            "bill_id": id,
+            "paid_on": "2027-01-20",
+            "method": "check",
+            "reference": "CHK-998877-SECRET",
+            "send_remittance": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let row = portal_invoice(&db, &cookie, &id).await;
+    assert_eq!(row.status, StatusCode::OK, "{}", row.body);
+    let invoice = &row.body["result"]["invoice"];
+    assert_eq!(invoice["status"], "partly_paid");
+    assert_eq!(invoice["label"], "Partly paid");
+    assert_eq!(invoice["amount_cents"], 10_000);
+    assert_eq!(invoice["payable_cents"], 7_500);
+    assert_eq!(invoice["reason"], "Short the liner by a roll");
+    assert_eq!(invoice["method"], "Check");
+    assert_eq!(invoice["paid_on"], "2027-01-20");
+    assert!(invoice.get("account_mask").is_none());
+    let text = row.body.to_string();
+    assert!(!text.contains("CHK-998877"));
+    assert!(!text.contains("opened_by"));
+    assert!(!text.contains("ada"));
+    assert_public_keys(&row.body["result"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_unread_invoice_is_received_only_when_the_match_is_sure() {
+    let Some((db, sent)) = db().await else { return };
+    portal_on(&db).await;
+    let (a, _, cookie) = signed_in(&db, &sent, "Quarry Supply", "pat@quarry.example").await;
+    let (b, _, _) = signed_in(&db, &sent, "Granite Co", "lee@granite.example").await;
+    let earlier = bill(&db.state, &person("robert"), &a, "INV-42", 111).await;
+
+    let sure = plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("invoice", "SURE-1", Some("2027-01-15"), 1800),
+        None,
+    )
+    .await;
+    plant_inbox(
+        &db,
+        matched(&a, "medium"),
+        glance("invoice", "MEDIUM-1", Some("2027-01-15"), 1800),
+        None,
+    )
+    .await;
+    plant_inbox(
+        &db,
+        json!({ "result": "ambiguous", "vendor_ids": [a, b] }),
+        glance("invoice", "AMBIG-1", Some("2027-01-15"), 1800),
+        None,
+    )
+    .await;
+    let other_doc = plant_inbox(
+        &db,
+        matched(&b, "high"),
+        glance("invoice", "OTHER-VENDOR-1", Some("2027-01-15"), 1800),
+        None,
+    )
+    .await;
+    plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("invoice", "MULTI-1", Some("2027-01-15"), 1800),
+        Some(json!([{ "n": 1 }, { "n": 2 }])),
+    )
+    .await;
+    plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("invoice", "NODATE-1", None, 1800),
+        None,
+    )
+    .await;
+    plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("statement", "STMT-1", Some("2027-01-15"), 1800),
+        None,
+    )
+    .await;
+    let duplicate = plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("invoice", "INV-00042", Some("2027-01-15"), 111),
+        None,
+    )
+    .await;
+    plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("invoice", "TWIN-9", Some("2027-01-15"), 900),
+        None,
+    )
+    .await;
+    plant_inbox(
+        &db,
+        matched(&a, "high"),
+        glance("invoice", "twin 9", Some("2027-01-15"), 900),
+        None,
+    )
+    .await;
+
+    let listed = portal_invoices(&db, &cookie, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let numbers = invoice_numbers(&listed.body);
+    for absent in [
+        "MEDIUM-1",
+        "AMBIG-1",
+        "OTHER-VENDOR-1",
+        "MULTI-1",
+        "NODATE-1",
+        "STMT-1",
+    ] {
+        assert!(!numbers.contains(&absent), "{absent} in {numbers:?}");
+    }
+    assert!(numbers.contains(&"SURE-1"));
+    assert!(numbers.contains(&"TWIN-9"));
+    assert!(numbers.contains(&"twin 9"));
+    let text = listed.body.to_string();
+    assert!(!text.contains("SECRET"));
+    assert_public_keys(&listed.body["result"]);
+
+    let received = portal_invoice(&db, &cookie, &sure.to_string()).await;
+    assert_eq!(received.body["result"]["invoice"]["status"], "received");
+    assert_eq!(received.body["result"]["invoice"]["label"], "Received");
+    assert!(
+        received.body["result"]["invoice"]
+            .get("duplicate_of")
+            .is_none()
+    );
+    assert!(!received.body.to_string().contains("SECRET"));
+
+    let dup = portal_invoice(&db, &cookie, &duplicate.to_string()).await;
+    assert_eq!(dup.body["result"]["invoice"]["status"], "duplicate");
+    assert_eq!(dup.body["result"]["invoice"]["label"], "Duplicate");
+    assert_eq!(dup.body["result"]["invoice"]["duplicate_of"], earlier);
+
+    let twins = ["TWIN-9", "twin 9"];
+    for number in twins {
+        let row = listed.body["result"]["invoices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["invoice_number"] == number)
+            .unwrap();
+        assert_eq!(row["status"], "received");
+        assert!(row.get("duplicate_of").is_none());
+    }
+
+    let missing = portal_invoice(&db, &cookie, &Uuid::new_v4().to_string()).await;
+    let foreign = portal_invoice(&db, &cookie, &other_doc.to_string()).await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND);
+    assert_eq!(foreign.body, missing.body);
+    assert_eq!(foreign.body, not_found_body());
     db.drop().await;
 }

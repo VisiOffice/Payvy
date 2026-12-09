@@ -5,9 +5,21 @@
 //! again inside this command's transaction, and each read binds both the
 //! company and the vendor.
 
-use super::{CommandError, Cx, Empty};
-use payvy_store::portal::{self, PortalScope};
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use payvy_domain::bills::{self, State};
+use payvy_domain::portal_invoice::{self, PaymentPhase, PublicFacts, PublicStatus, WorkflowStage};
+use payvy_domain::workflow::{Approval, Signal};
+use payvy_store::portal::{
+    self, InvoiceSearch, OpenDispute, PortalCard, PortalPayment, PortalScope,
+};
+use payvy_store::{self as store, Bill};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{CommandError, Cx, Empty};
 
 /// The vendor contact's scope, checked now: live, allowed in, its vendor's,
 /// and the company's portal on.
@@ -33,4 +45,460 @@ pub async fn whoami(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
         "vendor": { "name": me.vendor },
         "contact": { "name": me.contact_name, "email": me.contact_email },
     }))
+}
+
+const PAGE: i64 = 200;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InvoiceList {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InvoiceId {
+    id: Uuid,
+}
+
+struct Search {
+    text: String,
+    like: String,
+    key: String,
+    amount_cents: Option<i64>,
+}
+
+fn search_of(raw: Option<String>) -> Result<Search, CommandError> {
+    let text = raw.unwrap_or_default();
+    let text = text.trim().to_owned();
+    if text.chars().count() > 80 {
+        return Err(CommandError::Invalid(
+            "search is at most 80 characters".into(),
+        ));
+    }
+    let (key, amount_cents) = if text.is_empty() {
+        (String::new(), None)
+    } else {
+        (
+            bills::invoice_key(&text),
+            portal_invoice::parse_amount(&text),
+        )
+    };
+    let like = portal_invoice::like_literal(&text);
+    Ok(Search {
+        text,
+        like,
+        key,
+        amount_cents,
+    })
+}
+
+impl Search {
+    fn as_query(&self) -> InvoiceSearch<'_> {
+        InvoiceSearch {
+            text: &self.text,
+            like: &self.like,
+            key: &self.key,
+            amount_cents: self.amount_cents,
+        }
+    }
+}
+
+/// This vendor's invoices, newest first. Bills and inbox readings share
+/// one list, capped at the newest 200 after the search.
+pub async fn invoices(cx: &mut Cx<'_>, input: InvoiceList) -> Result<Value, CommandError> {
+    let scope = enter(cx).await?;
+    let search = search_of(input.q)?;
+    let bills = scope.bills(&mut cx.tx, &search.as_query(), PAGE).await?;
+    let unread = scope.unbilled(&mut cx.tx, None).await?;
+    let decor = decorate(cx, &scope, &bills).await?;
+    let mut ranked = Vec::new();
+    for bill in &bills {
+        ranked.push(rank(
+            bill.received_at,
+            bill.id,
+            bill_invoice(cx, bill, &decor)?,
+        ));
+    }
+    for doc in &unread {
+        if !portal_invoice::matches(&doc.invoice_number, doc.amount_cents, &search.text) {
+            continue;
+        }
+        ranked.push(rank(doc.received_at, doc.id, unread_invoice(doc, &decor)?));
+    }
+    ranked.sort_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
+    ranked.truncate(PAGE as usize);
+    let invoices = ranked
+        .into_iter()
+        .map(|row| serde_json::to_value(row.invoice).map_err(anyhow::Error::from))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(json!({ "invoices": invoices }))
+}
+
+/// One invoice of this vendor. Another vendor's id, another company's id,
+/// and an id that does not exist are the same answer.
+pub async fn invoice(cx: &mut Cx<'_>, input: InvoiceId) -> Result<Value, CommandError> {
+    let scope = enter(cx).await?;
+    if let Some(bill) = scope.bill(&mut cx.tx, input.id).await? {
+        let decor = decorate(cx, &scope, std::slice::from_ref(&bill)).await?;
+        let body = bill_invoice(cx, &bill, &decor)?;
+        return Ok(json!({ "invoice": serde_json::to_value(body).map_err(anyhow::Error::from)? }));
+    }
+    if let Some(doc) = scope
+        .unbilled(&mut cx.tx, Some(input.id))
+        .await?
+        .into_iter()
+        .next()
+    {
+        let decor = decorate(cx, &scope, &[]).await?;
+        let body = unread_invoice(&doc, &decor)?;
+        return Ok(json!({ "invoice": serde_json::to_value(body).map_err(anyhow::Error::from)? }));
+    }
+    Err(CommandError::NotFound("invoice"))
+}
+
+struct Ranked {
+    at: DateTime<Utc>,
+    id: Uuid,
+    invoice: PublicInvoice,
+}
+
+fn rank(at: DateTime<Utc>, id: Uuid, invoice: PublicInvoice) -> Ranked {
+    Ranked { at, id, invoice }
+}
+
+struct Decor {
+    payments: HashMap<Uuid, Vec<PortalPayment>>,
+    cards: HashMap<Uuid, Vec<PortalCard>>,
+    disputes: HashMap<Uuid, OpenDispute>,
+    adjustments: HashMap<Uuid, store::payables::Payable>,
+    sites: HashMap<Uuid, String>,
+    account: Option<String>,
+    fields: Vec<portal::VisibleField>,
+    keys: HashMap<String, Uuid>,
+    show_due: bool,
+    stages: HashMap<Uuid, WorkflowStage>,
+}
+
+async fn decorate(
+    cx: &mut Cx<'_>,
+    scope: &PortalScope,
+    bills: &[Bill],
+) -> Result<Decor, CommandError> {
+    let ids: Vec<Uuid> = bills.iter().map(|bill| bill.id).collect();
+    let mut payments: HashMap<Uuid, Vec<PortalPayment>> = HashMap::new();
+    for payment in scope.payments(&mut cx.tx, &ids).await? {
+        payments.entry(payment.bill_id).or_default().push(payment);
+    }
+    let mut cards: HashMap<Uuid, Vec<PortalCard>> = HashMap::new();
+    for card in scope.cards(&mut cx.tx, &ids).await? {
+        cards.entry(card.bill_id).or_default().push(card);
+    }
+    let disputes = scope
+        .open_disputes(&mut cx.tx, &ids)
+        .await?
+        .into_iter()
+        .map(|dispute| (dispute.bill_id, dispute))
+        .collect();
+    Ok(Decor {
+        payments,
+        cards,
+        disputes,
+        adjustments: scope.adjustments(&mut cx.tx, &ids).await?,
+        sites: scope.sites(&mut cx.tx, &ids).await?,
+        account: scope.account(&mut cx.tx).await?,
+        fields: scope.visible_fields(&mut cx.tx).await?,
+        keys: scope.invoice_bills(&mut cx.tx).await?,
+        show_due: scope.show_due_dates(&mut cx.tx).await?,
+        stages: stages(cx, bills).await?,
+    })
+}
+
+async fn stages(
+    cx: &mut Cx<'_>,
+    bills: &[Bill],
+) -> Result<HashMap<Uuid, WorkflowStage>, CommandError> {
+    let open: Vec<usize> = bills
+        .iter()
+        .enumerate()
+        .filter(|(_, bill)| bill.state == State::Open)
+        .map(|(index, _)| index)
+        .collect();
+    if open.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<Uuid> = open.iter().map(|index| bills[*index].id).collect();
+    let (approval_rows, signal_rows) = store::facts(&mut cx.tx, &ids).await?;
+    let mut approvals: HashMap<Uuid, Vec<Approval>> = HashMap::new();
+    for (id, approval) in approval_rows {
+        approvals.entry(id).or_default().push(approval);
+    }
+    let mut signals: HashMap<Uuid, Vec<Signal>> = HashMap::new();
+    for (id, signal) in signal_rows {
+        signals.entry(id).or_default().push(signal);
+    }
+    let limits = store::auto_pay_limits(&mut cx.tx).await?;
+    let mut stages = HashMap::new();
+    for index in open {
+        let bill = &bills[index];
+        let workflow = super::bills::workflow_of(cx, bill).await?;
+        let approval = approvals.remove(&bill.id).unwrap_or_default();
+        let signal = signals.remove(&bill.id).unwrap_or_default();
+        let progress = super::bills::evaluate(
+            cx,
+            bill,
+            &workflow,
+            &approval,
+            &signal,
+            limits.for_vendor(bill.vendor_id),
+        )
+        .await?;
+        // The variant only. The payload (who, which step, why) is not kept.
+        stages.insert(bill.id, WorkflowStage::from(&progress.status));
+    }
+    Ok(stages)
+}
+
+#[derive(Serialize)]
+struct PublicCustom {
+    label: String,
+    value: String,
+}
+
+/// The portal's invoice. Serialized on its own, never as a `Bill`: a bill
+/// carries memos, actors, workflow ids and other fields a vendor does not see.
+#[derive(Serialize)]
+struct PublicInvoice {
+    id: Uuid,
+    invoice_number: String,
+    invoice_date: chrono::NaiveDate,
+    amount_cents: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payable_cents: Option<i64>,
+    status: PublicStatus,
+    label: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due: Option<chrono::NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_on: Option<chrono::NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_mask: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duplicate_of: Option<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    custom: Vec<PublicCustom>,
+}
+
+fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice, CommandError> {
+    let payments = decor
+        .payments
+        .get(&bill.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let cards = decor.cards.get(&bill.id).map(Vec::as_slice).unwrap_or(&[]);
+    let phase = phase_of(payments, cards);
+    let adjustment = decor.adjustments.get(&bill.id);
+    let payable = adjustment
+        .map(|row| row.payable_cents)
+        .unwrap_or(bill.amount_cents);
+    let disputed = adjustment.map(|row| row.disputed_cents).unwrap_or(0);
+    let settled = bill.state == State::Paid || phase == PaymentPhase::Sent;
+    let paid_short = settled && disputed > 0 && payable < bill.amount_cents;
+    let facts = PublicFacts {
+        stage: decor.stages.get(&bill.id).copied(),
+        state: Some(bill.state),
+        payment: phase,
+        open_dispute: decor.disputes.contains_key(&bill.id),
+        question: false,
+        paid_short,
+        duplicate: false,
+    };
+    let status = portal_invoice::public_status(&facts);
+    let dispute_reason = decor
+        .disputes
+        .get(&bill.id)
+        .map(|dispute| dispute.reason.clone())
+        .or_else(|| adjustment.and_then(|row| row.dispute_reason.clone()));
+    let show_money = matches!(status, PublicStatus::Paid | PublicStatus::PartlyPaid);
+    Ok(PublicInvoice {
+        id: bill.id,
+        invoice_number: bill.invoice_number.clone(),
+        invoice_date: bill.invoice_date,
+        amount_cents: bill.amount_cents,
+        payable_cents: (payable < bill.amount_cents).then_some(payable),
+        status,
+        label: status.label(),
+        due: decor.show_due.then_some(bill.due_date).flatten(),
+        site: decor.sites.get(&bill.id).cloned(),
+        account: decor.account.clone(),
+        paid_on: show_money
+            .then(|| paid_on(cx, Some(bill), payments, cards))
+            .flatten(),
+        method: show_money
+            .then(|| method_of(Some(bill), payments, cards))
+            .flatten(),
+        account_mask: show_money.then(|| mask_of(payments, cards)).flatten(),
+        reason: public_reason(
+            status,
+            Some(bill.state),
+            bill.closed_reason.as_deref(),
+            dispute_reason.as_deref(),
+        ),
+        duplicate_of: None,
+        custom: custom_of(&decor.fields, &bill.custom),
+    })
+}
+
+fn unread_invoice(
+    doc: &portal::UnbilledInvoice,
+    decor: &Decor,
+) -> Result<PublicInvoice, CommandError> {
+    let duplicate_of = decor
+        .keys
+        .get(&bills::invoice_key(&doc.invoice_number))
+        .copied();
+    let facts = PublicFacts {
+        stage: None,
+        state: None,
+        payment: PaymentPhase::None,
+        open_dispute: false,
+        question: false,
+        paid_short: false,
+        duplicate: duplicate_of.is_some(),
+    };
+    let status = portal_invoice::public_status(&facts);
+    Ok(PublicInvoice {
+        id: doc.id,
+        invoice_number: doc.invoice_number.clone(),
+        invoice_date: doc.invoice_date,
+        amount_cents: doc.amount_cents,
+        payable_cents: None,
+        status,
+        label: status.label(),
+        due: decor.show_due.then_some(doc.due_date).flatten(),
+        site: None,
+        account: decor.account.clone(),
+        paid_on: None,
+        method: None,
+        account_mask: None,
+        reason: None,
+        duplicate_of: if status == PublicStatus::Duplicate {
+            duplicate_of
+        } else {
+            None
+        },
+        custom: Vec::new(),
+    })
+}
+
+fn phase_of(payments: &[PortalPayment], cards: &[PortalCard]) -> PaymentPhase {
+    let mut statuses: Vec<&str> = payments
+        .iter()
+        .map(|payment| payment.status.as_str())
+        .collect();
+    if cards.iter().any(|card| card.status == "posted") {
+        statuses.push("sent");
+    }
+    portal_invoice::payment_phase(statuses)
+}
+
+fn sent_payment(payments: &[PortalPayment]) -> Option<&PortalPayment> {
+    payments.iter().find(|payment| payment.status == "sent")
+}
+
+fn method_of(
+    bill: Option<&Bill>,
+    payments: &[PortalPayment],
+    cards: &[PortalCard],
+) -> Option<&'static str> {
+    if let Some(method) =
+        sent_payment(payments).and_then(|payment| portal_invoice::public_method(&payment.method))
+    {
+        return Some(method);
+    }
+    if let Some(method) = bill
+        .and_then(|bill| bill.paid_method.as_deref())
+        .and_then(portal_invoice::public_method)
+    {
+        return Some(method);
+    }
+    cards
+        .iter()
+        .any(|card| card.status == "posted")
+        .then_some("Card")
+}
+
+fn mask_of(payments: &[PortalPayment], cards: &[PortalCard]) -> Option<String> {
+    if let Some(mask) = sent_payment(payments)
+        .and_then(|payment| portal_invoice::account_mask(&payment.destination))
+    {
+        return Some(mask);
+    }
+    cards
+        .iter()
+        .find(|card| card.status == "posted")
+        .and_then(|card| portal_invoice::account_mask(&card.last_four))
+}
+
+fn paid_on(
+    cx: &Cx<'_>,
+    bill: Option<&Bill>,
+    payments: &[PortalPayment],
+    cards: &[PortalCard],
+) -> Option<chrono::NaiveDate> {
+    if let Some(date) = bill.and_then(|bill| bill.paid_on) {
+        return Some(date);
+    }
+    if let Some(payment) = sent_payment(payments) {
+        return Some(cx.date_of(payment.updated_at));
+    }
+    cards
+        .iter()
+        .find(|card| card.status == "posted")
+        .and_then(|card| card.posted_at)
+        .map(|at| cx.date_of(at))
+}
+
+fn public_reason(
+    status: PublicStatus,
+    state: Option<State>,
+    closed_reason: Option<&str>,
+    dispute_reason: Option<&str>,
+) -> Option<String> {
+    let raw = match status {
+        PublicStatus::NotPayable if state == Some(State::Rejected) => closed_reason,
+        PublicStatus::NeedsAttention | PublicStatus::PartlyPaid => dispute_reason,
+        _ => None,
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn custom_of(fields: &[portal::VisibleField], custom: &Value) -> Vec<PublicCustom> {
+    let Some(object) = custom.as_object() else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter_map(|field| {
+            let value = portal_invoice::public_custom_value(object.get(&field.key)?)?;
+            Some(PublicCustom {
+                label: field.label.clone(),
+                value,
+            })
+        })
+        .collect()
 }

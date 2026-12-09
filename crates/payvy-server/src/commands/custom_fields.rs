@@ -96,6 +96,9 @@ pub struct Define {
     #[serde(default)]
     required: RequiredByEntity,
     position: Option<i32>,
+    /// Vendors see this field's value on their invoices. Off when omitted.
+    #[serde(default)]
+    vendor_visible: bool,
 }
 
 pub async fn define(cx: &mut Cx<'_>, input: Define) -> Result<Value, CommandError> {
@@ -135,6 +138,7 @@ pub async fn define(cx: &mut Cx<'_>, input: Define) -> Result<Value, CommandErro
             choices: &choices,
             required: &input.required,
             position,
+            vendor_visible: input.vendor_visible,
         },
         &cx.actor.name,
         cx.now,
@@ -158,6 +162,7 @@ pub async fn define(cx: &mut Cx<'_>, input: Define) -> Result<Value, CommandErro
             "choices": created.choices,
             "required": created.required,
             "position": created.position,
+            "vendor_visible": created.vendor_visible,
         }),
     )
     .await?;
@@ -174,6 +179,9 @@ pub struct Update {
     choices: Option<Vec<ChoiceOption>>,
     required: Option<RequiredByEntity>,
     position: Option<i32>,
+    /// Omit to keep the current setting.
+    #[serde(default)]
+    vendor_visible: Option<bool>,
 }
 
 pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandError> {
@@ -207,12 +215,14 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
         .validate_against(&applies_to)
         .map_err(CommandError::Invalid)?;
     let position = input.position.unwrap_or(cur.position);
+    let vendor_visible = input.vendor_visible.unwrap_or(cur.vendor_visible);
 
     if label == cur.label
         && applies_to == cur.applies_to
         && choices == cur.choices
         && required == cur.required
         && position == cur.position
+        && vendor_visible == cur.vendor_visible
     {
         return Err(CommandError::Conflict(
             "nothing changed on this custom field".into(),
@@ -227,6 +237,7 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
         &choices,
         &required,
         position,
+        vendor_visible,
         &cx.actor.name,
         cx.now,
     )
@@ -244,6 +255,7 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
                 "choices": cur.choices,
                 "required": cur.required,
                 "position": cur.position,
+                "vendor_visible": cur.vendor_visible,
             },
             "to": {
                 "label": updated.label,
@@ -251,6 +263,7 @@ pub async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandErro
                 "choices": updated.choices,
                 "required": updated.required,
                 "position": updated.position,
+                "vendor_visible": updated.vendor_visible,
             },
         }),
     )

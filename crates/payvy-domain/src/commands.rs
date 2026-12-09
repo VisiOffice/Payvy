@@ -220,7 +220,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor_portal.settings",
-        summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), and whether this server offers the portal.",
+        summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), and whether this server offers the portal.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -228,11 +228,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor_portal.configure",
-        summary: "Turn the vendor portal on or off for the company and set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use). Turning it off stops every portal link and session at once.",
+        summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), and choose whether vendors see invoice due dates. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["enabled"],"properties":{"enabled":{"type":"boolean"},"sender_name":{"type":["string","null"],"maxLength":80,"description":"The name portal emails come from; null uses the company name"},"reply_to":{"type":["string","null"],"description":"Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["enabled"],"properties":{"enabled":{"type":"boolean"},"sender_name":{"type":["string","null"],"maxLength":80,"description":"The name portal emails come from; null uses the company name"},"reply_to":{"type":["string","null"],"description":"Where a vendor's reply goes; null clears it. Shared with remittance emails. Omit to keep it."},"show_due_dates":{"type":"boolean","description":"When true, vendors see each invoice's due date, labeled due. Off by default. Not a promised payment date. Omit to keep the current setting."}}}"#,
     },
     CommandSpec {
         name: "portal.whoami",
@@ -241,6 +241,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: false,
         permission: Permission::Portal,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+    },
+    CommandSpec {
+        name: "portal.invoices",
+        summary: "Vendor portal: this vendor's invoices, newest first. Each shows its number, date, invoiced amount, payable amount when a dispute or credit withholds part, site or account when there is exactly one, and a public status (received, in review, approved, scheduled, paid, partly paid, needs your attention, not payable, or duplicate). Never the company's workflow, an approver, a hold, or a field that is not vendor-visible. Search q matches the invoice number or the invoiced amount in dollars.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Portal,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"q":{"type":"string","maxLength":80,"description":"Invoice number or amount in dollars. Empty matches every invoice of this vendor."}}}"#,
+    },
+    CommandSpec {
+        name: "portal.invoice",
+        summary: "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Portal,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
         name: "notification.queue",
@@ -676,7 +692,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "bill.get",
-        summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can.",
+        summary: "A bill with its lines, its workflow progress step by step, approvals, signals and history, every copy of the invoice received for it (arrivals, oldest first, with received_count and any pending_revision awaiting a person's decision), its supporting_documents filed separately, and the page arrangement of its document it pinned. While it waits for approval, approval says whether you can give it and, if not, why and who else can. visible_to_vendor is the public status and label the vendor portal shows for this bill.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -732,7 +748,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "bill.reject",
-        summary: "Reject a bill: it will not be paid. Final.",
+        summary: "Reject a bill: it will not be paid. Final. The reason is shown to the vendor in the portal.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Approve,
@@ -2211,19 +2227,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "custom_field.define",
-        summary: "Define a new custom field for bills, purchase orders, and/or vendors (Admin only; at most 30 live fields per company). Custom fields never drive Payvy behaviour.",
+        summary: "Define a new custom field for bills, purchase orders, and/or vendors (Admin only; at most 30 live fields per company). Custom fields never drive Payvy behaviour. vendor_visible, off by default, lets a vendor see the value on their invoices.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["key","label","applies_to","kind"],"properties":{"key":{"type":"string","description":"Immutable lowercase identifier (a-z0-9_, 1 to 40 chars)"},"label":{"type":"string","description":"Display label (1 to 120 chars)"},"applies_to":{"type":"array","minItems":1,"items":{"type":"string","enum":["bill","purchase_order","vendor"]}},"kind":{"type":"string","enum":["text","number","date","boolean","choice"]},"choices":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{"type":"string"},"retired":{"type":"boolean"}}},"description":"Allowed options when kind is choice (1 to 200 entries)"},"required":{"type":"object","additionalProperties":false,"properties":{"bill":{"type":"boolean"},"purchase_order":{"type":"boolean"},"vendor":{"type":"boolean"}},"description":"Per-entity required flags (enforced for person saves only; never blocks agents, senders, or imports)"},"position":{"type":"integer","description":"Display order (defaults to the end)"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["key","label","applies_to","kind"],"properties":{"key":{"type":"string","description":"Immutable lowercase identifier (a-z0-9_, 1 to 40 chars)"},"label":{"type":"string","description":"Display label (1 to 120 chars)"},"applies_to":{"type":"array","minItems":1,"items":{"type":"string","enum":["bill","purchase_order","vendor"]}},"kind":{"type":"string","enum":["text","number","date","boolean","choice"]},"choices":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{"type":"string"},"retired":{"type":"boolean"}}},"description":"Allowed options when kind is choice (1 to 200 entries)"},"required":{"type":"object","additionalProperties":false,"properties":{"bill":{"type":"boolean"},"purchase_order":{"type":"boolean"},"vendor":{"type":"boolean"}},"description":"Per-entity required flags (enforced for person saves only; never blocks agents, senders, or imports)"},"position":{"type":"integer","description":"Display order (defaults to the end)"},"vendor_visible":{"type":"boolean","description":"When true, and the field applies to bills, vendors see its value on their invoices. Off by default. Display only."}}}"#,
     },
     CommandSpec {
         name: "custom_field.update",
-        summary: "Update a live custom field's label, applies_to, choice options (add/retire only, never rename), required flags, or position (Admin only). Key and kind are immutable.",
+        summary: "Update a live custom field's label, applies_to, choice options (add/retire only, never rename), required flags, position, or whether vendors see it on their invoices (Admin only). Key and kind are immutable. Omit a field to keep it.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["field_id"],"properties":{"field_id":{"type":"string","format":"uuid"},"label":{"type":"string"},"applies_to":{"type":"array","minItems":1,"items":{"type":"string","enum":["bill","purchase_order","vendor"]}},"choices":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{"type":"string"},"retired":{"type":"boolean"}}}},"required":{"type":"object","additionalProperties":false,"properties":{"bill":{"type":"boolean"},"purchase_order":{"type":"boolean"},"vendor":{"type":"boolean"}}},"position":{"type":"integer"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["field_id"],"properties":{"field_id":{"type":"string","format":"uuid"},"label":{"type":"string"},"applies_to":{"type":"array","minItems":1,"items":{"type":"string","enum":["bill","purchase_order","vendor"]}},"choices":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{"type":"string"},"retired":{"type":"boolean"}}}},"required":{"type":"object","additionalProperties":false,"properties":{"bill":{"type":"boolean"},"purchase_order":{"type":"boolean"},"vendor":{"type":"boolean"}}},"position":{"type":"integer"},"vendor_visible":{"type":"boolean","description":"Whether vendors see this field's value on their invoices. Omit to keep the current setting."}}}"#,
     },
     CommandSpec {
         name: "custom_field.retire",

@@ -36,6 +36,9 @@ maximum of **30 live definitions** per company.
     never renamed or deleted in place.
 - **`required`**: per-entity boolean flags (`bill`, `purchase_order`, `vendor`).
 - **`position`**: display order (`position ASC, key ASC`).
+- **`vendor_visible`**: off by default. When it is on and the field applies to
+  bills, the vendor portal shows the label and the value on that vendor's
+  invoices and nothing else about the field. It still never drives behaviour.
 - **`retired_at`**: definitions are never deleted. Retiring a field prevents
   writing new values while keeping existing stored values readable (shown
   read-only with a `Retired` badge). A retired field can be reactivated if the

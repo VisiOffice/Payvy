@@ -14,7 +14,7 @@ use crate::Tx;
 
 macro_rules! def_cols {
     () => {
-        "id, key, label, applies_to, kind, choices, required, position, retired_at"
+        "id, key, label, applies_to, kind, choices, required, position, vendor_visible, retired_at"
     };
 }
 
@@ -38,6 +38,7 @@ fn def_from(r: &PgRow) -> anyhow::Result<FieldDef> {
         choices,
         required,
         position: r.get("position"),
+        vendor_visible: r.get("vendor_visible"),
         retired_at: r.get("retired_at"),
     })
 }
@@ -118,6 +119,7 @@ pub struct NewDef<'a> {
     pub choices: &'a [ChoiceOption],
     pub required: &'a RequiredByEntity,
     pub position: i32,
+    pub vendor_visible: bool,
 }
 
 /// Inserts a new definition. Returns `Ok(None)` if a live definition with the
@@ -139,8 +141,8 @@ pub async fn insert_def(
     let res = sqlx::query(concat!(
         "INSERT INTO custom_field_defs
             (id, org_id, key, label, applies_to, kind, choices, required, position,
-             created_by, created_at, updated_by, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $11)
+             vendor_visible, created_by, created_at, updated_by, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11, $12)
          RETURNING ",
         def_cols!()
     ))
@@ -153,6 +155,7 @@ pub async fn insert_def(
     .bind(choices)
     .bind(required)
     .bind(n.position)
+    .bind(n.vendor_visible)
     .bind(actor)
     .bind(now)
     .fetch_one(&mut **tx)
@@ -187,6 +190,7 @@ pub async fn update_def(
     choices: &[ChoiceOption],
     required: &RequiredByEntity,
     position: i32,
+    vendor_visible: bool,
     actor: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<FieldDef> {
@@ -200,8 +204,9 @@ pub async fn update_def(
                 choices = $4,
                 required = $5,
                 position = $6,
-                updated_by = $7,
-                updated_at = $8
+                vendor_visible = $7,
+                updated_by = $8,
+                updated_at = $9
           WHERE id = $1
           RETURNING ",
         def_cols!()
@@ -212,6 +217,7 @@ pub async fn update_def(
     .bind(choices)
     .bind(required)
     .bind(position)
+    .bind(vendor_visible)
     .bind(actor)
     .bind(now)
     .fetch_one(&mut **tx)

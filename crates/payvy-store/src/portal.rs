@@ -14,9 +14,14 @@
 //! Links and sessions are looked up before any organization is known, like
 //! `email_proofs` and `sessions`: they keep only SHA-256 hashes and ids.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{Store, Tx};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use payvy_domain::extraction::{Confidence, Kind, VendorMatch};
+use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -29,13 +34,17 @@ pub fn actor_name(contact_id: Uuid) -> String {
 pub struct PortalSettings {
     pub enabled: bool,
     pub sender_name: Option<String>,
+    /// Vendors see each invoice's due date. Off by default. A due date, not
+    /// a date the company promised to pay.
+    pub show_due_dates: bool,
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<String>,
 }
 
 pub async fn settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<PortalSettings> {
     let row = sqlx::query(
-        "SELECT enabled, sender_name, updated_at, updated_by FROM portal_settings WHERE org_id = $1",
+        "SELECT enabled, sender_name, show_due_dates, updated_at, updated_by
+           FROM portal_settings WHERE org_id = $1",
     )
     .bind(org)
     .fetch_optional(&mut **tx)
@@ -44,6 +53,7 @@ pub async fn settings(tx: &mut Tx, org: Uuid) -> anyhow::Result<PortalSettings> 
         .map(|r| PortalSettings {
             enabled: r.get("enabled"),
             sender_name: r.get("sender_name"),
+            show_due_dates: r.get("show_due_dates"),
             updated_at: r.get("updated_at"),
             updated_by: r.get("updated_by"),
         })
@@ -73,17 +83,21 @@ pub async fn set_settings(
     org: Uuid,
     enabled: bool,
     sender_name: Option<&str>,
+    show_due_dates: bool,
     now: DateTime<Utc>,
     actor: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO portal_settings (org_id, enabled, sender_name, updated_at, updated_by)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (org_id) DO UPDATE SET enabled = $2, sender_name = $3, updated_at = $4, updated_by = $5",
+        "INSERT INTO portal_settings
+            (org_id, enabled, sender_name, show_due_dates, updated_at, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (org_id) DO UPDATE
+            SET enabled = $2, sender_name = $3, show_due_dates = $4, updated_at = $5, updated_by = $6",
     )
     .bind(org)
     .bind(enabled)
     .bind(sender_name)
+    .bind(show_due_dates)
     .bind(now)
     .bind(actor)
     .execute(&mut **tx)
@@ -491,6 +505,459 @@ impl PortalScope {
             contact_email: r.get("contact_email"),
         }))
     }
+
+    /// Whether vendors see due dates. The settings row is the company's;
+    /// the vendor is bound so this read cannot run without one.
+    pub async fn show_due_dates(&self, tx: &mut Tx) -> anyhow::Result<bool> {
+        let on: Option<bool> = sqlx::query_scalar(
+            "SELECT s.show_due_dates FROM portal_settings s
+              WHERE s.org_id = $1
+                AND EXISTS (SELECT 1 FROM vendors v WHERE v.org_id = s.org_id AND v.id = $2)",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(on.unwrap_or(false))
+    }
+
+    /// This vendor's bills, newest first. `search.text` empty matches all.
+    /// The filter is the same test as `portal_invoice::matches`.
+    pub async fn bills(
+        &self,
+        tx: &mut Tx,
+        search: &InvoiceSearch<'_>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<crate::Bill>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            bill_cols!(),
+            " FROM bills b
+               JOIN vendors v ON v.id = b.vendor_id AND v.org_id = b.org_id
+              WHERE b.org_id = $1 AND b.vendor_id = $2
+                AND ($3 = ''
+                     OR b.invoice_number ILIKE ('%' || $4 || '%') ESCAPE '\\'
+                     OR ($5 <> '' AND b.invoice_key LIKE ('%' || $5 || '%'))
+                     OR ($6::bigint IS NOT NULL AND b.amount_cents = $6))
+              ORDER BY b.received_at DESC, b.id DESC
+              LIMIT $7"
+        ))
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(search.text)
+        .bind(search.like)
+        .bind(search.key)
+        .bind(search.amount_cents)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.iter().map(crate::bill).collect()
+    }
+
+    /// One bill of this vendor. None when the id is another vendor's, another
+    /// company's, or not a bill. Not locked: a portal read doesn't write.
+    pub async fn bill(&self, tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<crate::Bill>> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            bill_cols!(),
+            " FROM bills b
+               JOIN vendors v ON v.id = b.vendor_id AND v.org_id = b.org_id
+              WHERE b.org_id = $1 AND b.vendor_id = $2 AND b.id = $3"
+        ))
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        row.as_ref().map(crate::bill).transpose()
+    }
+
+    /// Inbox invoices the reading matched to this vendor with high
+    /// confidence, newest first. Medium and ambiguous matches are not
+    /// returned. A document is included only once its latest read has an
+    /// invoice number, an invoice date, and a positive total, and only
+    /// when it is a single invoice. The draft itself is not returned.
+    pub async fn unbilled(
+        &self,
+        tx: &mut Tx,
+        only: Option<Uuid>,
+    ) -> anyhow::Result<Vec<UnbilledInvoice>> {
+        let rows = sqlx::query(
+            "SELECT id, received_at, draft, vendor_match, invoices FROM (
+               SELECT DISTINCT ON (d.id)
+                      d.id, d.received_at, e.draft, e.vendor_match, e.invoices
+                 FROM documents d
+                 JOIN extractions e ON e.document_id = d.id AND e.org_id = d.org_id
+                WHERE d.org_id = $1
+                  AND d.status = 'inbox'
+                  AND d.supporting_upload = false
+                  AND d.bill_id IS NULL
+                  AND d.credit_id IS NULL
+                  AND e.status = 'read'
+                  AND e.vendor_match->>'result' = 'matched'
+                  AND e.vendor_match->>'vendor_id' = $2::text
+                  AND e.vendor_match->>'confidence' = 'high'
+                  AND (e.invoices IS NULL OR jsonb_typeof(e.invoices) <> 'array'
+                       OR jsonb_array_length(e.invoices) <= 1)
+                  AND ($3::uuid IS NULL OR d.id = $3)
+                ORDER BY d.id, e.created_at DESC, e.id DESC
+             ) latest
+             ORDER BY received_at DESC, id DESC",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(only)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let Some(invoice) = unbilled_from(self.vendor_id, row) else {
+                continue;
+            };
+            out.push(invoice);
+        }
+        Ok(out)
+    }
+
+    /// Non-void bills of this vendor, keyed for duplicate detection. The
+    /// earliest bill keeps a shared key.
+    pub async fn invoice_bills(&self, tx: &mut Tx) -> anyhow::Result<HashMap<String, Uuid>> {
+        let rows = sqlx::query(
+            "SELECT invoice_key, id FROM bills
+              WHERE org_id = $1 AND vendor_id = $2 AND state <> 'void'
+              ORDER BY received_at, id",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut keys = HashMap::new();
+        for row in &rows {
+            keys.entry(row.get::<String, _>("invoice_key"))
+                .or_insert_with(|| row.get("id"));
+        }
+        Ok(keys)
+    }
+
+    /// Payments on these bills, newest first. Destination is the payee's
+    /// last four or a check address; the caller decides which of those a
+    /// vendor may see. Failure text is not selected.
+    pub async fn payments(&self, tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<PortalPayment>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT p.bill_id, p.status, p.method, payee.destination, p.updated_at
+               FROM payments p
+               JOIN bills b ON b.id = p.bill_id AND b.org_id = p.org_id
+               JOIN vendor_payees payee ON payee.id = p.payee_id AND payee.org_id = p.org_id
+              WHERE p.org_id = $1 AND b.vendor_id = $2 AND p.bill_id = ANY($3)
+              ORDER BY p.updated_at DESC, p.seq DESC",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| PortalPayment {
+                bill_id: r.get("bill_id"),
+                status: r.get("status"),
+                method: r.get("method"),
+                destination: r.get("destination"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
+    /// Card charges on these bills that were not dismissed. A pending charge
+    /// is not a scheduled payment; a posted one is money the vendor took.
+    pub async fn cards(&self, tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<PortalCard>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT c.bill_id, c.status, k.last_four, c.posted_at
+               FROM card_charges c
+               JOIN bills b ON b.id = c.bill_id AND b.org_id = c.org_id
+               JOIN vendor_cards k ON k.id = c.vendor_card_id AND k.org_id = c.org_id
+              WHERE c.org_id = $1 AND b.vendor_id = $2 AND c.dismissed_at IS NULL
+                AND c.bill_id = ANY($3)
+              ORDER BY c.posted_at DESC NULLS LAST, c.charged_at DESC",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                Some(PortalCard {
+                    bill_id: r.get::<Option<Uuid>, _>("bill_id")?,
+                    status: r.get("status"),
+                    last_four: r.get("last_four"),
+                    posted_at: r.get("posted_at"),
+                })
+            })
+            .collect())
+    }
+
+    /// Open disputes on these bills: the reason a person wrote for the
+    /// vendor, and how much is withheld. Who opened it is not selected.
+    pub async fn open_disputes(
+        &self,
+        tx: &mut Tx,
+        ids: &[Uuid],
+    ) -> anyhow::Result<Vec<OpenDispute>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT d.bill_id, d.reason, d.disputed_cents
+               FROM bill_disputes d
+               JOIN bills b ON b.id = d.bill_id AND b.org_id = d.org_id
+              WHERE d.org_id = $1 AND b.vendor_id = $2 AND d.status = 'open'
+                AND d.bill_id = ANY($3)",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| OpenDispute {
+                bill_id: r.get("bill_id"),
+                reason: r.get("reason"),
+                disputed_cents: r.get("disputed_cents"),
+            })
+            .collect())
+    }
+
+    /// Payable adjustments for these bills, after checking each id is this
+    /// vendor's. Uses the one payable query; ids that fail the check are
+    /// dropped before it runs.
+    pub async fn adjustments(
+        &self,
+        tx: &mut Tx,
+        ids: &[Uuid],
+    ) -> anyhow::Result<HashMap<Uuid, crate::payables::Payable>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let owned: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM bills WHERE org_id = $1 AND vendor_id = $2 AND id = ANY($3)",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        let owned_set: HashSet<Uuid> = owned.iter().copied().collect();
+        let rows = crate::payables::adjusted_bills(tx, Some(&owned)).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|(id, _)| owned_set.contains(id))
+            .collect())
+    }
+
+    /// The site name on each bill, when every live allocation shares one
+    /// site. A bill allocated to two sites has no public site. Purchase
+    /// order numbers are not selected.
+    pub async fn sites(&self, tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<HashMap<Uuid, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT b.id AS bill_id, s.name
+               FROM po_allocations a
+               JOIN purchase_orders po ON po.id = a.po_id AND po.org_id = a.org_id
+               JOIN bills b ON b.id = a.bill_id AND b.org_id = a.org_id
+               JOIN sites s ON s.id = po.site_id AND s.org_id = po.org_id
+              WHERE a.org_id = $1 AND b.vendor_id = $2 AND po.vendor_id = $2
+                AND a.state IN ('reserved', 'consumed')
+                AND a.bill_id = ANY($3)",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut names: HashMap<Uuid, HashSet<String>> = HashMap::new();
+        for row in &rows {
+            names
+                .entry(row.get("bill_id"))
+                .or_default()
+                .insert(row.get("name"));
+        }
+        Ok(names
+            .into_iter()
+            .filter_map(|(id, set)| {
+                if set.len() == 1 {
+                    set.into_iter().next().map(|name| (id, name))
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// The vendor's account number with this company, when they have exactly
+    /// one. Several accounts are not guessed between. This is the customer's
+    /// account at the vendor, not a ledger account.
+    pub async fn account(&self, tx: &mut Tx) -> anyhow::Result<Option<String>> {
+        let numbers: Vec<String> = sqlx::query_scalar(
+            "SELECT account_number FROM vendor_accounts
+              WHERE org_id = $1 AND vendor_id = $2
+              ORDER BY account_number",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(if numbers.len() == 1 {
+            numbers.into_iter().next()
+        } else {
+            None
+        })
+    }
+
+    /// Live custom fields a vendor may see on a bill: the label, never the
+    /// key's neighbours that are not vendor-visible. Definitions are the
+    /// company's; the vendor is bound so the read stays inside the scope.
+    pub async fn visible_fields(&self, tx: &mut Tx) -> anyhow::Result<Vec<VisibleField>> {
+        let rows = sqlx::query(
+            "SELECT d.key, d.label
+               FROM custom_field_defs d
+              WHERE d.org_id = $1
+                AND d.vendor_visible
+                AND d.retired_at IS NULL
+                AND 'bill' = ANY(d.applies_to)
+                AND EXISTS (SELECT 1 FROM vendors v WHERE v.org_id = d.org_id AND v.id = $2)
+              ORDER BY d.position, d.key",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| VisibleField {
+                key: r.get("key"),
+                label: r.get("label"),
+            })
+            .collect())
+    }
+}
+
+/// A search against this vendor's invoices. Built by the portal command
+/// from `portal_invoice`. Empty `text` matches every bill.
+#[derive(Debug, Clone, Copy)]
+pub struct InvoiceSearch<'a> {
+    pub text: &'a str,
+    pub like: &'a str,
+    pub key: &'a str,
+    pub amount_cents: Option<i64>,
+}
+
+/// An inbox invoice. Only the fields a vendor may see, plus when it arrived
+/// so the list can be ordered. Not serialized.
+#[derive(Debug, Clone)]
+pub struct UnbilledInvoice {
+    pub id: Uuid,
+    pub received_at: DateTime<Utc>,
+    pub invoice_number: String,
+    pub invoice_date: NaiveDate,
+    pub due_date: Option<NaiveDate>,
+    pub amount_cents: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortalPayment {
+    pub bill_id: Uuid,
+    pub status: String,
+    pub method: String,
+    pub destination: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortalCard {
+    pub bill_id: Uuid,
+    pub status: String,
+    pub last_four: String,
+    pub posted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenDispute {
+    pub bill_id: Uuid,
+    pub reason: String,
+    pub disputed_cents: i64,
+}
+
+/// A vendor-visible bill field. The key selects the value; the portal
+/// response shows `label` only.
+#[derive(Debug, Clone)]
+pub struct VisibleField {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Deserialize)]
+struct Glance {
+    #[serde(default)]
+    kind: Kind,
+    #[serde(default)]
+    invoice_number: Option<String>,
+    #[serde(default)]
+    invoice_date: Option<NaiveDate>,
+    #[serde(default)]
+    due_date: Option<NaiveDate>,
+    #[serde(default)]
+    total_cents: Option<i64>,
+}
+
+/// Drops a reading that is not, on a second look, one high-confidence
+/// invoice for this vendor with a number, a date, and a positive total.
+fn unbilled_from(vendor: Uuid, row: &PgRow) -> Option<UnbilledInvoice> {
+    let matched = serde_json::from_value::<VendorMatch<Uuid>>(row.get("vendor_match")).ok()?;
+    match matched {
+        VendorMatch::Matched {
+            vendor_id,
+            confidence: Confidence::High,
+            ..
+        } if vendor_id == vendor => {}
+        _ => return None,
+    }
+    let invoices: Option<Value> = row.get("invoices");
+    if invoices
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.len() > 1)
+    {
+        return None;
+    }
+    let glance: Glance = serde_json::from_value(row.get("draft")).ok()?;
+    if glance.kind != Kind::Invoice {
+        return None;
+    }
+    let invoice_number = glance.invoice_number.unwrap_or_default();
+    if payvy_domain::bills::invoice_key(&invoice_number).is_empty() {
+        return None;
+    }
+    let invoice_date = glance.invoice_date?;
+    let amount_cents = glance.total_cents.filter(|cents| *cents > 0)?;
+    Some(UnbilledInvoice {
+        id: row.get("id"),
+        received_at: row.get("received_at"),
+        invoice_number,
+        invoice_date,
+        due_date: glance.due_date,
+        amount_cents,
+    })
 }
 
 /// A portal session's reach. Carries nothing else.

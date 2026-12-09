@@ -67,6 +67,9 @@ pub struct Configure {
     sender_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     reply_to: Option<Option<String>>,
+    /// Omit to keep the current setting. Off by default.
+    #[serde(default)]
+    show_due_dates: Option<bool>,
 }
 
 fn not_offered() -> CommandError {
@@ -269,6 +272,7 @@ pub async fn settings(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> 
         .reply_to;
     Ok(json!({
         "settings": { "enabled": s.enabled, "sender_name": s.sender_name, "reply_to": reply_to,
+                      "show_due_dates": s.show_due_dates,
                       "updated_at": s.updated_at, "updated_by": s.updated_by },
         "available": cx.portal.is_some() && cx.auth.is_some(),
         "sign_in_page": cx.portal.map(crate::portal::Portal::sign_in_page),
@@ -310,9 +314,11 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     let remit = store::remittance_settings(&mut cx.tx, cx.org).await?;
     let new_sender = sender_name.unwrap_or_else(|| old.sender_name.clone());
     let new_reply_to = reply_to.unwrap_or_else(|| remit.reply_to.clone());
+    let show_due_dates = input.show_due_dates.unwrap_or(old.show_due_dates);
     if old.enabled == input.enabled
         && old.sender_name == new_sender
         && remit.reply_to == new_reply_to
+        && old.show_due_dates == show_due_dates
     {
         return Err(CommandError::Conflict(
             "vendor portal settings are already the same".into(),
@@ -323,6 +329,7 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         cx.org,
         input.enabled,
         new_sender.as_deref(),
+        show_due_dates,
         cx.now,
         &cx.actor.name,
     )
@@ -349,8 +356,10 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         "vendor_portal.configured",
         cx.org,
         json!({
-            "from": { "enabled": old.enabled, "sender_name": old.sender_name, "reply_to": remit.reply_to },
-            "to": { "enabled": input.enabled, "sender_name": new_sender, "reply_to": new_reply_to },
+            "from": { "enabled": old.enabled, "sender_name": old.sender_name, "reply_to": remit.reply_to,
+                      "show_due_dates": old.show_due_dates },
+            "to": { "enabled": input.enabled, "sender_name": new_sender, "reply_to": new_reply_to,
+                    "show_due_dates": show_due_dates },
             "sessions_ended": sessions_ended, "links_revoked": links_revoked,
         }),
     )
