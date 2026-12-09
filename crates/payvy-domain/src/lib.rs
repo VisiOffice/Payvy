@@ -20,6 +20,7 @@ pub mod permissions;
 pub mod portal_invoice;
 pub mod portal_payment;
 pub mod portal_upload;
+pub mod portal_payee;
 pub mod purchase_orders;
 pub mod quantity;
 pub mod requests;

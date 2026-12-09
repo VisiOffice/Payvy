@@ -471,6 +471,15 @@ Conventions follow Visirent (`~/Code/visirent`).
   answers the same for any address and is rate-limited per address and client. Company-side
   settings are `vendor_portal.*` (off by default; off ends every session and link). Agents
   never email a vendor. See `docs/vendor-portal.md`.
+- **Portal payment details are proposals, never payees** (`commands/portal_payee.rs`,
+  `payvy_domain::portal_payee`, migration 0080). Mercury: the contact's own Mercury invitation
+  (`payee_invites::start`/`send`, never resent). Airwallex: its form's values validated, sealed
+  under `PAYVY_SECRETS_KEY` (purpose `portal_payment_details:<id>`) and held for a person; only
+  the display, last four and fingerprint are clear, and the sealed values are deleted whenever the
+  submission closes (declined, replaced, 30 days, or a person accepts a payee with the same
+  fingerprint). Origin is `vendor_contact:<id>`; a person accepts. Every accepted payee emails the
+  vendor's other portal contacts and remittance address a link-free change notice. Three a day per
+  vendor. Creating the beneficiary from held values on accept is #213.
 - **The README compares Payvy with Bill.com.** Keep every Bill.com figure sourced and dated, and
   keep the "what Bill.com has that Payvy doesn't" list honest.
 - SQL is static strings (`concat!` with the column macros); sqlx 0.9 refuses runtime-built SQL.

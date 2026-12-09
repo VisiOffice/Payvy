@@ -22,7 +22,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "bills": [], "payee_changes": [], "workflow_proposals": [],
             "request_workflow_proposals": [],
             "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
-            "stale_nacha_batches": [], "bank_notices": [],
+            "stale_nacha_batches": [], "bank_notices": [], "portal_payment_details": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
         }));
@@ -170,6 +170,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         Vec::new()
     };
     let site_notices = super::sites::waiting(cx).await?;
+    let portal_payment_details = super::portal_payee::waiting(cx).await?;
     Ok(
         json!({"uncharged_bills":uncharged_bills,"site_notices":site_notices,
             "bills": bills,
@@ -179,11 +180,12 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "funding_withdrawn": funding_withdrawn,
             "stale_nacha_batches": stale_nacha_batches,
             "bank_notices": bank_notices,
+            "portal_payment_details": portal_payment_details,
             "requests": requests,
             "requests_sent_back": requests_sent_back,
             "count": yours + actionable_payees + workflows.len()
                 + request_workflow_proposals.len() + funding_withdrawn.len()
-                + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + request_count,
+                + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + request_count,
         }),
     )
 }

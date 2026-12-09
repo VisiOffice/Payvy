@@ -262,6 +262,13 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
                "documents": doc_summary["documents"], "document_requests": doc_summary["document_requests"],
                "document_expiry": doc_summary["document_expiry"], "tax_id": doc_summary["tax_id"],
                "requests": extras["requests"], "scope": "company" });
+    out["portal_payment_details"] = json!(
+        store::portal_payment_details::for_vendor(&mut cx.tx, v.id, 20)
+            .await?
+            .iter()
+            .map(super::portal_payee::company_view)
+            .collect::<Vec<_>>()
+    );
     super::custom_fields::attach_read_fields(
         &mut out,
         &cf_defs,

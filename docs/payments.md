@@ -236,6 +236,10 @@ account. A debug server can point **only sandbox** connections at an HTTP
 loopback fake with `PAYVY_MERCURY_SANDBOX_URL` (Rho with `PAYVY_RHO_SANDBOX_URL`, Airwallex with `PAYVY_AIRWALLEX_SANDBOX_URL`);
 a release build refuses to start with any of them set.
 
+A vendor contact can also ask for the invitation themselves in the vendor
+portal: Mercury emails that contact, and the proposal's origin is the vendor
+contact. See [Payment details](vendor-portal.md#payment-details).
+
 ## Entering a vendor's bank details
 
 When a vendor has already sent their details, a person can enter them on the

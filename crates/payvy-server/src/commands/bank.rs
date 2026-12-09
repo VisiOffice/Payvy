@@ -919,6 +919,10 @@ pub(crate) fn check_payee_accept(
 pub(crate) fn payee_view(cx: &Cx<'_>, p: &store::Payee, accepters: &[String]) -> Value {
     let mut value = json!(p);
     value["origin"] = json!(p.origin());
+    if payvy_domain::portal_payee::from_vendor_portal(p.origin()) {
+        value["from_vendor_portal"] = json!(true);
+        value["confirm_by_phone"] = json!(super::portal_payee::CONFIRM_BY_PHONE);
+    }
     if p.status == "proposed" {
         let check = check_payee_accept(cx, p, accepters);
         value["can_accept"] = json!(check.can_accept);
@@ -1418,6 +1422,9 @@ pub async fn decide_payee(
         event["sole_approver"] = json!(sole_approver);
     }
     cx.emit(kind, p.vendor_id, event).await?;
+    if accept {
+        super::portal_payee::accepted(cx, &p).await?;
+    }
     let payees: Vec<Value> = store::vendor_payees(&mut cx.tx, p.vendor_id)
         .await?
         .into_iter()

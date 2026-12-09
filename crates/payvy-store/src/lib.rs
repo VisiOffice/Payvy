@@ -37,6 +37,7 @@ mod columns {
 }
 pub mod portal;
 pub mod portal_uploads;
+pub mod portal_payment_details;
 mod reader_keys;
 pub mod requests;
 mod roles;
