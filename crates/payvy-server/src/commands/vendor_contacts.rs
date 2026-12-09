@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::hash_key;
 
 /// The events that make up a vendor's portal activity.
-const ACTIVITY: [&str; 7] = [
+const ACTIVITY: [&str; 9] = [
     "vendor.contact_added",
     "vendor.contact_removed",
     "vendor.contact_access_changed",
@@ -25,6 +25,8 @@ const ACTIVITY: [&str; 7] = [
     "portal.signed_in",
     "portal.signed_out",
     "portal.uploaded",
+    "vendor_api_key.created",
+    "vendor_api_key.revoked",
 ];
 
 #[derive(Deserialize)]
@@ -186,7 +188,8 @@ pub async fn set_access(cx: &mut Cx<'_>, input: SetAccess) -> Result<Value, Comm
         contact.vendor_id,
         json!({ "vendor_id": contact.vendor_id, "contact_id": contact.id,
                 "from": contact.portal_access, "to": input.portal_access,
-                "sessions_ended": ended.sessions_ended, "links_revoked": ended.links_revoked }),
+                "sessions_ended": ended.sessions_ended, "links_revoked": ended.links_revoked,
+                "keys_revoked": ended.keys_revoked }),
     )
     .await?;
     let contact = store_portal::lock_contact(&mut cx.tx, contact.id, cx.now).await?;
@@ -202,7 +205,8 @@ pub async fn remove(cx: &mut Cx<'_>, input: ContactOnly) -> Result<Value, Comman
         "vendor.contact_removed",
         contact.vendor_id,
         json!({ "vendor_id": contact.vendor_id, "contact_id": contact.id, "email": contact.email,
-                "sessions_ended": ended.sessions_ended, "links_revoked": ended.links_revoked }),
+                "sessions_ended": ended.sessions_ended, "links_revoked": ended.links_revoked,
+                "keys_revoked": ended.keys_revoked }),
     )
     .await?;
     let contact = store_portal::lock_contact(&mut cx.tx, contact.id, cx.now).await?;
@@ -359,12 +363,12 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         )
         .await?;
     }
-    // Off means off at once: no session or unused link survives to come
+    // Off means off at once: no session, unused link or vendor API key survives to come
     // back if it is turned on again.
-    let (sessions_ended, links_revoked) = if old.enabled && !input.enabled {
+    let (sessions_ended, links_revoked, keys_revoked) = if old.enabled && !input.enabled {
         store_portal::end_all(&mut cx.tx, cx.org, cx.now).await?
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
     cx.emit(
         "vendor_portal.configured",
@@ -377,6 +381,7 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
                     "show_due_dates": show_due_dates,
                     "show_address_on_remittances": show_address_on_remittances },
             "sessions_ended": sessions_ended, "links_revoked": links_revoked,
+            "keys_revoked": keys_revoked,
         }),
     )
     .await?;

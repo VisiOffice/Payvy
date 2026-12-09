@@ -341,6 +341,31 @@ export interface VendorDeclinePortalDetailsInput {
   reason?: string;
 }
 
+export interface PortalKeyListInput {}
+
+export interface PortalKeyCreateInput {
+  /**
+   * What the key is for, e.g. acme-ar-agent
+   */
+  name: string;
+  /**
+   * When the key stops working: in the future, at most a year from now. Omit for one year from now.
+   */
+  expires_at?: string | null;
+}
+
+export interface PortalKeyRevokeInput {
+  id: string;
+}
+
+export interface VendorKeyListInput {
+  vendor_id: string;
+}
+
+export interface VendorKeyRevokeInput {
+  id: string;
+}
+
 export interface NotificationQueueInput {
   bill_id: string;
 }
@@ -3549,6 +3574,11 @@ export interface CommandInputs {
   "portal.payment_details_invite": PortalPaymentDetailsInviteInput;
   "portal.payment_details_submit": PortalPaymentDetailsSubmitInput;
   "vendor.decline_portal_details": VendorDeclinePortalDetailsInput;
+  "portal.key_list": PortalKeyListInput;
+  "portal.key_create": PortalKeyCreateInput;
+  "portal.key_revoke": PortalKeyRevokeInput;
+  "vendor.key_list": VendorKeyListInput;
+  "vendor.key_revoke": VendorKeyRevokeInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "request_notification.list": RequestNotificationListInput;
@@ -3842,6 +3872,11 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "portal.payment_details_invite": { tier: "routine", personOnly: false, summary: "Vendor portal: when portal.payment_details says bank_invite, the company's bank emails the signed-in contact its own page to enter bank details for ACH. The details never pass through Payvy. When they are entered, a person at the company reviews them before anything is paid there. Limited per vendor per day." },
   "portal.payment_details_submit": { tier: "routine", personOnly: false, summary: "Vendor portal: when portal.payment_details says form, send US bank details for ACH as the fields of portal.payment_details_form, keyed by path. They are checked with the company's bank, sealed, never shown back, and held for a person at the company to review; nothing is paid there until a person accepts them. A newer submission replaces an open one. Limited per vendor per day." },
   "vendor.decline_portal_details": { tier: "routine", personOnly: true, summary: "Decline bank details a vendor contact gave in the vendor portal and Payvy holds for review. The sealed details are deleted at once; the vendor sees declined, never the reason. Details that arrived through the bank's own page are a payee proposal instead: decline that with vendor.decline_payee." },
+  "portal.key_list": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's read-only API keys: id, name, who made it, when, when it expires, when it was last used and whether it is revoked. Never the key itself or its hash. A signed-in vendor contact sees them; a vendor API key cannot." },
+  "portal.key_create": { tier: "routine", personOnly: false, summary: "Vendor portal: make a read-only API key for this vendor's own systems (its accounts-receivable software or agent). It runs only portal.whoami, portal.invoices, portal.invoice, portal.payments, portal.payment and portal.payment_pdf, over REST (POST /portal/api/commands/{name}) and MCP (/mcp), for this one vendor of this one company, and writes nothing. The key is in this result only; Payvy keeps a hash. Removing the contact that made it, stopping their portal access, or turning the portal off revokes it. expires_at is optional and at most a year away; without it the key lasts a year. A vendor has at most 20 live keys." },
+  "portal.key_revoke": { tier: "routine", personOnly: false, summary: "Vendor portal: revoke one of this vendor's read-only API keys: its next call is refused. What it read stays on the record. Only a signed-in vendor contact revokes here; a vendor API key cannot revoke itself or another key." },
+  "vendor.key_list": { tier: "read", personOnly: false, summary: "A vendor's read-only API keys as the company sees them: id, name, the contact that made it, when, when it expires, when it was last used and whether it is revoked. Never the key itself or its hash." },
+  "vendor.key_revoke": { tier: "routine", personOnly: true, summary: "Revoke a vendor's read-only API key from the company side: its next call is refused. What it read stays on the record. The vendor can make another in the portal." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },

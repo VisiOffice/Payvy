@@ -31,9 +31,34 @@ pub(super) async fn enter(cx: &mut Cx<'_>) -> Result<PortalScope, CommandError> 
             "only a vendor contact's portal session runs portal commands".into(),
         ));
     };
+    if let Some(key_id) = cx.actor.vendor_key_id {
+        return portal::scope_for_key(
+            &mut cx.tx,
+            cx.org,
+            access.vendor_id,
+            access.contact_id,
+            key_id,
+            cx.now,
+        )
+        .await?
+        .ok_or_else(|| {
+            CommandError::Forbidden("this vendor API key is revoked or has expired".into())
+        });
+    }
     portal::scope(&mut cx.tx, cx.org, access.vendor_id, access.contact_id)
         .await?
         .ok_or_else(|| CommandError::Forbidden("portal access has ended; sign in again".into()))
+}
+
+/// The signed-in contact behind a portal session, for key management. A
+/// vendor API key itself never manages keys.
+pub(super) async fn enter_contact(cx: &mut Cx<'_>) -> Result<PortalScope, CommandError> {
+    if cx.actor.vendor_key_id.is_some() {
+        return Err(CommandError::Forbidden(
+            "a vendor API key cannot manage API keys; sign in to the portal".into(),
+        ));
+    }
+    enter(cx).await
 }
 
 pub async fn whoami(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {

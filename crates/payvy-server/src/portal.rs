@@ -456,10 +456,10 @@ fn empty_object() -> Value {
     json!({})
 }
 
-/// Runs a `portal.*` command as the signed-in vendor contact. Only the
-/// portal cookie authenticates here (never an `Authorization` header), and
-/// like every cookie-authenticated call it needs the `x-payvy-client`
-/// header, which a cross-site form can't add.
+/// Runs a `portal.*` command as the signed-in vendor contact, or with a
+/// vendor API key (`Authorization: Bearer pvk_...`). The cookie path needs
+/// the `x-payvy-client` header, which a cross-site form can't add; a bearer
+/// key is not a cookie, so it does not.
 async fn run_command(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -469,17 +469,38 @@ async fn run_command(
     if state.portal.is_none() {
         return not_configured();
     }
-    if !headers.contains_key(CLIENT_HEADER) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "client_header",
-            "Portal calls need the x-payvy-client header.",
-        );
-    }
-    let actor = match signed_in(&state, &headers).await {
-        Ok(Some(actor)) => actor,
-        Ok(None) => return signed_out(),
-        Err(e) => return internal(e),
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let actor = if let Some(token) = bearer {
+        if crate::vendor_key_org(token).is_none() {
+            return signed_out();
+        }
+        match crate::actor_for_vendor_key(&state, token).await {
+            crate::VendorKeyLookup::Actor(actor) => actor,
+            crate::VendorKeyLookup::RateLimited => {
+                return error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "Too many requests with this vendor API key. Wait a few minutes and try again.",
+                );
+            }
+            crate::VendorKeyLookup::Refused => return signed_out(),
+        }
+    } else {
+        if !headers.contains_key(CLIENT_HEADER) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "client_header",
+                "Portal calls need the x-payvy-client header.",
+            );
+        }
+        match signed_in(&state, &headers).await {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return signed_out(),
+            Err(e) => return internal(e),
+        }
     };
     // Read only once signed in: an invoice upload is a large body, so the
     // limit is the company app's, and nobody signed out gets to send one.

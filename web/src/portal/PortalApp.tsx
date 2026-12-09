@@ -12,6 +12,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
+import { ApiKeysPage } from './ApiKeys';
 import { InvoiceList, InvoicePage } from './Invoices';
 import { UploadPage } from './Uploads';
 import { PaymentList, PaymentPage } from './Payments';
@@ -58,6 +59,7 @@ export function PortalApp() {
       <Route path="/portal/invoices/:id" element={<InvoicePage me={state.me} onSignedOut={signedOut} />} />
       <Route path="/portal/upload" element={<UploadPage me={state.me} onSignedOut={signedOut} />} />
       <Route path="/portal/payment-details" element={<PaymentDetailsPage me={state.me} onSignedOut={signedOut} />} />
+      <Route path="/portal/api-keys" element={<ApiKeysPage me={state.me} onSignedOut={signedOut} />} />
       <Route path="/portal" element={<InvoiceList me={state.me} onSignedOut={signedOut} />} />
       <Route path="*" element={<Navigate to="/portal" replace />} />
     </Routes>

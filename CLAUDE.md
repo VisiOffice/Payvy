@@ -480,6 +480,21 @@ Conventions follow Visirent (`~/Code/visirent`).
   fingerprint). Origin is `vendor_contact:<id>`; a person accepts. Every accepted payee emails the
   vendor's other portal contacts and remittance address a link-free change notice. Three a day per
   vendor. Creating the beneficiary from held values on accept is #213.
+- **A vendor's API key is read-only and belongs to one vendor** (`vendor_api_keys`,
+  `commands/vendor_api_keys.rs`, migration 0082). A signed-in contact creates and revokes its
+  vendor's keys in the portal (`portal.key_create`/`portal.key_list`/`portal.key_revoke`); the
+  company lists them on the vendor page and a person revokes (`vendor.key_list`/`vendor.key_revoke`).
+  Only a hash is stored, the secret (`pvk_<org>_<secret>`, the company id in plain text so the
+  lookup opens that company's RLS scope) is shown once, and it never appears in a later result,
+  event, error or log. The key actor (`vendor_key:<id>`, `ActorKind::VendorKey`) runs only the
+  commands listed in `payvy_domain::commands::VENDOR_KEY_COMMANDS` (portal reads of invoices and
+  payments; a new portal command reaches no key until listed, and never add a write), only on
+  `/portal/api/commands` and `/mcp`, never on a company route, and every read re-checks it through
+  `portal::scope_for_key`. Keys expire (a year at most), each completed read appends
+  `vendor_api_key.used` under the key's actor, calls are rate-limited per key, and removing the
+  contact, stopping its access or turning the portal off revokes its keys in the same
+  transaction, for good. Create and revoke emit `vendor_api_key.*` events in the same
+  transaction; a no-op revoke is an error. See `docs/vendor-portal.md`.
 - **The README compares Payvy with Bill.com.** Keep every Bill.com figure sourced and dated, and
   keep the "what Bill.com has that Payvy doesn't" list honest.
 - SQL is static strings (`concat!` with the column macros); sqlx 0.9 refuses runtime-built SQL.

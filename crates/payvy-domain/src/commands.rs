@@ -347,6 +347,46 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["details_id"],"properties":{"details_id":{"type":"string","format":"uuid"},"reason":{"type":"string","maxLength":500,"description":"For the company's record. Never shown to the vendor."}}}"#,
     },
     CommandSpec {
+        name: "portal.key_list",
+        summary: "Vendor portal: this vendor's read-only API keys: id, name, who made it, when, when it expires, when it was last used and whether it is revoked. Never the key itself or its hash. A signed-in vendor contact sees them; a vendor API key cannot.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Portal,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+    },
+    CommandSpec {
+        name: "portal.key_create",
+        summary: "Vendor portal: make a read-only API key for this vendor's own systems (its accounts-receivable software or agent). It runs only portal.whoami, portal.invoices, portal.invoice, portal.payments, portal.payment and portal.payment_pdf, over REST (POST /portal/api/commands/{name}) and MCP (/mcp), for this one vendor of this one company, and writes nothing. The key is in this result only; Payvy keeps a hash. Removing the contact that made it, stopping their portal access, or turning the portal off revokes it. expires_at is optional and at most a year away; without it the key lasts a year. A vendor has at most 20 live keys.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Portal,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":80,"description":"What the key is for, e.g. acme-ar-agent"},"expires_at":{"type":["string","null"],"format":"date-time","description":"When the key stops working: in the future, at most a year from now. Omit for one year from now."}}}"#,
+    },
+    CommandSpec {
+        name: "portal.key_revoke",
+        summary: "Vendor portal: revoke one of this vendor's read-only API keys: its next call is refused. What it read stays on the record. Only a signed-in vendor contact revokes here; a vendor API key cannot revoke itself or another key.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Portal,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor.key_list",
+        summary: "A vendor's read-only API keys as the company sees them: id, name, the contact that made it, when, when it expires, when it was last used and whether it is revoked. Never the key itself or its hash.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor.key_revoke",
+        summary: "Revoke a vendor's read-only API key from the company side: its next call is refused. What it read stays on the record. The vendor can make another in the portal.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
         name: "notification.queue",
         summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated.",
         tier: RiskTier::Routine,
@@ -2413,6 +2453,20 @@ pub const OPERATOR_COMMANDS: &[OperatorCommandSpec] = &[
     },
 ];
 
+/// Everything a vendor's read-only API key may run: what the portal shows
+/// of invoices, payments and remittances, and nothing else. A list, never
+/// a rule over tiers, so a portal command added later reaches no key until
+/// someone adds it here. `the_vendor_key_commands_are_portal_reads` holds
+/// every entry to a read-tier portal command.
+pub const VENDOR_KEY_COMMANDS: &[&str] = &[
+    "portal.whoami",
+    "portal.invoices",
+    "portal.invoice",
+    "portal.payments",
+    "portal.payment",
+    "portal.payment_pdf",
+];
+
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|c| c.name == name)
 }
@@ -2425,6 +2479,17 @@ pub fn find_operator(name: &str) -> Option<&'static OperatorCommandSpec> {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn the_vendor_key_commands_are_portal_reads() {
+        for name in VENDOR_KEY_COMMANDS {
+            let spec = find(name).unwrap_or_else(|| panic!("{name} isn't a command"));
+            assert_eq!(spec.tier, RiskTier::Read, "{name}");
+            assert_eq!(spec.permission, Permission::Portal, "{name}");
+            assert!(!spec.person_only, "{name}");
+            assert!(!name.starts_with("portal.key_"), "{name}");
+        }
+    }
 
     #[test]
     fn names_are_unique() {

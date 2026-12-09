@@ -52,6 +52,7 @@ mod request_notifications;
 mod requests;
 mod sso;
 mod usage;
+mod vendor_api_keys;
 mod vendor_contacts;
 mod vendor_documents;
 mod vendors;
@@ -202,15 +203,15 @@ pub async fn run(
     // The vendor portal is its own world (`permissions::allowed` holds the
     // same line): a vendor contact runs only `portal.*`, and nobody else does.
     let portal_command = spec.permission == payvy_domain::permissions::Permission::Portal;
-    if actor.kind == ActorKind::VendorContact && !portal_command {
+    if matches!(actor.kind, ActorKind::VendorContact | ActorKind::VendorKey) && !portal_command {
         return Err(CommandError::Forbidden(format!(
             "{} isn't a vendor portal command",
             spec.name
         )));
     }
-    if portal_command && actor.kind != ActorKind::VendorContact {
+    if portal_command && !matches!(actor.kind, ActorKind::VendorContact | ActorKind::VendorKey) {
         return Err(CommandError::Forbidden(format!(
-            "{} runs only in a vendor contact's portal session",
+            "{} runs only in a vendor contact's portal session or with its vendor's read-only API key",
             spec.name
         )));
     }
@@ -327,6 +328,19 @@ pub async fn run(
             .await
             .map(|()| value),
         Err(e) => Err(e),
+    };
+    // What a vendor's API key read is on the record, under the key's own
+    // actor, in the same transaction as the read.
+    let result = match (result, actor.vendor_key_id, &actor.portal) {
+        (Ok(value), Some(key_id), Some(access)) if !preview => cx
+            .emit(
+                "vendor_api_key.used",
+                access.vendor_id,
+                json!({ "vendor_id": access.vendor_id, "key_id": key_id, "command": spec.name }),
+            )
+            .await
+            .map(|()| value),
+        (result, _, _) => result,
     };
     let Cx {
         tx,
@@ -487,6 +501,11 @@ where
         "portal.payment_details_invite" => Box::pin(portal_payee::invite(cx, parse(input)?)),
         "portal.payment_details_submit" => Box::pin(portal_payee::submit(cx, parse(input)?)),
         "vendor.decline_portal_details" => Box::pin(portal_payee::decline(cx, parse(input)?)),
+        "portal.key_list" => Box::pin(vendor_api_keys::portal_list(cx, parse(input)?)),
+        "portal.key_create" => Box::pin(vendor_api_keys::portal_create(cx, parse(input)?)),
+        "portal.key_revoke" => Box::pin(vendor_api_keys::portal_revoke(cx, parse(input)?)),
+        "vendor.key_list" => Box::pin(vendor_api_keys::company_list(cx, parse(input)?)),
+        "vendor.key_revoke" => Box::pin(vendor_api_keys::company_revoke(cx, parse(input)?)),
         "vendor.create" => Box::pin(vendors::create(cx, parse(input)?)),
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),
