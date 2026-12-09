@@ -101,7 +101,7 @@ pub(super) async fn client(
 }
 
 /// The scopes the key needs, as Airwallex names them when making it.
-const SCOPES: &str = "Balances Read, Financial Transactions Read, Beneficiaries Read and Transfers Write (Beneficiaries Write is optional)";
+const SCOPES: &str = "Balances Read, Financial Transactions Read, Beneficiaries Read and Transfers Write (Beneficiaries Write is optional: it lets a person enter a vendor's bank details in Payvy)";
 
 fn read_credentials(
     client_id: Option<&str>,
@@ -311,6 +311,7 @@ fn abilities_view(d: &store::airwallex::Details) -> Value {
             "transactions": d.can_transactions,
             "beneficiaries": d.can_beneficiaries,
             "transfers": d.transfers,
+            "beneficiaries_write": d.beneficiaries_write,
         },
         "approval": d.approval,
         "unknown_status": d.unknown_status,
@@ -394,7 +395,7 @@ fn method_of(rail: AirwallexRail) -> Method {
     }
 }
 
-fn payable(b: &Beneficiary) -> bool {
+pub(super) fn payable(b: &Beneficiary) -> bool {
     b.currency.eq_ignore_ascii_case(CURRENCY)
 }
 
@@ -474,7 +475,7 @@ fn rail_for(method: Method) -> Result<AirwallexRail, CommandError> {
 }
 
 /// Whether `b` is paid by `rail`: ACH accepts a next-day ACH beneficiary.
-fn has_rail(b: &Beneficiary, rail: AirwallexRail) -> bool {
+pub(super) fn has_rail(b: &Beneficiary, rail: AirwallexRail) -> bool {
     b.methods
         .iter()
         .any(|r| *r == rail || (rail == AirwallexRail::Ach && *r == AirwallexRail::NextDayAch))
@@ -515,6 +516,21 @@ pub(super) async fn propose(
             }
         )));
     }
+    let view = propose_beneficiary(cx, c, vendor, method, &b, reason.as_deref()).await?;
+    Ok(json!({ "proposal": view, "next": "a person accepts it with vendor.accept_payee" }))
+}
+
+/// Proposes `b` as the vendor's payee by `method`, with the destination
+/// fingerprint a person's acceptance will accept. Returns the proposal's
+/// view.
+pub(super) async fn propose_beneficiary(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    vendor: &store::Vendor,
+    method: Method,
+    b: &Beneficiary,
+    reason: Option<&str>,
+) -> Result<Value, CommandError> {
     let p = store::insert_payee_proposal(
         &mut cx.tx,
         cx.org,
@@ -525,7 +541,7 @@ pub(super) async fn propose(
             recipient_name: &b.name,
             method: method.as_str(),
             destination: &b.display,
-            reason: reason.as_deref(),
+            reason,
             proposed_by: &cx.actor.name,
             originated_by: None,
             created_at: cx.now,
@@ -543,7 +559,7 @@ pub(super) async fn propose(
                 "destination": p.destination, "origin": p.origin() }),
     )
     .await?;
-    Ok(json!({ "proposal": view, "next": "a person accepts it with vendor.accept_payee" }))
+    Ok(view)
 }
 
 /// The beneficiary of `p` as it is now, refused unless it is still the

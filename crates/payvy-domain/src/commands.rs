@@ -477,11 +477,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor.create_recipient",
-        summary: "Create this vendor as a recipient in the connected Mercury account from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Preview shows the last four and sends nothing. The numbers go to Mercury and are never stored. Prefer vendor.invite_payee, which keeps the numbers out of Payvy entirely. An unclear answer is never retried: check Mercury's recipients first.",
+        summary: "Create this vendor as a payee in the connected bank from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Mercury: name, email, account and routing numbers, address. Airwallex: the fields bank.recipient_form lists for the method and entity_type, as `fields` keyed by path; the preview has Airwallex check them (listing every field it refuses) and creates nothing. The numbers go to the bank and are never stored. Prefer vendor.invite_payee where the bank offers it. An unclear answer is never retried: check the bank's recipients first, and use vendor.propose_payee if it is there.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["vendor_id","method","address"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"method":{"type":"string","enum":["ach","check","domestic_wire","real_time_payment"]},"name":{"type":"string","description":"Defaults to the vendor's name"},"email":{"type":"string","format":"email","description":"Defaults to the vendor's email"},"account_number":{"type":"string","description":"Not for check"},"routing_number":{"type":"string","description":"9-digit ABA routing number; not for check"},"account_type":{"type":"string","enum":["business_checking","business_savings","personal_checking","personal_savings"],"description":"ACH only; default business_checking"},"address":{"type":"object","required":["address1","city","region","postal_code"],"description":"The vendor's legal address (the mailing address for a check)","properties":{"address1":{"type":"string"},"address2":{"type":"string"},"city":{"type":"string"},"region":{"type":"string","description":"State, e.g. AZ"},"postal_code":{"type":"string"},"country":{"type":"string","description":"ISO 3166 alpha-2; default US"}}}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","method"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"method":{"type":"string","enum":["ach","check","domestic_wire","real_time_payment","fednow"],"description":"fednow is Airwallex only; real_time_payment (RTP) is Mercury only"},"name":{"type":"string","description":"Mercury: defaults to the vendor's name"},"email":{"type":"string","format":"email","description":"Mercury: defaults to the vendor's email"},"account_number":{"type":"string","description":"Mercury; not for check"},"routing_number":{"type":"string","description":"Mercury: 9-digit ABA routing number; not for check"},"account_type":{"type":"string","enum":["business_checking","business_savings","personal_checking","personal_savings"],"description":"Mercury, ACH only; default business_checking"},"address":{"type":"object","required":["address1","city","region","postal_code"],"description":"Mercury (required there): the vendor's legal address (the mailing address for a check)","properties":{"address1":{"type":"string"},"address2":{"type":"string"},"city":{"type":"string"},"region":{"type":"string","description":"State, e.g. AZ"},"postal_code":{"type":"string"},"country":{"type":"string","description":"ISO 3166 alpha-2; default US"}}},"entity_type":{"type":"string","enum":["company","personal"],"description":"Airwallex: whether the payee is a business or an individual; default company"},"fields":{"type":"object","additionalProperties":{"type":"string"},"description":"Airwallex: values keyed by the path bank.recipient_form gives, e.g. beneficiary.bank_details.account_number"}}}"#,
     },
     CommandSpec {
         name: "nacha.recipient_create",
@@ -1457,6 +1457,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: false,
         permission: Permission::Read,
         input_schema: r#"{"type":"object","properties":{"search":{"type":"string","description":"Part of the name"},"recipient_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "bank.recipient_form",
+        summary: "The fields the connected bank asks for to create a payee from typed bank details (vendor.create_recipient), for a method and whether the payee is a company or a person. Airwallex only: its own form, with each field's path, label, whether it is required, its validation pattern and any options. Payvy keeps each answer for a month. Needs Beneficiaries Write on the Airwallex key.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","required":["method"],"properties":{"method":{"type":"string","enum":["ach","check","domestic_wire","fednow"]},"entity_type":{"type":"string","enum":["company","personal"],"description":"Default company"}}}"#,
     },
     CommandSpec {
         name: "payment.list",

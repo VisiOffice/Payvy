@@ -3,6 +3,7 @@
 //! per area; the registry itself is `payvy_domain::commands::COMMANDS`.
 
 mod airwallex;
+mod airwallex_beneficiaries;
 mod approval_rules;
 mod auto_pay;
 mod bank;
@@ -547,6 +548,9 @@ where
         "bank.get" => Box::pin(bank::get(cx)),
         "bank.disconnect" => Box::pin(bank::disconnect(cx, parse(input)?)),
         "bank.recipients" => Box::pin(bank::recipients(cx, parse(input)?)),
+        "bank.recipient_form" => {
+            Box::pin(airwallex_beneficiaries::recipient_form(cx, parse(input)?))
+        }
         "bank.accounts" => Box::pin(bank::accounts(cx, parse(input)?)),
         "bank.transactions" => Box::pin(bank::transactions(cx, parse(input)?)),
         "payment.refresh" => Box::pin(payments::refresh(cx, parse(input)?)),

@@ -15,6 +15,10 @@ pub struct Details {
     /// `unknown` until Airwallex first answers a transfer, then `allowed`
     /// or `refused`.
     pub transfers: String,
+    /// `unknown` until Airwallex first answers a beneficiary schema,
+    /// validation or creation, then `allowed` or `refused` (Beneficiaries
+    /// Write).
+    pub beneficiaries_write: String,
     /// `on`, `off` or `unknown`, from what the latest created transfer did.
     pub approval: String,
     pub unknown_status: Option<String>,
@@ -41,7 +45,7 @@ pub async fn insert(
     let row = sqlx::query_as::<_, Details>(concat!(
         "INSERT INTO airwallex_connections (connection_id, org_id, login_as, can_balances, can_transactions, can_beneficiaries, checked_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
-        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, approval, unknown_status, unknown_status_at, checked_at"
+        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at"
     ))
     .bind(connection)
     .bind(org)
@@ -58,7 +62,7 @@ pub async fn insert(
 pub async fn get(tx: &mut Tx, connection: Uuid) -> anyhow::Result<Option<Details>> {
     Ok(sqlx::query_as::<_, Details>(concat!(
         "SELECT ",
-        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, approval, unknown_status, unknown_status_at, checked_at",
+        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at",
         " FROM airwallex_connections WHERE connection_id = $1"
     ))
     .bind(connection)
@@ -66,8 +70,8 @@ pub async fn get(tx: &mut Tx, connection: Uuid) -> anyhow::Result<Option<Details
     .await?)
 }
 
-/// A replaced key: read abilities probed again, and transfers unknown
-/// until the new key first answers one.
+/// A replaced key: read abilities probed again, and transfers and
+/// beneficiary creation unknown until the new key first answers one.
 pub async fn set_abilities(
     tx: &mut Tx,
     connection: Uuid,
@@ -76,7 +80,7 @@ pub async fn set_abilities(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE airwallex_connections SET can_balances = $2, can_transactions = $3, can_beneficiaries = $4,
-             transfers = 'unknown', checked_at = $5 WHERE connection_id = $1",
+             transfers = 'unknown', beneficiaries_write = 'unknown', checked_at = $5 WHERE connection_id = $1",
     )
     .bind(connection)
     .bind(can.balances)
@@ -95,6 +99,22 @@ pub async fn set_transfers(tx: &mut Tx, connection: Uuid, value: &str) -> anyhow
         .bind(value)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// `allowed` or `refused`, from Airwallex's answer to a beneficiary call.
+pub async fn set_beneficiaries_write(
+    tx: &mut Tx,
+    connection: Uuid,
+    value: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE airwallex_connections SET beneficiaries_write = $2 WHERE connection_id = $1",
+    )
+    .bind(connection)
+    .bind(value)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

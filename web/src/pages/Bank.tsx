@@ -45,7 +45,11 @@ interface NachaOriginator {
 
 /** What an Airwallex key was seen to do, and what its transfers showed. */
 interface AirwallexState {
-  can: { balances: boolean; transactions: boolean; beneficiaries: boolean; transfers: 'unknown' | 'allowed' | 'refused' };
+  can: {
+    balances: boolean; transactions: boolean; beneficiaries: boolean;
+    transfers: 'unknown' | 'allowed' | 'refused';
+    beneficiaries_write?: 'unknown' | 'allowed' | 'refused';
+  };
   approval: 'unknown' | 'on' | 'off';
   unknown_status?: string | null;
 }
@@ -188,7 +192,7 @@ const AIRWALLEX_SCOPES = [
   'Financial Transactions: Read',
   'Beneficiaries: Read',
   'Transfers: Write',
-  'Beneficiaries: Write (optional; Payvy only reads them)',
+  "Beneficiaries: Write (optional: lets a person enter a vendor's bank details in Payvy)",
 ];
 
 const MODE: Record<string, string> = {
@@ -596,6 +600,14 @@ function AirwallexAbilities({ a }: { a: AirwallexState }) {
       </Text>
       {a.can.transfers === 'refused' && (
         <Text type="supporting">Airwallex refused this key a transfer. Replace it with one that has Transfers: Write.</Text>
+      )}
+      <Text>
+        {(a.can.beneficiaries_write ?? 'unknown') === 'unknown'
+          ? "? Create beneficiaries (known when someone first enters a vendor's bank details)"
+          : item(a.can.beneficiaries_write === 'allowed', 'Create beneficiaries')}
+      </Text>
+      {a.can.beneficiaries_write === 'refused' && (
+        <Text type="supporting">Airwallex refused this key a beneficiary. To enter vendors' bank details in Payvy, replace it with one that has Beneficiaries: Write.</Text>
       )}
     </VStack>
   );

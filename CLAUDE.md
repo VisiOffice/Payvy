@@ -181,8 +181,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   some bill is confirmed (`auto_pay.raise_limit`), the rest routine; both are person-only. Don't
   add a way around it for automatic payments.
 - **Typed bank details pass through.** `vendor.create_recipient` (person-only, confirmed) sends
-  account and routing numbers to Mercury and keeps only the recipient id and last four; never put
-  them in a result, event, error or log (`payvy_pay::redact_numbers`). It never retries a POST.
+  account and routing numbers to Mercury, or to Airwallex as a beneficiary, and keeps only the
+  recipient id and last four (Airwallex: plus the fingerprint); never put them in a result, event,
+  error or log (`payvy_pay::redact_numbers`; `NewBeneficiary`'s `Debug` shows paths only). It
+  never retries a POST. Airwallex's fields come from its form schema (`bank.recipient_form`,
+  cached a month per connection and scenario in `commands/airwallex_beneficiaries.rs`), never a
+  hand-made form per country; the preview validates (creates nothing) and Beneficiaries Write is
+  `unknown` until first answered, then `allowed`/`refused`.
 - **Mercury webhooks are nudges, not truth.** `bank.connect` registers one (`PAYVY_WEBHOOK_URL`,
   production only, never fails the connection); `mercury_webhook.rs` verifies `Mercury-Signature`
   and then runs `payment.refresh`, which asks Mercury. Never take a payment's state from the payload.

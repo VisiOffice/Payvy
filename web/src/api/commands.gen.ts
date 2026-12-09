@@ -521,31 +521,34 @@ export interface VendorProposePayeeInput {
 
 export interface VendorCreateRecipientInput {
   vendor_id: string;
-  method: "ach" | "check" | "domestic_wire" | "real_time_payment";
   /**
-   * Defaults to the vendor's name
+   * fednow is Airwallex only; real_time_payment (RTP) is Mercury only
+   */
+  method: "ach" | "check" | "domestic_wire" | "real_time_payment" | "fednow";
+  /**
+   * Mercury: defaults to the vendor's name
    */
   name?: string;
   /**
-   * Defaults to the vendor's email
+   * Mercury: defaults to the vendor's email
    */
   email?: string;
   /**
-   * Not for check
+   * Mercury; not for check
    */
   account_number?: string;
   /**
-   * 9-digit ABA routing number; not for check
+   * Mercury: 9-digit ABA routing number; not for check
    */
   routing_number?: string;
   /**
-   * ACH only; default business_checking
+   * Mercury, ACH only; default business_checking
    */
   account_type?: "business_checking" | "business_savings" | "personal_checking" | "personal_savings";
   /**
-   * The vendor's legal address (the mailing address for a check)
+   * Mercury (required there): the vendor's legal address (the mailing address for a check)
    */
-  address: {
+  address?: {
     address1: string;
     address2?: string;
     city: string;
@@ -558,6 +561,16 @@ export interface VendorCreateRecipientInput {
      * ISO 3166 alpha-2; default US
      */
     country?: string;
+  };
+  /**
+   * Airwallex: whether the payee is a business or an individual; default company
+   */
+  entity_type?: "company" | "personal";
+  /**
+   * Airwallex: values keyed by the path bank.recipient_form gives, e.g. beneficiary.bank_details.account_number
+   */
+  fields?: {
+    [k: string]: string | undefined;
   };
 }
 
@@ -1852,6 +1865,14 @@ export interface BankRecipientsInput {
    */
   search?: string;
   recipient_id?: string;
+}
+
+export interface BankRecipientFormInput {
+  method: "ach" | "check" | "domestic_wire" | "fednow";
+  /**
+   * Default company
+   */
+  entity_type?: "company" | "personal";
 }
 
 export interface PaymentListInput {
@@ -3569,6 +3590,7 @@ export interface CommandInputs {
   "bank.accounts": BankAccountsInput;
   "bank.transactions": BankTransactionsInput;
   "bank.recipients": BankRecipientsInput;
+  "bank.recipient_form": BankRecipientFormInput;
   "payment.list": PaymentListInput;
   "payment.refresh": PaymentRefreshInput;
   "payment.recheck": PaymentRecheckInput;
@@ -3728,7 +3750,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.invite_payee": { tier: "confirmed", personOnly: true, summary: "Ask Mercury to email this vendor an invitation to supply payment details. Only a person may send it. Preview sends nothing. Completion proposes a payee; a person must still accept it. Uncertain delivery is never automatically retried." },
   "vendor.refresh_payee_invite": { tier: "routine", personOnly: false, summary: "Check a Mercury invitation. Once completed, propose its recipient for the vendor without accepting it. Payvy also checks open invitations itself every few minutes. If delivery was uncertain, a person can recover it by supplying the invitation ID from Mercury; the email and method must match." },
   "vendor.propose_payee": { tier: "routine", personOnly: false, summary: "Propose who this vendor's bills are paid to: a recipient already set up in the connected bank (see bank.recipients) and a method. The account's last four digits are shown for checking. Nothing changes until a person accepts it with vendor.accept_payee. Use this when a vendor's bank details change." },
-  "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a recipient in the connected Mercury account from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Preview shows the last four and sends nothing. The numbers go to Mercury and are never stored. Prefer vendor.invite_payee, which keeps the numbers out of Payvy entirely. An unclear answer is never retried: check Mercury's recipients first." },
+  "vendor.create_recipient": { tier: "confirmed", personOnly: true, summary: "Create this vendor as a payee in the connected bank from bank details a person has, and propose it as the vendor's payee (a person still accepts it). Only a person may run it. Mercury: name, email, account and routing numbers, address. Airwallex: the fields bank.recipient_form lists for the method and entity_type, as `fields` keyed by path; the preview has Airwallex check them (listing every field it refuses) and creates nothing. The numbers go to the bank and are never stored. Prefer vendor.invite_payee where the bank offers it. An unclear answer is never retried: check the bank's recipients first, and use vendor.propose_payee if it is there." },
   "nacha.recipient_create": { tier: "confirmed", personOnly: true, summary: "Store encrypted ACH bank details for a vendor under the live NACHA connection as an immutable recipient and propose it as the vendor's payee for two-person acceptance. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY. Account numbers are strictly validated (never stripped), sealed before storage, and never returned in a result, event, error or log." },
   "nacha.batch_create": { tier: "confirmed", personOnly: true, summary: "Export 1 to 500 approved bills into a standard 94-character NACHA .ach file for upload to your bank's commercial portal. Only a person with Pay permission may run it; requires PAYVY_NACHA_KEY and a live NACHA connection. Preview validates every bill via the shared release checks and flags first-time or recently accepted vendor bank details without writing a batch or consuming a daily File ID Modifier." },
   "nacha.batch_download": { tier: "routine", personOnly: true, summary: "Issue a single-use, 60-second download ticket for an exported NACHA .ach file and record the download event. Only a person with Pay permission may run it. Redeem the ticket via POST /api/nacha-batches/download with JSON body {\"ticket\": \"...\"}." },
@@ -3849,6 +3871,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.accounts": { tier: "read", personOnly: false, summary: "Accounts with balances in cents: the paying Airwallex connection's wallets (one per currency), or else the read-only Rho connection's accounts. Empty object input; refuses when neither is live." },
   "bank.transactions": { tier: "read", personOnly: false, summary: "Transactions from the paying Airwallex connection, or else the read-only Rho connection: signed amounts in cents (negative is money out), counterparty, status and posted time. Filter by account, date and search text." },
   "bank.recipients": { tier: "read", personOnly: false, summary: "Discover existing bank payees. Airwallex lists its saved beneficiaries (display and fingerprint, never an account number; the rail belongs to the beneficiary). Ramp lists vendors first; pass recipient_id to list specific ACH instruments, masked destinations and fingerprints for vendor.propose_payee. Never guess an instrument or enter bank numbers here." },
+  "bank.recipient_form": { tier: "read", personOnly: false, summary: "The fields the connected bank asks for to create a payee from typed bank details (vendor.create_recipient), for a method and whether the payee is a company or a person. Airwallex only: its own form, with each field's path, label, whether it is required, its validation pattern and any options. Payvy keeps each answer for a month. Needs Beneficiaries Write on the Airwallex key." },
   "payment.list": { tier: "read", personOnly: false, summary: "Payments sent through the bank, newest first, or only those still waiting on the bank." },
   "payment.refresh": { tier: "routine", personOnly: false, summary: "Ask the bank where a payment stands now and record it: sent marks the bill paid; failed, cancelled or rejected sends the bill back for release; returned reopens a paid bill. Payvy does this on its own every minute or two." },
   "payment.recheck": { tier: "routine", personOnly: true, summary: "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it." },

@@ -52,6 +52,13 @@ struct State0 {
     start: Option<&'static str>,
     /// Airwallex has forgotten request_ids (it remembers them 7 days).
     forgotten: bool,
+    /// Beneficiary forms asked for.
+    schemas: usize,
+    /// Beneficiary validations, and creations as sent.
+    ben_validates: usize,
+    ben_creates: Vec<Value>,
+    /// What the next beneficiary creation does instead of answering.
+    ben_next: Option<Next>,
 }
 
 #[derive(Clone, Default)]
@@ -321,6 +328,212 @@ async fn one_transfer(State(f): State<Fake>, h: HeaderMap, Path(id): Path<String
     }
 }
 
+/// A form field as Airwallex's form schema gives it.
+fn field(path: &str, label: &str, required: bool, pattern: &str) -> Value {
+    json!({ "enabled": true, "path": path, "required": required,
+            "rule": { "type": "string", "pattern": pattern },
+            "field": { "key": path.rsplit('.').next().unwrap(), "label": label, "type": "INPUT",
+                       "default": "", "example": "", "description": label } })
+}
+
+/// Airwallex's form for a US USD beneficiary by `clearing`: the scenario's
+/// own fields, then what a person types.
+fn form_for(clearing: &str) -> Value {
+    let mut fields = vec![
+        json!({ "enabled": true, "path": "beneficiary.entity_type", "required": true,
+                "rule": { "pattern": "COMPANY|PERSONAL" },
+                "field": { "key": "entity_type", "label": "Recipient account type", "type": "RADIO",
+                           "options": [{ "label": "Business", "value": "COMPANY" }, { "label": "Personal", "value": "PERSONAL" }] } }),
+        field(
+            "beneficiary.bank_details.bank_country_code",
+            "Bank country",
+            true,
+            "US",
+        ),
+        field(
+            "beneficiary.bank_details.account_currency",
+            "Account currency",
+            true,
+            "USD",
+        ),
+        field("transfer_method", "Transfer methods", true, "LOCAL|SWIFT"),
+        field(
+            "beneficiary.bank_details.local_clearing_system",
+            "Transfer methods",
+            false,
+            "ACH|FEDWIRE|PAPER_CHECK|FEDNOW",
+        ),
+        json!({ "enabled": false, "path": "beneficiary.type", "required": true,
+                "field": { "key": "type", "label": "Beneficiary type", "type": "RADIO", "default": "BANK_ACCOUNT" } }),
+        field(
+            "beneficiary.bank_details.account_name",
+            "Account name",
+            true,
+            "^[\\s\\S]{2,200}$",
+        ),
+        field(
+            "beneficiary.address.street_address",
+            "Address",
+            true,
+            "(^(?!\\d+$))^[\\s\\S]{5,200}$",
+        ),
+        field("beneficiary.address.city", "City", true, "^[\\s\\S]{1,50}$"),
+        json!({ "enabled": true, "path": "beneficiary.address.state", "required": true,
+                "rule": { "pattern": "US-AZ|US-WA" },
+                "field": { "key": "state", "label": "State", "type": "SELECT",
+                           "options": [{ "label": "Arizona", "value": "US-AZ" }, { "label": "Washington", "value": "US-WA" }] } }),
+        field(
+            "beneficiary.address.postcode",
+            "ZIP code",
+            true,
+            "^[0-9]{5}(?:-[0-9]{4})?$",
+        ),
+        field("nickname", "Nickname", false, ""),
+    ];
+    if clearing != "PAPER_CHECK" {
+        fields.push(json!({ "enabled": false, "path": "beneficiary.bank_details.account_routing_type1",
+            "required": true, "rule": { "pattern": "^aba$" },
+            "field": { "key": "account_routing_type1", "label": "Routing code type", "type": "INPUT", "default": "aba" } }));
+        fields.push(field(
+            "beneficiary.bank_details.account_routing_value1",
+            "Routing code value",
+            true,
+            "^[0-9]{9}$",
+        ));
+        fields.push(field(
+            "beneficiary.bank_details.account_number",
+            "Account number",
+            true,
+            "^[0-9]{1,17}$",
+        ));
+    }
+    json!({ "condition": { "local_clearing_system": clearing }, "fields": fields })
+}
+
+async fn beneficiary_form(State(f): State<Fake>, h: HeaderMap, Json(body): Json<Value>) -> Reply {
+    if let Some(r) = f.authed(&h, "/beneficiaries/write") {
+        return r;
+    }
+    f.0.lock().unwrap().schemas += 1;
+    let clearing = body["local_clearing_system"].as_str().unwrap_or("ACH");
+    assert_eq!(body["bank_country_code"], "US");
+    assert_eq!(body["account_currency"], "USD");
+    (StatusCode::OK, Json(form_for(clearing)))
+}
+
+fn digits(v: &Value, min: usize, max: usize) -> bool {
+    v.as_str()
+        .is_some_and(|s| (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Every field error at once, as Airwallex's validation answers.
+fn ben_errors(body: &Value) -> Vec<Value> {
+    let b = &body["beneficiary"];
+    let d = &b["bank_details"];
+    let mut errors = Vec::new();
+    for (path, ok) in [
+        ("beneficiary.entity_type", b["entity_type"].is_string()),
+        (
+            "beneficiary.bank_details.bank_country_code",
+            d["bank_country_code"] == "US",
+        ),
+        (
+            "beneficiary.bank_details.account_currency",
+            d["account_currency"] == "USD",
+        ),
+        (
+            "beneficiary.bank_details.account_name",
+            d["account_name"].is_string(),
+        ),
+        (
+            "beneficiary.address.postcode",
+            digits(&b["address"]["postcode"], 5, 5),
+        ),
+    ] {
+        if !ok {
+            errors.push(json!({ "source": path, "code": "030" }));
+        }
+    }
+    if b["address"]["street_address"]
+        .as_str()
+        .is_none_or(|s| s.len() < 5)
+    {
+        errors.push(
+            json!({ "source": "beneficiary.address.street_address", "code": "018",
+                            "params": { "length_min": 5, "length_max": 200 } }),
+        );
+    }
+    if d["local_clearing_system"] != "PAPER_CHECK" {
+        if !digits(&d["account_routing_value1"], 9, 9) {
+            errors.push(json!({ "source": "beneficiary.bank_details.account_routing_value1", "code": "030" }));
+        }
+        if !digits(&d["account_number"], 1, 17) {
+            errors.push(
+                json!({ "source": "beneficiary.bank_details.account_number", "code": "030" }),
+            );
+        }
+    }
+    errors
+}
+
+fn invalid(errors: Vec<Value>) -> Reply {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(
+            json!({ "code": "validation_failed", "message": "This is not valid.",
+                     "details": { "errors": errors } }),
+        ),
+    )
+}
+
+async fn validate_beneficiary(
+    State(f): State<Fake>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Reply {
+    if let Some(r) = f.authed(&h, "/beneficiaries/write") {
+        return r;
+    }
+    f.0.lock().unwrap().ben_validates += 1;
+    let errors = ben_errors(&body);
+    if !errors.is_empty() {
+        return invalid(errors);
+    }
+    (StatusCode::OK, Json(json!({})))
+}
+
+async fn create_beneficiary(State(f): State<Fake>, h: HeaderMap, Json(body): Json<Value>) -> Reply {
+    if let Some(r) = f.authed(&h, "/beneficiaries/write") {
+        return r;
+    }
+    let mut s = f.0.lock().unwrap();
+    s.ben_creates.push(body.clone());
+    let next = s.ben_next.take();
+    if matches!(next, Some(Next::Fail)) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "code": "unavailable", "message": "try later" })),
+        );
+    }
+    let errors = ben_errors(&body);
+    if !errors.is_empty() {
+        return invalid(errors);
+    }
+    let id = format!("ben-new-{}", s.ben_creates.len());
+    // Airwallex echoes the whole beneficiary, numbers included.
+    let made = json!({ "id": id, "beneficiary": body["beneficiary"],
+                       "nickname": body["nickname"], "transfer_methods": body["transfer_methods"],
+                       "payer_entity_type": "COMPANY" });
+    s.beneficiaries.insert(id, made.clone());
+    if matches!(next, Some(Next::Lose)) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "code": "internal_error", "message": "lost" })),
+        );
+    }
+    (StatusCode::CREATED, Json(made))
+}
+
 async fn fake_airwallex() -> (Fake, String) {
     let fake = Fake::new();
     let app = axum::Router::new()
@@ -329,6 +542,9 @@ async fn fake_airwallex() -> (Fake, String) {
         .route("/financial_transactions", get(financial_transactions))
         .route("/beneficiaries", get(beneficiaries))
         .route("/beneficiaries/{id}", get(one_beneficiary))
+        .route("/beneficiary_form_schemas/generate", post(beneficiary_form))
+        .route("/beneficiaries/validate", post(validate_beneficiary))
+        .route("/beneficiaries/create", post(create_beneficiary))
         .route("/transfers/validate", post(validate))
         .route("/transfers/create", post(create))
         .route("/transfers", get(list_transfers))
@@ -1043,5 +1259,404 @@ async fn an_automatic_pay_step_pays_through_airwallex() {
     assert_eq!(fake.creates(), 1);
     assert_eq!(payment_worker::auto_pay(&db.state).await.unwrap(), 0);
     assert_eq!(fake.creates(), 1);
+    db.drop().await;
+}
+
+// ── Entering a vendor's bank details (#212) ─────────────────────────────────
+
+const TYPED_ACCOUNT: &str = "000987654321";
+const TYPED_ROUTING: &str = "121000248";
+
+/// What a person types for a US ACH beneficiary, by the form's paths.
+fn typed_fields() -> Value {
+    json!({
+        "beneficiary.bank_details.account_name": "Acme Supply LLC",
+        "beneficiary.bank_details.account_routing_value1": TYPED_ROUTING,
+        "beneficiary.bank_details.account_number": TYPED_ACCOUNT,
+        "beneficiary.address.street_address": "1 Main Street",
+        "beneficiary.address.city": "Mesa",
+        "beneficiary.address.state": "US-AZ",
+        "beneficiary.address.postcode": "85201",
+    })
+}
+
+fn typed(v: &str, method: &str, fields: Value) -> Value {
+    json!({ "vendor_id": v, "method": method, "entity_type": "company", "fields": fields })
+}
+
+/// Neither typed number appears.
+fn clean_typed(text: &str) {
+    for secret in [TYPED_ACCOUNT, TYPED_ROUTING] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    clean(text);
+}
+
+async fn preview_typed(db: &TestDb, input: Value) -> Result<Value, CommandError> {
+    payvy_server::commands::run(
+        &db.state,
+        &person("robert"),
+        "vendor.create_recipient",
+        input,
+        payvy_server::commands::Mode::Preview,
+    )
+    .await
+}
+
+async fn recipient_form(db: &TestDb, method: &str) -> Result<Value, CommandError> {
+    commit(
+        &db.state,
+        &person("robert"),
+        "bank.recipient_form",
+        json!({ "method": method }),
+    )
+    .await
+    .map(|r| r["result"].clone())
+}
+
+fn write_ability(got: &Value) -> Value {
+    got["connection"]["airwallex"]["can"]["beneficiaries_write"].clone()
+}
+
+#[tokio::test]
+async fn typed_details_become_a_beneficiary_proposed_by_its_fingerprint() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Acme Supply").await;
+    assert_eq!(write_ability(&bank_get(&db).await), "unknown");
+
+    // The form is Airwallex's: what a person types, never what Payvy sets.
+    let form = recipient_form(&db, "ach").await.unwrap();
+    let fields = form["fields"].as_array().unwrap();
+    let paths: Vec<&str> = fields.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    for path in [
+        "beneficiary.bank_details.account_number",
+        "beneficiary.bank_details.account_routing_value1",
+        "beneficiary.address.postcode",
+    ] {
+        assert!(paths.contains(&path), "{path} missing: {paths:?}");
+    }
+    for fixed in [
+        "beneficiary.entity_type",
+        "beneficiary.bank_details.local_clearing_system",
+        "beneficiary.bank_details.account_routing_type1",
+        "transfer_method",
+        "beneficiary.type",
+    ] {
+        assert!(!paths.contains(&fixed), "{fixed} shown: {paths:?}");
+    }
+    let account = fields
+        .iter()
+        .find(|f| f["path"] == "beneficiary.bank_details.account_number")
+        .unwrap();
+    assert_eq!(account["label"], "Account number");
+    assert_eq!(account["pattern"], "^[0-9]{1,17}$");
+    assert_eq!(account["required"], true);
+    let state = fields
+        .iter()
+        .find(|f| f["path"] == "beneficiary.address.state")
+        .unwrap();
+    assert_eq!(state["input"], "select");
+    assert_eq!(state["options"][0]["value"], "US-AZ");
+    recipient_form(&db, "ach").await.unwrap();
+    assert_eq!(fake.0.lock().unwrap().schemas, 1, "the form is kept");
+    // Airwallex sends FedNow, not RTP.
+    let err = recipient_form(&db, "real_time_payment").await.unwrap_err();
+    assert!(err.to_string().contains("FedNow, not RTP"), "{err}");
+
+    // Only a person enters bank details.
+    let err = confirm(
+        &db.state,
+        &agent("claude-ap"),
+        "vendor.create_recipient",
+        typed(&v, "ach", typed_fields()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::PersonOnly(_)), "{err:?}");
+    // Mercury's fields aren't Airwallex's.
+    let mut mercury_shaped = typed(&v, "ach", typed_fields());
+    mercury_shaped["account_number"] = json!(TYPED_ACCOUNT);
+    let err = preview_typed(&db, mercury_shaped).await.unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
+    clean_typed(&err.to_string());
+
+    // Missing and unknown fields are named together, before Airwallex.
+    let mut fields = typed_fields();
+    fields
+        .as_object_mut()
+        .unwrap()
+        .remove("beneficiary.bank_details.account_name");
+    fields["beneficiary.bank_details.swift_code"] = json!("CHASUS33");
+    fields["beneficiary.bank_details.local_clearing_system"] = json!("FEDWIRE");
+    let err = preview_typed(&db, typed(&v, "ach", fields))
+        .await
+        .unwrap_err();
+    let m = err.to_string();
+    assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
+    assert!(m.contains("Account name"), "{m}");
+    assert!(m.contains("swift_code"), "{m}");
+    assert!(m.contains("set by Payvy"), "{m}");
+    assert_eq!(fake.0.lock().unwrap().ben_validates, 0);
+
+    // Airwallex's validation: every field it refuses, at once, by label.
+    let mut fields = typed_fields();
+    fields["beneficiary.bank_details.account_routing_value1"] = json!("12100");
+    fields["beneficiary.address.postcode"] = json!("8520");
+    fields["beneficiary.address.street_address"] = json!("1 Mn");
+    let err = preview_typed(&db, typed(&v, "ach", fields))
+        .await
+        .unwrap_err();
+    let m = err.to_string();
+    assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
+    for label in ["Routing code value", "ZIP code", "Address"] {
+        assert!(m.contains(label), "{label} not named: {m}");
+    }
+    assert!(m.contains("5 to 200 characters"), "{m}");
+    assert!(m.contains("nothing was created"), "{m}");
+    clean_typed(&m);
+    assert!(fake.0.lock().unwrap().ben_creates.is_empty());
+
+    // A clean preview validates and creates nothing.
+    let preview = preview_typed(&db, typed(&v, "ach", typed_fields()))
+        .await
+        .unwrap();
+    assert_eq!(preview["result"]["destination"], "USD ACH ••4321");
+    assert_eq!(preview["result"]["validated"], true);
+    assert_eq!(preview["result"]["recipient_name"], "Acme Supply LLC");
+    clean_typed(&preview.to_string());
+    assert!(fake.0.lock().unwrap().ben_creates.is_empty());
+
+    // Confirmed: created once and proposed with its fingerprint.
+    let out = confirm(
+        &db.state,
+        &robert,
+        "vendor.create_recipient",
+        typed(&v, "ach", typed_fields()),
+    )
+    .await
+    .unwrap();
+    let sent = fake.0.lock().unwrap().ben_creates.clone();
+    assert_eq!(sent.len(), 1);
+    let d = &sent[0]["beneficiary"]["bank_details"];
+    assert_eq!(
+        d["account_number"], TYPED_ACCOUNT,
+        "passed straight through"
+    );
+    assert_eq!(d["account_routing_value1"], TYPED_ROUTING);
+    assert_eq!(d["account_routing_type1"], "aba", "Airwallex's default");
+    assert_eq!(d["local_clearing_system"], "ACH");
+    assert_eq!(d["bank_country_code"], "US");
+    assert_eq!(d["account_currency"], "USD");
+    assert_eq!(sent[0]["beneficiary"]["entity_type"], "COMPANY");
+    assert_eq!(sent[0]["transfer_methods"], json!(["LOCAL"]));
+    assert_eq!(sent[0]["nickname"], "Acme Supply");
+    let proposal = out["result"]["proposal"].clone();
+    assert_eq!(proposal["status"], "proposed");
+    assert_eq!(proposal["method"], "ach");
+    assert_eq!(proposal["destination"], "USD ACH ••4321");
+    assert_eq!(out["result"]["recipient_id"], "ben-new-1");
+    let fingerprint = proposal["destination_fingerprint"].as_str().unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    let listed = commit(&db.state, &robert, "bank.recipients", json!({}))
+        .await
+        .unwrap();
+    let made = listed["result"]["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "ben-new-1")
+        .unwrap()
+        .clone();
+    assert_eq!(made["fingerprint"], fingerprint);
+    assert_eq!(write_ability(&bank_get(&db).await), "allowed");
+    let all = events(&db).await;
+    assert!(all.contains("vendor.recipient_created"), "{all}");
+    assert!(all.contains("vendor.payee_proposed"), "{all}");
+    clean_typed(&out.to_string());
+    clean_typed(&listed.to_string());
+    clean_typed(&all);
+
+    // An agent can't accept it; a person does, and it pays.
+    let err = commit(
+        &db.state,
+        &agent("claude-ap"),
+        "vendor.accept_payee",
+        json!({ "proposal_id": proposal["id"] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::PersonOnly(_)), "{err:?}");
+    let accepted = commit(
+        &db.state,
+        &robert,
+        "vendor.accept_payee",
+        json!({ "proposal_id": proposal["id"] }),
+    )
+    .await
+    .unwrap();
+    clean_typed(&accepted.to_string());
+    set_workflow(
+        &db.state,
+        &robert,
+        Some(&v),
+        json!([{ "id": "pay", "type": "pay", "release": "manual" }]),
+    )
+    .await;
+    let b = bill(&db, &v).await;
+    let paid = release(&db, &b).await.unwrap();
+    assert_eq!(paid["payments"][0]["status"], "pending");
+    assert_eq!(fake.transfers()[0]["beneficiary_id"], "ben-new-1");
+    clean_typed(&events(&db).await);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_form_is_asked_for_by_rail_and_refreshed_after_a_month() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Acme Supply").await;
+    let schemas = || fake.0.lock().unwrap().schemas;
+
+    recipient_form(&db, "ach").await.unwrap();
+    recipient_form(&db, "ach").await.unwrap();
+    assert_eq!(schemas(), 1);
+    // A check needs no account: Airwallex's form says so.
+    let check = recipient_form(&db, "check").await.unwrap();
+    assert_eq!(schemas(), 2);
+    assert!(
+        !check["fields"]
+            .to_string()
+            .contains("beneficiary.bank_details.account_number")
+    );
+    let mut fields = typed_fields();
+    let f = fields.as_object_mut().unwrap();
+    f.remove("beneficiary.bank_details.account_number");
+    f.remove("beneficiary.bank_details.account_routing_value1");
+    let out = confirm(
+        &db.state,
+        &robert,
+        "vendor.create_recipient",
+        typed(&v, "check", fields),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["result"]["proposal"]["method"], "check");
+    assert_eq!(out["result"]["proposal"]["destination"], "USD PAPER_CHECK");
+    assert_eq!(
+        fake.0.lock().unwrap().ben_creates[0]["beneficiary"]["bank_details"]["local_clearing_system"],
+        "PAPER_CHECK"
+    );
+    assert_eq!(schemas(), 2, "the commit used the kept form");
+
+    // A month on, Airwallex is asked again.
+    db.advance(31);
+    recipient_form(&db, "ach").await.unwrap();
+    assert_eq!(schemas(), 3);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_unclear_create_is_never_retried() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Acme Supply").await;
+
+    // Made, but the answer was lost.
+    fake.0.lock().unwrap().ben_next = Some(Next::Lose);
+    let err = confirm(
+        &db.state,
+        &robert,
+        "vendor.create_recipient",
+        typed(&v, "ach", typed_fields()),
+    )
+    .await
+    .unwrap_err();
+    let m = err.to_string();
+    assert!(matches!(err, CommandError::Bank(_)), "{err:?}");
+    assert!(m.contains("look for it in Airwallex"), "{m}");
+    assert!(m.contains("vendor.propose_payee"), "{m}");
+    clean_typed(&m);
+    assert_eq!(fake.0.lock().unwrap().ben_creates.len(), 1, "sent once");
+    let detail = commit(&db.state, &robert, "vendor.get", json!({ "vendor_id": v }))
+        .await
+        .unwrap();
+    assert!(detail["result"]["payees"].as_array().unwrap().is_empty());
+    clean_typed(&events(&db).await);
+
+    // It's there: proposed from Airwallex, as the error says.
+    let p = propose(&db, &v, "ben-new-1", "ach").await.unwrap();
+    assert_eq!(p["result"]["proposal"]["destination"], "USD ACH ••4321");
+
+    // A failure that made nothing is also never sent again by Payvy.
+    fake.0.lock().unwrap().ben_next = Some(Next::Fail);
+    let err = confirm(
+        &db.state,
+        &robert,
+        "vendor.create_recipient",
+        typed(&v, "ach", typed_fields()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("vendor.propose_payee"), "{err}");
+    assert_eq!(fake.0.lock().unwrap().ben_creates.len(), 2);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_key_without_beneficiaries_write_is_refused_clearly() {
+    let Some((db, fake)) = db().await else { return };
+    connect(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Acme Supply").await;
+
+    // The form needs Beneficiaries Write: refused, and recorded.
+    fake.forbid("/beneficiaries/write");
+    let err = recipient_form(&db, "ach").await.unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(_)), "{err:?}");
+    assert!(err.to_string().contains("Beneficiaries Write"), "{err}");
+    assert_eq!(write_ability(&bank_get(&db).await), "refused");
+
+    // Known refused: nothing is sent until the key is replaced.
+    fake.allow("/beneficiaries/write");
+    let err = preview_typed(&db, typed(&v, "ach", typed_fields()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Beneficiaries Write"), "{err}");
+    assert_eq!(fake.0.lock().unwrap().schemas, 0);
+    assert_eq!(fake.0.lock().unwrap().ben_validates, 0);
+    confirm(
+        &db.state,
+        &robert,
+        "bank.replace_token",
+        json!({ "client_id": CLIENT_ID, "api_key": NEW_KEY }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(write_ability(&bank_get(&db).await), "unknown");
+
+    // Refused at the create itself: the command fails, the refusal stands.
+    let preview = preview_typed(&db, typed(&v, "ach", typed_fields()))
+        .await
+        .unwrap();
+    let token = preview["confirm_token"].as_str().unwrap().to_owned();
+    fake.forbid("/beneficiaries/write");
+    let err = payvy_server::commands::run(
+        &db.state,
+        &robert,
+        "vendor.create_recipient",
+        typed(&v, "ach", typed_fields()),
+        payvy_server::commands::Mode::Commit {
+            confirm_token: Some(token),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Beneficiaries Write"), "{err}");
+    clean_typed(&err.to_string());
+    assert_eq!(write_ability(&bank_get(&db).await), "refused");
     db.drop().await;
 }

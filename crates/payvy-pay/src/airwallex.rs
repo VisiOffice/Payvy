@@ -20,6 +20,13 @@ use tokio::sync::Mutex;
 
 use crate::{BankError, Status, redact_numbers};
 
+#[path = "airwallex_beneficiaries.rs"]
+mod beneficiaries;
+pub use beneficiaries::{
+    BeneficiaryError, BeneficiaryForm, BeneficiarySchemaQuery, EntityType, FIXED_PATHS, FieldError,
+    FormField, FormOption, NewBeneficiary,
+};
+
 pub const AIRWALLEX_PRODUCTION: &str = "https://api.airwallex.com/api/v1";
 pub const AIRWALLEX_SANDBOX: &str = "https://api.sandbox.airwallex.com/api/v1";
 /// Pinned API version. At or after 2025-06-30, so the newer transfer
