@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Switch } from '@astryxdesign/core/Switch';
 import { Text } from '@astryxdesign/core/Text';
@@ -22,6 +23,7 @@ interface Data {
     reply_to: string | null;
     show_due_dates: boolean;
     show_address_on_remittances: boolean;
+    require_payee_approval: boolean;
     updated_by: string | null;
     updated_at: string | null;
   };
@@ -63,6 +65,7 @@ export function VendorPortalSettings() {
     reply_to?: string | null;
     show_due_dates?: boolean;
     show_address_on_remittances?: boolean;
+    require_payee_approval?: boolean;
   }) {
     if (!data) return;
     setBusy(true);
@@ -115,6 +118,13 @@ export function VendorPortalSettings() {
                 isDisabled={busy || !canConfigure}
                 changeAction={(show_address_on_remittances) => save({ show_address_on_remittances })}
                 description="Written out in the footer, not as a link, so a payment email does not ask a vendor to click. Off by default. The email still has no account digits and no attachment."
+              />
+              <CheckboxInput
+                label="Require a person to accept bank details vendors enter"
+                value={data.settings.require_payee_approval}
+                isDisabled={busy || !canConfigure}
+                onChange={(require_payee_approval) => save({ require_payee_approval })}
+                description="Off by default: bank details a vendor's contact enters take effect at once, and the vendor's other contacts and remittance address are emailed. You see each change in Waiting on you. On: they wait until a person here accepts them. Payments already released keep their destination either way."
               />
               {data.sign_in_page && (
                 <Text type="supporting">Vendors sign in at {data.sign_in_page}.</Text>

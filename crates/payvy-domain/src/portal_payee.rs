@@ -1,8 +1,10 @@
 //! Payment details a vendor contact gives in the vendor portal (#184).
 //!
-//! Nothing a vendor types changes where it is paid: a submission only
-//! starts a payee proposal, which a person at the company accepts under the
-//! two-person payee rule. This module says what the vendor sees about a
+//! A submission becomes a payee proposal. By default the vendor contact's
+//! details take effect at once: the proposal is accepted by the contact in
+//! the same transaction, and the vendor is emailed (#234). A company that
+//! turns on `require_payee_approval` has a person accept it under the
+//! two-person payee rule instead. This module says what the vendor sees about a
 //! submission. Like an invoice's public status it is derived, never
 //! stored: from the bank's invitation and the payee proposal it became
 //! (Mercury), or from what a person did with the details Payvy holds
@@ -17,8 +19,9 @@ pub enum Route {
     /// The bank emails the contact its own page for the details (Mercury's
     /// recipient invitation). The numbers never reach Payvy.
     BankInvite,
-    /// The details are sealed and held for a person, who accepts or
-    /// declines them (Airwallex: accepting creates the beneficiary, #213).
+    /// The details are sealed and held until Payvy creates the beneficiary
+    /// from them (Airwallex, #213): at once, or when a person accepts them
+    /// if the company requires that. A person may decline them.
     Held,
 }
 
@@ -119,6 +122,8 @@ pub fn public_status(f: &DetailsFacts<'_>) -> DetailsStatus {
             Some("declined") => DetailsStatus::Declined,
             Some("replaced") => DetailsStatus::Replaced,
             Some("expired") => DetailsStatus::Expired,
+            // The bank refused to create the beneficiary: nothing exists.
+            Some("refused") => DetailsStatus::NotSent,
             Some(_) => DetailsStatus::Pending,
         },
     }
@@ -182,6 +187,7 @@ mod tests {
         assert_eq!(held(Some("declined"), None), DetailsStatus::Declined);
         assert_eq!(held(Some("replaced"), None), DetailsStatus::Replaced);
         assert_eq!(held(Some("expired"), None), DetailsStatus::Expired);
+        assert_eq!(held(Some("refused"), None), DetailsStatus::NotSent);
         assert_eq!(held(Some("accepted"), None), DetailsStatus::Accepted);
         assert_eq!(
             held(Some("accepted"), Some("active")),

@@ -45,6 +45,10 @@ struct Bank0 {
     ben_validates: usize,
     ben_creates: Vec<Value>,
     forbid_beneficiaries: bool,
+    /// Every create POST, answered or not.
+    create_posts: usize,
+    /// Create answers 503: unclear.
+    unclear_creates: bool,
 }
 
 #[derive(Clone, Default)]
@@ -286,6 +290,13 @@ async fn create_beneficiary(State(f): State<Fake>, h: HeaderMap, Json(body): Jso
         return no();
     }
     let mut b = f.0.lock().unwrap();
+    b.create_posts += 1;
+    if b.unclear_creates {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "code": "unavailable", "message": "try later" })),
+        );
+    }
     b.ben_creates.push(body.clone());
     (StatusCode::CREATED, Json(made(b.ben_creates.len(), &body)))
 }
@@ -320,7 +331,18 @@ struct World {
     sent: Arc<Mutex<Vec<Mail>>>,
 }
 
+/// A company that requires a person to accept bank details vendors enter
+/// (today's flow before #234).
 async fn world() -> Option<World> {
+    world_with(true).await
+}
+
+/// A company with the default: vendors' details take effect at once.
+async fn world_auto() -> Option<World> {
+    world_with(false).await
+}
+
+async fn world_with(require_payee_approval: bool) -> Option<World> {
     let mut db = TestDb::new().await?;
     let (fake, base) = fake_bank().await;
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -351,6 +373,16 @@ async fn world() -> Option<World> {
     )
     .await
     .unwrap();
+    if require_payee_approval {
+        commit(
+            &db.state,
+            &person("robert"),
+            "vendor_portal.configure",
+            json!({ "enabled": true, "require_payee_approval": true }),
+        )
+        .await
+        .unwrap();
+    }
     Some(World { db, fake, sent })
 }
 
@@ -1270,5 +1302,383 @@ async fn the_portal_route_runs_it_for_the_signed_in_contact() {
     clean(&text);
     let out: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(out["result"]["details"]["status"], "pending");
+    w.db.drop().await;
+}
+
+// ── #234: details take effect without a person, unless the company says ────
+
+/// The vendor's active payee: (destination, decided_by, origin).
+async fn active_payee(w: &World, vendor_id: &str) -> Option<(String, String, String)> {
+    let mut conn = conn(w).await;
+    sqlx::query_as(
+        "SELECT destination, decided_by, COALESCE(originated_by, proposed_by) FROM vendor_payees
+          WHERE vendor_id = $1 AND status = 'active'",
+    )
+    .bind(uuid(vendor_id))
+    .fetch_optional(&mut conn)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn by_default_mercury_details_take_effect_as_the_vendor_contact() {
+    let Some(w) = world_auto().await else { return };
+    let settings = run(&w, &person("robert"), "vendor_portal.settings", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(settings["settings"]["require_payee_approval"], false);
+    connect_mercury(&w).await;
+    let v = vendor(&w.db.state, &person("robert"), "King Environmental").await;
+    let pat = add_contact(&w, &v, "pat@king.example").await;
+    add_contact(&w, &v, "sam@king.example").await;
+    commit(
+        &w.db.state,
+        &person("robert"),
+        "vendor.set_remittance_email",
+        json!({ "vendor_id": v, "email": "AR@king.example" }),
+    )
+    .await
+    .unwrap();
+    let as_pat = contact(&v, &pat);
+    run(&w, &as_pat, "portal.payment_details_invite", json!({}))
+        .await
+        .unwrap();
+    {
+        let mut b = w.fake.0.lock().unwrap();
+        let i = b.invites.get_mut("invite-1").unwrap();
+        i["status"] = json!("completed");
+        i["recipientId"] = json!(KING);
+    }
+    let before = w.sent.lock().unwrap().len();
+    assert_eq!(payment_worker::check_invites(&w.db.state).await.unwrap(), 1);
+
+    // The payee is accepted, as the contact, with no proposal waiting.
+    let (destination, decided_by, origin) = active_payee(&w, &v).await.expect("active payee");
+    assert!(destination.ends_with("6789"), "{destination}");
+    assert_eq!(decided_by, format!("vendor_contact:{pat}"));
+    assert_eq!(origin, format!("vendor_contact:{pat}"));
+    let accepted = events(&w, "vendor.payee_accepted").await;
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["actor"], format!("vendor_contact:{pat}"));
+    assert_eq!(accepted[0]["payload"]["auto_accepted"], true);
+    assert_eq!(accepted[0]["payload"]["notify_vendor"], true);
+    assert_eq!(accepted[0]["payload"]["sole_approver"], false);
+
+    // The change email always goes, to everyone but the contact.
+    let got = mails(&w.sent, before + 2).await;
+    let mut to: Vec<&str> = got[before..].iter().map(|m| m.to.as_str()).collect();
+    to.sort();
+    assert_eq!(to, ["ar@king.example", "sam@king.example"]);
+
+    // The company is told in Waiting on you, and nothing waits to accept.
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["payee_changes"], json!([]));
+    let change = &inbox["vendor_payee_changes"][0];
+    assert_eq!(
+        change["title"],
+        "King Environmental changed where it is paid"
+    );
+    assert_eq!(change["new_last_four"], "6789");
+    assert!(change["previous_last_four"].is_null());
+    assert_eq!(change["changed_by"], format!("vendor_contact:{pat}"));
+    let notice = change["id"].as_str().unwrap().to_owned();
+
+    let seen = run(&w, &as_pat, "portal.payment_details", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(seen["details"][0]["status"], "accepted");
+    assert_eq!(seen["details"][0]["account"], "••6789");
+
+    // A person marks it seen; only a person, and only once.
+    assert!(matches!(
+        run(
+            &w,
+            &agent("bot"),
+            "vendor.acknowledge_payee_change",
+            json!({ "notice_id": notice })
+        )
+        .await,
+        Err(CommandError::PersonOnly(_))
+    ));
+    run(
+        &w,
+        &person("robert"),
+        "vendor.acknowledge_payee_change",
+        json!({ "notice_id": notice }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        run(
+            &w,
+            &person("robert"),
+            "vendor.acknowledge_payee_change",
+            json!({ "notice_id": notice })
+        )
+        .await,
+        Err(CommandError::Conflict(_))
+    ));
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["vendor_payee_changes"], json!([]));
+    assert_eq!(events(&w, "vendor.payee_change_seen").await.len(), 1);
+    clean(&all_events_text(&w).await);
+    w.db.drop().await;
+}
+
+#[tokio::test]
+async fn by_default_airwallex_creates_the_beneficiary_and_it_takes_effect() {
+    let Some(w) = world_auto().await else { return };
+    connect_airwallex(&w).await;
+    let v = vendor(&w.db.state, &person("robert"), "Acme Supply").await;
+    let pat = add_contact(&w, &v, "pat@acme.example").await;
+    add_contact(&w, &v, "sam@acme.example").await;
+    let as_pat = contact(&v, &pat);
+    let before = w.sent.lock().unwrap().len();
+    let out = run(
+        &w,
+        &as_pat,
+        "portal.payment_details_submit",
+        json!({ "fields": typed_fields() }),
+    )
+    .await
+    .unwrap();
+    clean(&out.to_string());
+    assert_eq!(out["details"]["status"], "accepted");
+    assert_eq!(out["details"]["account"], "••4321");
+    assert_eq!(w.fake.0.lock().unwrap().ben_creates.len(), 1);
+    let id = out["details"]["id"].as_str().unwrap().to_owned();
+    assert!(sealed_of(&w, &id).await.is_none(), "deleted once created");
+
+    let (destination, decided_by, origin) = active_payee(&w, &v).await.expect("active payee");
+    assert!(destination.contains("4321"), "{destination}");
+    assert_eq!(decided_by, format!("vendor_contact:{pat}"));
+    assert_eq!(origin, format!("vendor_contact:{pat}"));
+    let accepted = events(&w, "vendor.payee_accepted").await;
+    assert_eq!(accepted[0]["actor"], format!("vendor_contact:{pat}"));
+    assert_eq!(accepted[0]["payload"]["auto_accepted"], true);
+    assert_eq!(events(&w, "vendor.recipient_created").await.len(), 1);
+    let got = mails(&w.sent, before + 1).await;
+    let to: Vec<&str> = got[before..].iter().map(|m| m.to.as_str()).collect();
+    assert_eq!(to, ["sam@acme.example"]);
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["portal_payment_details"], json!([]));
+    assert_eq!(inbox["vendor_payee_changes"][0]["new_last_four"], "4321");
+
+    // New details replace them at once; the company sees old and new.
+    let mut other = typed_fields();
+    other["beneficiary.bank_details.account_number"] = json!("000555556789");
+    run(
+        &w,
+        &as_pat,
+        "portal.payment_details_submit",
+        json!({ "fields": other }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(w.fake.0.lock().unwrap().ben_creates.len(), 2);
+    let (destination, _, _) = active_payee(&w, &v).await.unwrap();
+    assert!(destination.contains("6789"), "{destination}");
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    let latest = inbox["vendor_payee_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["new_last_four"] == "6789")
+        .unwrap();
+    assert_eq!(latest["previous_last_four"], "4321");
+    assert_eq!(latest["new_last_four"], "6789");
+    clean(&all_events_text(&w).await);
+    clean(&inbox.to_string());
+    w.db.drop().await;
+}
+
+#[tokio::test]
+async fn when_required_a_person_accepts_held_details_and_the_beneficiary_is_created() {
+    let Some(w) = world().await else { return };
+    let configured = events(&w, "vendor_portal.configured").await;
+    assert_eq!(
+        configured.last().unwrap()["payload"]["to"]["require_payee_approval"],
+        true
+    );
+    assert_eq!(configured.last().unwrap()["actor"], "robert");
+    connect_airwallex(&w).await;
+    let v = vendor(&w.db.state, &person("robert"), "Acme Supply").await;
+    let pat = add_contact(&w, &v, "pat@acme.example").await;
+    add_contact(&w, &v, "sam@acme.example").await;
+    let as_pat = contact(&v, &pat);
+    let out = run(
+        &w,
+        &as_pat,
+        "portal.payment_details_submit",
+        json!({ "fields": typed_fields() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["details"]["status"], "pending");
+    assert!(w.fake.0.lock().unwrap().ben_creates.is_empty());
+    assert!(
+        active_payee(&w, &v).await.is_none(),
+        "nothing until a person"
+    );
+    let id = out["details"]["id"].as_str().unwrap().to_owned();
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["portal_payment_details"][0]["can_accept"], true);
+
+    // Only a person accepts, and it is confirmed.
+    assert!(matches!(
+        run(
+            &w,
+            &agent("bot"),
+            "vendor.accept_portal_details",
+            json!({ "details_id": id })
+        )
+        .await,
+        Err(CommandError::PersonOnly(_))
+    ));
+    assert!(matches!(
+        run(
+            &w,
+            &person("robert"),
+            "vendor.accept_portal_details",
+            json!({ "details_id": id })
+        )
+        .await,
+        Err(CommandError::NeedsConfirmation(_))
+    ));
+    let before = w.sent.lock().unwrap().len();
+    let done = confirm(
+        &w.db.state,
+        &person("robert"),
+        "vendor.accept_portal_details",
+        json!({ "details_id": id }),
+    )
+    .await
+    .unwrap();
+    clean(&done.to_string());
+    assert_eq!(done["result"]["details"]["status"], "accepted");
+    assert_eq!(w.fake.0.lock().unwrap().ben_creates.len(), 1);
+    assert!(sealed_of(&w, &id).await.is_none());
+    let (_, decided_by, origin) = active_payee(&w, &v).await.expect("active payee");
+    assert_eq!(decided_by, "robert");
+    assert_eq!(origin, format!("vendor_contact:{pat}"));
+    let accepted = events(&w, "vendor.payee_accepted").await;
+    assert_eq!(accepted[0]["actor"], "robert");
+    assert_eq!(accepted[0]["payload"]["auto_accepted"], false);
+    let got = mails(&w.sent, before + 1).await;
+    assert_eq!(got[before].to, "sam@acme.example");
+    let seen = run(&w, &as_pat, "portal.payment_details", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(seen["details"][0]["status"], "accepted");
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(inbox["portal_payment_details"], json!([]));
+    assert_eq!(inbox["vendor_payee_changes"], json!([]), "a person did it");
+    assert!(matches!(
+        confirm(
+            &w.db.state,
+            &person("robert"),
+            "vendor.accept_portal_details",
+            json!({ "details_id": id }),
+        )
+        .await,
+        Err(CommandError::Conflict(_))
+    ));
+    clean(&all_events_text(&w).await);
+    w.db.drop().await;
+}
+
+#[tokio::test]
+async fn an_unclear_create_waits_for_a_person_and_is_never_sent_again() {
+    let Some(w) = world_auto().await else { return };
+    connect_airwallex(&w).await;
+    let v = vendor(&w.db.state, &person("robert"), "Acme Supply").await;
+    let pat = add_contact(&w, &v, "pat@acme.example").await;
+    let as_pat = contact(&v, &pat);
+    w.fake.0.lock().unwrap().unclear_creates = true;
+    let out = run(
+        &w,
+        &as_pat,
+        "portal.payment_details_submit",
+        json!({ "fields": typed_fields() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["details"]["status"], "pending");
+    assert_eq!(w.fake.0.lock().unwrap().create_posts, 1);
+    let id = out["details"]["id"].as_str().unwrap().to_owned();
+    assert!(sealed_of(&w, &id).await.is_none(), "never sent again");
+    assert!(active_payee(&w, &v).await.is_none());
+    assert!(events(&w, "vendor.payee_accepted").await.is_empty());
+    assert_eq!(
+        events(&w, "vendor.portal_beneficiary_unclear").await.len(),
+        1
+    );
+
+    // It waits in Waiting on you for a person to look in Airwallex.
+    let inbox = run(&w, &person("robert"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    let waiting = &inbox["portal_payment_details"][0];
+    assert_eq!(waiting["id"], id.as_str());
+    assert_eq!(waiting["create_attempt"], "unclear");
+    assert_eq!(waiting["can_accept"], false);
+    assert_eq!(waiting["can_decline"], true);
+    assert!(
+        waiting["next"]
+            .as_str()
+            .unwrap()
+            .contains("won't send them again")
+    );
+
+    // Nothing sends it again: not a person's accept, not the vendor, not
+    // the background work.
+    w.fake.0.lock().unwrap().unclear_creates = false;
+    assert!(matches!(
+        confirm(
+            &w.db.state,
+            &person("robert"),
+            "vendor.accept_portal_details",
+            json!({ "details_id": id }),
+        )
+        .await,
+        Err(CommandError::Conflict(_))
+    ));
+    let again = run(
+        &w,
+        &as_pat,
+        "portal.payment_details_submit",
+        json!({ "fields": typed_fields() }),
+    )
+    .await
+    .unwrap_err();
+    assert!(again.to_string().contains("contact them"), "{again}");
+    payment_worker::check_invites(&w.db.state).await.unwrap();
+    payvy_server::commands::portal_payee::expire(&w.db.state)
+        .await
+        .unwrap();
+    assert_eq!(w.fake.0.lock().unwrap().create_posts, 1);
+
+    // A person can still decline it.
+    run(
+        &w,
+        &person("robert"),
+        "vendor.decline_portal_details",
+        json!({ "details_id": id }),
+    )
+    .await
+    .unwrap();
+    clean(&all_events_text(&w).await);
     w.db.drop().await;
 }
