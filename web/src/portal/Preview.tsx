@@ -10,7 +10,9 @@ import { useParams } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { run as runCommand } from '../api/client';
-import { Page } from '../Page';
+import { Button } from '@astryxdesign/core/Button';
+import { Center } from '@astryxdesign/core/Center';
+import { VStack } from '@astryxdesign/core/VStack';
 import { PortalPages } from './PortalApp';
 import { PortalError, PortalViewContext, type PortalView, type Run, type Whoami } from './api';
 
@@ -93,12 +95,21 @@ export function PortalPreview() {
 
   if (error) {
     return (
-      <Page title="Vendor portal preview">
-        <Banner status="error" title="Couldn't open the preview" description={error} />
-      </Page>
+      <Center height="100%">
+        <VStack gap={3}>
+          <Banner status="error" title="Couldn't open the preview" description={error} />
+          <Button label="Back to the vendor" variant="secondary" href={`/vendors/${id}`} />
+        </VStack>
+      </Center>
     );
   }
-  if (!view || !me) return <Spinner label="Opening the preview" />;
+  if (!view || !me) {
+    return (
+      <Center height="100%">
+        <Spinner size="lg" label="Opening the preview" />
+      </Center>
+    );
+  }
   return (
     <PortalViewContext.Provider value={view}>
       <PortalPages base={view.base} nested me={me} onSignedOut={() => {}} />

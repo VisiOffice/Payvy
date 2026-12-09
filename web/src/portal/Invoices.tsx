@@ -74,46 +74,48 @@ export function Frame({
       onSignedOut();
     }
   }
+  // One column: the header, the preview notice and the page all share the
+  // card's width, so nothing hangs past its edges.
   return (
     <Center>
-      <div>
-        <HStack gap={3} hAlign="between" vAlign="end" wrap="wrap">
-          <div>
-            <div className="payvy-wordmark">
-              Payvy<span>.</span>
-            </div>
-            <Text type="supporting">
-              {me.company.name} · {me.vendor.name}
-            </Text>
-            <HStack gap={3}>
-              <Link href={base}>Invoices</Link>
-              <Link href={`${base}/payments`}>Payments</Link>
-              <Link href={`${base}/payment-details`}>Payment details</Link>
-            </HStack>
-          </div>
-          <HStack gap={3} vAlign="center">
-            <Link href={`${base}/api-keys`}>API keys</Link>
+      <div className="payvy-portal-frame">
+        <VStack gap={4}>
+          <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
+            <VStack gap={1}>
+              <div className="payvy-wordmark">
+                Payvy<span>.</span>
+              </div>
+              <Text type="supporting">
+                {me.company.name} · {me.vendor.name}
+              </Text>
+            </VStack>
             {preview ? (
               <Button label="Close preview" variant="secondary" size="sm" href={preview.back} />
             ) : (
               <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
             )}
           </HStack>
-        </HStack>
-        {preview && (
-          <Banner
-            status="info"
-            title={`Preview: this is what ${me.vendor.name} sees in the vendor portal. Nothing you do here is sent.`}
-            description={
-              preview.portalEnabled
-                ? undefined
-                : "The vendor portal is off for your company, so vendors can't see this yet."
-            }
-          />
-        )}
-        <Card width={720} maxWidth="calc(100vw - 32px)" padding={6}>
-          {children}
-        </Card>
+          {preview && (
+            <Banner
+              status="info"
+              title={`Preview: this is what ${me.vendor.name} sees in the vendor portal. Nothing you do here is sent.`}
+              description={
+                preview.portalEnabled
+                  ? undefined
+                  : "The vendor portal is off for your company, so vendors can't see this yet."
+              }
+            />
+          )}
+          <HStack gap={4} wrap="wrap">
+            <Link href={base}>Invoices</Link>
+            <Link href={`${base}/payments`}>Payments</Link>
+            <Link href={`${base}/payment-details`}>Payment details</Link>
+            <Link href={`${base}/api-keys`}>API keys</Link>
+          </HStack>
+          <Card width="100%" padding={6}>
+            {children}
+          </Card>
+        </VStack>
       </div>
     </Center>
   );

@@ -735,3 +735,9 @@ body { -webkit-font-smoothing: antialiased; }
 
 /* A message is shown as written: its line breaks kept, long words wrapped. */
 .payvy-message-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* The vendor portal's page column: the card's width, with room above and below. */
+.payvy-portal-frame {
+  width: min(720px, calc(100vw - 32px));
+  padding-block: 32px 48px;
+}

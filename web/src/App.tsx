@@ -116,6 +116,25 @@ export function App() {
     );
   }
 
+  // "View vendor portal" is the vendor's portal itself, read-only: its own
+  // full page, without the company app's navigation around it.
+  if (/^\/vendors\/[^/]+\/portal(\/|$)/.test(location.pathname)) {
+    return (
+      <SessionContext value={{ me: state.me, signOut, setMe: (me) => setState({ kind: 'signed_in', me }) }}>
+        <Routes>
+          <Route
+            path="/vendors/:id/portal/*"
+            element={
+              <Suspense fallback={<Center height="100%"><Spinner size="lg" label="Opening the preview" /></Center>}>
+                <PortalPreview />
+              </Suspense>
+            }
+          />
+        </Routes>
+      </SessionContext>
+    );
+  }
+
   return (
     <SessionContext value={{ me: state.me, signOut, setMe: (me) => setState({ kind: 'signed_in', me }) }}>
       <SetupProvider>
@@ -177,14 +196,6 @@ export function App() {
           <Route path="/workflows/:key" element={<OldWorkflowLink />} />
           <Route path="/vendors/:id/sites/:siteId" element={<Suspense fallback={<Spinner label="Loading site"/>}><SitePage/></Suspense>} />
           <Route path="/vendors" element={<Vendors />} />
-          <Route
-            path="/vendors/:id/portal/*"
-            element={
-              <Suspense fallback={<Spinner label="Loading" />}>
-                <PortalPreview />
-              </Suspense>
-            }
-          />
           <Route
             path="/purchase-orders/:id?"
             element={
