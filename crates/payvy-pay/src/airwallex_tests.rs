@@ -550,10 +550,9 @@ async fn validate_create_and_lookup() {
     assert_eq!(create_body["fee_paid_by"], "PAYER");
     assert_eq!(create_body["beneficiary_id"], "ben-1");
     assert_eq!(create_body["transfer_amount"], "50.25");
-    assert_eq!(
-        create_body["beneficiary"]["bank_details"]["local_clearing_system"],
-        "ACH"
-    );
+    // With a saved beneficiary the `beneficiary` object must be empty:
+    // the rail comes from the beneficiary record.
+    assert!(create_body.get("beneficiary").is_none());
     let t = client.transfer("tr-1").await.unwrap();
     assert_eq!(t.payvy_status(), Some(Status::Sent));
     let found = client
@@ -649,5 +648,24 @@ async fn timeout_unclear_and_refusal_redacted() {
             assert!(msg.contains("[number]"), "{msg}");
         }
         other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ids_with_path_characters_are_refused_before_any_call() {
+    let client = Airwallex::new("http://127.0.0.1:9", "cid", "key", None).unwrap();
+    for bad in ["../balances/current", "tr/1", "", "tr?x=1", "tr 1"] {
+        assert!(matches!(
+            client.transfer(bad).await,
+            Err(BankError::Refused(_))
+        ));
+        assert!(matches!(
+            client.beneficiary(bad).await,
+            Err(BankError::Refused(_))
+        ));
+        assert!(matches!(
+            client.cancel_transfer(bad).await,
+            Err(BankError::Refused(_))
+        ));
     }
 }

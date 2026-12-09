@@ -378,6 +378,9 @@ pub struct TransferRequest {
     pub source_currency: String,
     pub transfer_currency: String,
     pub amount_minor: i64,
+    /// The rail the caller expects. Airwallex takes the rail from the
+    /// saved beneficiary, so this is not sent: the server must pick a
+    /// beneficiary whose `methods` contain it (see `Beneficiary`).
     pub rail: AirwallexRail,
     pub reference: String,
 }
@@ -447,6 +450,21 @@ impl fmt::Debug for Airwallex {
             .field("api_version", &AIRWALLEX_API_VERSION)
             .field("has_login_as", &self.login_as.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Airwallex ids go into URL paths: allow only the characters its ids
+/// use, so a stored value can never change which endpoint is called.
+fn path_id(id: &str) -> Result<&str, BankError> {
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(id)
+    } else {
+        Err(BankError::Refused("not an Airwallex id".into()))
     }
 }
 
@@ -981,7 +999,7 @@ impl Airwallex {
     /// refusal (a bad request, missing permission) is an error, so a
     /// caller does not mistake it for a beneficiary that is gone.
     pub async fn beneficiary(&self, id: &str) -> Result<Option<Beneficiary>, BankError> {
-        let url = self.url(&format!("/beneficiaries/{id}"), &[])?;
+        let url = self.url(&format!("/beneficiaries/{}", path_id(id)?), &[])?;
         let (status, body) = self.request(reqwest::Method::GET, url, None).await?;
         if status == 404 {
             return Ok(None);
@@ -996,21 +1014,14 @@ impl Airwallex {
     fn transfer_body(req: &TransferRequest) -> Value {
         // Never send transfer_date: omitting it dispatches as soon as
         // possible; a date routes through scheduled-transfer logic.
-        // The rail travels as a partial `beneficiary.bank_details`
-        // alongside `beneficiary_id`. The Create Transfer reference
-        // says `beneficiary` should be empty when `beneficiary_id` is
-        // given, so whether Airwallex honours (or rejects) this
-        // override must be confirmed in sandbox before server wiring;
-        // it is the only documented field that carries the clearing
-        // system for a transfer.
+        // No `beneficiary` object: the Create Transfer reference says it
+        // must be empty when `beneficiary_id` is given. The rail is part
+        // of the saved beneficiary (its `local_clearing_system`), so the
+        // caller pays by a rail by choosing a beneficiary whose `methods`
+        // contain it; `req.rail` is checked against that, not sent.
         json!({
             "request_id": req.request_id,
             "beneficiary_id": req.beneficiary_id,
-            "beneficiary": {
-                "bank_details": {
-                    "local_clearing_system": req.rail.local_clearing_system()
-                }
-            },
             "source_currency": req.source_currency,
             "transfer_currency": req.transfer_currency,
             "transfer_amount": format_major(req.amount_minor, &req.transfer_currency),
@@ -1193,7 +1204,7 @@ impl Airwallex {
 
     pub async fn transfer(&self, id: &str) -> Result<Transfer, BankError> {
         let body = self
-            .get_ok(self.url(&format!("/transfers/{id}"), &[])?)
+            .get_ok(self.url(&format!("/transfers/{}", path_id(id)?), &[])?)
             .await?;
         Self::parse_transfer(&body)
     }
@@ -1220,7 +1231,7 @@ impl Airwallex {
     }
 
     pub async fn cancel_transfer(&self, id: &str) -> Result<(), BankError> {
-        let url = self.url(&format!("/transfers/{id}/cancel"), &[])?;
+        let url = self.url(&format!("/transfers/{}/cancel", path_id(id)?), &[])?;
         let (status, body) = self
             .request(reqwest::Method::POST, url, Some(json!({})))
             .await?;
