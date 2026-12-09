@@ -14,6 +14,7 @@ use std::time::Duration;
 use payvy_store as store;
 use serde_json::json;
 
+use crate::commands::provider::{Capability, Provider};
 use crate::commands::{self, Mode};
 use crate::{Actor, AppState};
 
@@ -246,9 +247,11 @@ pub async fn sync_cards(state: &AppState) -> anyhow::Result<usize> {
     for org in state.store.org_ids().await? {
         let mut tx = state.store.begin(org).await?;
         let any = match store::live_paying_connection(&mut tx).await? {
-            Some(c) if c.provider == "mercury" => !store::cards::vendor_cards_at(&mut tx, c.id)
-                .await?
-                .is_empty(),
+            Some(c) if Provider::of(&c).is_ok_and(|p| p.can(Capability::Cards)) => {
+                !store::cards::vendor_cards_at(&mut tx, c.id)
+                    .await?
+                    .is_empty()
+            }
             _ => false,
         };
         tx.rollback().await?;

@@ -1,5 +1,6 @@
 //! Recorded maintenance of an already-authorized grant. It cannot authorize,
 //! activate, change the selected account, accept a payee, or send a payment.
+use super::provider::Provider;
 use super::{
     CommandError, Cx,
     ramp::{Credentials, Renew, bank_purpose, config},
@@ -144,7 +145,7 @@ pub async fn maintain(cx: &mut Cx<'_>, input: Renew, manual: bool) -> Result<Val
     cx.now = (cx.clock)();
     let c = store::get_connection(&mut cx.tx, input.connection_id)
         .await?
-        .filter(|c| c.provider == "ramp" && c.retired_at.is_none())
+        .filter(|c| Provider::of(c).ok() == Some(Provider::Ramp) && c.retired_at.is_none())
         .ok_or(CommandError::NotFound("live Ramp connection"))?;
     let (app, details) = db::details(&mut cx.tx, c.id)
         .await?

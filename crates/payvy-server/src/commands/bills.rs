@@ -1742,15 +1742,10 @@ async fn bank_target(
     let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
         return Ok(None);
     };
-    if c.provider == "ramp" {
-        return Err(CommandError::Conflict("Ramp payments are not enabled. Pay outside Payvy and use pay_elsewhere, or reconnect Mercury.".into()));
-    }
-    // A NACHA connection pays by exported batch. Refused here, in the
-    // one place both bill.release and bill.release_together ask where a
-    // bank payment would go.
-    if c.provider == "nacha" {
-        return Err(CommandError::Conflict("NACHA connections pay by batch export, not single-bill release. Export a NACHA batch or release with pay_elsewhere: true to pay outside Payvy.".into()));
-    }
+    // A bank that can't send a payment (Ramp in setup, NACHA's exported
+    // batches) is refused here, in the one place both bill.release and
+    // bill.release_together ask where a bank payment would go.
+    super::provider::require(&c, super::provider::Capability::Pay)?;
     let vendor = store::get_vendor(&mut cx.tx, bill.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
@@ -2401,18 +2396,7 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
                     .into(),
             )
         })?;
-    if c.provider == "nacha" {
-        return Err(CommandError::Conflict(
-            "NACHA batches are exported by a person; automatic payments do not run on a NACHA connection"
-                .into(),
-        ));
-    }
-    if c.provider != "mercury" {
-        return Err(CommandError::Conflict(
-            "no paying bank is connected: pay it outside Payvy, then record it with bill.mark_paid"
-                .into(),
-        ));
-    }
+    super::provider::require(&c, super::provider::Capability::Pay)?;
     let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
         .await?
         .filter(|p| p.connection_id == c.id)

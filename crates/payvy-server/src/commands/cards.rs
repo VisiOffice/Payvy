@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::provider::{Capability, Provider};
 use super::{CommandError, Cx, bank, text};
 
 /// The actor recorded when Payvy pairs a charge with a bill on its own.
@@ -34,11 +35,7 @@ const DEFAULT_LOOKBACK_DAYS: i64 = 30;
 
 async fn mercury_connection(cx: &mut Cx<'_>) -> Result<BankConnection, CommandError> {
     let c = bank::live(cx).await?;
-    if c.provider != "mercury" {
-        return Err(CommandError::Conflict(
-            "cards on file need a Mercury connection".into(),
-        ));
-    }
+    super::provider::require(&c, Capability::Cards)?;
     Ok(c)
 }
 
@@ -54,7 +51,10 @@ fn card_error(e: BankError) -> CommandError {
 }
 
 async fn fetch_cards(cx: &Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, CommandError> {
-    bank::mercury(cx, c)?.cards().await.map_err(card_error)
+    bank::mercury(cx, c, Capability::Cards)?
+        .cards()
+        .await
+        .map_err(card_error)
 }
 
 /// What a vendor's card looks like to people and in events.
@@ -255,7 +255,7 @@ pub struct Holders {
 
 pub async fn card_holders(cx: &mut Cx<'_>, input: Holders) -> Result<Value, CommandError> {
     let c = mercury_connection(cx).await?;
-    let client = bank::mercury(cx, &c)?;
+    let client = bank::mercury(cx, &c, Capability::Cards)?;
     let holders = client.list_card_holders().await?;
     let mut out = json!({ "holders": holders });
     if input.include_accounts {
@@ -813,7 +813,7 @@ async fn fetch_feed(
 ) -> Result<Option<Feed>, CommandError> {
     let Some(c) = store::live_paying_connection(&mut cx.tx)
         .await?
-        .filter(|c| c.provider == "mercury")
+        .filter(|c| Provider::of(c).is_ok_and(|p| p.can(Capability::Cards)))
     else {
         return Ok(None);
     };
@@ -831,7 +831,7 @@ async fn fetch_feed(
     };
     if let Some(since) = links.iter().map(|k| k.charges_from).min() {
         let start = cx.start_of_day(since)?;
-        let bank = bank::mercury(cx, &c)?;
+        let bank = bank::mercury(cx, &c, Capability::Cards)?;
         let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
         feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?;
         // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
