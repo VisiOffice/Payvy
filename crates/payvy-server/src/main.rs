@@ -645,6 +645,10 @@ async fn main() -> anyhow::Result<()> {
                     ));
                 }
             }
+            if let Some(converter) = payvy_server::convert::LibreOffice::from_env()? {
+                tracing::info!("Word and Excel files are converted to PDF");
+                state = state.with_office_converter(std::sync::Arc::new(converter));
+            }
             if let Some(raw_origins) = &web.mcp_allowed_origins {
                 let origins: Vec<String> = raw_origins
                     .split(',')

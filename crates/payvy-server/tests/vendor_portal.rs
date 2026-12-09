@@ -1119,6 +1119,7 @@ const PUBLIC_KEYS: &[&str] = &[
     "pdf_base64",
     "company",
     "vendor",
+    "office_converter_available",
     "contact",
     "name",
     "email",

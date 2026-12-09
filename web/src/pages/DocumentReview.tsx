@@ -140,6 +140,24 @@ function thumbnailsChoice(): boolean | null {
   }
 }
 
+/** Downloads the kept Word or Excel original through the document file route. */
+async function downloadOriginal(url: string, filename: string): Promise<void> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { 'x-payvy-client': 'web' },
+  });
+  if (!res.ok) throw new Error(`Couldn't download the original (${res.status})`);
+  const blob = await res.blob();
+  const made = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = made;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(made), 1000);
+}
+
 function keepThumbnailsChoice(open: boolean) {
   try {
     window.localStorage.setItem(THUMBNAILS_KEY, open ? 'shown' : 'hidden');
@@ -686,6 +704,25 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             } catch (e) { toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }); void refresh(); }
           }} />}
           {Object.entries(detail.pages.sources ?? {}).map(([id, source]) => <Link key={id} href={source.download_url}>Download original {source.filename}</Link>)}
+          {doc.converted_from && doc.original_download_url && (
+            <Banner
+              status="info"
+              title={`Converted from ${doc.converted_from}`}
+              description="This PDF is what Payvy read. The original file is kept as the vendor sent it."
+              endContent={
+                <Button
+                  label={`Download original ${doc.original_filename ?? ''}`.trim()}
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    void downloadOriginal(doc.original_download_url!, doc.original_filename ?? 'original').catch((e) =>
+                      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }),
+                    );
+                  }}
+                />
+              }
+            />
+          )}
           {detail.supports_bill_id && <Banner status="info" title="Supporting document" description={<Link href={`/bills/${detail.supports_bill_id}`}>Open the bill this supports</Link>} />}
           {doc.status === 'filed' && doc.bill_id && (
             <Banner

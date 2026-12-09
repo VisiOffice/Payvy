@@ -341,6 +341,7 @@ pub async fn run(
         txt_resolver: state.txt_resolver.as_ref(),
         portal: state.portal.as_deref(),
         scanner: state.scanner.as_deref(),
+        office_converter: state.office_converter.as_deref(),
         confirm: &state.confirm,
     };
     // Serialize credit balance decisions and release before locking bill rows.
@@ -857,6 +858,8 @@ pub(crate) struct Cx<'a> {
     portal: Option<&'a crate::portal::Portal>,
     /// None when no malware scan is configured for portal uploads.
     scanner: Option<&'a crate::scan::Scanner>,
+    /// None when no Office converter is configured.
+    pub office_converter: Option<&'a dyn crate::convert::OfficeConverter>,
     /// Signs the ticket `vendor.portal_preview` hands out.
     confirm: &'a crate::confirm::Confirmer,
 }
@@ -898,6 +901,12 @@ impl<'a> Cx<'a> {
     pub fn storage(&self) -> Result<&'a payvy_storage::Storage, CommandError> {
         self.storage.ok_or(CommandError::NotConfigured(
             "no document storage is configured (set PAYVY_S3_ENDPOINT, PAYVY_S3_BUCKET and its keys)",
+        ))
+    }
+
+    pub fn converter(&self) -> Result<&'a dyn crate::convert::OfficeConverter, CommandError> {
+        self.office_converter.ok_or(CommandError::Invalid(
+            crate::convert::ConvertError::NotConfigured.to_string(),
         ))
     }
 

@@ -123,12 +123,39 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
     let mut skipped = parsed.skipped;
     let mut document_ids = Vec::new();
     for a in parsed.attachments {
-        match documents::receive(cx, a.bytes, a.kind, &a.filename, Some(id)).await? {
+        match documents::receive(cx, a.bytes, &a.filename, Some(id)).await? {
             Received::New(doc) => document_ids.push(doc.id),
             Received::AlreadyHere(existing) => skipped.push(Skipped {
                 filename: a.filename,
                 reason: format!("already here as {}", documents::where_is(&existing)),
             }),
+        }
+    }
+    // Word and Excel attachments are converted to PDF by `receive`; a file
+    // that can't be converted is skipped, like any other refused attachment,
+    // and the rest of the email still comes in. At most five are converted
+    // per email; the rest are listed as skipped.
+    let mut office_seen = 0usize;
+    for a in parsed.office_attachments {
+        office_seen += 1;
+        if office_seen > 5 {
+            skipped.push(Skipped {
+                filename: a.filename,
+                reason: "only the first 5 Word and Excel files in an email are converted; send this one as a PDF".into(),
+            });
+            continue;
+        }
+        match documents::receive(cx, a.bytes, &a.filename, Some(id)).await {
+            Ok(Received::New(doc)) => document_ids.push(doc.id),
+            Ok(Received::AlreadyHere(existing)) => skipped.push(Skipped {
+                filename: a.filename,
+                reason: format!("already here as {}", documents::where_is(&existing)),
+            }),
+            Err(CommandError::Invalid(reason)) => skipped.push(Skipped {
+                filename: a.filename,
+                reason,
+            }),
+            Err(e) => return Err(e),
         }
     }
     if !skipped.is_empty() {

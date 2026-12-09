@@ -42,6 +42,19 @@ test('an uploaded invoice is read and opened for review', async ({ page }) => {
   await expect(page.getByRole('link', { name: 'sonoran-sr-7781.pdf' })).toBeVisible();
 });
 
+test('without a converter the uploader does not offer Word files', async ({ page }) => {
+  // The e2e server has no PAYVY_OFFICE_CONVERTER, so Word and Excel are
+  // not offered: the picker takes PDFs and photos only.
+  await page.goto('/inbox');
+  const input = page.locator('input[type=file]');
+  await expect(input).toHaveCount(1);
+  const accept = await input.getAttribute('accept');
+  expect(accept).toContain('application/pdf');
+  expect(accept).not.toContain('docx');
+  expect(accept).not.toContain('xlsx');
+  await expect(page.getByText(/Word or Excel/)).toHaveCount(0);
+});
+
 test('dropping a PDF on the inbox adds it, and a file over 25 MB is refused by name', async ({ page }) => {
   // The fake reader knows DR-4410; the reference keeps each run's file new, so it isn't refused as a copy.
   await vendor('Dropped Hauling');

@@ -141,5 +141,6 @@ pub(super) async fn whoami(
         "vendor": { "name": me.vendor },
         "contact": null,
         "preview": { "portal_enabled": settings.enabled },
+        "office_converter_available": cx.office_converter.is_some(),
     }))
 }

@@ -8,14 +8,17 @@
 //!   they are almost always logos in a signature.
 //! - The attachments of a forwarded email (`message/rfc822`), one level deep,
 //!   since bills are often forwarded on from someone else's inbox.
-//! - Anything else (Word files, spreadsheets, calendar invites) is listed as
-//!   skipped with a reason, so a person can see what didn't come through.
+//! - Word and Excel files (`.docx`, `.xlsx`, from their bytes) are kept as
+//!   office attachments for the server to convert to PDF. Macro-enabled and
+//!   old binary Office files are skipped with a reason.
+//! - Anything else (calendar invites and the like) is listed as skipped with
+//!   a reason, so a person can see what didn't come through.
 
 use chrono::{DateTime, Utc};
 use mail_parser::{MessageParser, MessagePart, MessageRef, PartKind};
 use serde::Serialize;
 
-use crate::documents::{self, DocumentError, Kind};
+use crate::documents::{self, DocumentError, Kind, Office, OfficeKind};
 
 /// Cloudflare Email Routing accepts messages up to 25 MiB.
 pub const MAX_RAW_BYTES: usize = 25 * 1024 * 1024;
@@ -33,6 +36,9 @@ pub struct Parsed {
     /// decisions. Not acted on yet.
     pub authentication_results: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// Word and Excel attachments, for the server to convert to PDF. They
+    /// are not in `attachments` because they are not documents yet.
+    pub office_attachments: Vec<OfficeAttachment>,
     pub skipped: Vec<Skipped>,
 }
 
@@ -40,6 +46,13 @@ pub struct Parsed {
 pub struct Attachment {
     pub filename: String,
     pub kind: Kind,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct OfficeAttachment {
+    pub filename: String,
+    pub office: OfficeKind,
     pub bytes: Vec<u8>,
 }
 
@@ -87,6 +100,7 @@ pub fn parse(raw: &[u8]) -> Result<Parsed, EmailError> {
             .get("Authentication-Results")
             .and_then(|h| h.value().as_text().map(str::to_owned)),
         attachments: Vec::new(),
+        office_attachments: Vec::new(),
         skipped: Vec::new(),
     };
     collect(root, &mut out, 0);
@@ -112,6 +126,40 @@ fn collect(message: MessageRef<'_>, out: &mut Parsed, depth: u8) {
 
 fn take(part: &MessagePart<'_>, out: &mut Parsed) {
     let bytes = part.decoded();
+    if bytes.is_empty() {
+        return;
+    }
+    if bytes.len() > documents::MAX_BYTES {
+        out.skipped.push(Skipped {
+            filename: name_of(part, out.attachments.len(), None),
+            reason: DocumentError::TooLarge(bytes.len()).to_string(),
+        });
+        return;
+    }
+    match documents::sniff_office(&bytes) {
+        Some(Office::Convertible(office)) => {
+            if out.attachments.iter().any(|a| a.bytes == *bytes)
+                || out.office_attachments.iter().any(|a| a.bytes == *bytes)
+            {
+                return;
+            }
+            let filename = name_of(part, out.attachments.len(), None);
+            out.office_attachments.push(OfficeAttachment {
+                filename,
+                office,
+                bytes: bytes.into_owned(),
+            });
+            return;
+        }
+        Some(Office::Refused(refusal)) => {
+            out.skipped.push(Skipped {
+                filename: name_of(part, out.attachments.len(), None),
+                reason: refusal.message().into(),
+            });
+            return;
+        }
+        None => {}
+    }
     match documents::check(&bytes) {
         Ok(kind) => {
             let filename = name_of(part, out.attachments.len(), Some(kind));
@@ -263,6 +311,44 @@ mod tests {
             p.skipped[0]
         );
         assert_eq!(p.skipped[1].reason, "a small inline image, probably a logo");
+    }
+
+    #[test]
+    fn word_and_excel_attachments_are_kept_for_conversion() {
+        use base64::Engine;
+        let encode = |main: &str| {
+            let types =
+                format!(r#"<Types><Override PartName="/m.xml" ContentType="{main}"/></Types>"#);
+            let zip = crate::documents::tests::zip_of(&[("[Content_Types].xml", types.as_bytes())]);
+            base64::engine::general_purpose::STANDARD.encode(zip)
+        };
+        let raw = email(&format!(
+            "{}{}",
+            attachment(
+                "application/octet-stream",
+                "attachment",
+                "inv.docx",
+                &encode(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+                ),
+            ),
+            attachment(
+                "application/octet-stream",
+                "attachment",
+                "inv.docm",
+                &encode("application/vnd.ms-word.document.macroEnabled.main+xml"),
+            ),
+        ));
+        let p = parse(&raw).unwrap();
+        assert_eq!(p.attachments.len(), 0);
+        assert_eq!(p.office_attachments.len(), 1);
+        assert_eq!(p.office_attachments[0].office, OfficeKind::Docx);
+        assert_eq!(p.skipped.len(), 1);
+        assert!(
+            p.skipped[0].reason.contains("macro-enabled"),
+            "{:?}",
+            p.skipped[0]
+        );
     }
 
     #[test]

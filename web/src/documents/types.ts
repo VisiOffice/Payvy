@@ -22,6 +22,14 @@ export interface Doc {
   page_count: number | null;
   /** The document this one was split from; it shares that original file. */
   derived_from: string | null;
+  /** Set when this PDF was converted from a Word or Excel file. */
+  original_kind?: string | null;
+  original_filename?: string | null;
+  original_size_bytes?: number | null;
+  /** "Word" or "Excel", when converted. */
+  converted_from?: string | null;
+  /** The kept original, through the document file route. */
+  original_download_url?: string | null;
 }
 
 /** Where a document came from, as document.get and document.list name it. */

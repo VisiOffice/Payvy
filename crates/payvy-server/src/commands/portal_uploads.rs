@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::documents::{Origin, Received, receive_from};
+use super::documents::{Origin, PrepareError, Prepared, Received, prepare_file, receive_prepared};
 use super::portal_commands::enter;
 use super::{CommandError, Cx, Empty};
 use crate::scan::Verdict;
@@ -124,9 +124,41 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
         .decode(input.content_base64.trim())
         .map_err(|_| CommandError::Invalid("the file didn't arrive whole; try again".into()))?;
     portal_upload::check_size(bytes.len(), settings.max_mb).map_err(CommandError::Invalid)?;
-    let kind = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
     let filename = rules::clean_filename(&input.filename);
     cx.storage()?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let size_bytes = bytes.len() as i64;
+
+    // The scan and any conversion run before the upload locks are taken:
+    // a slow or hostile file must not hold them. The transaction is still
+    // open during the conversion; no lock is.
+    let mut infected: Option<String> = None;
+    if let Some(scanner) = cx.scanner {
+        let verdict = scanner.scan(&bytes).await.map_err(|e| {
+            tracing::warn!(org = %cx.org, "portal upload scan: {e:#}");
+            CommandError::NotConfigured("the file couldn't be checked just now; try again later")
+        })?;
+        if let Verdict::Infected(signature) = verdict {
+            infected = Some(signature);
+        }
+    }
+    // A failed, timed-out or over-limit conversion is recorded below as
+    // not accepted, the way a file the scan refuses is.
+    enum Ready {
+        File(Box<Prepared>),
+        AlreadyHere(Box<payvy_store::Document>),
+        ConversionFailed(crate::convert::ConvertError),
+    }
+    let ready = if infected.is_some() {
+        None
+    } else {
+        Some(match prepare_file(cx, bytes, &filename).await {
+            Ok(p) => Ready::File(p),
+            Err(PrepareError::AlreadyHere(existing)) => Ready::AlreadyHere(existing),
+            Err(PrepareError::Conversion(e)) => Ready::ConversionFailed(e),
+            Err(e) => return Err(e.into()),
+        })
+    };
 
     scope.lock_uploads(&mut cx.tx).await?;
     let used = scope
@@ -138,56 +170,55 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
             settings.per_day
         )));
     }
-    let sha = hex::encode(Sha256::digest(&bytes));
-    let size_bytes = bytes.len() as i64;
 
-    if let Some(scanner) = cx.scanner {
-        let verdict = scanner.scan(&bytes).await.map_err(|e| {
-            tracing::warn!(org = %cx.org, "portal upload scan: {e:#}");
-            CommandError::NotConfigured("the file couldn't be checked just now; try again later")
-        })?;
-        if let Verdict::Infected(signature) = verdict {
-            // Kept out of storage and the inbox. The company's record says
-            // what the scanner found; the vendor is told only that it wasn't
-            // accepted.
-            let row = scope
-                .record_upload(
-                    &mut cx.tx,
-                    &NewUpload {
-                        document_id: None,
-                        outcome: Outcome::Rejected,
-                        filename: &filename,
-                        size_bytes,
-                        sha256: &sha,
-                        po_number: po_number.as_deref(),
-                        created_at: cx.now,
-                    },
-                )
-                .await?;
-            cx.emit(
-                "portal.uploaded",
-                scope.vendor_id(),
-                json!({ "upload_id": row.id, "outcome": "rejected", "filename": filename,
-                        "size_bytes": size_bytes, "sha256": sha, "contact_id": scope.contact_id(),
-                        "scan": signature }),
+    // Kept out of storage and the inbox, and counted against the daily
+    // limit. The company's record says why; the vendor is told only that
+    // it wasn't accepted.
+    let rejected_reason: Option<serde_json::Value> = match (&infected, &ready) {
+        (Some(signature), _) => Some(json!({ "scan": signature })),
+        (_, Some(Ready::ConversionFailed(e))) => Some(json!({ "conversion": e.to_string() })),
+        _ => None,
+    };
+    if let Some(reason) = rejected_reason {
+        let row = scope
+            .record_upload(
+                &mut cx.tx,
+                &NewUpload {
+                    document_id: None,
+                    outcome: Outcome::Rejected,
+                    filename: &filename,
+                    size_bytes,
+                    sha256: &sha,
+                    po_number: po_number.as_deref(),
+                    created_at: cx.now,
+                },
             )
             .await?;
-            let body = public(cx, row, &HashSet::new());
-            return Ok(json!({ "upload": body }));
+        let mut payload = json!({ "upload_id": row.id, "outcome": "rejected", "filename": filename,
+                "size_bytes": size_bytes, "sha256": sha, "contact_id": scope.contact_id() });
+        if let Some(scan) = reason.get("scan") {
+            payload["scan"] = scan.clone();
         }
+        if let Some(conversion) = reason.get("conversion") {
+            payload["conversion"] = conversion.clone();
+        }
+        cx.emit("portal.uploaded", scope.vendor_id(), payload)
+            .await?;
+        let body = public(cx, row, &HashSet::new());
+        return Ok(json!({ "upload": body }));
     }
 
     let origin = Origin::Portal {
         vendor: scope.vendor_id(),
         contact: scope.contact_id(),
     };
-    let (outcome, document_id) = match receive_from(cx, bytes, kind, &filename, origin).await? {
-        Received::New(doc) => (Outcome::Received, doc.id),
-        // The same file is here already: no second document. A different
-        // file with the same invoice number is a new document, and the
-        // reading's duplicate check and bill.create's arrivals handle it
-        // like any resent invoice.
-        Received::AlreadyHere(existing) => (Outcome::Duplicate, existing.id),
+    let (outcome, document_id) = match ready {
+        Some(Ready::File(prepared)) => match receive_prepared(cx, prepared, origin).await? {
+            Received::New(doc) => (Outcome::Received, doc.id),
+            Received::AlreadyHere(existing) => (Outcome::Duplicate, existing.id),
+        },
+        Some(Ready::AlreadyHere(existing)) => (Outcome::Duplicate, existing.id),
+        _ => unreachable!("rejected files returned above"),
     };
     let row = scope
         .record_upload(
@@ -234,6 +265,7 @@ pub async fn uploads(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
         "max_file_mb": settings.max_mb,
         "files_per_day": settings.per_day,
         "remaining_today": (i64::from(settings.per_day) - used).max(0),
+        "office_converter_available": cx.office_converter.is_some(),
         "uploads": list,
     }))
 }

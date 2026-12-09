@@ -40,6 +40,8 @@ export interface Whoami {
   contact: { name: string; email: string } | null;
   /** Only in a preview: whether the company's portal is on. */
   preview?: { portal_enabled: boolean };
+  /** Whether this server converts Word and Excel files to PDF. */
+  office_converter_available?: boolean;
 }
 
 export const portal = {

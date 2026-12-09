@@ -4,6 +4,7 @@ pub mod bill_batch_worker;
 pub mod billing;
 pub mod commands;
 pub mod confirm;
+pub mod convert;
 pub mod dns;
 pub mod emails;
 pub mod entitlements;
@@ -315,6 +316,9 @@ pub struct AppState {
     /// vendors upload through the portal go to the inbox unscanned, like
     /// every other upload.
     pub scanner: Option<Arc<scan::Scanner>>,
+    /// None when no Office converter is configured
+    /// (`PAYVY_OFFICE_CONVERTER`): Word and Excel files are refused.
+    pub office_converter: Option<Arc<dyn convert::OfficeConverter>>,
     /// Per-key sliding-window rate limiter for vendor API keys.
     pub vendor_key_limiter: Arc<oauth::RateLimiter>,
 }
@@ -457,12 +461,18 @@ impl AppState {
             txt_resolver: Arc::new(dns::SystemTxtResolver),
             portal: None,
             scanner: None,
+            office_converter: None,
             vendor_key_limiter: Arc::new(oauth::RateLimiter::default()),
         }
     }
 
     pub fn with_scanner(mut self, scanner: scan::Scanner) -> Self {
         self.scanner = Some(Arc::new(scanner));
+        self
+    }
+
+    pub fn with_office_converter(mut self, converter: Arc<dyn convert::OfficeConverter>) -> Self {
+        self.office_converter = Some(converter);
         self
     }
 
@@ -1153,10 +1163,16 @@ async fn vendor_document_file(
         .into_response())
 }
 
+#[derive(Deserialize)]
+struct FileQuery {
+    original: Option<String>,
+}
+
 async fn document_file(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<Uuid>,
+    axum::extract::Query(q): axum::extract::Query<FileQuery>,
 ) -> Result<Response, CommandError> {
     let storage = state
         .storage
@@ -1168,11 +1184,38 @@ async fn document_file(
         .await?
         .ok_or(CommandError::NotFound("document"))?;
     tx.rollback().await.map_err(anyhow::Error::from)?;
-    let bytes = storage.get(&doc.storage_key).await?;
+    // `?original=1`: the Word or Excel file a converted document came from,
+    // under the same authorization as the PDF itself. A document with no
+    // original is not found, like a missing one.
+    let (key, content_type, disposition) = if matches!(q.original.as_deref(), Some("1" | "true")) {
+        let (Some(kind), Some(sha)) = (
+            doc.original_kind
+                .as_deref()
+                .and_then(payvy_domain::documents::OfficeKind::from_stored),
+            doc.original_sha256.as_deref(),
+        ) else {
+            return Err(CommandError::NotFound("document"));
+        };
+        let filename = payvy_domain::documents::clean_filename(
+            doc.original_filename.as_deref().unwrap_or("document"),
+        );
+        (
+            payvy_domain::documents::original_storage_key(&actor.org_id.to_string(), sha, kind),
+            kind.content_type().to_owned(),
+            payvy_domain::documents::attachment_disposition(&filename),
+        )
+    } else {
+        (
+            doc.storage_key.clone(),
+            doc.content_type.clone(),
+            "inline".to_owned(),
+        )
+    };
+    let bytes = storage.get(&key).await?;
     Ok((
         [
-            (header::CONTENT_TYPE, doc.content_type),
-            (header::CONTENT_DISPOSITION, "inline".to_owned()),
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
             (header::CONTENT_SECURITY_POLICY, "sandbox".to_owned()),
             (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),

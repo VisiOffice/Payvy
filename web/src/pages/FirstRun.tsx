@@ -16,7 +16,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { ApiError, run } from '../api/client';
 import { isLive, PlanCards } from '../billing';
 import { ReaderLocked, useReaderLocked } from '../documents/ReaderLocked';
-import { ACCEPT, base64, chosen } from '../documents/upload';
+import { acceptFor, base64, chosen } from '../documents/upload';
 import { date } from '../money';
 import { Page } from '../Page';
 import { useCan } from '../permissions';
@@ -133,7 +133,7 @@ export function FirstRun() {
 
   /** As the Inbox does it: one bill opens for review, several are listed there. */
   async function upload(list: File[]) {
-    const { ok, problems } = chosen(list);
+    const { ok, problems } = chosen(list, !!me.office_converter_available);
     if (problems.length) toast({ body: `${problems.join('. ')}.`, type: 'error' });
     if (!ok.length) return;
     const added: string[] = [];
@@ -195,10 +195,10 @@ export function FirstRun() {
               ? <Text type="supporting">No email-in address yet. Create one to have vendors send bills straight to Payvy.</Text>
               : <Text type="supporting">No email-in address yet. Ask an admin to create one.</Text>)}
             <HStack gap={2} wrap="wrap">
-              {can('document.upload') && <Button label="Upload a bill" variant={setup.bill ? 'secondary' : 'primary'} tooltip="PDFs, scans, or photos, up to 25 MB each" isDisabled={!!uploading} onClick={() => file.current?.click()} />}
+              {can('document.upload') && <Button label="Upload a bill" variant={setup.bill ? 'secondary' : 'primary'} tooltip="PDFs, scans, photos, Word or Excel files, up to 25 MB each" isDisabled={!!uploading} onClick={() => file.current?.click()} />}
               {address.kind === 'known' && !address.address && can('email.new_address') && <Button label="Create email-in address" variant="secondary" isLoading={creating} onClick={() => void createAddress()} />}
             </HStack>
-            <input ref={file} type="file" className="payvy-sr-only" accept={ACCEPT} multiple tabIndex={-1} aria-hidden="true" onChange={(e) => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
+            <input ref={file} type="file" className="payvy-sr-only" accept={acceptFor(!!me.office_converter_available)} multiple tabIndex={-1} aria-hidden="true" onChange={(e) => { void upload(Array.from(e.target.files ?? [])); e.target.value = ''; }} />
             {uploading && <div role="status" className="payvy-upload-progress"><Spinner size="sm" /><div><strong>{uploading.title}</strong><p>{uploading.detail}</p></div></div>}
             {readerLocked && (
               <VStack gap={1}>

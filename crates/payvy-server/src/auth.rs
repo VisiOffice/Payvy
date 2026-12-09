@@ -313,6 +313,7 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
         },
         "features": { "purchase_orders": purchase_orders },
         "plan": plan,
+        "office_converter_available": state.office_converter.is_some(),
     }))
 }
 

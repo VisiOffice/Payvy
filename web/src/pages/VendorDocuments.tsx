@@ -15,7 +15,8 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
-import { ACCEPT, base64, chosen } from '../documents/upload';
+import { acceptFor, base64, chosen } from '../documents/upload';
+import { useSession } from '../session';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { date } from '../money';
 import { Allowed, useCan } from '../permissions';
@@ -88,6 +89,7 @@ export function VendorDocuments({
   readOnly?: boolean;
   onChanged?: () => Promise<void>;
 }) {
+  const officeAvailable = !!useSession().me.office_converter_available;
   const can = useCan();
   const toast = useToast();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -121,7 +123,7 @@ export function VendorDocuments({
   }
 
   async function handleFileUpload(chosenFile: File) {
-    const { problems } = chosen([chosenFile]);
+    const { problems } = chosen([chosenFile], officeAvailable);
     if (problems.length) throw new Error(problems[0]);
     const uploaded = await run<{ id: string }>('document.upload', {
       vendor_document: true,
@@ -377,7 +379,7 @@ export function VendorDocuments({
                     ref={fileRef}
                     type="file"
                     className="payvy-sr-only"
-                    accept={ACCEPT}
+                    accept={acceptFor(officeAvailable)}
                     tabIndex={-1}
                     aria-hidden="true"
                     onChange={(e) => {

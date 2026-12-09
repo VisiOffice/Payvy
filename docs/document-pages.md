@@ -27,6 +27,47 @@ bill at any time through payment. Originals stay in storage and each bill pins i
 - **A bill pins the arrangement** it was entered from (`bills.arrangement_id`; NULL is version 0),
   as it pins its workflow version.
 
+## Word and Excel files
+
+A `.docx` or `.xlsx` that arrives by upload, the vendor portal or email is converted to PDF
+on the way in, and the PDF is filed as the document: pages, reading, checks and duplicates
+work as for any PDF. The type is read from the bytes — a ZIP whose `[Content_Types].xml`
+declares the wordprocessing or spreadsheet main part — never from the filename. A ZIP that
+is neither, a macro-enabled file (`.docm`, `.xlsm`) and the old binary `.doc` and `.xls` are
+refused, with a message that says to send a PDF.
+
+The original is kept: stored under its own content hash and recorded on the document
+(`original_kind`, `original_sha256`, `original_filename`, `original_size_bytes`, migration
+0085). The same file sent twice is recognised by the original's hash before it is converted
+again, so it stacks as a resend. Document review shows "Converted from Word" or "Converted
+from Excel" with a download of the original, served by the document file route
+(`/api/documents/{id}/file?original=1`) under the same authorization as the PDF. The PDF is
+the record of what Payvy read; the original is the record of what was sent. Converted pages
+can differ from what the vendor saw (fonts, page breaks), and a converted file often gains
+a nearly empty trailing page, which the page tools above can hide. For a spreadsheet the
+PDF is Payvy's rendering of it: every visible sheet in order, on the workbook's own saved
+page setup (its paper, orientation, margins and scaling), so a long sheet runs over
+several ordinary pages and the normal page limit applies; hidden sheets are not printed
+by Calc and stay only in the original, as do comments and formulas.
+
+Conversion is optional and isolated. It runs only when `PAYVY_OFFICE_CONVERTER` names a
+LibreOffice program; unset, Word and Excel files are refused with the PDFs-and-images
+message. A hostile archive (too many entries, too much declared uncompressed data, or a
+`vbaProject.bin` part whatever its content types say) is refused from its bytes before
+anything runs. Conversion runs headless in a fresh temp directory with a cleared
+environment and its own profile carrying the strict security settings (macro security at
+the highest level, no trusted locations, link updates never, untrusted-link blocking on),
+a 60-second limit that kills the whole process group, a 200-page limit, an output size
+limit, and the network and memory isolation decided once at start-up (there is no
+fallback to a less isolated run). At most `PAYVY_OFFICE_CONVERTER_CONCURRENCY` (default
+2) conversions run at once; a caller that waits over 30 seconds is refused as busy.
+Formulas are not recalculated and external links are not refreshed, so the PDF shows the
+values the file was saved with. For portal uploads the malware scan runs on the original
+before conversion, and a conversion that fails, times out or is over a limit is recorded
+as a not-accepted upload that counts against the vendor's daily limit. Like every effect
+outside the database, conversion is skipped in preview, but a preview with no converter
+configured is refused, so it never succeeds where the commit must fail.
+
 ## Filing a credit memo
 
 Recording a credit files its inbox document when the reading shows no invoice
