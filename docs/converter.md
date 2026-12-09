@@ -18,9 +18,14 @@ One authenticated endpoint:
   scans it with ClamAV when configured, converts it with LibreOffice,
   and uploads the PDF. It answers only a verdict: `converted` with the
   page count and the PDF's size and SHA-256, `infected`, `failed`,
-  `timed_out`, `too_many_pages` or `busy` (and `401` for a missing or
-  wrong token, `400` for a refused link). Never file contents, never
-  LibreOffice's or ClamAV's output.
+  `timed_out`, `too_many_pages`, `busy` or `unavailable` (and `401`
+  for a missing or wrong token, `400` for a refused link). `failed`
+  means LibreOffice could not convert this file. A refused link, a
+  storage download or upload that fails or has expired, and a
+  scanner that errors or does not answer are `unavailable` (a
+  non-200 answer with that status), never `failed`: they say
+  nothing about the file. Never file contents, never LibreOffice's
+  or ClamAV's output.
 - `GET /health` says whether LibreOffice and the scanner are reachable.
 
 It holds nothing: no database, no Payvy keys, no bank credentials. Its
@@ -45,27 +50,70 @@ All from the environment:
 | `PAYVY_CONVERTER_CLAMD_ADDR` | Optional `clamd` on TCP (`host:port`) that scans each original before conversion. Unset: no scan. |
 | `PAYVY_CONVERTER_CONCURRENCY` | Conversions at once (default 2). A caller that finds no slot is answered `busy` at once. |
 | `PAYVY_CONVERTER_ALLOW_NETWORK` | The only way to run without network isolation for the LibreOffice child. See below. |
+| `PAYVY_CONVERTER_ALLOW_PRIVATE_STORAGE` | Let signed links resolve to private, loopback or link-local addresses. Off by default; set it for a local object store, and in tests. |
 
 On the Payvy server, the matching settings are
 `PAYVY_OFFICE_CONVERTER_URL` (the service's base URL) and
-`PAYVY_OFFICE_CONVERTER_TOKEN`. Setting both that and the local
+`PAYVY_OFFICE_CONVERTER_TOKEN`. The URL must be `https` unless its
+host is loopback (a debug build also accepts a plain local address,
+for tests). Setting both that and the local
 `PAYVY_OFFICE_CONVERTER` is a start-up error. PDFs and images never
 touch the converter; when the service is down or busy, Word and Excel
 files are refused with "try again in a few minutes" and nothing is
 filed.
 
+The remote call is made inside the command's transaction, because
+the commands that file documents run in one transaction and the
+conversion is part of preparing the file. It is therefore bounded
+tightly: at most `PAYVY_OFFICE_CONVERTER_CONCURRENCY` calls at
+once (default 2, the same limiter the local backend has) with a
+30-second wait and then a `busy` answer, and the whole exchange —
+storing the original, the POST, reading the PDF back and deleting
+the temporary object — gives up at 90 seconds, well under two
+minutes, with a 5-second connect timeout. An open transaction can
+therefore hold one of the pool's ten connections for at most that
+long. Email import adds its own cap: converting the attachments of
+one email gets 60 seconds in total, not per file, and attachments
+past the cap are recorded as not converted.
+
+The service keeps the tighter budget. Payvy sends a 75-second
+deadline with each request (the service clamps anything longer to
+75 seconds); download and upload allow 20 seconds each, the scan
+and the conversion run under the same deadline, and the request is
+abandoned as `unavailable` when the deadline passes. The signed
+links Payvy sends are valid for two minutes, the shortest signing
+that covers the 90-second exchange. One request to the service
+also has a whole-request ceiling just above the deadline, its body
+is capped at 8 KB (three short fields and two links), and the
+token is checked before the body is read or parsed, so an
+unauthenticated caller always gets `401`.
+
+Configure `clamd` with `AlertExceedsMax yes`: without it, an
+archive that exceeds the scanner's size or recursion limits can be
+reported as scanned when only part of it was.
+
 ## Fetching rules
 
 The two links must be `https` and on the configured storage host;
 anything else is refused before any request is made (plain `http` is
-accepted only to a loopback host, for local object stores). Redirects
-are never followed. Before connecting, the host is resolved and every
-address it resolves to is checked against the private, loopback and
+accepted only to a loopback host, for local object stores). When
+the configured host names a port, the link's port must match it
+exactly; when it names none, only the scheme's default port is
+allowed. Redirects are never followed, on the download or the
+upload. Before connecting, the host is resolved and every address
+it resolves to is checked against the private, loopback and
 link-local ranges the outgoing webhooks refuse
-(`payvy_domain::webhooks::refused_ip`); the connection is then made
-to the checked address, so a DNS change between check and connect
-cannot redirect it. Downloads and uploads are size-capped (downloads
-stream under the cap) and time-limited.
+(`payvy_domain::webhooks::refused_ip`), whatever the build; the
+connection is then made to the checked address, so a DNS change
+between check and connect cannot redirect it. The service's client is built with proxies disabled, so a proxy
+from the environment cannot reroute the checked address.
+Private, loopback and link-local storage addresses are allowed
+only when `PAYVY_CONVERTER_ALLOW_PRIVATE_STORAGE=true`, which is
+how a local object store (and the tests) work; that is decided by
+configuration, not by whether the build is a debug build.
+Downloads and uploads are size-capped (downloads stream under
+the cap, and a larger declared length is refused before reading)
+and time-limited.
 
 ## Containment
 
@@ -79,24 +127,58 @@ whole process group, and the output is size- and page-checked.
 
 In the service's own container, network isolation for the LibreOffice
 child is required, not best-effort. The conversion wraps LibreOffice
-in `unshare -n` inside a user namespace (`--user --map-root-user`, so
-the non-root service user can create the namespace), with `prlimit`
-memory and file-size limits where available, decided once at start-up
-with no fallback to a less isolated run. The image's documented run
-options give it what that needs (Docker's default seccomp profile
-blocks creating a user namespace):
+in `unshare`, in a user namespace (`--user --map-root-user`, so the
+non-root service user can create the namespace) with a network
+namespace, and — where the start-up probe finds they work — its
+own PID and mount namespaces with a fresh `/proc`
+(`--pid --fork --mount-proc`), so one conversion cannot see
+another conversion's processes or read `/proc/<pid>/environ`. The
+probe runs once at start-up and the chosen prefix never changes
+per run, with `prlimit` memory and file-size limits where
+available.
+
+Each conversion runs in a fresh temporary directory (mode `0700`,
+a random name). All conversions run as the same service user, so
+the mode does not by itself stop one conversion from reading
+another's directory: a hostile file that could run code in its own
+conversion and learn another directory's name could read it,
+because both processes have the same user id. The random name is
+not guessable and nothing prints it, but that is obscurity, not
+isolation, and it is stated here rather than claimed otherwise.
+
+The image's documented run options give `unshare` what it needs
+(Docker's default seccomp profile blocks creating a user
+namespace). No extra capability is granted; the Dockerfile's
+comment that said the container needs a system-admin capability
+was wrong. `converter-seccomp.json`, shipped next to
+`Dockerfile.converter`, is the narrowest profile that works: it is
+Docker's default profile plus one entry allowing `unshare`,
+`mount`, `umount2` and `setns`, which is all the namespace setup
+needs. It was verified by converting a real `.docx` through the
+running container with network isolation in force (below). Use
+it in the run command:
 
 ```
-docker run --security-opt seccomp=unconfined \
+docker run --security-opt seccomp=converter-seccomp.json \
   -e PAYVY_CONVERTER_TOKEN=... \
   -e PAYVY_CONVERTER_STORAGE_HOST=storage.example.com \
   payvy-converter
 ```
 
+Running with `--security-opt seccomp=unconfined` instead would
+remove Docker's syscall filtering for the whole container, not
+just the `unshare` calls: every process in the container, the
+service included, could use any syscall the kernel offers. There
+is no reason to run it that way where the shipped profile works.
+
 Without isolation the service refuses to start converting, unless
 `PAYVY_CONVERTER_ALLOW_NETWORK=true` is set explicitly — that setting
 is the only way to run without it, and it is a deliberate weakening an
-operator chooses, never a fallback.
+operator chooses, never a fallback. The local backend on the Payvy
+server keeps its own isolation order from before this service
+existed (plain `unshare -n` is tried before the user-namespace
+form); only the service prefers the user namespace, because it
+runs as a non-root user.
 
 The service's own container needs outbound access only to the storage
 host and, when configured, to `clamd`. It needs no other network
@@ -123,12 +205,39 @@ access, and nothing needs to reach it except the Payvy server.
   original kept under its own hash. No document row exists until the
   PDF verifies, so a failed call never leaves a row.
 - `infected`: recorded as the malware scan refusing the file (for a
-  portal upload, a not-accepted upload, as a direct scan refusal is).
-- `busy`, `timed_out` past the limit, `failed`, or the service being
-  down: the file is refused; down and busy say to try again in a few
-  minutes. The conversion is skipped in preview, but a preview with
+  portal upload, a not-accepted upload, as a direct scan refusal is,
+  and likewise for an attachment on a portal message reply).
+- `busy` or `unavailable`, or the service being down: the file is
+  refused with "try again in a few minutes" and nothing is filed.
+  A portal upload records no not-accepted upload in this case and
+  does not count against the vendor's daily limit. An email is
+  kept, and the attachment is recorded as not read because the
+  converter was unavailable, telling the reader to upload it
+  again; resending the same message is answered as already here
+  and does not retry it, so the original is not stored again.
+- `timed_out` past the limit or `failed`: the file is refused (a
+  portal upload records it as not accepted, as a scan refusal is).
+  The conversion is skipped in preview, but a preview with
   no converter configured is refused, so it never succeeds where the
   commit must fail.
+
+On every outcome except `converted`, Payvy also deletes the
+original it stored before calling: the object has no document row
+then. It first checks by the original's content hash whether a
+document row already references that object (the same file filed
+earlier), and never deletes an object a row references. The
+temporary PDF object under `orgs/{org}/converter-temp/` is
+deleted on every path. If Payvy is killed between the service
+uploading the PDF and Payvy deleting it, one temporary object
+can be left behind; the storage layer cannot list objects, so
+Payvy cannot sweep them itself. Put a bucket lifecycle rule on
+the converter-temp prefix (expire objects as soon as the store
+allows, one day at most) to clear those leftovers.
+
+Payvy never reads an unbounded answer back: the PDF is fetched
+with a streaming size cap at the normal document limit (a larger
+declared length is refused before reading), and the verdict body
+is capped at 8 KB.
 
 Deploying the service and setting the token are operator steps: run
 the image where the Payvy server can reach it, give both the same

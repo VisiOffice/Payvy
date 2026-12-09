@@ -859,3 +859,264 @@ async fn the_original_route_refuses_vendor_owner_vendor_key_and_portal_cookie() 
     );
     db.drop().await;
 }
+
+// ── The remote backend, against a fake service and a fake S3 ────
+
+/// A fake S3 (path-style) plus a fake converter service with a fixed
+/// verdict mode. Returns the state, the stored objects and how many
+/// times the service was called.
+type FakeObjects = Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+
+async fn remote_db(
+    mode: &'static str,
+) -> Option<(TestDb, FakeObjects, Arc<std::sync::atomic::AtomicUsize>)> {
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use sha2::{Digest, Sha256};
+    struct Objects(FakeObjects);
+    let objects = Arc::new(Objects(Arc::new(std::sync::Mutex::new(
+        std::collections::HashMap::new(),
+    ))));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s3 = {
+        let objects = objects.clone();
+        async fn handle(
+            axum::extract::State(s): axum::extract::State<FakeObjects>,
+            axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+            req: axum::extract::Request,
+        ) -> axum::response::Response {
+            let key = uri.path().trim_start_matches("/test-bucket/").to_owned();
+            match *req.method() {
+                axum::http::Method::PUT => {
+                    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    s.lock().unwrap().insert(key, body.to_vec());
+                    StatusCode::OK.into_response()
+                }
+                axum::http::Method::DELETE => {
+                    s.lock().unwrap().remove(&key);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => match s.lock().unwrap().get(&key).cloned() {
+                    Some(bytes) => (StatusCode::OK, bytes).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
+            }
+        }
+        let shared = objects.0.clone();
+        // Share the one map between the handler and the test.
+        let app = axum::Router::new()
+            .fallback(get(handle).put(handle).delete(handle))
+            .with_state(shared);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    };
+    let storage = payvy_storage::Storage::new(&payvy_storage::Config {
+        endpoint: format!("http://{s3}"),
+        bucket: "test-bucket".into(),
+        region: "us-east-1".into(),
+        access_key: "test".into(),
+        secret_key: "test-secret".into(),
+        path_style: true,
+    })
+    .unwrap();
+    let service = {
+        let hits = hits.clone();
+        let pdf = blank_pdf("remote-converted");
+        let app = axum::Router::new().route(
+            "/convert",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, axum::Json(call): axum::Json<Value>| {
+                    let pdf = pdf.clone();
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some("Bearer test-token")
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        if mode == "infected" || mode == "busy" || mode == "unavailable" {
+                            let code = if mode == "infected" {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            };
+                            return (code, axum::Json(json!({ "status": mode }))).into_response();
+                        }
+                        let client = reqwest::Client::new();
+                        let _ = client.get(call["input_url"].as_str().unwrap()).send().await;
+                        let _ = client
+                            .put(call["output_url"].as_str().unwrap())
+                            .header("Content-Type", "application/pdf")
+                            .body(pdf.clone())
+                            .send()
+                            .await;
+                        axum::Json(json!({
+                            "status": "converted", "page_count": 1,
+                            "size_bytes": pdf.len(),
+                            "sha256": hex::encode(Sha256::digest(&pdf)),
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    };
+    let mut db = TestDb::new().await?;
+    let converter =
+        payvy_server::convert::RemoteConverter::new(&format!("http://{service}"), "test-token")
+            .unwrap();
+    db.state = db
+        .state
+        .clone()
+        .with_storage(storage)
+        .with_office_converter(Arc::new(converter));
+    Some((db, objects.0.clone(), hits))
+}
+
+#[tokio::test]
+async fn remote_infected_is_a_scan_refusal_and_nothing_is_stored() {
+    let Some((db, objects, _hits)) = remote_db("infected").await else {
+        return;
+    };
+    let e = upload(&db, "inv.docx", &docx("remote-infected"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, CommandError::Invalid(m) if m.contains("malware scan")),
+        "{e}"
+    );
+    let list = commit(&db.state, &agent("claude-ap"), "document.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["documents"], json!([]));
+    assert!(
+        objects.lock().unwrap().is_empty(),
+        "infected left objects behind: {:?}",
+        objects.lock().unwrap().keys().collect::<Vec<_>>()
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn remote_unavailable_and_busy_leave_no_document_row_or_object() {
+    for mode in ["unavailable", "busy"] {
+        let Some((db, objects, _hits)) = remote_db(mode).await else {
+            return;
+        };
+        let e = upload(&db, "inv.docx", &docx("remote-down"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, CommandError::Invalid(m) if m.contains("try again")),
+            "{mode}: {e}"
+        );
+        let list = commit(&db.state, &agent("claude-ap"), "document.list", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["documents"], json!([]), "{mode}");
+        assert!(
+            objects.lock().unwrap().is_empty(),
+            "{mode} left objects behind"
+        );
+        db.drop().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_preview_makes_no_call() {
+    let Some((db, _objects, hits)) = remote_db("good").await else {
+        return;
+    };
+    let input = json!({ "filename": "a.docx", "content_base64": b64(&docx("remote-preview")) });
+    commands::run(
+        &db.state,
+        &person("robert"),
+        "document.upload",
+        input,
+        Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_unavailable_converter_email_attachment_was_not_read() {
+    use payvy_server::inbound::Inbound;
+    let Some(mut db) = db_with(Fake::failing(ConvertError::Unavailable)).await else {
+        return;
+    };
+    db.state = db
+        .state
+        .clone()
+        .with_inbound(Inbound::new("in.example.com", "test-secret-0123456789abcdef0123").unwrap());
+    commit(&db.state, &person("robert"), "email.new_address", json!({}))
+        .await
+        .unwrap();
+    let raw = format!(
+        "From: V <v@example.com>\r\nTo: x@in.example.com\r\nSubject: Inv\r\n\
+         Message-ID: <{}@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n\
+         --b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"inv.docx\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+        uuid::Uuid::new_v4(),
+        b64(&docx("email-down"))
+    );
+    let out = commit(
+        &db.state,
+        &agent("email"),
+        "email.import",
+        json!({ "raw_base64": b64(raw.as_bytes()) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["result"]["documents"].as_array().unwrap().len(), 0);
+    let skipped = out["result"]["email"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{out}");
+    let reason = skipped[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("was not read"), "{reason}");
+    assert!(reason.contains("upload it again"), "{reason}");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_portal_upload_when_the_converter_is_down_files_and_counts_nothing() {
+    for error in [ConvertError::Unavailable, ConvertError::Busy] {
+        let Some((db, contact)) = portal_db(Fake::failing(error)).await else {
+            return;
+        };
+        let e = commit(
+            &db.state,
+            &contact,
+            "portal.upload",
+            json!({ "filename": "inv.docx", "content_base64": b64(&docx("portal-down")) }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&e, CommandError::Invalid(m) if m.contains("try again")),
+            "{e}"
+        );
+        let uploads = commit(&db.state, &contact, "portal.uploads", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(uploads["result"]["uploads"], json!([]));
+        assert_eq!(
+            uploads["result"]["remaining_today"],
+            uploads["result"]["files_per_day"]
+        );
+        db.drop().await;
+    }
+}

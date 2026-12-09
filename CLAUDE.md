@@ -120,15 +120,27 @@ Conventions follow Visirent (`~/Code/visirent`).
   declares the wordprocessing or spreadsheet main part, again from the bytes; macro-enabled
   and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. Conversion
   normally runs in the separate converter service (`payvy-convert`, `docs/converter.md`):
-  Payvy stores the original, signs a few-minutes read link for it and a write link for a
-  temporary key under the company's prefix, and calls `POST /convert` with no database
-  lock held; the service (token in constant time, never logged; links only `https` on
-  its one storage host, checked before any request, resolved-and-checked with
-  `webhooks::refused_ip` and connected to the checked address; redirects never
-  followed; streamed size cap) scans with clamd when configured and converts, and
-  answers only a verdict, never file bytes or tool output. Payvy reads the PDF back,
-  runs `documents::check` and the page count, verifies size and SHA-256 against the
-  verdict, files it under its own hash and deletes the temporary object on every path;
+  Payvy stores the original, signs a two-minutes read link for it and a write link for a
+  temporary key under the company's prefix, and calls `POST /convert` inside the
+  command's transaction but bounded (at most `PAYVY_OFFICE_CONVERTER_CONCURRENCY`
+  calls at once, default 2, a 30-second wait then busy, and the whole exchange gives
+  up at 90 seconds; the service's own 75-second deadline is shorter, so its download,
+  scan, convert and upload finish or are abandoned first); the service (token in
+  constant time, checked before the body is read, never logged; links only `https` on
+  its one storage host with an exact port rule, checked before any request,
+  resolved-and-checked with `webhooks::refused_ip` — private and loopback storage
+  only with `PAYVY_CONVERTER_ALLOW_PRIVATE_STORAGE=true` — and connected to the
+  checked address with proxies disabled; redirects never followed; streamed size
+  cap) scans with clamd when configured and converts, and answers only a verdict,
+  never file bytes or tool output: `failed` is only LibreOffice failing on the file,
+  while a refused link, a failed storage transfer or a scanner error is
+  `unavailable`, which Payvy maps to `ConvertError::Unavailable` (portal uploads
+  then file nothing and count nothing; email keeps the message and records the
+  attachment as not read). Payvy reads the PDF back with a capped get, runs
+  `documents::check` and the page count, verifies size and SHA-256 against the
+  verdict, files it under its own hash and deletes the temporary object on every
+  path; on every outcome except success it also deletes the stored original,
+  after checking by content hash that no existing document row references it;
   a failed call leaves no document row. The containment lives in `payvy-convert` with
   LibreOffice (hostile archives refused from the bytes first; cleared environment;
   strict profile; fresh 0700 temp directory removed on every path including a drop;

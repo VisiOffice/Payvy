@@ -81,7 +81,7 @@ async fn storage_server(storage: Arc<FakeStorage>) -> String {
     }
     let app = Router::new()
         .route("/obj/{name}", get(get_obj).put(put_obj))
-        .route("/redir", get(redir))
+        .route("/redir", get(redir).put(redir))
         .with_state(storage);
     serve(app).await
 }
@@ -101,17 +101,25 @@ struct Rig {
 }
 
 async fn rig(converter: Fake) -> Rig {
+    rig_with(converter, Scanner::rule(scan_rule), true).await
+}
+
+async fn rig_with(converter: Fake, scanner: Scanner, allow_private: bool) -> Rig {
     let storage = Arc::new(FakeStorage::default());
     let storage_addr = storage_server(storage.clone()).await;
-    let service = Arc::new(Service::new(
-        Settings {
-            token: "test-token-0123456789".into(),
-            storage_host: storage_addr.clone(),
-            concurrency: 2,
-        },
-        Arc::new(converter),
-        Some(Scanner::rule(scan_rule)),
-    ));
+    let service = Arc::new(
+        Service::new(
+            Settings {
+                token: "test-token-0123456789".into(),
+                storage_host: storage_addr.clone(),
+                concurrency: 2,
+                allow_private_storage: allow_private,
+            },
+            Arc::new(converter),
+            Some(scanner),
+        )
+        .unwrap(),
+    );
     let service_addr = serve(router(service)).await;
     Rig {
         service: format!("http://{service_addr}"),
@@ -211,10 +219,11 @@ async fn bad_links_are_refused_without_a_request() {
     ] {
         let before = *rig.storage.hits.lock().unwrap();
         let (status, verdict) = rig.call(rig.request(&input)).await;
-        assert_eq!(verdict["status"], "failed", "{input}");
+        // A refused link is an infrastructure fault, never a bad file.
+        assert_eq!(verdict["status"], "unavailable", "{input}");
         assert!(
-            status == StatusCode::BAD_REQUEST || status == StatusCode::OK,
-            "{status}"
+            status == StatusCode::BAD_REQUEST || status == StatusCode::SERVICE_UNAVAILABLE,
+            "{input}: {status}"
         );
         assert_eq!(
             *rig.storage.hits.lock().unwrap(),
@@ -233,7 +242,7 @@ async fn a_redirect_is_not_followed() {
         .unwrap()
         .insert("input".into(), b"word bytes".to_vec());
     let (_, verdict) = rig.call(rig.request(&rig.url("/redir"))).await;
-    assert_eq!(verdict["status"], "failed");
+    assert_eq!(verdict["status"], "unavailable");
     assert!(!rig.storage.objects.lock().unwrap().contains_key("output"));
 }
 
@@ -286,4 +295,192 @@ async fn the_service_refuses_to_start_without_a_token_or_a_storage_host() {
         std::env::remove_var("PAYVY_CONVERTER_STORAGE_HOST");
     }
     assert!(payvy_convert::service::settings_from_env().is_err());
+}
+
+#[tokio::test]
+async fn timed_out_and_too_many_pages_are_their_own_verdicts() {
+    use payvy_convert::convert::ConvertError;
+    for (error, want) in [
+        (ConvertError::TimedOut, "timed_out"),
+        (ConvertError::TooManyPages(200), "too_many_pages"),
+        (ConvertError::Busy, "busy"),
+    ] {
+        let rig = rig(Fake::failing(error)).await;
+        rig.storage
+            .objects
+            .lock()
+            .unwrap()
+            .insert("input".into(), b"word bytes".to_vec());
+        let (_, verdict) = rig.call(rig.request(&rig.url("/obj/input"))).await;
+        assert_eq!(verdict["status"], want);
+    }
+}
+
+#[tokio::test]
+async fn a_scanner_error_is_unavailable_never_failed() {
+    // A clamd address nothing listens on: the scan cannot answer.
+    let rig = rig_with(
+        Fake::pdf(blank_pdf("never")),
+        Scanner::clamd("127.0.0.1:1").unwrap(),
+        true,
+    )
+    .await;
+    rig.storage
+        .objects
+        .lock()
+        .unwrap()
+        .insert("input".into(), b"word bytes".to_vec());
+    let (status, verdict) = rig.call(rig.request(&rig.url("/obj/input"))).await;
+    assert_eq!(verdict["status"], "unavailable");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!rig.storage.objects.lock().unwrap().contains_key("output"));
+}
+
+#[tokio::test]
+async fn a_refused_output_link_and_a_port_mismatch_are_unavailable() {
+    let rig = rig(Fake::pdf(blank_pdf("x"))).await;
+    rig.storage
+        .objects
+        .lock()
+        .unwrap()
+        .insert("input".into(), b"word bytes".to_vec());
+    let mut request = rig.request(&rig.url("/obj/input"));
+    request["output_url"] = json!("https://other.example.com/obj/output");
+    let (_, verdict) = rig.call(request).await;
+    assert_eq!(verdict["status"], "unavailable");
+    // The configured host names a port; a link on another port refuses.
+    let mut request = rig.request(&rig.url("/obj/input"));
+    let wrong_port = rig
+        .url("/obj/input")
+        .replace(&rig.storage_addr, "127.0.0.1:1");
+    request["input_url"] = json!(wrong_port);
+    let (_, verdict) = rig.call(request).await;
+    assert_eq!(verdict["status"], "unavailable");
+}
+
+#[tokio::test]
+async fn a_private_address_is_refused_without_the_setting() {
+    let rig = rig_with(
+        Fake::pdf(blank_pdf("never")),
+        Scanner::rule(scan_rule),
+        false,
+    )
+    .await;
+    rig.storage
+        .objects
+        .lock()
+        .unwrap()
+        .insert("input".into(), b"word bytes".to_vec());
+    let before = *rig.storage.hits.lock().unwrap();
+    let (_, verdict) = rig.call(rig.request(&rig.url("/obj/input"))).await;
+    assert_eq!(verdict["status"], "unavailable");
+    assert_eq!(*rig.storage.hits.lock().unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_redirect_on_upload_is_refused() {
+    let rig = rig(Fake::pdf(blank_pdf("x"))).await;
+    rig.storage
+        .objects
+        .lock()
+        .unwrap()
+        .insert("input".into(), b"word bytes".to_vec());
+    let mut request = rig.request(&rig.url("/obj/input"));
+    request["output_url"] = json!(rig.url("/redir"));
+    let (_, verdict) = rig.call(request).await;
+    assert_eq!(verdict["status"], "unavailable");
+    assert!(!rig.storage.objects.lock().unwrap().contains_key("output"));
+}
+
+#[tokio::test]
+async fn a_streamed_oversize_download_is_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A raw chunked storage server: no Content-Length to pre-check,
+    // so the service must stop while streaming.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let mut head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_string();
+                for _ in 0..8 {
+                    head += &format!("400\r\n{}\r\n", "a".repeat(1024));
+                }
+                head += "0\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+            });
+        }
+    });
+    let service = Arc::new(
+        Service::new(
+            Settings {
+                token: "test-token-0123456789".into(),
+                storage_host: addr.clone(),
+                concurrency: 2,
+                allow_private_storage: true,
+            },
+            Arc::new(Fake::pdf(blank_pdf("never"))),
+            Some(Scanner::rule(scan_rule)),
+        )
+        .unwrap(),
+    );
+    let service_addr = serve(router(service)).await;
+    let client = reqwest::Client::new();
+    let res = client
+        .post(format!("http://{service_addr}/convert"))
+        .bearer_auth("test-token-0123456789")
+        .json(&json!({
+            "kind": "docx",
+            "input_url": format!("http://{addr}/obj/input"),
+            "output_url": format!("http://{addr}/obj/output"),
+            "max_bytes": 1024,
+            "max_pages": 200,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let verdict: Value = res.json().await.unwrap();
+    assert_eq!(verdict["status"], "failed");
+}
+
+#[tokio::test]
+async fn an_unauthenticated_bad_body_is_401_and_a_big_body_is_refused() {
+    let rig = rig(Fake::pdf(blank_pdf("never"))).await;
+    let client = reqwest::Client::new();
+    let res = client
+        .post(format!("{}/convert", rig.service))
+        .body("not json at all")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let big = format!("{{\"kind\":\"docx\",\"pad\":\"{}\"}}", "a".repeat(9000));
+    let res = client
+        .post(format!("{}/convert", rig.service))
+        .bearer_auth("test-token-0123456789")
+        .body(big)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn an_empty_token_is_refused_at_start_up() {
+    let result = Service::new(
+        Settings {
+            token: "  ".into(),
+            storage_host: "127.0.0.1:1".into(),
+            concurrency: 1,
+            allow_private_storage: true,
+        },
+        Arc::new(Fake::pdf(blank_pdf("x"))),
+        None,
+    );
+    assert!(result.is_err());
 }
