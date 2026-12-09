@@ -25,6 +25,25 @@ mod reading;
 mod reading_files;
 mod sites;
 
+async fn record_key_use(
+    cx: &mut Cx<'_>,
+    key_id: Uuid,
+    vendor_id: Uuid,
+    command: &str,
+) -> Result<(), CommandError> {
+    if store::vendor_api_keys::claim_use_record(&mut cx.tx, cx.org, key_id, command, cx.now).await?
+    {
+        cx.emit(
+            "vendor_api_key.used",
+            vendor_id,
+            json!({ "vendor_id": vendor_id, "key_id": key_id, "command": command,
+                    "covers": "this hour" }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
 pub(crate) use ledger::{JobOutcome, execute_job};
 pub(crate) use nacha::batch_file_purpose as nacha_batch_file_purpose;
@@ -331,15 +350,15 @@ pub async fn run(
     };
     // What a vendor's API key read is on the record, under the key's own
     // actor, in the same transaction as the read.
+    // Once an hour per key and command: an outside system polling must not
+    // be able to fill the company's events or nudge its webhooks at will.
     let result = match (result, actor.vendor_key_id, &actor.portal) {
-        (Ok(value), Some(key_id), Some(access)) if !preview => cx
-            .emit(
-                "vendor_api_key.used",
-                access.vendor_id,
-                json!({ "vendor_id": access.vendor_id, "key_id": key_id, "command": spec.name }),
-            )
-            .await
-            .map(|()| value),
+        (Ok(value), Some(key_id), Some(access)) if !preview => {
+            match record_key_use(&mut cx, key_id, access.vendor_id, spec.name).await {
+                Ok(()) => Ok(value),
+                Err(e) => Err(e),
+            }
+        }
         (result, _, _) => result,
     };
     let Cx {

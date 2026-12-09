@@ -408,15 +408,23 @@ check invoice and payment status without anyone signing in
   stopping that contact's portal access, or turning the company's portal
   off revokes its keys in the same transaction (`keys_revoked` on the
   event). Giving access back or turning the portal on again revives none.
-  A vendor has at most 20 live keys.
-- **Use is on the record.** Each read a key completes appends
-  `vendor_api_key.used` on the vendor, under the key's actor, naming the
-  key and the command, in the read's own transaction (a read that is
-  refused or finds nothing leaves no event). The key's `last_used_at` is
+  Creating a key takes the settings row and the contact's row first and
+  checks again, so a key is never created behind a revoke that could not
+  see it. A vendor has at most 20 live keys and makes at most 40 in 24 hours,
+  revoked ones included.
+- **What the vendor sees about a key** is its name, dates, last use, whether
+  it is revoked, and whether this contact made it. Who at the company
+  revoked it, and any acting name or other contact's id, is not included.
+- **Use is on the record, once an hour.** The first read a key completes
+  with a command in any hour appends `vendor_api_key.used` on the vendor,
+  under the key's actor, naming the key and the command, in the read's own
+  transaction. Further reads with that command in the hour add nothing, so
+  a system that polls cannot fill the company's events or nudge its
+  webhooks at will: at most six events an hour per key. A read that is
+  refused or finds nothing leaves no event. The key's `last_used_at` is
   set whenever it authenticates, and lists show it. These events are not in
-  the vendor page's portal activity, which would fill with them; they are
-  in `event.list`, and an outgoing webhook subscribed to every kind is
-  nudged by them.
+  the vendor page's portal activity; they are in `event.list`, and an
+  outgoing webhook subscribed to every kind is nudged by them.
 - **Rate limit.** 600 calls per key per 15 minutes, in the server's memory
   like the OAuth limits (so per server process); past it the answer is
   `429 rate_limited`.

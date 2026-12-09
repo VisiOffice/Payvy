@@ -490,8 +490,8 @@ Conventions follow Visirent (`~/Code/visirent`).
   commands listed in `payvy_domain::commands::VENDOR_KEY_COMMANDS` (portal reads of invoices and
   payments; a new portal command reaches no key until listed, and never add a write), only on
   `/portal/api/commands` and `/mcp`, never on a company route, and every read re-checks it through
-  `portal::scope_for_key`. Keys expire (a year at most), each completed read appends
-  `vendor_api_key.used` under the key's actor, calls are rate-limited per key, and removing the
+  `portal::scope_for_key`. Keys expire (a year at most), a completed read appends
+  `vendor_api_key.used` under the key's actor at most once an hour per key and command, calls are rate-limited per key, and removing the
   contact, stopping its access or turning the portal off revokes its keys in the same
   transaction, for good. Create and revoke emit `vendor_api_key.*` events in the same
   transaction; a no-op revoke is an error. See `docs/vendor-portal.md`.

@@ -20,11 +20,15 @@ CREATE TABLE vendor_api_keys (
     key_hash text NOT NULL UNIQUE,
     created_at timestamptz NOT NULL,
     created_by text NOT NULL,
-    expires_at timestamptz,
+    -- Every key expires: at most a year out, set by the command.
+    expires_at timestamptz NOT NULL,
     last_used_at timestamptz,
+    -- When each command's use by this key was last written to the events,
+    -- so reads are on the record once an hour per command, not once each.
+    use_recorded jsonb NOT NULL DEFAULT '{}',
     revoked_at timestamptz,
     revoked_by text,
-    CHECK (expires_at IS NULL OR expires_at > created_at),
+    CHECK (expires_at > created_at),
     CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
 );
 CREATE INDEX vendor_api_keys_vendor ON vendor_api_keys (org_id, vendor_id, created_at);

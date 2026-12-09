@@ -866,6 +866,22 @@ async fn use_is_on_the_record_and_the_secret_never_is() {
         ["portal.invoice", "portal.invoices"]
     );
 
+    // A system polling is on the record once an hour per command, not once
+    // a call: the same read again adds nothing until the hour has passed.
+    let count = |all: &[payvy_store::Event]| {
+        all.iter()
+            .filter(|e| e.kind == "vendor_api_key.used")
+            .count()
+    };
+    for _ in 0..3 {
+        let again = portal_get(&db, &secret, "portal.invoices", json!({})).await;
+        assert_eq!(again.status, StatusCode::OK);
+    }
+    assert_eq!(count(&events(&db, DEFAULT_ORG).await), 2);
+    *db.clock.lock().unwrap() += Duration::minutes(61);
+    portal_get(&db, &secret, "portal.invoices", json!({})).await;
+    assert_eq!(count(&events(&db, DEFAULT_ORG).await), 3);
+
     // Lists, events and errors carry no secret and no hash.
     let company_keys = commit(
         &db.state,
@@ -970,7 +986,63 @@ async fn a_vendor_has_at_most_twenty_live_keys() {
     )
     .await
     .unwrap();
-    new_key(&db, &contact, "room").await;
+    let (room, _) = new_key(&db, &contact, "room").await;
+
+    // What the vendor is shown about its keys names nobody at the company.
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.key_revoke",
+        json!({ "id": room }),
+    )
+    .await
+    .unwrap();
+    let shown = commit(&db.state, &contact, "portal.key_list", json!({}))
+        .await
+        .unwrap()["result"]
+        .to_string();
+    for hidden in [
+        "revoked_by",
+        "created_by",
+        "contact_id",
+        "robert",
+        "vendor_contact:",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden}: {shown}");
+    }
+    assert!(shown.contains("\"yours\":true"), "{shown}");
+
+    // Making and revoking in a loop runs out too: forty keys a day.
+    let mut last = new_key(&db, &contact, "loop-0").await.0;
+    for n in 1..19 {
+        commit(
+            &db.state,
+            &contact,
+            "portal.key_revoke",
+            json!({ "id": last }),
+        )
+        .await
+        .unwrap();
+        last = new_key(&db, &contact, &format!("loop-{n}")).await.0;
+    }
+    commit(
+        &db.state,
+        &contact,
+        "portal.key_revoke",
+        json!({ "id": last }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        commit(
+            &db.state,
+            &contact,
+            "portal.key_create",
+            json!({ "name": "forty-first" })
+        )
+        .await,
+        Err(CommandError::RateLimited(_))
+    ));
     for bad in ["", "   ", &"x".repeat(81)] {
         assert!(matches!(
             commit(

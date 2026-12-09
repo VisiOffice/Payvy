@@ -90,6 +90,50 @@ pub async fn lock_vendor_keys(tx: &mut Tx, org: Uuid, vendor: Uuid) -> anyhow::R
 }
 
 /// How many of this vendor's keys are neither revoked nor expired.
+/// Keys made for this vendor since `since`, revoked ones included.
+pub async fn keys_created_since(
+    tx: &mut Tx,
+    org: Uuid,
+    vendor: Uuid,
+    since: DateTime<Utc>,
+) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM vendor_api_keys
+          WHERE org_id = $1 AND vendor_id = $2 AND created_at > $3",
+    )
+    .bind(org)
+    .bind(vendor)
+    .bind(since)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Marks that this key's use of `command` is being recorded now, at most
+/// once an hour per key and command. True when the caller should record it.
+pub async fn claim_use_record(
+    tx: &mut Tx,
+    org: Uuid,
+    key: Uuid,
+    command: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE vendor_api_keys
+            SET use_recorded = use_recorded || jsonb_build_object($3::text, $4::timestamptz)
+          WHERE org_id = $1 AND id = $2
+            AND (use_recorded ->> $3 IS NULL
+                 OR (use_recorded ->> $3)::timestamptz <= $4::timestamptz - interval '1 hour')",
+    )
+    .bind(org)
+    .bind(key)
+    .bind(command)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 pub async fn live_key_count(
     tx: &mut Tx,
     org: Uuid,

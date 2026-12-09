@@ -81,9 +81,11 @@ function VendorApiKeys({ vendorId, contacts }: { vendorId: string; contacts: Con
       setKeys(null);
     }
   }, [vendorId]);
+  // The contacts are reloaded after every change on this page, and removing
+  // a contact or stopping its access revokes its keys: load again with them.
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, contacts]);
   // Nothing to say until a vendor has made one: keys are made in the portal.
   if (keys === null || keys.length === 0) return null;
   return (

@@ -3,7 +3,7 @@
 //!
 //! A signed-in vendor contact makes and revokes its vendor's keys in the
 //! portal (`portal.key_*`); the company sees the same keys on the vendor
-//! page and an Admin there can revoke one (`vendor.key_*`). The secret is
+//! page and a person there can revoke one (`vendor.key_*`). The secret is
 //! returned once, by `portal.key_create`; only its hash is stored, and it
 //! never appears in a list, an event, an error or a log.
 
@@ -37,6 +37,9 @@ pub struct VendorOnly {
 
 /// A vendor's live keys at once. Revoked and expired keys don't count.
 const MAX_LIVE_KEYS: i64 = 20;
+/// Keys a vendor may make in 24 hours, revoked ones included, so making and
+/// revoking in a loop is bounded too.
+const MAX_KEYS_A_DAY: i64 = 40;
 /// The longest a key lasts, and how long it lasts when nothing is asked.
 const MAX_DAYS: i64 = 365;
 
@@ -68,9 +71,29 @@ pub async fn portal_create(cx: &mut Cx<'_>, input: Create) -> Result<Value, Comm
         Some(at) => at,
         None => cx.now + Duration::days(MAX_DAYS),
     };
+    // Stopping a contact's access and turning the portal off revoke keys
+    // for good. Both hold these rows while they do, so taking them here
+    // and checking again means a key is never created behind a revoke that
+    // could not see it. Settings first, then the contact, as inviting does.
+    payvy_store::portal::lock_settings(&mut cx.tx, cx.org, cx.now).await?;
+    payvy_store::portal::lock_contact(&mut cx.tx, scope.contact_id(), cx.now).await?;
+    let scope = super::portal_commands::enter_contact(cx).await?;
     // Counted under the vendor's key lock, so two contacts creating at
     // once can't both slip under the cap.
     store_keys::lock_vendor_keys(&mut cx.tx, cx.org, scope.vendor_id()).await?;
+    if store_keys::keys_created_since(
+        &mut cx.tx,
+        cx.org,
+        scope.vendor_id(),
+        cx.now - Duration::hours(24),
+    )
+    .await?
+        >= MAX_KEYS_A_DAY
+    {
+        return Err(CommandError::RateLimited(format!(
+            "that's {MAX_KEYS_A_DAY} API keys made in a day; try again tomorrow"
+        )));
+    }
     if store_keys::live_key_count(&mut cx.tx, cx.org, scope.vendor_id(), cx.now).await?
         >= MAX_LIVE_KEYS
     {
@@ -115,7 +138,25 @@ pub async fn portal_create(cx: &mut Cx<'_>, input: Create) -> Result<Value, Comm
 pub async fn portal_list(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
     let scope = super::portal_commands::enter_contact(cx).await?;
     let keys = store_keys::vendor_api_keys(&mut cx.tx, cx.org, scope.vendor_id()).await?;
+    let keys: Vec<Value> = keys
+        .iter()
+        .map(|key| public_key(key, scope.contact_id()))
+        .collect();
     Ok(json!({ "keys": keys }))
+}
+
+/// A key as the vendor sees it. Who at the company revoked it, the acting
+/// names and the other contacts' ids are the company's, not the vendor's.
+fn public_key(key: &store_keys::VendorApiKey, me: Uuid) -> Value {
+    json!({
+        "id": key.id,
+        "name": key.name,
+        "created_at": key.created_at,
+        "expires_at": key.expires_at,
+        "last_used_at": key.last_used_at,
+        "revoked_at": key.revoked_at,
+        "yours": key.contact_id == me,
+    })
 }
 
 pub async fn portal_revoke(cx: &mut Cx<'_>, input: Revoke) -> Result<Value, CommandError> {
@@ -140,7 +181,7 @@ pub async fn portal_revoke(cx: &mut Cx<'_>, input: Revoke) -> Result<Value, Comm
     )
     .await?;
     Ok(
-        json!({ "key": key, "note": "The key's next call is refused. What it read stays on the record." }),
+        json!({ "key": public_key(&key, scope.contact_id()), "note": "The key's next call is refused. What it read stays on the record." }),
     )
 }
 
