@@ -214,6 +214,40 @@ impl NewBeneficiary {
         Ok(Value::Object(root))
     }
 
+    /// The account number or IBAN typed, trimmed; empty for a check.
+    fn number(&self) -> &str {
+        self.values
+            .get("beneficiary.bank_details.iban")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.values.get("beneficiary.bank_details.account_number"))
+            .map(|s| s.trim())
+            .unwrap_or("")
+    }
+
+    /// The last four letters or digits of the account, if there is one.
+    pub fn last_four(&self) -> Option<String> {
+        let number = self.number();
+        (!number.is_empty()).then(|| last_four(number))
+    }
+
+    /// The destination fingerprint the beneficiary these details create
+    /// will have ([`super::beneficiary_fingerprint`], the same fields and
+    /// order as [`Beneficiary::fingerprint`]): so details held before the
+    /// beneficiary exists can be checked against it once it does.
+    pub fn fingerprint(&self) -> String {
+        let value = |path: &str| self.values.get(path).map(String::as_str).unwrap_or("");
+        super::beneficiary_fingerprint(
+            &self.schema.bank_country,
+            &self.schema.currency,
+            self.schema.rail.local_clearing_system(),
+            value("beneficiary.bank_details.account_routing_type1"),
+            value("beneficiary.bank_details.account_routing_value1"),
+            value("beneficiary.bank_details.account_routing_type2"),
+            value("beneficiary.bank_details.account_routing_value2"),
+            self.number(),
+        )
+    }
+
     /// What the beneficiary will show as, e.g. `USD ACH ••4321`: the same
     /// shape as [`Beneficiary::display`], last four only.
     pub fn display(&self) -> String {

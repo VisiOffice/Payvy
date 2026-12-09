@@ -669,3 +669,32 @@ async fn ids_with_path_characters_are_refused_before_any_call() {
         ));
     }
 }
+
+#[test]
+fn typed_details_fingerprint_like_the_beneficiary_they_create() {
+    let new = NewBeneficiary {
+        schema: BeneficiarySchemaQuery {
+            bank_country: "US".into(),
+            currency: "USD".into(),
+            rail: AirwallexRail::Ach,
+            entity_type: EntityType::Company,
+            address_country: "US".into(),
+        },
+        values: [
+            ("beneficiary.bank_details.account_name", "Supply Co"),
+            ("beneficiary.bank_details.account_number", "123456789"),
+            ("beneficiary.bank_details.account_routing_type1", "aba"),
+            (
+                "beneficiary.bank_details.account_routing_value1",
+                "021000021",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+    };
+    let made = Airwallex::parse_beneficiary(&beneficiary_json("123456789", "Supply Co")).unwrap();
+    assert_eq!(new.fingerprint(), made.fingerprint);
+    assert_eq!(new.last_four().as_deref(), Some("6789"));
+    assert_eq!(new.display(), made.display);
+}

@@ -177,7 +177,19 @@ pub async fn recipient_form(cx: &mut Cx<'_>, input: RecipientForm) -> Result<Val
     let rail = rail_of(method)?;
     refuse_if_known(cx, &c).await?;
     let (fetched_at, form) = form(cx, &c, rail, entity).await?;
-    let fields: Vec<Value> = shown(&form)
+    let fields = field_views(&form);
+    Ok(json!({
+        "provider": "airwallex", "connection_id": c.id, "method": method,
+        "entity_type": entity, "bank_country": BANK_COUNTRY, "currency": CURRENCY,
+        "address_country": ADDRESS_COUNTRY, "fields": fields,
+        "fetched_at": fetched_at, "refresh_after": fetched_at + FORM_LIFETIME,
+        "next": "send the values as fields (keyed by path) to vendor.create_recipient; a person previews and confirms it",
+    }))
+}
+
+/// The fields a person fills in, as the web form shows them.
+fn field_views(form: &BeneficiaryForm) -> Vec<Value> {
+    shown(form)
         .map(|f| {
             let select = matches!(f.kind.as_str(), "SELECT" | "RADIO") && !f.options.is_empty();
             json!({
@@ -188,14 +200,63 @@ pub async fn recipient_form(cx: &mut Cx<'_>, input: RecipientForm) -> Result<Val
                 "options": if select { json!(f.options) } else { json!([]) },
             })
         })
-        .collect();
-    Ok(json!({
-        "provider": "airwallex", "connection_id": c.id, "method": method,
-        "entity_type": entity, "bank_country": BANK_COUNTRY, "currency": CURRENCY,
-        "address_country": ADDRESS_COUNTRY, "fields": fields,
-        "fetched_at": fetched_at, "refresh_after": fetched_at + FORM_LIFETIME,
-        "next": "send the values as fields (keyed by path) to vendor.create_recipient; a person previews and confirms it",
-    }))
+        .collect()
+}
+
+// ── The vendor portal (#184) ────────────────────────────────────────────────
+//
+// A vendor contact fills in the same form for its own bank details. The
+// values are checked against the form and validated by Airwallex (which
+// creates nothing), then sealed and held for a person: creating the
+// beneficiary when a person accepts them is #213, from the values these
+// return. Errors that only a person at the company can act on (the key's
+// permissions) come back as they are here; the portal command words them
+// for the vendor.
+
+/// The form a vendor fills in: ACH to a US account in USD.
+pub(super) async fn portal_form(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    entity_type: Option<&str>,
+) -> Result<(EntityType, Vec<Value>), CommandError> {
+    let entity = entity_of(entity_type)?;
+    let rail = rail_of(Method::Ach)?;
+    refuse_if_known(cx, c).await?;
+    let (_, form) = form(cx, c, rail, entity).await?;
+    Ok((entity, field_views(&form)))
+}
+
+/// A vendor's values checked against the form and validated by Airwallex,
+/// which creates nothing. The details to hold: never logged, never stored
+/// unsealed.
+pub(super) async fn portal_check(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    vendor: &store::Vendor,
+    entity_type: Option<&str>,
+    fields: BTreeMap<String, String>,
+) -> Result<(EntityType, NewBeneficiary), CommandError> {
+    let entity = entity_of(entity_type)?;
+    let rail = rail_of(Method::Ach)?;
+    refuse_if_known(cx, c).await?;
+    let (_, form) = form(cx, c, rail, entity).await?;
+    let new = NewBeneficiary {
+        schema: query(rail, entity),
+        values: values(&form, vendor, fields)?,
+    };
+    let client = airwallex::client(cx, c).await?;
+    match client.validate_beneficiary(&new).await {
+        Ok(()) => Ok((entity, new)),
+        Err(BeneficiaryError::Fields(e)) => Err(CommandError::Invalid(describe(&e, &form))),
+        Err(BeneficiaryError::Bank(BankError::Unauthorized(_))) => {
+            record_refused(cx, c).await?;
+            Err(CommandError::Conflict(WRITE_REFUSED.into()))
+        }
+        Err(BeneficiaryError::Bank(BankError::Refused(m))) => Err(CommandError::Invalid(format!(
+            "Airwallex refused these details, and nothing was created: {m}"
+        ))),
+        Err(BeneficiaryError::Bank(BankError::Unclear(m))) => Err(CommandError::Bank(m)),
+    }
 }
 
 /// What `vendor.create_recipient` takes for Airwallex.

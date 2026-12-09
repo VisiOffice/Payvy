@@ -100,6 +100,9 @@ async fn run_regular(state: &AppState) {
             if let Err(e) = purge_expired_nacha_files(state).await {
                 tracing::warn!("nacha file purge: {e:#}");
             }
+            if let Err(e) = commands::portal_payee::expire(state).await {
+                tracing::warn!("portal payment details expiry: {e:#}");
+            }
         }
         if let Err(e) = tick(state).await {
             tracing::warn!("payment checker: {e:#}");

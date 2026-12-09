@@ -309,6 +309,38 @@ export interface PortalPaymentPdfInput {
   id: string;
 }
 
+export interface PortalPaymentDetailsInput {}
+
+export interface PortalPaymentDetailsFormInput {
+  /**
+   * Whether the account belongs to a business or a person. Default company.
+   */
+  entity_type?: "company" | "personal";
+}
+
+export interface PortalPaymentDetailsInviteInput {}
+
+export interface PortalPaymentDetailsSubmitInput {
+  /**
+   * Default company
+   */
+  entity_type?: "company" | "personal";
+  /**
+   * Values keyed by the path portal.payment_details_form gives
+   */
+  fields: {
+    [k: string]: string | undefined;
+  };
+}
+
+export interface VendorDeclinePortalDetailsInput {
+  details_id: string;
+  /**
+   * For the company's record. Never shown to the vendor.
+   */
+  reason?: string;
+}
+
 export interface NotificationQueueInput {
   bill_id: string;
 }
@@ -3512,6 +3544,11 @@ export interface CommandInputs {
   "vendor_portal.configure_uploads": VendorPortalConfigureUploadsInput;
   "portal.payment": PortalPaymentInput;
   "portal.payment_pdf": PortalPaymentPdfInput;
+  "portal.payment_details": PortalPaymentDetailsInput;
+  "portal.payment_details_form": PortalPaymentDetailsFormInput;
+  "portal.payment_details_invite": PortalPaymentDetailsInviteInput;
+  "portal.payment_details_submit": PortalPaymentDetailsSubmitInput;
+  "vendor.decline_portal_details": VendorDeclinePortalDetailsInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "request_notification.list": RequestNotificationListInput;
@@ -3800,6 +3837,11 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor_portal.configure_uploads": { tier: "routine", personOnly: true, summary: "Choose whether vendors may upload invoices through the vendor portal (off by default), the largest file (1 to 25 MB, default 20) and how many files a vendor may send in 24 hours (1 to 500, default 50). Uploads become inbox documents read like emailed invoices; Payvy never makes a bill from one by itself." },
   "portal.payment": { tier: "read", personOnly: false, summary: "Vendor portal: one payment of this vendor, with the same public fields as portal.payments. An id that is not this vendor's sent payment is not found, the same as an id that does not exist." },
   "portal.payment_pdf": { tier: "read", personOnly: false, summary: "Vendor portal: a one-page PDF of one payment, the same facts as portal.payment, with the company and vendor names. No link, and no account number beyond the last four. An id that is not this vendor's is not found." },
+  "portal.payment_details": { tier: "read", personOnly: false, summary: "Vendor portal: the payment details this vendor gave the company, newest first, each with a public status (check your email to finish on the bank's page, pending review by the company, accepted, declined, expired, not sent, or replaced) and the masked account once accepted; and how details can be given now: bank_invite (the company's bank emails you its own page), form (fill in the fields of portal.payment_details_form), or unavailable (contact the company). Nothing a vendor gives changes where it is paid until a person at the company accepts it." },
+  "portal.payment_details_form": { tier: "read", personOnly: false, summary: "Vendor portal: the fields to fill in to give US bank details for ACH, when portal.payment_details says form. Each field has a path, label, whether it is required, a validation pattern and any options." },
+  "portal.payment_details_invite": { tier: "routine", personOnly: false, summary: "Vendor portal: when portal.payment_details says bank_invite, the company's bank emails the signed-in contact its own page to enter bank details for ACH. The details never pass through Payvy. When they are entered, a person at the company reviews them before anything is paid there. Limited per vendor per day." },
+  "portal.payment_details_submit": { tier: "routine", personOnly: false, summary: "Vendor portal: when portal.payment_details says form, send US bank details for ACH as the fields of portal.payment_details_form, keyed by path. They are checked with the company's bank, sealed, never shown back, and held for a person at the company to review; nothing is paid there until a person accepts them. A newer submission replaces an open one. Limited per vendor per day." },
+  "vendor.decline_portal_details": { tier: "routine", personOnly: true, summary: "Decline bank details a vendor contact gave in the vendor portal and Payvy holds for review. The sealed details are deleted at once; the vendor sees declined, never the reason. Details that arrived through the bank's own page are a payee proposal instead: decline that with vendor.decline_payee." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },

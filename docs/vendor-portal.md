@@ -254,6 +254,56 @@ scanned.
 - Images are stored and read as images, like a phone photo uploaded in the
   app; there is no conversion to PDF, and PDFs aren't re-rendered before
   reading. Payvy has no such step for any intake yet.
+## Payment details
+
+Changing where a vendor is paid is the classic AP fraud, and a vendor's
+mailbox can be taken over. So the portal never changes payment details: a
+vendor contact only starts a payee proposal, and a person at the company
+accepts it under the rules in `docs/payments.md` (`vendor.accept_payee`,
+person-only, never the person it came from when someone else can). The
+portal's **Payment details** page (`portal.payment_details`) says which way
+details can be given, and lists what was sent with a public status.
+
+Which way the details go follows how the company pays:
+
+| The company pays through | The vendor | Payvy keeps |
+| --- | --- | --- |
+| Mercury | Presses a button (`portal.payment_details_invite`): Mercury emails the signed-in contact its own page, through the same invitation as `vendor.invite_payee`, for ACH. The details are entered on Mercury's page. | Nothing of the details. The invitation checker proposes the payee as for any invitation. |
+| Airwallex | Fills in Airwallex's own beneficiary form (`portal.payment_details_form`, the same schema as `bank.recipient_form`, ACH to a US account) and sends it (`portal.payment_details_submit`). Airwallex validates it, creating nothing. | The values sealed under `PAYVY_SECRETS_KEY`, bound to the company and the submission, held for a person; the masked display (`USD ACH ••4321`), the last four and the destination fingerprint in the clear. |
+| Anything else, or no bank | Is told to contact the company. | Nothing. |
+
+- **Origin.** A proposal from the portal records `vendor_payees.originated_by`
+  as `vendor_contact:<id>`; the submission is `vendor.portal_payment_details_submitted`
+  by that actor. No person proposed it, so any person with Payment releaser or
+  Admin may accept it, and a vendor contact never can. Waiting on you and the
+  payee's `confirm_by_phone` tell the person to confirm by phone, **at a number
+  already on file, not one from the request**.
+- **Held details** (Airwallex) wait in Waiting on you (`portal_payment_details`).
+  A person declines them (`vendor.decline_portal_details`, person-only; the
+  sealed values are deleted in the same transaction), or calls the vendor,
+  enters the same details (**Enter bank details…**), and a payee with the same
+  destination fingerprint is accepted: the held submission closes as accepted
+  in that transaction. Creating the beneficiary straight from the held values
+  when a person accepts them is #213. A newer submission replaces an open one,
+  and after 30 days the payment worker lets them expire
+  (`vendor.portal_payment_details_expired`). Whichever way they close, the
+  sealed values are deleted; the fingerprint and last four remain.
+- **What the vendor sees** is derived, never stored twice
+  (`payvy_domain::portal_payee`): check your email to finish on the bank's page,
+  pending review by <Company>, accepted, declined, expired, not sent (the bank
+  refused to send its page), or replaced. The masked account is shown only once
+  accepted. Never who decided, a reason, or anything internal.
+- **One at a time, three a day.** A new Mercury request waits for an open one;
+  a vendor sends details at most three times in 24 hours, every contact and
+  route together.
+- **Change notice.** When a person accepts any payee for a vendor and the
+  company's portal is on, the vendor's other live portal contacts (not the one
+  who sent the details) and its remittance address get an email: "Your payment
+  details at <Company> were changed; if this wasn't you, call them." No link,
+  no account, no amount. The event `vendor.payment_change_notice` records how
+  many were told.
+- The existing caution on a first payment to a payee accepted within 7 days
+  still applies.
 
 ## Payments
 

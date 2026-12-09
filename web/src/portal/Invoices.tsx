@@ -84,9 +84,12 @@ export function Frame({
             <HStack gap={3}>
               <Link href="/portal">Invoices</Link>
               <Link href="/portal/payments">Payments</Link>
+              <Link href="/portal/payment-details">Payment details</Link>
             </HStack>
           </div>
-          <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
+          <HStack gap={3} vAlign="center">
+            <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
+          </HStack>
         </HStack>
         <Card width={720} maxWidth="calc(100vw - 32px)" padding={6}>
           {children}
