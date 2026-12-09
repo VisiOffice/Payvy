@@ -8,6 +8,20 @@ import { RouterLink } from './RouterLink';
 import { App } from './App';
 import './styles.css';
 
+// The app is published on every merge, and each build names its page chunks by
+// content. A tab opened before a publish still asks for the old names; the
+// host answers those with index.html, so the page comes up blank. Load the
+// new build once when that happens. The stamp stops a loop if a chunk is
+// really missing: a second failure within a minute is left to show.
+window.addEventListener('vite:preloadError', (event) => {
+  const key = 'payvy.chunk-reload';
+  const last = Number(sessionStorage.getItem(key) ?? 0);
+  if (Date.now() - last < 60_000) return;
+  sessionStorage.setItem(key, String(Date.now()));
+  event.preventDefault();
+  window.location.reload();
+});
+
 // The vendor portal is its own app under /portal: none of the company app's
 // shell, session or navigation is loaded there.
 const PortalApp = lazy(() => import('./portal/PortalApp').then((m) => ({ default: m.PortalApp })));
