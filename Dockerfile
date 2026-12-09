@@ -25,8 +25,11 @@ RUN --mount=type=cache,id=payvy-cargo-registry,target=/usr/local/cargo/registry,
     && mkdir -p /out && cp target/release/payvy /out/
 
 FROM debian:trixie-slim AS app
+# LibreOffice (no GUI) converts Word and Excel invoices to PDF when
+# PAYVY_OFFICE_CONVERTER is set; the fonts keep converted pages close to the original.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl poppler-utils tesseract-ocr tesseract-ocr-eng \
+       libreoffice-writer-nogui libreoffice-calc-nogui fonts-liberation fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --user-group --create-home payvy
 COPY --from=build /out/payvy /usr/local/bin/payvy
