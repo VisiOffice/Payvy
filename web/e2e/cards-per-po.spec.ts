@@ -60,7 +60,7 @@ test('the panel shows five cards and the full table can change the scope of one 
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: 'Link card' }).click();
       if (cardLabel === '••4242') {
-        await page.getByRole('button', {name: 'Leave the limit at the bank'}).click();
+        await page.getByRole('button', {name: "I'll set it at the bank"}).click();
       }
       await expect(page.getByRole('row').filter({hasText:cardLabel})).toContainText('1 purchase order');
     }
@@ -109,7 +109,7 @@ test('the panel shows five cards and the full table can change the scope of one 
     const last = fullTable.locator('tbody tr').last();
     await last.getByRole('button', {name: 'Change', exact: true}).click();
     await expect(fullTable).toHaveCount(0);
-    await expect(dialog.getByRole('button', {name: /Change limit|Stop following bills/})).toBeVisible();
+    await expect(dialog.getByRole('button', {name: /Let Payvy set it|Stop following bills/})).toBeVisible();
   } finally {
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
     if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false }).catch(() => undefined);

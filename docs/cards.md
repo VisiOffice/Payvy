@@ -151,10 +151,10 @@ A newly linked card starts with **Limit set at the bank**. Payvy doesn't
 change this card's limit. Releasing a bill sends no transfer and leaves the
 amount the vendor can charge alone. Set the limit yourself at the bank.
 
-If you can change funding and the linked card qualifies, Payvy asks **How
-should this card's limit work?** Choose **Leave the limit at the bank** to
-keep the current setting, or review the proposed limit and choose **Change
-limit**. You can also choose **Change** in the Funding column later.
+If you can change funding and the linked card qualifies, Payvy asks **Let
+Payvy set this card's limit?** Choose **I'll set it at the bank** to keep
+the current setting, or review the limit it will set and choose **Let Payvy
+set it**. You can also choose **Change** in the Funding column later.
 
 With **Limit follows released bills**, the vendor can charge only what you've
 released. The preview shows the amount and the number of released bills still
