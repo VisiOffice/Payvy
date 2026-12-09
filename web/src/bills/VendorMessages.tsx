@@ -23,6 +23,7 @@ interface Message {
   direction: 'to_vendor' | 'from_vendor';
   body: string;
   author_actor: string;
+  author_name: string | null;
   created_at: string;
   attachments: Attachment[];
 }
@@ -161,14 +162,14 @@ export function VendorMessages({
             <Text weight="semibold">
               {message.direction === 'to_vendor' ? 'To the vendor' : 'From the vendor'}
             </Text>
-            <Text>{message.body}</Text>
+            <Text className="payvy-message-body">{message.body}</Text>
             {message.attachments.map((file) => (
               <Text key={file.document_id} type="supporting">
                 {file.filename}
               </Text>
             ))}
             <Text type="supporting">
-              {message.author_actor} · {new Date(message.created_at).toLocaleString()}
+              {message.author_name ?? message.author_actor} · {new Date(message.created_at).toLocaleString()}
             </Text>
             {thread.notices
               .filter((notice) => notice.message_id === message.id)

@@ -325,19 +325,27 @@ is included.
 
 `portal.reply` stores the vendor's words the same way and may attach up to
 three files: an ordinary file, a credit memo, or one corrected invoice. A
-file or a credit memo is a supporting document on the bill. A credit memo
-does not record a credit. A corrected invoice is stacked with the bill's
-existing rules: a different amount on an open bill waits for a person and
-is not the amount owed until they accept it (`bill.revision_accept`). The
-reply answers with `arrival` of `{ kind, pending }` only, never the company's
-bill.
+file or a credit memo is a supporting document on the bill, recorded on both
+the bill and the document as `bill.attach_document` records it. A credit memo
+does not record a credit. A corrected invoice is not filed on the bill: it
+goes to the company's inbox like any portal upload, the reader reads what it
+prints, and a person files it. Because it carries the same invoice number,
+filing it stacks it on the bill as a revision under the existing rules
+(`bill.revision_accept`). Nothing the vendor types becomes an amount. The
+reply answers `corrected_invoice_received: true` and never the company's bill.
 
 A file on a reply is an upload like any other. It needs the company to take
 uploads (`vendor_portal.configure_uploads`), obeys the same size limit, counts
 against the same files-a-day limit, and goes through the same malware scan
-when one is configured. A reply with a refused file stores nothing, the words
-included. A reply with no file needs none of that. Messages are ordered by the
-order they were written (`bill_messages.seq`), not by their timestamps.
+when one is configured. A file the scan refuses is recorded for the company
+like a refused upload, kept out of storage, and named in the reply's
+`not_accepted`; the words and the other files still go. The exact file the
+company already holds is not filed twice; the reply still goes, and the
+message links the file only when this vendor sent the earlier copy. A void or
+rejected invoice takes no files. A reply with no file needs none of that, on
+any invoice of the vendor, whether or not the company wrote first; a vendor
+may write 50 replies in 24 hours. Messages are ordered by the order they were
+written (`bill_messages.seq`), not by their timestamps.
 
 `portal.attachment` signs a 15-minute download link for a file that is on a
 message of this vendor. A company document that is not on such a message is

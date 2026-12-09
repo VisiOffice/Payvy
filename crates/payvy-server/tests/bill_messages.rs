@@ -499,7 +499,7 @@ async fn a_notice_omits_the_words_and_a_cancelled_one_is_not_resent() {
 }
 
 #[tokio::test]
-async fn a_reply_files_a_credit_memo_or_stacks_a_corrected_invoice() {
+async fn a_reply_files_a_credit_memo_and_sends_a_corrected_invoice_to_the_inbox() {
     let Some((db, _)) = db_stored().await else {
         return;
     };
@@ -542,7 +542,7 @@ async fn a_reply_files_a_credit_memo_or_stacks_a_corrected_invoice() {
         &db.state,
         &person("robert"),
         "vendor_portal.configure_uploads",
-        json!({ "accept_uploads": true, "files_per_day": 2 }),
+        json!({ "accept_uploads": true, "files_per_day": 4 }),
     )
     .await
     .unwrap();
@@ -554,7 +554,6 @@ async fn a_reply_files_a_credit_memo_or_stacks_a_corrected_invoice() {
         "credit-memo.pdf",
         "memo-a",
         "credit_memo",
-        None,
     )
     .await;
     assert!(memo.get("arrival").is_none());
@@ -578,19 +577,24 @@ async fn a_reply_files_a_credit_memo_or_stacks_a_corrected_invoice() {
     .unwrap();
     assert!(credits["result"]["credits"].as_array().unwrap().is_empty());
 
-    let stacked = reply_file(
+    // A corrected invoice is read like any invoice that arrives: it goes
+    // to the inbox, and nothing on the bill changes until a person files it.
+    let corrected = reply_file(
         &db,
         &contact,
         &revised,
         "revised.pdf",
         "revised-b",
         "corrected_invoice",
-        Some(8_000),
     )
     .await;
-    assert_eq!(stacked["arrival"]["kind"], "revision");
-    assert_eq!(stacked["arrival"]["pending"], true);
-    let bill = commit(
+    assert_eq!(corrected["corrected_invoice_received"], true);
+    assert!(corrected.get("arrival").is_none());
+    assert_eq!(
+        corrected["message"]["attachments"][0]["kind"],
+        "corrected_invoice"
+    );
+    let unchanged = commit(
         &db.state,
         &person("robert"),
         "bill.get",
@@ -598,12 +602,103 @@ async fn a_reply_files_a_credit_memo_or_stacks_a_corrected_invoice() {
     )
     .await
     .unwrap();
-    assert!(bill["result"]["pending_revision"].is_object());
+    assert!(unchanged["result"]["pending_revision"].is_null());
+    assert!(!unchanged["result"].to_string().contains("revised.pdf"));
     assert_eq!(
         invoice(&db.state, &contact, &revised).await["amount_cents"],
         10_000
     );
-    assert!(!bill.to_string().contains("\"arrival\""));
+    let typed = commit(
+        &db.state,
+        &contact,
+        "portal.reply",
+        json!({ "id": revised, "body": "attached", "attachments": [{
+            "filename": "typed.pdf",
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4\n% typed\n%%EOF\n"),
+            "kind": "corrected_invoice",
+            "amount_cents": 1,
+        }] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(typed, CommandError::Invalid(_)), "{typed}");
+
+    // The same file again is not filed twice; the reply still goes and
+    // links the copy this vendor sent before.
+    let again = reply_file(
+        &db,
+        &contact,
+        &memo_bill,
+        "credit-memo.pdf",
+        "memo-a",
+        "credit_memo",
+    )
+    .await;
+    assert_eq!(again["message"]["attachments"].as_array().unwrap().len(), 1);
+    let got = commit(
+        &db.state,
+        &person("robert"),
+        "bill.get",
+        json!({ "bill_id": memo_bill }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        got["result"]["supporting_documents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let history = got["result"]["history"].to_string();
+    assert!(history.contains("bill.document_attached"), "{history}");
+
+    // Three files are used; the limit is four, so two more are too many.
+    let pdf = |tag: &str| {
+        json!({
+            "filename": format!("{tag}.pdf"),
+            "content_base64": base64::engine::general_purpose::STANDARD
+                .encode(format!("%PDF-1.4\n% {tag}\n%%EOF\n").as_bytes()),
+            "kind": "file",
+        })
+    };
+    let over = commit(
+        &db.state,
+        &contact,
+        "portal.reply",
+        json!({ "id": memo_bill, "body": "more", "attachments": [pdf("x1"), pdf("x2")] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(over, CommandError::RateLimited(_)), "{over}");
+
+    // A rejected invoice takes words, not files.
+    let closed = bill(&db.state, &person("robert"), &vendor_id, "CLOSED-1", 700).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.reject",
+        json!({ "bill_id": closed, "reason": "SECRET-REJECT-REASON" }),
+    )
+    .await
+    .unwrap();
+    let refused = commit(
+        &db.state,
+        &contact,
+        "portal.reply",
+        json!({ "id": closed, "body": "see this", "attachments": [pdf("x3")] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, CommandError::Conflict(_)), "{refused}");
+    commit(
+        &db.state,
+        &contact,
+        "portal.reply",
+        json!({ "id": closed, "body": "why was this rejected?" }),
+    )
+    .await
+    .unwrap();
 
     let company_file = upload(&db, "%PDF-1.4\n% company\n%%EOF\n").await;
     let loose = upload(&db, "%PDF-1.4\n% loose\n%%EOF\n").await;
@@ -685,17 +780,13 @@ async fn reply_file(
     filename: &str,
     tag: &str,
     kind: &str,
-    amount_cents: Option<i64>,
 ) -> Value {
     let bytes = format!("%PDF-1.4\n% {tag}\n%%EOF\n");
-    let mut file = json!({
+    let file = json!({
         "filename": filename,
         "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes.as_bytes()),
         "kind": kind,
     });
-    if let Some(cents) = amount_cents {
-        file["amount_cents"] = json!(cents);
-    }
     commit(
         &db.state,
         who,
@@ -722,4 +813,87 @@ async fn upload(db: &TestDb, bytes: &str) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+fn eicar(bytes: &[u8]) -> payvy_server::scan::Verdict {
+    if bytes.windows(5).any(|w| w == b"EICAR") {
+        payvy_server::scan::Verdict::Infected("Eicar-Test-Signature".into())
+    } else {
+        payvy_server::scan::Verdict::Clean
+    }
+}
+
+#[tokio::test]
+async fn a_file_the_scan_refuses_is_recorded_and_the_words_still_go() {
+    let Some((mut db, _)) = db_stored().await else {
+        return;
+    };
+    db.state = db
+        .state
+        .clone()
+        .with_scanner(payvy_server::scan::Scanner::Rule(eicar));
+    let (vendor_id, contact) = contact(
+        &db.state,
+        &person("robert"),
+        "Quarry Supply",
+        "pat@quarry.example",
+    )
+    .await;
+    let id = bill(&db.state, &person("robert"), &vendor_id, "SCAN-1", 900).await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor_portal.configure_uploads",
+        json!({ "accept_uploads": true, "files_per_day": 1 }),
+    )
+    .await
+    .unwrap();
+    let bad = json!({
+        "filename": "bad.pdf",
+        "content_base64": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4\n% EICAR\n%%EOF\n"),
+        "kind": "file",
+    });
+    let sent = commit(
+        &db.state,
+        &contact,
+        "portal.reply",
+        json!({ "id": id, "body": "here it is", "attachments": [bad.clone()] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["result"]["not_accepted"], json!(["bad.pdf"]));
+    assert!(!sent.to_string().contains("Eicar"));
+    assert!(
+        sent["result"]["message"]["attachments"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let shown = portal_thread(&db.state, &contact, &id).await.unwrap();
+    assert_eq!(shown["messages"][0]["body"], "here it is");
+    let got = commit(
+        &db.state,
+        &person("robert"),
+        "bill.get",
+        json!({ "bill_id": id }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        got["result"]["supporting_documents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // The refused file counted: the day's one file is used up.
+    let over = commit(
+        &db.state,
+        &contact,
+        "portal.reply",
+        json!({ "id": id, "body": "again", "attachments": [bad] }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(over, CommandError::RateLimited(_)), "{over}");
+    db.drop().await;
 }

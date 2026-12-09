@@ -290,7 +290,6 @@ export interface PortalReplyInput {
           filename: string;
           content_base64: string;
           kind: "file" | "credit_memo" | "corrected_invoice";
-          amount_cents?: number;
         }
       ]
     | [
@@ -298,13 +297,11 @@ export interface PortalReplyInput {
           filename: string;
           content_base64: string;
           kind: "file" | "credit_memo" | "corrected_invoice";
-          amount_cents?: number;
         },
         {
           filename: string;
           content_base64: string;
           kind: "file" | "credit_memo" | "corrected_invoice";
-          amount_cents?: number;
         }
       ]
     | [
@@ -312,19 +309,16 @@ export interface PortalReplyInput {
           filename: string;
           content_base64: string;
           kind: "file" | "credit_memo" | "corrected_invoice";
-          amount_cents?: number;
         },
         {
           filename: string;
           content_base64: string;
           kind: "file" | "credit_memo" | "corrected_invoice";
-          amount_cents?: number;
         },
         {
           filename: string;
           content_base64: string;
           kind: "file" | "credit_memo" | "corrected_invoice";
-          amount_cents?: number;
         }
       ];
 }
@@ -3899,7 +3893,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "portal.invoices": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's invoices, newest first. Each shows its number, date, invoiced amount, payable amount when a dispute or credit withholds part, site or account when there is exactly one, and a public status (received, in review, approved, scheduled, paid, partly paid, needs your attention, not payable, or duplicate). Never the company's workflow, an approver, a hold, or a field that is not vendor-visible. Search q matches the invoice number or the invoiced amount in dollars." },
   "portal.invoice": { tier: "read", personOnly: false, summary: "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist." },
   "portal.messages": { tier: "read", personOnly: false, summary: "Vendor portal: the messages on one invoice of this vendor, oldest first, and the amount withheld by a dispute with the note a person wrote for the vendor. An id that is not this vendor's is not found, the same as an id that does not exist. Nothing a person wrote as an internal reason is included." },
-  "portal.reply": { tier: "routine", personOnly: false, summary: "Vendor portal: reply on one invoice of this vendor. The words are stored as text. An optional file, credit memo, or corrected invoice (one, with its amount) is filed with the bill; a corrected invoice at a different amount waits for a person and does not become the amount owed by itself. A credit memo does not record a credit." },
+  "portal.reply": { tier: "routine", personOnly: false, summary: "Vendor portal: reply on one invoice of this vendor. The words are stored as text. Up to three files may go with it when the company takes uploads, under the same size limit, daily limit and malware scan as portal.upload: a file or a credit memo is filed beside the bill (a credit memo does not record a credit), and one corrected invoice goes to the company's inbox to be read and filed like any invoice, so nothing the vendor types becomes an amount. A file the scan refuses is listed in not_accepted and the words still go. No files on a void or rejected invoice." },
   "portal.attachment": { tier: "read", personOnly: false, summary: "Vendor portal: a download link for a file attached to a message on this vendor's invoice. A document that is not on such a message is not found, the same as one that does not exist. The link lasts 15 minutes." },
   "portal.upload": { tier: "routine", personOnly: false, summary: "Vendor portal: send the company an invoice, a PDF or image as base64, when the company takes uploads. It becomes a document in the company's inbox, read, matched and duplicate-checked like an emailed invoice, with this vendor as a hint a person checks when the invoice names another. The answer is received, duplicate (the same file arrived earlier from this vendor, with the date), or not accepted (refused by the malware scan). An optional PO number is only a hint for matching. Limited in size and in files a day per vendor." },
   "portal.uploads": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's uploads, newest first, each received, duplicate (with the date the earlier copy arrived) or not accepted; whether the company takes uploads, its file size limit, and how many more files may be sent today." },

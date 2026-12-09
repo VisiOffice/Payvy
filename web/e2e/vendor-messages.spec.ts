@@ -1,5 +1,7 @@
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { bill, signedOut, state, vendor } from './api';
+import { ROOT } from './env';
 import { linkAfter, logMark } from './mail';
 
 // A person asks the vendor a question on a bill; the vendor signs in to the
@@ -63,11 +65,42 @@ test('a message to the vendor is answered in the portal', async ({ page, browser
   await portal.goto('/portal');
   await expect(portal.getByRole('link', { name: `MSG-${stamp}` })).toBeVisible();
   await expect(portal.getByText('Needs your attention')).toHaveCount(0);
-  await context.close();
 
   await page.reload();
   await expect(page.getByText('From the vendor')).toBeVisible();
   await expect(page.getByText('The January 3 delivery to the yard.')).toBeVisible();
+
+  // Once the company takes uploads, a reply can carry a file. A credit memo
+  // is filed beside the bill.
+  await page.goto('/settings/vendor-portal');
+  const uploadsOn = page.waitForResponse((r) => r.url().endsWith('/api/commands/vendor_portal.configure_uploads') && r.ok());
+  await page.getByRole('switch', { name: 'Take invoices through the portal' }).click();
+  await uploadsOn;
+
+  await portal.goto(`/portal/invoices/${billId}`);
+  await expect(portal.getByRole('button', { name: 'Add a file' })).toBeVisible();
+  await portal.locator('input[type="file"]').setInputFiles(path.join(ROOT, 'fixtures/invoices/acme-supply-190412.pdf'));
+  await expect(portal.getByText('acme-supply-190412.pdf')).toBeVisible();
+  await portal.getByRole('combobox', { name: 'Kind' }).click();
+  await portal.getByRole('option', { name: 'Credit memo' }).click();
+  await portal.getByRole('textbox', { name: 'Reply' }).fill('Here is the credit memo.');
+  await portal.getByRole('button', { name: 'Reply', exact: true }).click();
+  await expect(portal.getByText('The credit memo is filed with the invoice.')).toBeVisible();
+  await expect(portal.getByRole('button', { name: 'acme-supply-190412.pdf' })).toBeVisible();
+  if (process.env.PAYVY_E2E_SHOTS) await portal.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/messages-portal.png`, fullPage: true });
+  await context.close();
+
+  await page.goto(`/bills/${billId}?tab=vendor`);
+  await page.getByRole('tab', { name: 'Vendor' }).click();
+  await expect(page.getByText('Here is the credit memo.')).toBeVisible();
+  await expect(page.getByText(/^Pat Vendor · /).first()).toBeVisible();
+  await expect(page.getByText('acme-supply-190412.pdf').first()).toBeVisible();
+  if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/messages-company.png`, fullPage: true });
+
+  await page.goto('/settings/vendor-portal');
+  const uploadsOff = page.waitForResponse((r) => r.url().endsWith('/api/commands/vendor_portal.configure_uploads') && r.ok());
+  await page.getByRole('switch', { name: 'Take invoices through the portal' }).click();
+  await uploadsOff;
 
   await page.goto('/settings/vendor-portal');
   const off = page.waitForResponse((r) => r.url().endsWith('/api/commands/vendor_portal.configure') && r.ok());

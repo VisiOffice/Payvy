@@ -81,6 +81,24 @@ fn message(r: &PgRow) -> Message {
     }
 }
 
+/// The acting name and the display name of each contact of the bill's
+/// vendor, removed ones included, so a reply can be shown with who wrote it.
+pub async fn contact_names(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Vec<(String, String)>> {
+    let rows = sqlx::query(
+        "SELECT 'vendor_contact:' || c.id::text AS actor, c.name
+           FROM vendor_contacts c
+           JOIN bills b ON b.vendor_id = c.vendor_id AND b.org_id = c.org_id
+          WHERE b.id = $1",
+    )
+    .bind(bill_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get("actor"), r.get("name")))
+        .collect())
+}
+
 /// True when the latest message on the bill was written to the vendor.
 /// That is the open question behind "Needs your attention". Company-side:
 /// the transaction is already limited to one organization.

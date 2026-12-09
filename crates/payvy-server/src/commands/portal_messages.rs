@@ -8,7 +8,7 @@
 
 use base64::Engine;
 use chrono::Duration;
-use payvy_domain::bills::Line;
+use payvy_domain::bills::State;
 use payvy_domain::documents::{self as rules};
 use payvy_domain::portal_upload;
 use payvy_store::portal_uploads::{NewUpload, Outcome};
@@ -84,8 +84,6 @@ struct AttachmentIn {
     filename: String,
     content_base64: String,
     kind: String,
-    #[serde(default)]
-    amount_cents: Option<i64>,
 }
 
 struct ReadyFile {
@@ -93,7 +91,6 @@ struct ReadyFile {
     bytes: Vec<u8>,
     kind: rules::Kind,
     label: String,
-    amount_cents: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +101,9 @@ pub struct Reply {
     #[serde(default)]
     attachments: Vec<AttachmentIn>,
 }
+
+/// Replies a vendor may write in 24 hours, across its invoices.
+const REPLIES_PER_DAY: i64 = 50;
 
 fn prepare(raw: Vec<AttachmentIn>) -> Result<Vec<ReadyFile>, CommandError> {
     if raw.len() > 3 {
@@ -130,22 +130,6 @@ fn prepare(raw: Vec<AttachmentIn>) -> Result<Vec<ReadyFile>, CommandError> {
                 "kind is file, credit_memo or corrected_invoice".into(),
             ));
         }
-        match file.kind.as_str() {
-            "corrected_invoice" => match file.amount_cents {
-                Some(cents) if cents >= 1 => {}
-                _ => {
-                    return Err(CommandError::Invalid(
-                        "a corrected invoice needs amount_cents of at least 1".into(),
-                    ));
-                }
-            },
-            _ if file.amount_cents.is_some() => {
-                return Err(CommandError::Invalid(
-                    "amount_cents is only for a corrected invoice".into(),
-                ));
-            }
-            _ => {}
-        }
         let name = file.filename.trim();
         if name.is_empty() || name.chars().count() > 200 {
             return Err(CommandError::Invalid(
@@ -154,16 +138,13 @@ fn prepare(raw: Vec<AttachmentIn>) -> Result<Vec<ReadyFile>, CommandError> {
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(file.content_base64.trim())
-            .map_err(|e| {
-                CommandError::Invalid(format!("content_base64 isn't valid base64: {e}"))
-            })?;
+            .map_err(|_| CommandError::Invalid("a file didn't arrive whole; try again".into()))?;
         let sniffed = rules::check(&bytes).map_err(|e| CommandError::Invalid(e.to_string()))?;
         ready.push(ReadyFile {
             filename: rules::clean_filename(name),
             bytes,
             kind: sniffed,
             label: file.kind,
-            amount_cents: file.amount_cents,
         });
     }
     Ok(ready)
@@ -194,9 +175,29 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
         .await?
         .ok_or(CommandError::NotFound("invoice"))?;
 
+    // Words are small, but they are a row and an event each.
+    scope.lock_uploads(&mut cx.tx).await?;
+    let written = scope
+        .replies_since(&mut cx.tx, cx.now - Duration::hours(24))
+        .await?;
+    if written >= REPLIES_PER_DAY {
+        return Err(CommandError::RateLimited(format!(
+            "that's {REPLIES_PER_DAY} messages in a day; try again tomorrow"
+        )));
+    }
+
     // A file on a reply is a file from outside like any portal upload: the
     // company's switch, size limit, daily limit and malware scan all apply.
+    let mut not_accepted: Vec<String> = Vec::new();
+    let mut clean: Vec<ReadyFile> = Vec::with_capacity(ready.len());
     if !ready.is_empty() {
+        // The same refusal bill.attach_document gives: nothing is filed on
+        // a bill that is closed for good.
+        if matches!(locked.state, State::Void | State::Rejected) {
+            return Err(CommandError::Conflict(
+                "this invoice is closed, so it takes no files; reply without one".into(),
+            ));
+        }
         let settings = scope.upload_settings(&mut cx.tx).await?;
         if !settings.accept_uploads {
             return Err(CommandError::Forbidden(
@@ -208,7 +209,6 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                 .map_err(CommandError::Invalid)?;
         }
         cx.storage()?;
-        scope.lock_uploads(&mut cx.tx).await?;
         let used = scope
             .uploads_since(&mut cx.tx, cx.now - Duration::hours(24))
             .await?;
@@ -218,29 +218,55 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                 settings.per_day
             )));
         }
-        if let Some(scanner) = cx.scanner {
-            for file in &ready {
-                let verdict = scanner.scan(&file.bytes).await.map_err(|e| {
+        for file in ready {
+            let verdict = match cx.scanner {
+                Some(scanner) => scanner.scan(&file.bytes).await.map_err(|e| {
                     tracing::warn!(org = %cx.org, "portal reply scan: {e:#}");
                     CommandError::NotConfigured(
                         "the file couldn't be checked just now; try again later",
                     )
-                })?;
-                if let Verdict::Infected(signature) = verdict {
-                    tracing::warn!(org = %cx.org, vendor = %scope.vendor_id(), %signature,
-                        "portal reply attachment refused by the scan");
-                    return Err(CommandError::Invalid(format!(
-                        "{} wasn't accepted; reply without it",
-                        file.filename
-                    )));
-                }
+                })?,
+                None => Verdict::Clean,
+            };
+            if let Verdict::Infected(signature) = verdict {
+                // Kept out of storage and off the bill, recorded for the
+                // company and counted against the daily limit, as
+                // portal.upload does. The vendor is told only that it
+                // wasn't accepted; the words still go.
+                let size_bytes = file.bytes.len() as i64;
+                let sha = hex::encode(Sha256::digest(&file.bytes));
+                let row = scope
+                    .record_upload(
+                        &mut cx.tx,
+                        &NewUpload {
+                            document_id: None,
+                            outcome: Outcome::Rejected,
+                            filename: &file.filename,
+                            size_bytes,
+                            sha256: &sha,
+                            po_number: None,
+                            created_at: cx.now,
+                        },
+                    )
+                    .await?;
+                cx.emit(
+                    "portal.uploaded",
+                    scope.vendor_id(),
+                    json!({ "upload_id": row.id, "outcome": "rejected", "filename": file.filename,
+                            "size_bytes": size_bytes, "sha256": sha, "contact_id": scope.contact_id(),
+                            "scan": signature, "bill_id": bill.id }),
+                )
+                .await?;
+                not_accepted.push(file.filename);
+            } else {
+                clean.push(file);
             }
         }
     }
 
-    let mut stored: Vec<(Uuid, String)> = Vec::with_capacity(ready.len());
-    let mut arrival = None;
-    for file in ready {
+    let mut stored: Vec<(Uuid, String)> = Vec::with_capacity(clean.len());
+    let mut corrected_received = false;
+    for file in clean {
         let size_bytes = file.bytes.len() as i64;
         let sha = hex::encode(Sha256::digest(&file.bytes));
         let received = documents::receive_from(
@@ -254,21 +280,17 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
             },
         )
         .await?;
-        let doc = match received {
-            Received::New(doc) => doc,
-            Received::AlreadyHere(_) => {
-                return Err(CommandError::Conflict(
-                    "this exact file is already here".into(),
-                ));
-            }
+        let (outcome, document_id) = match &received {
+            Received::New(doc) => (Outcome::Received, doc.id),
+            Received::AlreadyHere(existing) => (Outcome::Duplicate, existing.id),
         };
         // Counted against the vendor's daily limit like any other upload.
         scope
             .record_upload(
                 &mut cx.tx,
                 &NewUpload {
-                    document_id: Some(doc.id),
-                    outcome: Outcome::Received,
+                    document_id: Some(document_id),
+                    outcome,
                     filename: &file.filename,
                     size_bytes,
                     sha256: &sha,
@@ -277,28 +299,28 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
                 },
             )
             .await?;
+        let doc = match received {
+            Received::New(doc) => doc,
+            // The company has these exact bytes already. Nothing is filed a
+            // second time and the reply still goes. The message links the
+            // file only when this vendor sent the earlier copy, so a reply
+            // never shows a vendor anything about someone else's document.
+            Received::AlreadyHere(existing) => {
+                if existing.portal_vendor_id == Some(scope.vendor_id())
+                    && !stored.iter().any(|(id, _)| *id == existing.id)
+                {
+                    stored.push((existing.id, file.label));
+                }
+                continue;
+            }
+        };
         if file.label == "corrected_invoice" {
-            let lines: &[Line] = &[];
-            let amount = file.amount_cents.ok_or_else(|| {
-                CommandError::Invalid("a corrected invoice needs amount_cents of at least 1".into())
-            })?;
-            let stacked = super::bills::stack_arrival(
-                cx,
-                bill.id,
-                amount,
-                // The vendor types an amount, not a currency: a corrected
-                // invoice is in the invoice's own currency.
-                &locked.currency,
-                lines,
-                None,
-                &bill.invoice_number,
-                Some(doc.id),
-                None,
-                None,
-            )
-            .await?;
-            let stacked = &stacked["arrival"];
-            arrival = Some(json!({ "kind": stacked["kind"], "pending": stacked["pending"] }));
+            // Read like any invoice that arrives: it stays in the inbox
+            // with this vendor as the hint, the reader reads what it
+            // prints, and a person files it. The same invoice number then
+            // stacks on the bill as a revision under the existing rules.
+            // Nothing the vendor typed becomes an amount.
+            corrected_received = true;
         } else {
             // A file or a credit memo sits beside the bill. It is not a
             // credit, and it is not a new copy of the invoice.
@@ -315,9 +337,16 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
             .await?;
             if !attached {
                 return Err(CommandError::Conflict(
-                    "this file is already attached to this bill".into(),
+                    "this file is already attached to this invoice".into(),
                 ));
             }
+            // Both sides of the filing, as bill.attach_document records them.
+            cx.emit(
+                "bill.document_attached",
+                bill.id,
+                json!({ "document_id": doc.id, "bill_id": bill.id, "filename": doc.filename, "note": null }),
+            )
+            .await?;
             cx.emit(
                 "document.attached",
                 doc.id,
@@ -362,8 +391,11 @@ pub async fn reply(cx: &mut Cx<'_>, input: Reply) -> Result<Value, CommandError>
             "attachments": attachments,
         }
     });
-    if let Some(arrival) = arrival {
-        out["arrival"] = arrival;
+    if corrected_received {
+        out["corrected_invoice_received"] = json!(true);
+    }
+    if !not_accepted.is_empty() {
+        out["not_accepted"] = json!(not_accepted);
     }
     Ok(out)
 }

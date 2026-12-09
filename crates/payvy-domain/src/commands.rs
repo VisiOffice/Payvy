@@ -268,11 +268,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "portal.reply",
-        summary: "Vendor portal: reply on one invoice of this vendor. The words are stored as text. An optional file, credit memo, or corrected invoice (one, with its amount) is filed with the bill; a corrected invoice at a different amount waits for a person and does not become the amount owed by itself. A credit memo does not record a credit.",
+        summary: "Vendor portal: reply on one invoice of this vendor. The words are stored as text. Up to three files may go with it when the company takes uploads, under the same size limit, daily limit and malware scan as portal.upload: a file or a credit memo is filed beside the bill (a credit memo does not record a credit), and one corrected invoice goes to the company's inbox to be read and filed like any invoice, so nothing the vendor types becomes an amount. A file the scan refuses is listed in not_accepted and the words still go. No files on a void or rejected invoice.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Portal,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":4000},"attachments":{"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,"required":["filename","content_base64","kind"],"properties":{"filename":{"type":"string","minLength":1,"maxLength":200},"content_base64":{"type":"string"},"kind":{"type":"string","enum":["file","credit_memo","corrected_invoice"]},"amount_cents":{"type":"integer","minimum":1}}}}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":4000},"attachments":{"type":"array","maxItems":3,"items":{"type":"object","additionalProperties":false,"required":["filename","content_base64","kind"],"properties":{"filename":{"type":"string","minLength":1,"maxLength":200},"content_base64":{"type":"string"},"kind":{"type":"string","enum":["file","credit_memo","corrected_invoice"]}}}}}}"#,
     },
     CommandSpec {
         name: "portal.attachment",

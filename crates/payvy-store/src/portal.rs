@@ -883,6 +883,21 @@ impl PortalScope {
         }))
     }
 
+    /// Messages this vendor's contacts wrote since `since`, on any of its bills.
+    pub async fn replies_since(&self, tx: &mut Tx, since: DateTime<Utc>) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM bill_messages m
+               JOIN bills b ON b.id = m.bill_id AND b.org_id = m.org_id
+              WHERE m.org_id = $1 AND b.vendor_id = $2
+                AND m.direction = 'from_vendor' AND m.created_at > $3",
+        )
+        .bind(self.org_id)
+        .bind(self.vendor_id)
+        .bind(since)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     /// Inserts the vendor's reply only when the bill is this vendor's.
     /// None when it is not, and nothing is written.
     pub async fn insert_reply(

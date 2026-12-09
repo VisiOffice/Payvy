@@ -163,7 +163,7 @@ pub async fn send(cx: &mut Cx<'_>, input: Send) -> Result<Value, CommandError> {
     .await?;
     let attachments = store::bill_messages::attachments(&mut cx.tx, bill.id).await?;
     Ok(json!({
-        "message": message_json(&message, &attachments),
+        "message": message_json(&message, &attachments, &[]),
         "notices": notices,
     }))
 }
@@ -182,9 +182,10 @@ pub async fn list(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
     let attachments = store::bill_messages::attachments(&mut cx.tx, input.bill_id).await?;
     let draft = store::bill_messages::draft(&mut cx.tx, input.bill_id).await?;
     let notices = store::bill_messages::notices(&mut cx.tx, input.bill_id, 50).await?;
+    let names = store::bill_messages::contact_names(&mut cx.tx, input.bill_id).await?;
     let messages: Vec<Value> = messages
         .iter()
-        .map(|message| message_json(message, &attachments))
+        .map(|message| message_json(message, &attachments, &names))
         .collect();
     Ok(json!({ "messages": messages, "draft": draft, "notices": notices }))
 }
@@ -192,7 +193,13 @@ pub async fn list(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
 fn message_json(
     message: &store::bill_messages::Message,
     attachments: &[store::bill_messages::Attachment],
+    contacts: &[(String, String)],
 ) -> Value {
+    // A vendor contact acts under an id; the company reads a name.
+    let author_name = contacts
+        .iter()
+        .find(|(actor, _)| *actor == message.author_actor)
+        .map(|(_, name)| name.as_str());
     let files: Vec<Value> = attachments
         .iter()
         .filter(|file| file.message_id == message.id)
@@ -203,6 +210,7 @@ fn message_json(
         "direction": message.direction,
         "body": message.body,
         "author_actor": message.author_actor,
+        "author_name": author_name,
         "created_at": message.created_at,
         "attachments": files,
     })

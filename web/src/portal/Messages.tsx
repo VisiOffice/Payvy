@@ -1,6 +1,7 @@
 // The vendor's side of a bill's messages. Bodies are rendered as text.
 // A file, a credit memo, or one corrected invoice can go with a reply.
-// A corrected invoice is not the amount owed until the company accepts it.
+// A corrected invoice goes to the company to be read and reviewed like any
+// invoice; nothing typed here becomes an amount.
 import { useEffect, useRef, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -9,10 +10,9 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
-import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ACCEPT, base64 } from '../documents/upload';
-import { cents, money } from '../money';
+import { money } from '../money';
 import { PortalError, portal } from './api';
 
 interface Attachment {
@@ -41,8 +41,11 @@ interface PendingFile {
   filename: string;
   content_base64: string;
   kind: Kind;
-  amount: string;
+  size: number;
 }
+
+// The server takes 36 MB a request, and base64 adds a third.
+const REPLY_FILES_MB = 24;
 
 const KIND: { value: Kind; label: string }[] = [
   { value: 'file', label: 'File' },
@@ -69,13 +72,16 @@ export function Messages({
   const [busy, setBusy] = useState(false);
   // A file on a reply is an upload, so it is offered only when the company takes them.
   const [takesFiles, setTakesFiles] = useState(false);
+  const [maxMb, setMaxMb] = useState(0);
 
   useEffect(() => {
     let cancel = false;
     portal
-      .run<{ accepting: boolean }>('portal.uploads', {})
+      .run<{ accepting: boolean; max_file_mb: number }>('portal.uploads', {})
       .then((result) => {
-        if (!cancel) setTakesFiles(result.accepting);
+        if (cancel) return;
+        setTakesFiles(result.accepting);
+        setMaxMb(result.max_file_mb);
       })
       .catch(() => {});
     return () => {
@@ -111,40 +117,51 @@ export function Messages({
   }, [invoiceId]);
 
   async function addFiles(list: File[]) {
-    const room = 3 - files.length;
-    const next = list.slice(0, room);
+    setError(null);
+    const next = list.slice(0, 3 - files.length);
+    let total = files.reduce((sum, file) => sum + file.size, 0);
     const ready: PendingFile[] = [];
     for (const file of next) {
-      ready.push({
-        filename: file.name,
-        content_base64: await base64(file),
-        kind: 'file',
-        amount: '',
-      });
+      if (maxMb > 0 && file.size > maxMb * 1024 * 1024) {
+        setError(`${file.name} is larger than ${maxMb} MB.`);
+        continue;
+      }
+      if (total + file.size > REPLY_FILES_MB * 1024 * 1024) {
+        setError(`The files on one reply can total ${REPLY_FILES_MB} MB. Send ${file.name} in another reply.`);
+        continue;
+      }
+      total += file.size;
+      ready.push({ filename: file.name, content_base64: await base64(file), kind: 'file', size: file.size });
     }
     setFiles((current) => [...current, ...ready].slice(0, 3));
   }
 
+  // One corrected invoice a reply: choosing it on a second file moves it.
   function setKind(index: number, kind: Kind) {
     setFiles((current) =>
       current.map((file, i) => {
-        if (i !== index) {
-          if (kind === 'corrected_invoice' && file.kind === 'corrected_invoice') {
-            return { ...file, kind: 'file' };
-          }
-          return file;
-        }
-        return { ...file, kind, amount: kind === 'corrected_invoice' ? file.amount : '' };
+        if (i === index) return { ...file, kind };
+        if (kind === 'corrected_invoice' && file.kind === 'corrected_invoice') return { ...file, kind: 'file' };
+        return file;
       }),
     );
   }
 
   async function openFile(documentId: string) {
     setError(null);
+    // Opened before the request, while the click still counts as the
+    // person's: a window opened after an await is blocked as a popup.
+    const tab = window.open('', '_blank');
     try {
       const file = await portal.run<{ download_url: string }>('portal.attachment', { document_id: documentId });
-      window.open(file.download_url, '_blank', 'noopener');
+      if (tab) {
+        tab.opener = null;
+        tab.location.replace(file.download_url);
+      } else {
+        window.location.assign(file.download_url);
+      }
     } catch (e) {
+      tab?.close();
       setError(e instanceof PortalError ? e.message : 'Could not open that file.');
     }
   }
@@ -152,45 +169,33 @@ export function Messages({
   async function reply() {
     const body = text.trim();
     if (!body) return;
-    const attachments = [];
-    for (const file of files) {
-      if (file.kind === 'corrected_invoice') {
-        const amount = cents(file.amount);
-        if (amount == null || amount < 1) {
-          setError('A corrected invoice needs an amount.');
-          return;
-        }
-        attachments.push({
-          filename: file.filename,
-          content_base64: file.content_base64,
-          kind: file.kind,
-          amount_cents: amount,
-        });
-      } else {
-        attachments.push({
-          filename: file.filename,
-          content_base64: file.content_base64,
-          kind: file.kind,
-        });
-      }
-    }
+    const attachments = files.map((file) => ({
+      filename: file.filename,
+      content_base64: file.content_base64,
+      kind: file.kind,
+    }));
     setBusy(true);
     setError(null);
     setNote(null);
     try {
       const result = await portal.run<{
-        arrival?: { kind: string; pending: boolean };
+        corrected_invoice_received?: boolean;
+        not_accepted?: string[];
         message: PortalMessage;
       }>('portal.reply', { id: invoiceId, body, ...(attachments.length > 0 ? { attachments } : {}) });
       setText('');
       setFiles([]);
-      if (result.arrival?.pending) {
-        setNote('The company has the corrected invoice. It is not the amount owed until they accept it.');
-      } else if (result.arrival) {
-        setNote('The company recorded this copy. The amount is unchanged.');
-      } else if (result.message.attachments.some((file) => file.kind === 'credit_memo')) {
-        setNote('The credit memo is filed with the invoice. It does not change what is owed by itself.');
+      const notes: string[] = [];
+      if (result.not_accepted?.length) {
+        notes.push(`Your reply was sent, but ${result.not_accepted.join(', ')} wasn't accepted.`);
       }
+      if (result.corrected_invoice_received) {
+        notes.push(`${company} has the corrected invoice and will review it. The amount here changes only if they accept it.`);
+      }
+      if (result.message.attachments.some((file) => file.kind === 'credit_memo')) {
+        notes.push('The credit memo is filed with the invoice. It does not change what is owed by itself.');
+      }
+      setNote(notes.length > 0 ? notes.join(' ') : null);
       load();
       onChanged();
     } catch (e) {
@@ -206,7 +211,7 @@ export function Messages({
       {thread?.dispute && (
         <VStack gap={1}>
           <Text hasTabularNumbers>Withheld as disputed: {money(thread.dispute.withheld_cents)}</Text>
-          {thread.dispute.vendor_note && <Text>{thread.dispute.vendor_note}</Text>}
+          {thread.dispute.vendor_note && <Text className="payvy-message-body">{thread.dispute.vendor_note}</Text>}
         </VStack>
       )}
       {error && <Banner status="error" title={error} />}
@@ -216,7 +221,7 @@ export function Messages({
       {thread?.messages.map((message) => (
         <VStack key={message.id} gap={1}>
           <Text weight="semibold">{message.yours ? 'You' : company}</Text>
-          <Text>{message.body}</Text>
+          <Text className="payvy-message-body">{message.body}</Text>
           {message.attachments.map((file) => (
             <HStack key={file.document_id}>
               <Button label={file.filename} variant="ghost" size="sm" onClick={() => void openFile(file.document_id)} />
@@ -235,16 +240,6 @@ export function Messages({
             onChange={(value) => setKind(index, value as Kind)}
             options={KIND}
           />
-          {file.kind === 'corrected_invoice' && (
-            <TextInput
-              label="Corrected amount"
-              value={file.amount}
-              onChange={(amount) =>
-                setFiles((current) => current.map((item, i) => (i === index ? { ...item, amount } : item)))
-              }
-              description="What the corrected invoice charges. The company accepts it before it is owed."
-            />
-          )}
           <HStack>
             <Button
               label="Remove file"
