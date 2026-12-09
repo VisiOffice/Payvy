@@ -200,7 +200,11 @@ async fn inputs(db: &TestDb, w: &World, name: &str) -> Vec<Value> {
         | "portal.payments"
         | "portal.payment_details"
         | "portal.key_list" => vec![json!({})],
-        "portal.invoices" => vec![json!({}), json!({ "q": "INV-2" }), json!({ "q": "nothing" })],
+        "portal.invoices" => vec![
+            json!({}),
+            json!({ "q": "INV-2" }),
+            json!({ "q": "nothing" }),
+        ],
         "portal.invoice" | "portal.messages" => vec![
             json!({ "id": w.open_bill }),
             json!({ "id": w.paid_bill }),
@@ -269,7 +273,10 @@ async fn each_previewable_read_answers_what_a_contact_gets() {
     assert_eq!(keys["keys"][0]["yours"], false);
     assert_eq!(keys["keys"][0]["last_used_at"], Value::Null);
     let text = keys.to_string();
-    assert!(!text.contains("pvk_") && !text.contains("key_hash"), "{text}");
+    assert!(
+        !text.contains("pvk_") && !text.contains("key_hash"),
+        "{text}"
+    );
     // The dispute's internal reason stays internal in a preview too.
     let all = format!(
         "{invoices}{thread}{}",
@@ -352,7 +359,10 @@ async fn every_other_portal_command_is_refused_in_a_preview() {
     ] {
         assert!(refused.contains(&name), "{name}");
     }
-    for spec in COMMANDS.iter().filter(|s| s.permission == Permission::Portal) {
+    for spec in COMMANDS
+        .iter()
+        .filter(|s| s.permission == Permission::Portal)
+    {
         if spec.tier != RiskTier::Read {
             assert!(refused.contains(&spec.name), "{}", spec.name);
         }
@@ -409,7 +419,10 @@ async fn only_people_who_can_see_the_vendor_preview_it() {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, CommandError::NotFound("vendor") | CommandError::Invalid(_)),
+            matches!(
+                err,
+                CommandError::NotFound("vendor") | CommandError::Invalid(_)
+            ),
             "{name}: {err}"
         );
     }
@@ -555,7 +568,10 @@ async fn it_works_with_no_contacts_and_the_portal_off_and_is_on_the_record() {
     .unwrap();
     assert_eq!(opened["events"], json!(["vendor.portal_previewed"]));
     let result = &opened["result"];
-    assert_eq!(result["vendor"], json!({ "id": v, "name": "Quarry Supply" }));
+    assert_eq!(
+        result["vendor"],
+        json!({ "id": v, "name": "Quarry Supply" })
+    );
     assert_eq!(
         result["portal"],
         json!({ "enabled": false, "available": true, "contacts_with_access": 0 })
@@ -741,25 +757,14 @@ async fn the_ticket_is_one_persons_for_one_vendor_on_the_company_route() {
         ("ben-key", Some(good.as_str())),
         ("clerk-key", Some(good.as_str())),
     ] {
-        let res = post(
-            &db,
-            "/api/commands/portal.invoices",
-            key,
-            header,
-            json!({}),
-        )
-        .await;
+        let res = post(&db, "/api/commands/portal.invoices", key, header, json!({})).await;
         assert_eq!(
             res.status,
             StatusCode::FORBIDDEN,
             "{key} {header:?}: {}",
             res.body
         );
-        assert!(
-            res.body.to_string().find("INV-1").is_none(),
-            "{}",
-            res.body
-        );
+        assert!(res.body.to_string().find("INV-1").is_none(), "{}", res.body);
     }
     // The ticket means nothing on the portal's own route, which takes only
     // a vendor contact's session or a vendor's key.

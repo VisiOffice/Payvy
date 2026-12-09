@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::hash_key;
 
 /// The events that make up a vendor's portal activity.
-const ACTIVITY: [&str; 9] = [
+const ACTIVITY: [&str; 10] = [
     "vendor.contact_added",
     "vendor.contact_removed",
     "vendor.contact_access_changed",
@@ -25,6 +25,7 @@ const ACTIVITY: [&str; 9] = [
     "portal.signed_in",
     "portal.signed_out",
     "portal.uploaded",
+    "vendor.portal_previewed",
     "vendor_api_key.created",
     "vendor_api_key.revoked",
 ];

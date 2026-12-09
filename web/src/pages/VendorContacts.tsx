@@ -63,6 +63,7 @@ const ACTIVITY: Record<string, string> = {
   'vendor.contact_removed': 'removed a contact',
   'vendor.contact_access_changed': 'changed portal access',
   'vendor.portal_invited': 'sent a portal invitation',
+  'vendor.portal_previewed': 'viewed the portal as the vendor sees it',
   'portal.signed_in': 'signed in to the portal',
   'portal.signed_out': 'signed out of the portal',
   'portal.uploaded': 'uploaded an invoice',

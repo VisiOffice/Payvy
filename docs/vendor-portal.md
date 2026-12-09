@@ -433,6 +433,57 @@ check invoice and payment status without anyone signing in
   same transaction, naming the key by id and never the secret, and a revoke
   that changes nothing (already revoked) is an error.
 
+## Viewing a vendor's portal (preview)
+
+A person at the company can open a vendor's portal as the vendor sees it:
+**View vendor portal** on the vendor's page. It is for checking what a vendor
+will see before inviting anyone, and for looking at the same screen as a
+vendor who calls. It works when the vendor has no contacts and when the
+company's portal is off (the banner then says vendors can't see it yet).
+
+- **Nobody signs in as the vendor.** There is no portal session, no portal
+  cookie and no contact row, real or made up. The actor stays the person.
+  `vendor.portal_preview { vendor_id }` (person-only; anyone who can open
+  that vendor's page, so a Vendor owner previews only vendors they own, and
+  another company's vendor is not found) appends `vendor.portal_previewed`
+  on the vendor with the person and returns a ticket. The ticket is a signed
+  token for that person, that vendor and that company, good for 30 minutes;
+  it is not stored. A preview of the command itself returns no ticket.
+- **Reads go to the company's route.** The pages call
+  `POST /api/commands/portal.*` with the person's own session (or person
+  key) and the header `x-payvy-portal-preview: <vendor_id>:<ticket>`. The
+  portal's own routes (`/portal/api`, `/portal/auth`) still take only a
+  vendor contact's session or a vendor's key, and `/mcp` takes no preview.
+  The header means nothing on a company command, and an agent, an OAuth
+  connection or a ticket that is someone else's is refused.
+- **Read-only, by a list.** A preview runs only the commands in
+  `payvy_domain::commands::PORTAL_PREVIEW_COMMANDS`: `portal.whoami`,
+  `portal.invoices`, `portal.invoice`, `portal.messages`,
+  `portal.attachment`, `portal.uploads`, `portal.payments`, `portal.payment`,
+  `portal.payment_pdf`, `portal.payment_details`,
+  `portal.payment_details_form` and `portal.key_list`. Every other portal
+  command (reply, upload, payment details invite and submit, key create and
+  revoke, and any added later) answers `403` "Preview is read-only",
+  previewed or committed, in the dispatcher. A new portal read is not
+  previewable until it is added to the list, and a test fails until someone
+  decides. The app disables the same buttons; the server does not depend on
+  that.
+- **The same answers.** Each read goes through the same handler and the
+  same serializer as a contact's, scoped to `(company, vendor)` by
+  `portal::scope_for_preview` after `visible_vendor` is checked again in the
+  read's own transaction. Masked and sealed values stay masked; a preview
+  shows nothing a contact of that vendor would not get. Three answers
+  depend on who is signed in, and in a preview nobody is:
+  `portal.whoami` returns `contact: null` and
+  `preview: { portal_enabled }`; `portal.key_list` lists every key with
+  `yours: false`; `portal.messages` marks no message `yours`, including one
+  the previewing person wrote to the vendor.
+- **No trace of a vendor.** Reads in a preview append no event (no
+  `vendor_api_key.used`, nothing under a `vendor_contact:` or `vendor_key:`
+  actor) and touch no key's `last_used_at`, no session, no link and no
+  upload count. The only record is the `vendor.portal_previewed` event,
+  which shows in the vendor page's portal activity.
+
 ## Messages
 
 `portal.messages` is the conversation on one invoice of this vendor, oldest
