@@ -148,16 +148,14 @@ pub(super) async fn connect(
         None
     };
 
-    let previous = store::live_paying_connection(&mut cx.tx).await?;
+    // NACHA export sits beside the other paying banks (#242); only the same
+    // receiving bank again replaces its connection, as connecting always
+    // has for NACHA.
+    let previous =
+        store::live_paying_for_account(&mut cx.tx, "nacha", "production", destination_routing)
+            .await?;
     let detaches = match &previous {
-        Some(prev) => {
-            let (payees, cards) = store::connection_dependents(&mut cx.tx, prev.id).await?;
-            Some(json!({
-                "accepted_payees": payees,
-                "cards_on_file": cards,
-                "note": "retiring the previous connection stops those payees and cards from applying",
-            }))
-        }
+        Some(prev) => Some(bank::detaches(cx, prev).await?),
         None => None,
     };
 
@@ -175,10 +173,10 @@ pub(super) async fn connect(
         None => (None, None, None, None),
     };
 
-    let replaced = store::retire_paying_connection(&mut cx.tx, cx.now, &cx.actor.name).await?;
-    if let Some(old) = &previous {
-        bank::remove_webhook(cx, old).await;
-    }
+    let replaced = match &previous {
+        Some(old) => bank::retire_replaced(cx, old).await?,
+        None => json!(null),
+    };
 
     let account_name = format!(
         "{bank_name} (NACHA ••{})",
@@ -245,7 +243,9 @@ pub(super) async fn connect(
             "line_ending": orig.line_ending,
             "balanced": orig.balanced,
             "include_addenda": orig.include_addenda,
-            "replaced_previous": replaced,
+            "replaced_previous": !replaced.is_null(),
+            "replaced": replaced,
+            "is_default": c.is_default,
         }),
     )
     .await?;
@@ -254,6 +254,7 @@ pub(super) async fn connect(
         "connection": c,
         "nacha": orig,
         "how_payments_work": "Approved bills are exported into a standard 94-character NACHA .ach file for upload to your bank's commercial portal.",
+        "default": bank::default_note(&c),
     });
     if let Some(d) = detaches {
         out["detaches"] = d;
@@ -287,8 +288,8 @@ pub async fn recipient_create(
     let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
-    let c = bank::live(cx).await?;
-    super::provider::require(&c, super::provider::Capability::ExportFiles)?;
+    // The NACHA export connection, beside any other paying banks.
+    let c = bank::pick(cx, None, super::provider::Capability::ExportFiles).await?;
     let orig = store::nacha::get_originator(&mut cx.tx, c.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("NACHA connection {} missing originator row", c.id))?;
@@ -480,8 +481,8 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
         store::lock_bank(&mut cx.tx, cx.org).await?;
     }
 
-    let c = bank::live(cx).await?;
-    super::provider::require(&c, super::provider::Capability::ExportFiles)?;
+    // The NACHA export connection, beside any other paying banks.
+    let c = bank::pick(cx, None, super::provider::Capability::ExportFiles).await?;
     let orig = store::nacha::get_originator(&mut cx.tx, c.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("NACHA connection {} missing originator row", c.id))?;
@@ -516,9 +517,8 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
         bills::check_pay_step(cx, &progress).map_err(|e| bills::named_refusal(&bill, e))?;
         bills::check_multi_bill_bank_release(cx, &bill).await?;
 
-        let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
+        let payee = store::active_payee_on(&mut cx.tx, bill.vendor_id, c.id)
             .await?
-            .filter(|p| p.connection_id == c.id)
             .ok_or_else(|| {
                 CommandError::Conflict(format!(
                     "bill {} ({}): {} has no accepted NACHA bank details on {} yet",

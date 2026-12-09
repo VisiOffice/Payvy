@@ -23,14 +23,47 @@ Each bank connection is one provider (`commands/provider.rs`): `Provider` is bui
 | Replace token | `bank.replace_token` | ✓ | ✓ | | | |
 | Export files | `nacha.*` | | | | | ✓ |
 
-`bank.accounts` and `bank.transactions` answer from the paying bank when it can read (Airwallex),
-otherwise from a read-only connection beside it (Rho).
+`bank.accounts` and `bank.transactions` answer from a paying bank when one can read (Airwallex;
+the default first), otherwise from a read-only connection beside them (Rho).
 
 A command asks the connection for the capability it needs (`provider::require`). A bank without
 it gets the same error from that one place: "<what> is not supported by <bank>.", followed by
 what to do instead where there is something (pay elsewhere, export a NACHA batch, add NACHA bank
 details). Setting up payees answers `invalid`, everything else `conflict`. Rho is read-only
-(`Provider::read_only`): it sits beside the paying bank and never replaces it.
+(`Provider::read_only`): it sits beside the paying banks and never replaces one.
+
+### Several paying banks (#242)
+
+A company may connect several paying banks at once, say Mercury for domestic ACH and Airwallex
+beside it (`bank_connections.is_default`, `vendors.preferred_connection_id`, migration 0086).
+
+- **Connecting adds.** A new paying connection (Mercury, Airwallex, NACHA, Ramp) is added beside
+  the live ones; the first becomes the **default** (`bank.set_default`, person-only Admin, changes
+  it). Only connecting the *same* account again (same provider, environment and account) replaces
+  its connection, with today's rules: refused towards `bank.replace_token` unless `replace: true`,
+  and only that connection's payees and cards stop applying. A Ramp grant replaces the live Ramp
+  connection. Rho stays one read-only connection per provider.
+- **A command that needs a capability** names a connection (`connection_id`) or gets the default
+  when it can, else the oldest that can (`bank::pick`); with none that can, the default's own
+  "not supported by <bank>" refusal, exactly as with one bank. A row that belongs to a connection
+  (a payee proposal, an invitation, held portal details, a card) is checked against *its*
+  connection still being live, never against "the" live one.
+- **Payees are per bank.** A vendor has at most one accepted payee per connection
+  (`vendor_payees_one_active_per_connection`); accepting one supersedes only that bank's payee.
+  The two-person rule and the change email apply per payee, as before.
+- **Which bank pays.** Each vendor may have a **preferred bank** (`vendor.set_preferred_bank`,
+  person-only, Payment releaser: it steers where money goes, like accepting a payee). A release
+  pays through the preferred bank when the vendor has an accepted payee there, else the default
+  when it has one there, else any paying bank that has one. The preview shows it (`pays_through`)
+  and every bank the vendor can be paid through (`bank_choices`); `connection_id` overrides it,
+  and the payment records its connection. **Auto-pay never switches banks**: it uses the
+  preferred bank, then the default, and when the vendor's only payee is elsewhere the bill waits
+  for a person with that reason (`Facts::auto_pay_bank`).
+- **Disconnecting** a bank (`bank.disconnect { connection_id }`) stops new payments through it
+  and only its own payees and cards; vendors that preferred it go back to the default. Payments
+  already sent are still followed through their own connection. When the default is
+  disconnected and exactly one paying bank is left, that one becomes the default; with several
+  left, there is no default until a person chooses one (auto-pay then uses only preferred banks).
 
 Where a command does something different per bank, it matches on `Provider` naming every variant,
 never `_`. Adding a bank is therefore: a variant in `Provider` with its name,
@@ -127,10 +160,12 @@ if a hosted plan lapses (only creating a new batch requires an active payments p
    Mercury can't change a Custom token's scopes after it's made: make a new token — and swap it in
    with `bank.replace_token` (Settings → Bank → Replace token…), which reseals the new token on the
    same connection, so accepted payees and cards on file keep applying. The new token must reach the
-   same account the connection pays from; for a different account, `bank.connect` is the way, and
-   connecting again for the same account is refused towards `bank.replace_token` unless
-   `replace: true` says a clean start is really wanted (the preview counts the payees and cards
-   that would stop applying). It also lowers
+   same account the connection pays from; a different account is connected with `bank.connect`
+   and is added beside the others (see "Several paying banks"). Connecting again for the same
+   account is refused towards `bank.replace_token` unless `replace: true` says a clean start is
+   really wanted (the result counts that connection's payees and cards that stop applying; other
+   banks' are untouched). With several connections of one bank, `bank.replace_token` takes
+   `connection_id`. Mercury also lowers
    a token's permissions to what it has used in the last 45 days and deletes one unused for 45 days.
 
    For direct mode, set `PAYVY_OUTBOUND_IP` to the public address this server calls Mercury from
@@ -150,7 +185,9 @@ if a hosted plan lapses (only creating a new batch requires an active payments p
 
 Payvy doesn't store bank account numbers. Each vendor is linked to a **recipient you already set
 up in Mercury**, and Payvy keeps only that recipient's id, the method, and what people see: the
-last four digits, or the check's city.
+last four digits, or the check's city. With several paying banks a vendor has one accepted payee
+per bank: `vendor.propose_payee` and `bank.recipients` take `connection_id` (default: the default
+bank), and `vendor.get` groups payees by bank (`banks`) with the vendor's preferred bank.
 
 ```
 bank.recipients     { "search": "king" }
@@ -205,7 +242,10 @@ vendor.accept_payee         { "proposal_id": "…" }
 ```
 
 The checker skips invitations whose delivery is uncertain and ones on a
-replaced bank connection; both need a person. When Mercury reports completion and the recipient is
+disconnected or replaced bank connection; both need a person. An invitation
+belongs to its own connection: with several paying banks, `vendor.invite_payee`
+takes `connection_id` (default: the default bank when it invites, else a
+Mercury one). When Mercury reports completion and the recipient is
 active with the requested method, refresh creates one payee proposal. Review
 and accept it in **Waiting on you** before it can be used to pay. (An invitation a vendor contact
 started in the vendor portal is accepted at once as that contact, unless the company requires a
@@ -278,8 +318,11 @@ On an Airwallex connection the same command takes Airwallex's own fields; see
 ## Paying
 
 `bill.release` previews the payment (bank, account, recipient, last four, method, amount) and
-commits with the confirm token. Once a bank is connected, a bill can't be released without an
-accepted payee, unless the release says `"pay_elsewhere": true` (then `bill.mark_paid` records it
+commits with the confirm token. With several paying banks the preview names the bank that pays
+(`pays_through`: the vendor's preferred bank, else the default, else any bank holding its accepted
+payee) and the others it could go through (`bank_choices`); `connection_id` chooses another, and
+the payment records its connection. Once a bank is connected, a bill can't be released without an
+accepted payee at the chosen bank, unless the release says `"pay_elsewhere": true` (then `bill.mark_paid` records it
 when it's paid some other way).
 
 The payment checker asks the bank about every open payment each minute (`payment.refresh` runs
@@ -341,10 +384,12 @@ the event `bill.auto_released`. The authority is the workflow a person accepted,
 run `bill.auto_pay` to pay a ready bill now; it pays nothing a person hasn't set to pay
 automatically. It needs:
 
-- a live Mercury connection (with Rho only, or no bank, the bill waits to be paid elsewhere and
-  marked paid, as before), and
-- an accepted payee for the vendor at that connection (without one the bill waits; nothing is
-  sent).
+- a live paying bank that can pay (with Rho only, or no bank, the bill waits to be paid elsewhere
+  and marked paid, as before), and
+- an accepted payee for the vendor at the vendor's preferred bank, else at the default bank
+  (without one the bill waits; nothing is sent). Auto-pay never switches to another bank on its
+  own: when the vendor's only accepted payee is at some other bank, the pay step waits for a
+  person (`awaiting_release`) with that reason, and the person chooses the bank on release.
 
 In `request` mode the payment still waits for a Mercury admin's approval.
 
@@ -422,7 +467,12 @@ index, `bill.get`, lists, the ledger hook and remittance choices read
 members unchanged. What is new is that several rows can share one
 instruction to the bank: the group carries the connection, payee,
 vendor, total, method, **one idempotency key**, and the bank's request
-and transaction ids. A member row's status never differs from its
+and transaction ids. A group goes through **one bank**: it is chosen once
+for the group (the person's `connection_id`, else the vendor's preferred
+bank, else the default, else any bank holding the vendor's payee), every
+bill must be payable there, and a bill that would go elsewhere is refused
+by name rather than split into a second payment (a group is one vendor,
+so in practice its bills always share a bank). A member row's status never differs from its
 group's (`payments::submit_group` / `apply_group` update them in one
 transaction), a member's `amount_cents` is its bill's payable amount,
 and the members sum to the group's total. A member's own key is derived
@@ -494,7 +544,7 @@ payment for double, which the repeat-amount refusal never sees.
 ## Rho: read-only visibility
 
 Rho's API (v1) only reads: accounts and transactions. So a Rho connection
-coexists with the paying bank — it never replaces it, holds no payees, and
+coexists with the paying banks — it never replaces one, holds no payees, and
 cannot pay. It answers "what's in the bank, and what moved":
 
 1. In Rho, create an API Access Token (Settings → API → Access Tokens) with
@@ -509,8 +559,9 @@ cannot pay. It answers "what's in the bank, and what moved":
    limit). Amounts come from Rho as integer minor units, unchanged.
 4. `bill.release` with only Rho connected behaves as with no paying bank:
    Payvy won't send the payment — pay it another way, then `bill.mark_paid`.
-   `bank.disconnect` with `"provider": "rho"` removes just Rho; the default
-   removes the paying bank.
+   `bank.disconnect` with `"provider": "rho"` removes just Rho; without it,
+   `connection_id` names the paying bank to remove (the only one, when there
+   is one).
 
 Rho tokens expire after 45 days unused (a year at most). When one lapses,
 reads fail with a clear "Rho refused this token" and a person reconnects.
@@ -532,7 +583,9 @@ Payvy never holds the money; it creates a transfer through Airwallex's API and w
 2. A person connects it (`bank.connect` is person-only):
    `bank.connect { "provider": "airwallex", "client_id": "…", "api_key": "…",
    "environment": "production" | "sandbox", "account_id": "…" }`. `account_id` is only for a key
-   that reaches several accounts: Payvy acts as that account (`x-login-as`).
+   that reaches several accounts: Payvy acts as that account (`x-login-as`). Airwallex is added
+   beside any other paying bank (Mercury stays as it was); connecting the same Airwallex account
+   again needs `replace: true`.
 3. Payvy logs in and reads the balances (refused with the list of scopes if that fails), then
    probes financial transactions and beneficiaries and records what the key can do on the
    connection (`airwallex_connections`). Creating a transfer can't be probed without making one,
@@ -545,7 +598,7 @@ Payvy never holds the money; it creates a transfer through Airwallex's API and w
    connection, like Mercury's token. They never appear in a result, event, error or log; Payvy
    keeps Airwallex's 30-minute bearer token in memory only, one login per connection.
 5. `bank.replace_token { "client_id": "…", "api_key": "…" }` swaps the key on the same
-   connection: payees stay, the read abilities are probed again, and transfers and creating
+   connection (with several Airwallex connections, name it with `connection_id`): payees stay, the read abilities are probed again, and transfers and creating
    beneficiaries go back to `unknown`.
 
 `PAYVY_AIRWALLEX_SANDBOX_URL` points sandbox connections at a local fake (debug builds only, an

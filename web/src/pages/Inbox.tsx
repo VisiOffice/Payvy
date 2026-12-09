@@ -288,6 +288,7 @@ export function Inbox() {
               <VStack gap={3}>
                 <Text weight="semibold">{n.title}</Text>
                 <MetadataList>
+                  {n.bank && <MetadataListItem label="Bank">{n.bank}</MetadataListItem>}
                   <MetadataListItem label="Was">{n.previous_last_four ? `••${n.previous_last_four}` : 'No bank account'}</MetadataListItem>
                   <MetadataListItem label="Now">{n.new_last_four ? `••${n.new_last_four}` : 'Bank details'}</MetadataListItem>
                   <MetadataListItem label="Changed">{date(n.changed_at)} in the vendor portal</MetadataListItem>
@@ -566,6 +567,7 @@ function PayeeCard({
           <MetadataListItem label="New">
             {p.recipient_name} · {METHOD[p.method] ?? p.method} · {p.destination}
           </MetadataListItem>
+          {change.bank && <MetadataListItem label="Bank">{change.bank.account_name}</MetadataListItem>}
           <MetadataListItem label="Now">
             {cur ? `${cur.recipient_name} · ${METHOD[cur.method] ?? cur.method} · ${cur.destination}${change.current_is_current_connection ? '' : ' (previous connection)'}` : 'Not set'}
           </MetadataListItem>

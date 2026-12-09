@@ -409,7 +409,7 @@ async fn activation_previews_replacement_rechecks_funding_and_blocks_sends() {
     };
     let fake = Fake::start().await;
     db.state = db.state.clone().with_bank(fake.bank());
-    // Existing Mercury and read-only Rho remain until confirmed activation.
+    // Existing Mercury and read-only Rho stay: Ramp is added beside them (#242).
     let old = Uuid::new_v4();
     let rho = Uuid::new_v4();
     let mut tx = db
@@ -440,23 +440,8 @@ async fn activation_previews_replacement_rechecks_funding_and_blocks_sends() {
     tx.commit().await.unwrap();
     let stage = ready(&db).await;
     let input = activation(&stage);
-    assert_eq!(input["replacing_connection_id"], old.to_string());
-    let mut missing = input.clone();
-    missing
-        .as_object_mut()
-        .unwrap()
-        .remove("replacing_connection_id");
-    assert!(
-        commands::run(
-            &db.state,
-            &person("robert"),
-            "bank.activate",
-            missing,
-            Mode::Preview
-        )
-        .await
-        .is_err()
-    );
+    // Ramp replaces only a live Ramp connection, never the Mercury beside it.
+    assert_eq!(input["replacing_connection_id"], Value::Null);
     assert!(
         commit(&db.state, &person("robert"), "bank.activate", input.clone())
             .await
@@ -502,7 +487,7 @@ async fn activation_previews_replacement_rechecks_funding_and_blocks_sends() {
     );
     fake.data.lock().unwrap().funding_changed = false;
     let mut wrong = input.clone();
-    wrong["replacing_connection_id"] = Value::Null;
+    wrong["replacing_connection_id"] = json!(old);
     assert!(
         commands::run(
             &db.state,
@@ -539,8 +524,18 @@ async fn activation_previews_replacement_rechecks_funding_and_blocks_sends() {
         .unwrap();
     assert_eq!(
         current["result"]["connections"].as_array().unwrap().len(),
-        2
+        3
     );
+    // Mercury stays the default; with it gone, Ramp is the only paying bank.
+    assert_eq!(current["result"]["connection"]["id"], old.to_string());
+    commit(
+        &db.state,
+        &person("robert"),
+        "bank.disconnect",
+        json!({"connection_id":old}),
+    )
+    .await
+    .unwrap();
     let v = vendor(&db.state, &agent("bot"), "Supply Co").await;
     set_workflow(
         &db.state,
@@ -730,8 +725,8 @@ async fn renewal_preserves_refresh_deadline_and_preview_never_exchanges() {
 }
 
 #[tokio::test]
-async fn activation_cleans_up_mercury_webhook_and_polling_retains_old_payments() {
-    // Cleanup failure must not undo a valid activation or lose monitoring.
+async fn activation_leaves_mercury_its_webhook_and_its_payments_working() {
+    // Ramp is added beside Mercury (#242): nothing of Mercury's is cleaned up.
     for fail_cleanup in [false, true] {
         let Some(mut db) = TestDb::new().await else {
             return;
@@ -855,14 +850,14 @@ async fn activation_cleans_up_mercury_webhook_and_polling_retains_old_payments()
         )
         .await
         .unwrap();
-        assert_eq!(fake.data.lock().unwrap().webhook_deletes, 1);
+        assert_eq!(fake.data.lock().unwrap().webhook_deletes, 0);
         let mut tx = db.state.store.begin(org).await.unwrap();
-        let retired = payvy_store::get_connection(&mut tx, old)
+        let kept = payvy_store::get_connection(&mut tx, old)
             .await
             .unwrap()
             .unwrap();
-        assert!(retired.retired_at.is_some());
-        assert_eq!(retired.token_sealed, sealed);
+        assert!(kept.retired_at.is_none());
+        assert_eq!(kept.token_sealed, sealed);
         tx.rollback().await.unwrap();
         *db.clock.lock().unwrap() += chrono::Duration::minutes(3);
         assert_eq!(

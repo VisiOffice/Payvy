@@ -370,6 +370,11 @@ pub struct Facts<'a> {
     /// chosen for it. Even an automatic pay step then waits for a
     /// person with this reason; it is never paid by transfer either.
     pub card_conflict: Option<String>,
+    /// The vendor's accepted payee is only at a bank auto-pay may not use
+    /// (#242: auto-pay pays through the vendor's preferred bank, else the
+    /// default, and never switches to another). Even an automatic pay step
+    /// then waits for a person, with this reason.
+    pub auto_pay_bank: Option<String>,
     /// Part of this bill is disputed (open, or closed as written off or
     /// credited): it never pays automatically, whatever the pay step
     /// says. The reason names the dispute.
@@ -801,6 +806,12 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 reason: facts.disputed.clone(),
                             }
                         }
+                        Release::Auto if facts.auto_pay_bank.is_some() => {
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: facts.auto_pay_bank.clone(),
+                            }
+                        }
                         Release::Auto if !facts.auto_pay_limit.allows(facts.payable_cents) => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
@@ -865,6 +876,7 @@ mod tests {
             payable_by_override: false,
             declared_paid_outside: None,
             card_conflict: None,
+            auto_pay_bank: None,
             disputed: None,
             credited: None,
             customer_funded: None,
@@ -943,6 +955,19 @@ mod tests {
             Status::AwaitingRelease {
                 by: vec![],
                 reason: None
+            }
+        );
+        // The vendor's payee is only at a bank auto-pay may not use: a
+        // person releases it, told why (#242).
+        let elsewhere = Facts {
+            auto_pay_bank: Some("payee only at Airwallex".into()),
+            ..facts(10_000, &[], &signals, 8)
+        };
+        assert_eq!(
+            evaluate(&quarry(), &elsewhere).status,
+            Status::AwaitingRelease {
+                by: vec![],
+                reason: Some("payee only at Airwallex".into())
             }
         );
     }
@@ -1150,6 +1175,7 @@ mod tests {
                 payable_by_override: false,
                 declared_paid_outside: None,
                 card_conflict: None,
+                auto_pay_bank: None,
                 disputed: None,
                 credited: None,
                 customer_funded: None,

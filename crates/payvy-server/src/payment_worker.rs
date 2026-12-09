@@ -249,14 +249,19 @@ pub async fn sync_cards(state: &AppState) -> anyhow::Result<usize> {
     let mut paid = 0;
     for org in state.store.org_ids().await? {
         let mut tx = state.store.begin(org).await?;
-        let any = match store::live_paying_connection(&mut tx).await? {
-            Some(c) if Provider::of(&c).is_ok_and(|p| p.can(Capability::Cards)) => {
-                !store::cards::vendor_cards_at(&mut tx, c.id)
+        // Any live paying connection that holds cards with a card on
+        // file (#242): card.sync reads each against its own cards.
+        let mut any = false;
+        for c in store::live_paying_connections(&mut tx).await? {
+            if Provider::of(&c).is_ok_and(|p| p.can(Capability::Cards))
+                && !store::cards::vendor_cards_at(&mut tx, c.id)
                     .await?
                     .is_empty()
+            {
+                any = true;
+                break;
             }
-            _ => false,
-        };
+        }
         tx.rollback().await?;
         if !any {
             continue;

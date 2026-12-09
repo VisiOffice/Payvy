@@ -586,6 +586,7 @@ where
         "nacha.payment_return" => Box::pin(nacha::payment_return(cx, parse(input)?)),
         "nacha.batch_cancel" => Box::pin(nacha::batch_cancel(cx, parse(input)?)),
         "vendor.accept_payee" => Box::pin(bank::decide_payee(cx, parse(input)?, true)),
+        "vendor.set_preferred_bank" => Box::pin(vendors::set_preferred_bank(cx, parse(input)?)),
         "vendor.decline_payee" => Box::pin(bank::decide_payee(cx, parse(input)?, false)),
         "auto_pay.limits" => Box::pin(auto_pay::limits(cx, parse(input)?)),
         "auto_pay.lower_limit" => Box::pin(auto_pay::set(cx, parse(input)?, auto_pay::Way::Lower)),
@@ -630,6 +631,7 @@ where
         }
         "bank.get" => Box::pin(bank::get(cx)),
         "bank.disconnect" => Box::pin(bank::disconnect(cx, parse(input)?)),
+        "bank.set_default" => Box::pin(bank::set_default(cx, parse(input)?)),
         "bank.recipients" => Box::pin(bank::recipients(cx, parse(input)?)),
         "bank.recipient_form" => {
             Box::pin(airwallex_beneficiaries::recipient_form(cx, parse(input)?))

@@ -2745,12 +2745,15 @@ pub struct BankConnection {
     pub webhook_id: Option<String>,
     #[serde(skip)]
     pub webhook_secret_sealed: Option<Vec<u8>>,
+    /// The company's default paying bank (at most one, always live and
+    /// paying): what pays a vendor with no preferred bank.
+    pub is_default: bool,
 }
 
 macro_rules! connection_cols {
     () => {
         "id, provider, environment, mode, account_id, account_name, token_sealed, created_at, created_by, retired_at,
-         webhook_id, webhook_secret_sealed"
+         webhook_id, webhook_secret_sealed, is_default"
     };
 }
 
@@ -2768,6 +2771,7 @@ fn connection(r: &PgRow) -> BankConnection {
         retired_at: r.get("retired_at"),
         webhook_id: r.get("webhook_id"),
         webhook_secret_sealed: r.get("webhook_secret_sealed"),
+        is_default: r.get("is_default"),
     }
 }
 
@@ -2859,17 +2863,110 @@ pub struct NewConnection<'a> {
     pub created_by: &'a str,
 }
 
-/// The live paying connection (Mercury), if any. Read-only connections
-/// (Rho) never pay, so they don't count here.
-pub async fn live_paying_connection(tx: &mut Tx) -> anyhow::Result<Option<BankConnection>> {
+/// Every live paying connection (anything but read-only), the default
+/// first, then oldest first. A company may have several (#242).
+pub async fn live_paying_connections(tx: &mut Tx) -> anyhow::Result<Vec<BankConnection>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM bank_connections WHERE retired_at IS NULL AND mode <> 'read_only'
+          ORDER BY is_default DESC, created_at, id"
+    ))
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(connection).collect())
+}
+
+/// The company's default paying connection, if it has one.
+pub async fn default_paying_connection(tx: &mut Tx) -> anyhow::Result<Option<BankConnection>> {
     let row = sqlx::query(concat!(
         "SELECT ",
         connection_cols!(),
-        " FROM bank_connections WHERE retired_at IS NULL AND mode <> 'read_only'"
+        " FROM bank_connections WHERE is_default"
     ))
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.as_ref().map(connection))
+}
+
+/// A live paying connection by id; None when it is retired, read-only or
+/// unknown.
+pub async fn live_paying_connection_by_id(
+    tx: &mut Tx,
+    id: Uuid,
+) -> anyhow::Result<Option<BankConnection>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM bank_connections WHERE id = $1 AND retired_at IS NULL AND mode <> 'read_only'"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(connection))
+}
+
+/// The live paying connection to this very account, if any: connecting it
+/// again replaces that row rather than adding a second.
+pub async fn live_paying_for_account(
+    tx: &mut Tx,
+    provider: &str,
+    environment: &str,
+    account_id: &str,
+) -> anyhow::Result<Option<BankConnection>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM bank_connections WHERE retired_at IS NULL AND mode <> 'read_only'
+            AND provider = $1 AND environment = $2 AND account_id = $3"
+    ))
+    .bind(provider)
+    .bind(environment)
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(connection))
+}
+
+/// The live paying connection of one provider, oldest first (Ramp keeps
+/// one: a new grant replaces it).
+pub async fn live_paying_of_provider(
+    tx: &mut Tx,
+    provider: &str,
+) -> anyhow::Result<Option<BankConnection>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM bank_connections WHERE retired_at IS NULL AND mode <> 'read_only' AND provider = $1
+          ORDER BY created_at, id LIMIT 1"
+    ))
+    .bind(provider)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(connection))
+}
+
+/// Makes `id` (a live paying connection) the company's default. False when
+/// it already is, or isn't live and paying.
+pub async fn set_default_connection(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
+    let target: Option<bool> = sqlx::query_scalar(
+        "SELECT is_default FROM bank_connections
+          WHERE id = $1 AND retired_at IS NULL AND mode <> 'read_only' FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if target != Some(false) {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE bank_connections SET is_default = false WHERE is_default")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE bank_connections SET is_default = true WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(true)
 }
 
 /// Every live connection, paying and read-only, oldest first.
@@ -2912,38 +3009,42 @@ pub async fn get_connection(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Bank
     Ok(row.as_ref().map(connection))
 }
 
-/// Retires the live paying connection, if any. True if there was one.
-pub async fn retire_paying_connection(
-    tx: &mut Tx,
-    at: DateTime<Utc>,
-    by: &str,
-) -> anyhow::Result<bool> {
-    let done = sqlx::query(
-        "UPDATE bank_connections SET retired_at = $1, retired_by = $2 WHERE retired_at IS NULL AND mode <> 'read_only'",
-    )
-    .bind(at)
-    .bind(by)
-    .execute(&mut **tx)
-    .await?;
-    Ok(done.rows_affected() > 0)
-}
-
-/// Retires one live connection by id, if it is still live.
+/// Retires one live connection by id, if it is still live. It stops being
+/// the default, and vendors that preferred it go back to the default.
 pub async fn retire_connection_by_id(
     tx: &mut Tx,
     id: Uuid,
     at: DateTime<Utc>,
     by: &str,
 ) -> anyhow::Result<bool> {
+    Ok(retire_connection(tx, id, at, by).await?.0)
+}
+
+/// [`retire_connection_by_id`], also returning the vendors whose preferred
+/// bank it was (now cleared).
+pub async fn retire_connection(
+    tx: &mut Tx,
+    id: Uuid,
+    at: DateTime<Utc>,
+    by: &str,
+) -> anyhow::Result<(bool, Vec<Uuid>)> {
     let done = sqlx::query(
-        "UPDATE bank_connections SET retired_at = $1, retired_by = $2 WHERE retired_at IS NULL AND id = $3",
+        "UPDATE bank_connections SET retired_at = $1, retired_by = $2, is_default = false
+          WHERE retired_at IS NULL AND id = $3",
     )
     .bind(at)
     .bind(by)
     .bind(id)
     .execute(&mut **tx)
     .await?;
-    Ok(done.rows_affected() > 0)
+    let cleared: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE vendors SET preferred_connection_id = NULL
+          WHERE preferred_connection_id = $1 RETURNING id",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok((done.rows_affected() > 0, cleared))
 }
 
 pub async fn insert_connection(
@@ -2953,8 +3054,10 @@ pub async fn insert_connection(
 ) -> anyhow::Result<BankConnection> {
     let row = sqlx::query(concat!(
         "INSERT INTO bank_connections (id, org_id, provider, environment, mode, account_id, account_name,
-                                       token_sealed, created_at, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
+                                       token_sealed, created_at, created_by, is_default)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                 $5 <> 'read_only' AND NOT EXISTS (SELECT FROM bank_connections WHERE is_default))
+         RETURNING ",
         connection_cols!()
     ))
     .bind(new.id)
@@ -3100,19 +3203,77 @@ pub async fn vendor_payees(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Vec<P
     Ok(rows.iter().map(payee).collect())
 }
 
-pub async fn active_payee(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Option<Payee>> {
+/// The vendor's accepted payee on one connection.
+pub async fn active_payee_on(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+    connection_id: Uuid,
+) -> anyhow::Result<Option<Payee>> {
     let row = sqlx::query(concat!(
         "SELECT ",
         payee_cols!(),
-        " FROM vendor_payees WHERE vendor_id = $1 AND status = 'active'"
+        " FROM vendor_payees WHERE vendor_id = $1 AND connection_id = $2 AND status = 'active'"
     ))
     .bind(vendor_id)
+    .bind(connection_id)
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.as_ref().map(payee))
 }
 
-/// Accepts (superseding the vendor's active payee) or declines a proposal.
+/// The vendor's accepted payees on live paying connections, one per
+/// connection: the default bank's first, then by connection age. A payee
+/// on a retired connection no longer applies and is left out.
+pub async fn active_payees(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Vec<Payee>> {
+    let rows = sqlx::query(
+        "SELECT p.id, p.vendor_id, p.connection_id, p.recipient_id, p.recipient_name, p.instrument_id,
+                p.instrument_fingerprint, p.destination_fingerprint, p.method, p.destination, p.status,
+                p.reason, p.proposed_by, p.originated_by, p.decided_by, p.decided_at, p.created_at
+           FROM vendor_payees p
+           JOIN bank_connections c ON c.id = p.connection_id
+                AND c.retired_at IS NULL AND c.mode <> 'read_only'
+          WHERE p.vendor_id = $1 AND p.status = 'active'
+          ORDER BY c.is_default DESC, c.created_at, c.id",
+    )
+    .bind(vendor_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(payee).collect())
+}
+
+/// The bank this vendor prefers to be paid through, if set.
+pub async fn vendor_preferred_connection(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT preferred_connection_id FROM vendors WHERE id = $1",
+    )
+    .bind(vendor_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten())
+}
+
+/// Sets or clears the vendor's preferred bank. False when nothing changed.
+pub async fn set_vendor_preferred_connection(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+    connection_id: Option<Uuid>,
+) -> anyhow::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE vendors SET preferred_connection_id = $2
+          WHERE id = $1 AND preferred_connection_id IS DISTINCT FROM $2",
+    )
+    .bind(vendor_id)
+    .bind(connection_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Accepts (superseding the vendor's active payee on the same connection,
+/// and only there) or declines a proposal.
 pub async fn decide_payee(
     tx: &mut Tx,
     id: Uuid,
@@ -3123,9 +3284,12 @@ pub async fn decide_payee(
 ) -> anyhow::Result<()> {
     if accept {
         sqlx::query(
-            "UPDATE vendor_payees SET status = 'superseded' WHERE vendor_id = $1 AND status = 'active'",
+            "UPDATE vendor_payees SET status = 'superseded'
+              WHERE vendor_id = $1 AND status = 'active'
+                AND connection_id = (SELECT connection_id FROM vendor_payees WHERE id = $2)",
         )
         .bind(vendor_id)
+        .bind(id)
         .execute(&mut **tx)
         .await?;
     }

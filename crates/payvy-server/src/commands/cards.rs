@@ -33,10 +33,10 @@ pub(super) const MATCHER: &str = "bank";
 /// linking it says otherwise.
 const DEFAULT_LOOKBACK_DAYS: i64 = 30;
 
+/// The paying bank that holds cards: the default when it can, else the
+/// first that can (#242). A card on file keeps its own connection.
 async fn mercury_connection(cx: &mut Cx<'_>) -> Result<BankConnection, CommandError> {
-    let c = bank::live(cx).await?;
-    super::provider::require(&c, Capability::Cards)?;
-    Ok(c)
+    bank::pick(cx, None, Capability::Cards).await
 }
 
 fn card_error(e: BankError) -> CommandError {
@@ -96,18 +96,24 @@ pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Va
     Ok(v)
 }
 
-/// The vendor's active cards at the live paying connection.
+/// The vendor's active cards on live paying connections. Each card stays
+/// tied to the connection that issued or linked it (#242).
 async fn live_cards(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Vec<VendorCard>, CommandError> {
     if let Some(f) = &cx.bill_inputs {
         return Ok(f.cards.get(&vendor_id).cloned().unwrap_or_default());
     }
-    let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
+    let live: Vec<Uuid> = store::live_paying_connections(&mut cx.tx)
+        .await?
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    if live.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let all = cards::active_vendor_cards(&mut cx.tx, vendor_id).await?;
     Ok(all
         .into_iter()
-        .filter(|k| k.connection_id == c.id)
+        .filter(|k| live.contains(&k.connection_id))
         .collect())
 }
 
@@ -400,10 +406,9 @@ async fn link_known(
             "Card issuance is uncertain. Select the issued card in Mercury and recover it with issue_attempt_id {id}."
         )));
     }
-    if store::live_paying_connection(&mut cx.tx)
+    if store::live_paying_connection_by_id(&mut cx.tx, c.id)
         .await?
-        .map(|x| x.id)
-        != Some(c.id)
+        .is_none()
     {
         return Err(CommandError::Conflict(
             "the bank connection changed meanwhile; try again".into(),
@@ -533,9 +538,11 @@ async fn link_known(
             "this site scope would change the payment route of a released, unpaid bill".into(),
         ));
     }
-    let payee = store::active_payee(&mut cx.tx, vendor.id)
+    // A card on file is used before any bank transfer, whichever bank.
+    let payee = store::active_payees(&mut cx.tx, vendor.id)
         .await?
-        .filter(|p| p.connection_id == c.id);
+        .into_iter()
+        .next();
     cx.emit(
         "vendor.card_linked",
         vendor.id,
@@ -806,47 +813,66 @@ struct Feed {
     limits: HashMap<Uuid, Result<payvy_pay::mercury_cards::SpendLimit, BankError>>,
 }
 
+/// One feed per live paying connection that holds cards (#242), each
+/// with only its own cards; `only` keeps the one card.
+async fn fetch_feeds(
+    cx: &mut Cx<'_>,
+    only: Option<Uuid>,
+    observe_limits: bool,
+) -> Result<Vec<Feed>, CommandError> {
+    let mut feeds = Vec::new();
+    for c in store::live_paying_connections(&mut cx.tx).await? {
+        if !Provider::of(&c).is_ok_and(|p| p.can(Capability::Cards)) {
+            continue;
+        }
+        let links: Vec<_> = cards::vendor_cards_at(&mut cx.tx, c.id)
+            .await?
+            .into_iter()
+            .filter(|k| only.is_none_or(|id| k.id == id))
+            .collect();
+        if only.is_some() && links.is_empty() {
+            continue;
+        }
+        let mut feed = Feed {
+            connection: c.id,
+            links: links.iter().map(|k| k.id).collect(),
+            transactions: Vec::new(),
+            versions: HashMap::new(),
+            limits: HashMap::new(),
+        };
+        if let Some(since) = links.iter().map(|k| k.charges_from).min() {
+            let start = cx.start_of_day(since)?;
+            let bank = bank::mercury(cx, &c, Capability::Cards)?;
+            let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
+            feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?;
+            // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
+            feed.transactions = bank
+                .card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
+                .await?;
+            for k in links
+                .iter()
+                .filter(|k| observe_limits && k.funding == "per_bill")
+            {
+                feed.limits
+                    .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
+            }
+        }
+        feeds.push(feed);
+    }
+    Ok(feeds)
+}
+
+/// The feed of the connection holding card `only` (or of the first card
+/// bank, without one).
 async fn fetch_feed(
     cx: &mut Cx<'_>,
     only: Option<Uuid>,
     observe_limits: bool,
 ) -> Result<Option<Feed>, CommandError> {
-    let Some(c) = store::live_paying_connection(&mut cx.tx)
-        .await?
-        .filter(|c| Provider::of(c).is_ok_and(|p| p.can(Capability::Cards)))
-    else {
-        return Ok(None);
-    };
-    let links: Vec<_> = cards::vendor_cards_at(&mut cx.tx, c.id)
+    Ok(fetch_feeds(cx, only, observe_limits)
         .await?
         .into_iter()
-        .filter(|k| only.is_none_or(|id| k.id == id))
-        .collect();
-    let mut feed = Feed {
-        connection: c.id,
-        links: links.iter().map(|k| k.id).collect(),
-        transactions: Vec::new(),
-        versions: HashMap::new(),
-        limits: HashMap::new(),
-    };
-    if let Some(since) = links.iter().map(|k| k.charges_from).min() {
-        let start = cx.start_of_day(since)?;
-        let bank = bank::mercury(cx, &c, Capability::Cards)?;
-        let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
-        feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?;
-        // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
-        feed.transactions = bank
-            .card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
-            .await?;
-        for k in links
-            .iter()
-            .filter(|k| observe_limits && k.funding == "per_bill")
-        {
-            feed.limits
-                .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
-        }
-    }
-    Ok(Some(feed))
+        .next())
 }
 
 /// A funded release already holds the payment lock and will read the limit
@@ -861,24 +887,50 @@ pub(super) async fn refresh_for_release(cx: &mut Cx<'_>, id: Uuid) -> Result<(),
     Ok(())
 }
 
+/// Reads charges on every live connection that holds cards, each against
+/// its own cards, and adds up what was found.
 async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandError> {
-    let Some(feed) = fetch_feed(cx, only, true).await? else {
-        return Ok(json!({ "cards": 0, "note": "no Mercury connection" }));
-    };
-    if feed.links.is_empty() {
-        return Ok(json!({ "cards": 0 }));
+    let feeds: Vec<Feed> = fetch_feeds(cx, only, true)
+        .await?
+        .into_iter()
+        .filter(|f| !f.links.is_empty())
+        .collect();
+    if feeds.is_empty() {
+        return Ok(if only.is_none() && !any_card_bank(cx).await? {
+            json!({ "cards": 0, "note": "no Mercury connection" })
+        } else {
+            json!({ "cards": 0 })
+        });
     }
     cards::funding::lock_payments_if_funded(&mut cx.tx, cx.org).await?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
-    record_feed(cx, feed).await
+    let mut total =
+        json!({ "cards": 0, "charges_seen": 0, "recorded": 0, "matched": 0, "paid": 0 });
+    for feed in feeds {
+        let one = record_feed(cx, feed).await?;
+        for key in ["cards", "charges_seen", "recorded", "matched", "paid"] {
+            total[key] = json!(total[key].as_u64().unwrap_or(0) + one[key].as_u64().unwrap_or(0));
+        }
+        if let Some(note) = one.get("note") {
+            total["note"] = note.clone();
+        }
+    }
+    Ok(total)
+}
+
+async fn any_card_bank(cx: &mut Cx<'_>) -> Result<bool, CommandError> {
+    Ok(store::live_paying_connections(&mut cx.tx)
+        .await?
+        .iter()
+        .any(|c| Provider::of(c).is_ok_and(|p| p.can(Capability::Cards))))
 }
 
 /// Check the original connection and link IDs under the bank lock. Even a new
 /// link to the same Mercury card must wait for its own feed.
 async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandError> {
-    if store::live_paying_connection(&mut cx.tx)
+    if store::live_paying_connection_by_id(&mut cx.tx, feed.connection)
         .await?
-        .is_none_or(|c| c.id != feed.connection)
+        .is_none()
     {
         return Ok(json!({ "cards": 0, "note": "Mercury connection changed" }));
     }

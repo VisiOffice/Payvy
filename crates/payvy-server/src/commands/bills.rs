@@ -47,13 +47,14 @@ async fn evaluate_with_outside(
     } else {
         store::payables::Payable::invoiced(bill.amount_cents)
     };
-    let (payable_by_override, card_conflict) = if needs_bank_facts {
+    let (payable_by_override, card_conflict, auto_pay_bank) = if needs_bank_facts {
         (
             super::purchase_orders::payable_by_override(cx, bill).await?,
             super::cards::card_conflict(cx, bill).await?,
+            auto_pay_hold(cx, bill.vendor_id).await?,
         )
     } else {
-        (false, None)
+        (false, None, None)
     };
     let customer_funded = if needs_po_funding(workflow, signals) {
         super::purchase_orders::bill_customer_funded(cx, bill.id)
@@ -80,6 +81,7 @@ async fn evaluate_with_outside(
             payable_by_override,
             declared_paid_outside,
             card_conflict,
+            auto_pay_bank,
             disputed: amounts.dispute_reason.map(|reason| {
                 format!(
                     "{} of this bill is disputed: {}",
@@ -1807,6 +1809,10 @@ pub struct Release {
     /// is later reported sent, when a card charge settles the bill, and
     /// when an outside-payment declaration settles it.
     send_remittance: Option<bool>,
+    /// The paying bank to send it through, overriding the one Payvy
+    /// chooses (the vendor's preferred bank, else the default, else any
+    /// with the vendor's accepted payee). The preview lists the choices.
+    connection_id: Option<Uuid>,
 }
 
 /// The pay-step check `bill.release` runs: the bill is waiting for a
@@ -1851,34 +1857,104 @@ pub(super) async fn check_release_duties(cx: &mut Cx<'_>, bill: &Bill) -> Result
     Ok(())
 }
 
-/// Where a bank release of this bill would go: the live paying
-/// connection and the vendor's accepted payee on it, when both exist.
-/// Shared with `bill.release_together`.
+/// A bank payment's route: a paying connection and the vendor's accepted
+/// payee there.
+pub(super) type Route = (store::BankConnection, Payee);
+
+/// Every route a bank payment to this vendor can take (#242): each live
+/// paying connection that can send payments and holds the vendor's
+/// accepted payee, the vendor's preferred bank first, then the default,
+/// then the rest oldest first.
+pub(super) async fn bank_routes(
+    cx: &mut Cx<'_>,
+    vendor_id: Uuid,
+) -> Result<Vec<Route>, CommandError> {
+    let preferred = store::vendor_preferred_connection(&mut cx.tx, vendor_id).await?;
+    let mut routes = Vec::new();
+    for c in store::live_paying_connections(&mut cx.tx).await? {
+        if !super::provider::Provider::of(&c)?.can(super::provider::Capability::Pay) {
+            continue;
+        }
+        if let Some(p) = store::active_payee_on(&mut cx.tx, vendor_id, c.id).await? {
+            routes.push((c, p));
+        }
+    }
+    routes.sort_by_key(|(c, _)| Some(c.id) != preferred);
+    Ok(routes)
+}
+
+/// How a route looks in a release preview: the bank and who it pays.
+pub(super) fn route_view(route: &Route, preferred: Option<Uuid>) -> Value {
+    let (c, p) = route;
+    json!({
+        "connection_id": c.id, "provider": c.provider, "account_name": c.account_name,
+        "provider_name": super::provider::Provider::of(c).map(|x| x.name()).unwrap_or_default(),
+        "is_default": c.is_default, "is_preferred": preferred == Some(c.id),
+        "payee": { "id": p.id, "recipient_name": p.recipient_name, "method": p.method,
+                   "destination": p.destination },
+    })
+}
+
+/// Where a bank release of this bill goes: the bank `named` (an override,
+/// which must hold the vendor's accepted payee), else the first route of
+/// [`bank_routes`], with every route for the preview. None when no paying
+/// bank is connected at all. Shared with `bill.release_together`.
 async fn bank_target(
     cx: &mut Cx<'_>,
     bill: &Bill,
-) -> Result<Option<(store::BankConnection, Payee)>, CommandError> {
-    let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
+    named: Option<Uuid>,
+) -> Result<Option<(Route, Vec<Route>)>, CommandError> {
+    let all = store::live_paying_connections(&mut cx.tx).await?;
+    if all.is_empty() {
         return Ok(None);
-    };
-    // A bank that can't send a payment (Ramp in setup, NACHA's exported
-    // batches) is refused here, in the one place both bill.release and
-    // bill.release_together ask where a bank payment would go.
-    super::provider::require(&c, super::provider::Capability::Pay)?;
+    }
     let vendor = store::get_vendor(&mut cx.tx, bill.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
-    let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
-        .await?
-        .filter(|p| p.connection_id == c.id)
-        .ok_or_else(|| {
-            CommandError::Conflict(format!(
-                "{} has no payee at {} yet: propose one with vendor.propose_payee and have a person \
-                 accept it, or release with pay_elsewhere: true to pay outside Payvy",
-                vendor.name, c.account_name
-            ))
+    let routes = bank_routes(cx, bill.vendor_id).await?;
+    if let Some(id) = named {
+        let c = all.iter().find(|c| c.id == id).ok_or_else(|| {
+            CommandError::Conflict(
+                "that bank connection is disconnected or isn't a paying bank; bank.get lists the live ones".into(),
+            )
         })?;
-    Ok(Some((c, payee)))
+        super::provider::require(c, super::provider::Capability::Pay)?;
+        let route = routes
+            .iter()
+            .find(|(r, _)| r.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                CommandError::Conflict(format!(
+                    "{} has no accepted payee at {} yet: choose another bank, or propose one there with vendor.propose_payee and have a person accept it",
+                    vendor.name, c.account_name
+                ))
+            })?;
+        return Ok(Some((route, routes)));
+    }
+    if let Some(first) = routes.first().cloned() {
+        return Ok(Some((first, routes)));
+    }
+    // Nowhere to send it: explain with the bank it would have gone
+    // through (the preferred one, else the default, else the oldest).
+    let preferred = store::vendor_preferred_connection(&mut cx.tx, bill.vendor_id).await?;
+    let target = all
+        .iter()
+        .find(|c| Some(c.id) == preferred)
+        .unwrap_or(&all[0]);
+    // A bank that can't send a payment (Ramp in setup, NACHA's exported
+    // batches) is refused here, in the one place both bill.release and
+    // bill.release_together ask where a bank payment would go.
+    super::provider::require(target, super::provider::Capability::Pay)?;
+    Err(CommandError::Conflict(format!(
+        "{} has no payee at {} yet: propose one with vendor.propose_payee and have a person \
+         accept it, or release with pay_elsewhere: true to pay outside Payvy",
+        vendor.name,
+        if all.len() > 1 {
+            "any of the company's paying banks".to_owned()
+        } else {
+            target.account_name.clone()
+        }
+    )))
 }
 
 async fn credit_warnings(
@@ -1913,6 +1989,77 @@ async fn credit_warnings(
     }
 }
 
+/// Where auto-pay may send a vendor's payment (#242).
+pub(super) enum AutoRoute {
+    /// Through this bank, to this payee.
+    Go(Route),
+    /// The vendor's accepted payee is only at another bank: a person
+    /// releases it (the reason says why).
+    Hold(String),
+    /// Nowhere to pay it: why.
+    Nowhere(CommandError),
+}
+
+/// Auto-pay uses the vendor's preferred bank when it holds the vendor's
+/// accepted payee, else the default bank when it does, and never another
+/// bank on its own: choosing a different bank is a person's call.
+pub(super) async fn auto_pay_route(
+    cx: &mut Cx<'_>,
+    vendor_id: Uuid,
+    vendor_name: &str,
+) -> Result<AutoRoute, CommandError> {
+    use super::provider::{Capability, Provider};
+    let preferred = match store::vendor_preferred_connection(&mut cx.tx, vendor_id).await? {
+        Some(id) => store::live_paying_connection_by_id(&mut cx.tx, id).await?,
+        None => None,
+    };
+    let default = store::default_paying_connection(&mut cx.tx).await?;
+    for c in preferred.iter().chain(default.iter()) {
+        if Provider::of(c)?.can(Capability::Pay)
+            && let Some(p) = store::active_payee_on(&mut cx.tx, vendor_id, c.id).await?
+        {
+            return Ok(AutoRoute::Go((c.clone(), p)));
+        }
+    }
+    if let Some((other, _)) = bank_routes(cx, vendor_id).await?.first() {
+        return Ok(AutoRoute::Hold(format!(
+            "{vendor_name}'s accepted payee is at {}, not at its preferred or the default bank; auto-pay never switches banks, so a person releases it",
+            other.account_name
+        )));
+    }
+    let all = store::live_paying_connections(&mut cx.tx).await?;
+    let Some(target) = preferred.or(default).or(all.into_iter().next()) else {
+        return Ok(AutoRoute::Nowhere(CommandError::Conflict(
+            "no paying bank is connected: pay it outside Payvy, then record it with bill.mark_paid"
+                .into(),
+        )));
+    };
+    if let Err(e) = super::provider::require(&target, Capability::Pay) {
+        return Ok(AutoRoute::Nowhere(e));
+    }
+    Ok(AutoRoute::Nowhere(CommandError::Conflict(format!(
+        "{vendor_name} has no accepted payee at {} yet, so it can't be paid automatically",
+        target.account_name
+    ))))
+}
+
+/// The reason an automatic pay step waits for a person because the only
+/// accepted payee is at a bank auto-pay may not use; None otherwise (also
+/// with a single paying bank, where it can't happen).
+async fn auto_pay_hold(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Option<String>, CommandError> {
+    if store::live_paying_connections(&mut cx.tx).await?.len() < 2 {
+        return Ok(None);
+    }
+    let name = store::get_vendor(&mut cx.tx, vendor_id)
+        .await?
+        .map(|v| v.name)
+        .unwrap_or_default();
+    Ok(match auto_pay_route(cx, vendor_id, &name).await? {
+        AutoRoute::Hold(reason) => Some(reason),
+        AutoRoute::Go(_) | AutoRoute::Nowhere(_) => None,
+    })
+}
+
 pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandError> {
     // Acquire the outside-payment advisory lock before locking the bill row
     // so lock order is always: outside_payments lock -> declaration/PO -> bill.
@@ -1925,7 +2072,13 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     // or none — a release records that it will be paid elsewhere, exactly
     // as it did before Rho existed. A vendor with a card on file charges it
     // itself: the release sends nothing, and the charge marks the bill paid.
-    let connection = store::live_paying_connection(&mut cx.tx).await?;
+    let connected = !store::live_paying_connections(&mut cx.tx).await?.is_empty();
+    if input.connection_id.is_some() && input.pay_elsewhere {
+        return Err(CommandError::Invalid(
+            "connection_id chooses the bank a payment goes through; pay_elsewhere sends none"
+                .into(),
+        ));
+    }
     let card = match super::cards::resolve_bill(cx, &bill).await? {
         super::cards::Resolved::One(k) => Some(k),
         super::cards::Resolved::Ambiguous(_) if input.pay_elsewhere => None,
@@ -1981,18 +2134,30 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         super::cards::limits::release_checks(cx, &bill, false).await?;
         super::cards::refresh_for_release(cx, k.id).await?;
     }
-    if !input.pay_elsewhere && outside_decl.is_none() && (connection.is_some() || card.is_some()) {
+    if !input.pay_elsewhere && outside_decl.is_none() && (connected || card.is_some()) {
         payments::require_usd_bill(&bill)?;
     }
-    let pay = match (&connection, input.pay_elsewhere, &card, &outside_decl) {
-        (Some(_), false, None, None) => {
+    let target = match (connected, input.pay_elsewhere, &card, &outside_decl) {
+        (true, false, None, None) => {
             // A new payment through the bank needs the plan; releasing to pay
             // elsewhere doesn't.
             cx.require(crate::entitlements::Need::Payments).await?;
-            bank_target(cx, &bill).await?
+            bank_target(cx, &bill, input.connection_id).await?
         }
         _ => None,
     };
+    if input.connection_id.is_some() && target.is_none() {
+        return Err(CommandError::Conflict(
+            "this release sends no bank payment (a card on file or an outside-payment declaration pays it), so there is no bank to choose".into(),
+        ));
+    }
+    let preferred = store::vendor_preferred_connection(&mut cx.tx, bill.vendor_id).await?;
+    let choices: Vec<Value> = target
+        .as_ref()
+        .map(|(_, all)| all.iter().map(|r| route_view(r, preferred)).collect())
+        .unwrap_or_default();
+    let pays_through = target.as_ref().map(|(r, _)| route_view(r, preferred));
+    let pay = target.map(|(r, _)| r);
     store::release_bill(&mut cx.tx, bill.id, &cx.actor.name, cx.now).await?;
     let release_payable = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
     let mut plan = pay
@@ -2058,6 +2223,8 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         out["warnings"] = json!(credit_warnings(cx, bill.vendor_id, &bill.currency).await?);
     }
     out["payment_plan"] = json!(plan);
+    out["pays_through"] = json!(pays_through);
+    out["bank_choices"] = json!(choices);
     out["card_plan"] = json!(card_plan);
     out["outside_declaration_plan"] = json!(outside_plan);
     out["outside_declaration_warning"] = json!(outside_warning);
@@ -2081,6 +2248,9 @@ pub struct ReleaseTogether {
     /// The person's choice not to email a remittance for this payment
     /// (absent or true sends one), for the whole group.
     send_remittance: Option<bool>,
+    /// The paying bank for the whole group, overriding the one Payvy
+    /// chooses. A group always goes through one bank.
+    connection_id: Option<Uuid>,
 }
 
 /// Names the bill a refusal is about, keeping the refusal's kind.
@@ -2191,19 +2361,29 @@ pub async fn release_together(
     if let Some(b) = bills.first() {
         payments::require_usd_bill(b).map_err(|e| named_refusal(b, e))?;
     }
-    let mut target: Option<(store::BankConnection, Payee)> = None;
+    // One payment goes through one bank (#242). The group's bank is chosen
+    // once, from the first bill (the person's override, else the vendor's
+    // preferred bank, else the default, else any with its payee), and
+    // every other bill is held to it: a bill that would go elsewhere is
+    // refused, never split into a second payment.
+    let mut target: Option<Route> = None;
+    let mut choices: Vec<Route> = Vec::new();
     for bill in &bills {
         check_multi_bill_bank_release(cx, bill).await?;
-        let this = bank_target(cx, bill)
+        let named = input.connection_id.or(target.as_ref().map(|(c, _)| c.id));
+        let this = bank_target(cx, bill, named)
             .await
             .map_err(|e| named_refusal(bill, e))?;
-        match (&target, &this) {
-            (None, Some(_)) => target = this,
-            (Some((c1, p1)), Some((c2, p2))) if c1.id == c2.id && p1.id == p2.id => {}
-            (Some(_), Some(_)) => {
+        match (&target, this) {
+            (None, Some((route, all))) => {
+                target = Some(route);
+                choices = all;
+            }
+            (Some((c1, p1)), Some(((c2, p2), _))) if c1.id == c2.id && p1.id == p2.id => {}
+            (Some((c1, _)), Some(_)) => {
                 return Err(CommandError::Conflict(format!(
-                    "bill {} ({}) would go to a different payee or connection; pay together is one payment",
-                    bill.invoice_number, bill.id
+                    "bill {} ({}) would go to a different payee or through a bank other than {}; pay together is one payment through one bank: release it on its own",
+                    bill.invoice_number, bill.id, c1.account_name
                 )));
             }
             (_, None) => {
@@ -2217,6 +2397,9 @@ pub async fn release_together(
     let Some((connection, payee)) = target else {
         return Err(CommandError::Conflict("no paying bank is connected".into()));
     };
+    let preferred = store::vendor_preferred_connection(&mut cx.tx, vendor_id).await?;
+    let pays_through = route_view(&(connection.clone(), payee.clone()), preferred);
+    let bank_choices: Vec<Value> = choices.iter().map(|r| route_view(r, preferred)).collect();
 
     // Release each bill exactly as bill.release records it, with the
     // payment block showing the group's plan and the other bills.
@@ -2243,6 +2426,8 @@ pub async fn release_together(
     if cx.preview {
         return Ok(json!({
             "payment": plan,
+            "pays_through": pays_through,
+            "bank_choices": bank_choices,
             "bills": summaries,
             "group": null,
             "warnings": credit_warnings(cx, vendor_id, &bills[0].currency).await?,
@@ -2264,6 +2449,7 @@ pub async fn release_together(
     let group = payments::submit_group(cx, &bills, &connection, &payee, suppressed).await?;
     Ok(json!({
         "payment": plan,
+        "pays_through": pays_through,
         "bills": summaries,
         "group": group,
         "next": "one payment for the total was sent to the bank",
@@ -2538,24 +2724,12 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     payments::within_auto_pay_limit(cx, &bill).await?;
     ensure_no_pending_revision(cx, &bill).await?;
     super::purchase_orders::ensure_payable(cx, &bill).await?;
-    let c = store::live_paying_connection(&mut cx.tx)
-        .await?
-        .ok_or_else(|| {
-            CommandError::Conflict(
-                "no paying bank is connected: pay it outside Payvy, then record it with bill.mark_paid"
-                    .into(),
-            )
-        })?;
-    super::provider::require(&c, super::provider::Capability::Pay)?;
-    let payee = store::active_payee(&mut cx.tx, bill.vendor_id)
-        .await?
-        .filter(|p| p.connection_id == c.id)
-        .ok_or_else(|| {
-            CommandError::Conflict(format!(
-                "{} has no accepted payee at {} yet, so it can't be paid automatically",
-                bill.vendor_name, c.account_name
-            ))
-        })?;
+    // The vendor's preferred bank, else the default: never another.
+    let (c, payee) = match auto_pay_route(cx, bill.vendor_id, &bill.vendor_name).await? {
+        AutoRoute::Go(route) => route,
+        AutoRoute::Hold(reason) => return Err(CommandError::Conflict(reason)),
+        AutoRoute::Nowhere(e) => return Err(e),
+    };
     store::release_bill(&mut cx.tx, bill.id, "workflow", cx.now).await?;
     let auto_payable = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
     let mut plan = payments::plan_for(&c, &payee, auto_payable);

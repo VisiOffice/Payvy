@@ -67,6 +67,7 @@ interface Connection {
   created_at: string;
   created_by: string;
   webhook_id?: string | null;
+  is_default?: boolean;
 }
 
 interface BankState {
@@ -74,7 +75,10 @@ interface BankState {
   nacha_available?: boolean;
   /** The addresses this server calls a bank from, if it was told them. */
   outbound_ips?: string[];
+  /** The default paying connection. */
   connection: Connection | null;
+  /** Every live paying connection, the default first (#242). */
+  paying?: Connection[];
   connections: (Connection & { capability: 'pay' | 'read_only' | 'setup' })[];
 }
 
@@ -119,7 +123,7 @@ export function Bank() {
       {bank && (
         <>
           <PayingBank
-            connection={bank.connection}
+            paying={bank.paying ?? (bank.connection ? [bank.connection] : [])}
             outboundIps={bank.outbound_ips ?? []}
             nachaAvailable={Boolean(bank.nacha_available)}
             onChange={load}
@@ -160,7 +164,7 @@ function Disconnect({ c, consequence, onDone }: { c: Connection; consequence: st
         onAction={async () => {
           setBusy(true);
           try {
-            await run('bank.disconnect', c.provider === 'rho' ? { provider: 'rho' } : {});
+            await run('bank.disconnect', c.provider === 'rho' ? { provider: 'rho' } : { connection_id: c.id });
             toast({ body: `Disconnected ${name}` });
             setOpen(false);
             onDone();
@@ -204,37 +208,141 @@ const MODE: Record<string, string> = {
 };
 
 function PayingBank({
-  connection,
+  paying,
   outboundIps,
   nachaAvailable,
   onChange,
 }: {
-  connection: Connection | null;
+  paying: Connection[];
   outboundIps: string[];
   nachaAvailable: boolean;
   onChange: () => void;
 }) {
-  const [replacing, setReplacing] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [providerTab, setProviderTab] = useState<'mercury' | 'airwallex' | 'nacha'>('mercury');
-  const [tokenForm, setTokenForm] = useState(false);
-  const c = connection;
+  const only = paying.length === 1 ? paying[0] : null;
   return (
     <VStack gap={3}>
       <VStack gap={1}>
-        <Heading level={2}>{c?.provider === 'ramp' ? 'Selected bank' : 'Pays bills'}</Heading>
+        <Heading level={2}>{only?.provider === 'ramp' ? 'Selected bank' : 'Pays bills'}</Heading>
         <Text type="supporting">
-          {c?.provider === 'ramp'
-            ? 'Ramp is selected for setup. Payments are not enabled.'
-            : c?.provider === 'nacha'
-              ? 'Payvy exports standard NACHA .ach batch files for upload to your US commercial bank portal.'
-              : 'When a person releases a bill, Payvy asks this bank to pay the vendor.'}
+          {paying.length > 1
+            ? "Payvy pays each vendor through its preferred bank when it has a payee there, else through the default bank. Each bank keeps its own payees and cards."
+            : only?.provider === 'ramp'
+              ? 'Ramp is selected for setup. Payments are not enabled.'
+              : only?.provider === 'nacha'
+                ? 'Payvy exports standard NACHA .ach batch files for upload to your US commercial bank portal.'
+                : 'When a person releases a bill, Payvy asks this bank to pay the vendor.'}
         </Text>
       </VStack>
-      <Card>
-        {c && !replacing ? (
+      {paying.map((c) => (
+        <PayingCard
+          key={c.id}
+          c={c}
+          several={paying.length > 1}
+          outboundIps={outboundIps}
+          onChange={onChange}
+        />
+      ))}
+      {paying.length > 0 && !adding && (
+        <Allowed command="bank.connect">
+          <HStack gap={2}>
+            <Button label="Add another bank" variant="secondary" onClick={() => setAdding(true)} />
+          </HStack>
+        </Allowed>
+      )}
+      {(paying.length === 0 || adding) && (
+        <Card>
+          <VStack gap={4}>
+            {paying.length === 0 ? (
+              <Text type="supporting">
+                No bank pays bills yet. Until one does, you release a bill, pay it however you normally do, and mark it
+                paid.
+              </Text>
+            ) : (
+              <Text type="supporting">
+                A new bank is added beside the others; the default stays as it is. Connecting an account that is
+                already connected again replaces it.
+              </Text>
+            )}
+            <SegmentedControl
+              label="Paying bank"
+              size="sm"
+              value={providerTab}
+              onChange={(v) => setProviderTab(v === 'nacha' ? 'nacha' : v === 'airwallex' ? 'airwallex' : 'mercury')}
+            >
+              <SegmentedControlItem value="mercury" label="Mercury" />
+              <SegmentedControlItem value="airwallex" label="Airwallex" />
+              <SegmentedControlItem value="nacha" label="NACHA file export (any US bank)" />
+            </SegmentedControl>
+            {providerTab === 'airwallex' ? (
+              <ConnectAirwallex
+                outboundIps={outboundIps}
+                onCancel={paying.length ? () => setAdding(false) : undefined}
+                onConnected={() => {
+                  setAdding(false);
+                  onChange();
+                }}
+              />
+            ) : providerTab === 'mercury' ? (
+              <ConnectMercury
+                outboundIps={outboundIps}
+                onCancel={paying.length ? () => setAdding(false) : undefined}
+                onConnected={() => {
+                  setAdding(false);
+                  onChange();
+                }}
+              />
+            ) : (
+              <ConnectNacha
+                available={nachaAvailable}
+                onCancel={paying.length ? () => setAdding(false) : undefined}
+                onConnected={() => {
+                  setAdding(false);
+                  onChange();
+                }}
+              />
+            )}
+          </VStack>
+        </Card>
+      )}
+    </VStack>
+  );
+}
+
+/** One paying bank: what it is, how it pays, and what a person can do with it. */
+function PayingCard({
+  c,
+  several,
+  outboundIps,
+  onChange,
+}: {
+  c: Connection;
+  several: boolean;
+  outboundIps: string[];
+  onChange: () => void;
+}) {
+  const [tokenForm, setTokenForm] = useState(false);
+  const toast = useToast();
+  const afterwards = several
+    ? 'Its payees and cards stop applying; your other banks keep paying.'
+    : 'Bills released afterwards are paid outside Payvy.';
+  async function makeDefault() {
+    try {
+      await run('bank.set_default', { connection_id: c.id });
+      toast({ body: `${providerName(c.provider)} is now the default bank` });
+      onChange();
+    } catch (e) {
+      toast({ body: message(e), type: 'error' });
+      throw e;
+    }
+  }
+  return (
+    <Card>
           <VStack gap={4}>
             <HStack gap={2} vAlign="center" wrap="wrap">
               <Text weight="semibold">{providerName(c.provider)}</Text>
+              {several && c.is_default && <Badge label="Default" variant="success" />}
               {c.environment === 'sandbox' && <Badge label="Sandbox" variant="warning" />}
               {c.provider === 'nacha' && <Badge label="File export" variant="info" />}
             </HStack>
@@ -321,17 +429,21 @@ function PayingBank({
                     <Button label={c.provider === 'airwallex' ? 'Replace key…' : 'Replace token…'} variant="ghost" onClick={() => setTokenForm(true)} />
                   </Allowed>
                 )}
-                <Button label="Replace bank" variant="ghost" onClick={() => setReplacing(true)} />
+                {several && !c.is_default && c.mode !== 'setup' && c.mode !== 'file_export' && (
+                  <Allowed command="bank.set_default">
+                    <Button label="Make default" variant="secondary" clickAction={makeDefault} />
+                  </Allowed>
+                )}
                 <Disconnect
                   c={c}
                   consequence={
                     c.provider === 'ramp'
-                      ? 'Ramp setup is disconnected. Bills released afterwards are paid outside Payvy.'
+                      ? 'Ramp setup is disconnected. ' + afterwards
                       : c.provider === 'nacha'
-                        ? 'NACHA file export is disconnected. Bills released afterwards are paid outside Payvy.'
+                        ? 'NACHA file export is disconnected. ' + afterwards
                         : c.provider === 'airwallex'
-                          ? 'No new payments go through Airwallex. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'
-                          : 'No new payments go through Mercury. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'
+                          ? 'No new payments go through Airwallex. Payments already sent are still tracked until they finish. ' + afterwards
+                          : 'No new payments go through Mercury. Payments already sent are still tracked until they finish. ' + afterwards
                   }
                   onDone={onChange}
                 />
@@ -345,57 +457,7 @@ function PayingBank({
             )}
             {c.provider === 'airwallex' && <AirwallexWebhook c={c} onChange={onChange} />}
           </VStack>
-        ) : (
-          <VStack gap={4}>
-            {!c && (
-              <Text type="supporting">
-                No bank pays bills yet. Until one does, you release a bill, pay it however you normally do, and mark it
-                paid.
-              </Text>
-            )}
-            {c && <Text type="supporting">Connecting again replaces {c.account_name}.</Text>}
-            <SegmentedControl
-              label="Paying bank"
-              size="sm"
-              value={providerTab}
-              onChange={(v) => setProviderTab(v === 'nacha' ? 'nacha' : v === 'airwallex' ? 'airwallex' : 'mercury')}
-            >
-              <SegmentedControlItem value="mercury" label="Mercury" />
-              <SegmentedControlItem value="airwallex" label="Airwallex" />
-              <SegmentedControlItem value="nacha" label="NACHA file export (any US bank)" />
-            </SegmentedControl>
-            {providerTab === 'airwallex' ? (
-              <ConnectAirwallex
-                outboundIps={outboundIps}
-                onCancel={c ? () => setReplacing(false) : undefined}
-                onConnected={() => {
-                  setReplacing(false);
-                  onChange();
-                }}
-              />
-            ) : providerTab === 'mercury' ? (
-              <ConnectMercury
-                outboundIps={outboundIps}
-                onCancel={c ? () => setReplacing(false) : undefined}
-                onConnected={() => {
-                  setReplacing(false);
-                  onChange();
-                }}
-              />
-            ) : (
-              <ConnectNacha
-                available={nachaAvailable}
-                onCancel={c ? () => setReplacing(false) : undefined}
-                onConnected={() => {
-                  setReplacing(false);
-                  onChange();
-                }}
-              />
-            )}
-          </VStack>
-        )}
-      </Card>
-    </VStack>
+    </Card>
   );
 }
 
@@ -455,7 +517,7 @@ function AirwallexWebhook({ c, onChange }: { c: Connection; onChange: () => void
     setBusy(true);
     setError(null);
     try {
-      await run('bank.airwallex_webhook_secret', { secret });
+      await run('bank.airwallex_webhook_secret', { secret, connection_id: c.id });
       setSecret('');
       toast({ body: 'Webhook secret saved' });
       onChange();
@@ -513,7 +575,7 @@ function ReplaceToken({ c, onDone, onCancel }: { c: Connection; onDone: () => vo
     setBusy(true);
     setError(null);
     try {
-      const input = { token, ...(mode === 'keep' ? {} : { mode }) };
+      const input = { token, connection_id: c.id, ...(mode === 'keep' ? {} : { mode }) };
       const p = await preview<{ account_name: string }>('bank.replace_token', input);
       setConfirmToken(p.confirm_token ?? null);
       setReviewed(`The new token reaches ${p.result.account_name}. Payees and cards on file keep applying.`);
@@ -529,7 +591,7 @@ function ReplaceToken({ c, onDone, onCancel }: { c: Connection; onDone: () => vo
     setBusy(true);
     setError(null);
     try {
-      await run('bank.replace_token', { token, ...(mode === 'keep' ? {} : { mode }) }, confirmToken);
+      await run('bank.replace_token', { token, connection_id: c.id, ...(mode === 'keep' ? {} : { mode }) }, confirmToken);
       setToken('');
       toast({ body: 'Token replaced; payees and cards on file keep applying' });
       onDone();
@@ -774,7 +836,7 @@ function ReplaceAirwallexKey({ c, onDone, onCancel }: { c: Connection; onDone: (
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const toast = useToast();
-  const input = { client_id: clientId, api_key: apiKey };
+  const input = { client_id: clientId, api_key: apiKey, connection_id: c.id };
   const reset = () => setConfirmToken(null);
 
   async function review() {

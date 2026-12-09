@@ -1,6 +1,6 @@
 //! A release authorizes an absolute limit. Commit the authorization and its unknown
 //! attempt before HTTP. Reacquire both payment locks and derive it again before writing.
-use super::{VendorCard, funded, mercury_connection};
+use super::{VendorCard, funded};
 use crate::commands::provider::Capability;
 use crate::commands::{CommandError, Cx, bank, bills, payments, purchase_orders};
 use crate::entitlements::Need;
@@ -169,13 +169,13 @@ async fn finish(cx: &mut Cx<'_>, a: &db::Attempt, applied: bool) -> Result<(), C
     Ok(())
 }
 
+/// The card's own connection, while it is live (#242).
 async fn client(cx: &mut Cx<'_>, k: &VendorCard) -> Result<payvy_pay::Mercury, CommandError> {
-    let c = mercury_connection(cx).await?;
-    if c.id != k.connection_id {
+    let Some(c) = store::live_paying_connection_by_id(&mut cx.tx, k.connection_id).await? else {
         return Err(CommandError::Conflict(
             "The card's Mercury connection changed".into(),
         ));
-    }
+    };
     bank::mercury(cx, &c, Capability::Cards)
 }
 

@@ -12,7 +12,7 @@ async fn connect_books(db: &mut TestDb, vendor: &str) -> payvy_ledger::FakeLedge
         .begin(payvy_store::DEFAULT_ORG)
         .await
         .unwrap();
-    let bank = payvy_store::live_paying_connection(&mut tx)
+    let bank = payvy_store::default_paying_connection(&mut tx)
         .await
         .unwrap()
         .unwrap()

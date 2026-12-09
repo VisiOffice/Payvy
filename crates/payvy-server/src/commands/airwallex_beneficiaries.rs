@@ -155,6 +155,8 @@ fn shown(form: &BeneficiaryForm) -> impl Iterator<Item = &payvy_pay::airwallex::
 pub struct RecipientForm {
     method: String,
     entity_type: Option<String>,
+    /// Which paying bank's form; default: the first that has one.
+    connection_id: Option<Uuid>,
 }
 
 /// `bank.recipient_form`: the fields to ask a person for.
@@ -164,7 +166,7 @@ pub async fn recipient_form(cx: &mut Cx<'_>, input: RecipientForm) -> Result<Val
         CommandError::Invalid("method is ach, check, domestic_wire or fednow".into())
     })?;
     let entity = entity_of(input.entity_type.as_deref())?;
-    let c = bank::live(cx).await?;
+    let c = bank::pick_kind(cx, input.connection_id, WHAT, Some(Provider::Airwallex)).await?;
     match provider::require(&c, WHAT)? {
         Provider::Airwallex => {}
         Provider::Mercury => {

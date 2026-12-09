@@ -71,7 +71,7 @@ pub(crate) fn sealed_as(id: Uuid) -> String {
 
 /// How a vendor gives details now, from how the company pays.
 enum Way {
-    BankInvite,
+    BankInvite(Box<BankConnection>),
     Held(Box<BankConnection>),
     Unavailable,
 }
@@ -79,21 +79,39 @@ enum Way {
 impl Way {
     fn as_str(&self) -> &'static str {
         match self {
-            Way::BankInvite => "bank_invite",
+            Way::BankInvite(_) => "bank_invite",
             Way::Held(_) => "form",
             Way::Unavailable => "unavailable",
         }
     }
 }
 
-async fn way(cx: &mut Cx<'_>) -> Result<Way, CommandError> {
-    let Some(c) = store::live_paying_connection(&mut cx.tx).await? else {
+/// The bank a vendor's portal details go to (#242): the vendor's preferred
+/// bank, else the company's default (else, with no default chosen, the
+/// oldest paying bank).
+async fn details_bank(
+    cx: &mut Cx<'_>,
+    vendor_id: Uuid,
+) -> Result<Option<BankConnection>, CommandError> {
+    if let Some(id) = store::vendor_preferred_connection(&mut cx.tx, vendor_id).await?
+        && let Some(c) = store::live_paying_connection_by_id(&mut cx.tx, id).await?
+    {
+        return Ok(Some(c));
+    }
+    Ok(store::live_paying_connections(&mut cx.tx)
+        .await?
+        .into_iter()
+        .next())
+}
+
+async fn way(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Way, CommandError> {
+    let Some(c) = details_bank(cx, vendor_id).await? else {
         return Ok(Way::Unavailable);
     };
     // The bank's own page where it has one (an invitation), else its own
     // form, held for a person.
     Ok(match Provider::of(&c)? {
-        p @ Provider::Mercury if p.can(Capability::InvitePayees) => Way::BankInvite,
+        p @ Provider::Mercury if p.can(Capability::InvitePayees) => Way::BankInvite(Box::new(c)),
         p @ Provider::Airwallex if p.can(Capability::CreatePayees) => {
             // A key Airwallex refused Beneficiaries Write can't check the
             // details either: a person replaces it first.
@@ -182,7 +200,7 @@ pub(super) async fn list(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandErro
     let scope = portal_commands::enter(cx).await?;
     let company = company_name(cx, &scope).await?;
     let rows = scope.payment_details(&mut cx.tx, LIST).await?;
-    let way = way(cx).await?;
+    let way = way(cx, scope.vendor_id()).await?;
     let used = scope
         .payment_details_since(&mut cx.tx, cx.now - Duration::days(1))
         .await?;
@@ -234,7 +252,7 @@ pub(super) struct Form {
 pub(super) async fn form(cx: &mut Cx<'_>, input: Form) -> Result<Value, CommandError> {
     let scope = portal_commands::enter(cx).await?;
     let company = company_name(cx, &scope).await?;
-    let Way::Held(c) = way(cx).await? else {
+    let Way::Held(c) = way(cx, scope.vendor_id()).await? else {
         return Err(unavailable(&company));
     };
     let (entity, fields) =
@@ -269,7 +287,7 @@ pub(super) async fn invite(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandEr
         .whoami(&mut cx.tx)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
-    let Way::BankInvite = way(cx).await? else {
+    let Way::BankInvite(c) = way(cx, scope.vendor_id()).await? else {
         return Err(unavailable(&me.company));
     };
     within_limit(cx, &scope).await?;
@@ -284,18 +302,24 @@ pub(super) async fn invite(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandEr
             status_of(open).label(&me.company)
         )));
     }
-    let started = payee_invites::start(cx, scope.vendor_id(), &me.contact_email, Method::Ach)
-        .await
-        .map_err(|e| match e {
-            // Another invitation for this vendor is open (a person at the
-            // company sent one): the vendor waits for that.
-            CommandError::Conflict(_) => CommandError::Conflict(format!(
-                "{} has already asked its bank for your details; check your email, or contact them",
-                me.company
-            )),
-            e => for_vendor(e, &me.company),
-        })?
-        .ok_or_else(|| anyhow::anyhow!("a portal command is never a preview"))?;
+    let started = payee_invites::start(
+        cx,
+        scope.vendor_id(),
+        &me.contact_email,
+        Method::Ach,
+        Some(c.id),
+    )
+    .await
+    .map_err(|e| match e {
+        // Another invitation for this vendor is open (a person at the
+        // company sent one): the vendor waits for that.
+        CommandError::Conflict(_) => CommandError::Conflict(format!(
+            "{} has already asked its bank for your details; check your email, or contact them",
+            me.company
+        )),
+        e => for_vendor(e, &me.company),
+    })?
+    .ok_or_else(|| anyhow::anyhow!("a portal command is never a preview"))?;
     let id = Uuid::new_v4();
     scope
         .insert_payment_details(
@@ -350,7 +374,7 @@ const MAX_FIELDS: usize = 60;
 pub(super) async fn submit(cx: &mut Cx<'_>, input: Submit) -> Result<Value, CommandError> {
     let scope = portal_commands::enter(cx).await?;
     let company = company_name(cx, &scope).await?;
-    let Way::Held(c) = way(cx).await? else {
+    let Way::Held(c) = way(cx, scope.vendor_id()).await? else {
         return Err(unavailable(&company));
     };
     if input.fields.len() > MAX_FIELDS {
@@ -684,18 +708,19 @@ pub(super) async fn accept(cx: &mut Cx<'_>, input: Accept) -> Result<Value, Comm
             "these details are no longer held; ask the vendor to send them again".into(),
         ));
     }
-    let c = bank::live(cx).await?;
+    // The details belong to the connection they were checked with; it
+    // must still be live (#242: other banks don't matter).
+    let Some(c) = store::live_paying_connection_by_id(&mut cx.tx, d.connection_id).await? else {
+        return Err(CommandError::Conflict(
+            "these details were checked with a bank connection that has since been disconnected or replaced; decline them and ask the vendor to send them again".into(),
+        ));
+    };
     const WHAT: Capability = Capability::CreatePayees;
     match provider::require(&c, WHAT)? {
         Provider::Airwallex => {}
         p @ (Provider::Mercury | Provider::Rho | Provider::Ramp | Provider::Nacha) => {
             return Err(p.unsupported(WHAT));
         }
-    }
-    if c.id != d.connection_id {
-        return Err(CommandError::Conflict(
-            "these details were checked with a bank connection that has since been replaced; decline them and ask the vendor to send them again".into(),
-        ));
     }
     let notify_vendor = input.notify_vendor.unwrap_or(true);
     if cx.preview {
@@ -879,6 +904,7 @@ pub(crate) async fn tell_company(
         "vendor.payee_change_noticed",
         p.vendor_id,
         json!({ "vendor_id": p.vendor_id, "notice_id": id, "proposal_id": p.id,
+                "connection_id": p.connection_id,
                 "previous_last_four": previous_last_four, "new_last_four": new_last_four }),
     )
     .await
@@ -899,7 +925,7 @@ pub(crate) async fn changes_to_see(cx: &mut Cx<'_>) -> Result<Vec<Value>, Comman
                 "title": format!("{} changed where it is paid", n.vendor_name),
                 "payee_id": n.payee_id, "changed_by": n.changed_by,
                 "previous_last_four": n.previous_last_four, "new_last_four": n.new_last_four,
-                "changed_at": n.created_at,
+                "changed_at": n.created_at, "connection_id": n.connection_id, "bank": n.bank,
             })
         })
         .collect())

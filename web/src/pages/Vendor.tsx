@@ -12,6 +12,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
@@ -79,8 +80,12 @@ interface VendorDetail {
   custom?: Record<string, unknown>;
   custom_fields?: ProjectedCustomField[];
   missing_required_custom?: { key: string; label: string }[];
+  /** The live paying banks, with this vendor's accepted payee at each (#242). */
+  banks?: VendorBank[];
+  preferred_connection_id?: string | null;
   payees: {
     id: string;
+    connection_id: string;
     recipient_name: string;
     is_current_connection: boolean;
     method: string;
@@ -95,6 +100,54 @@ interface VendorDetail {
     decided_by: string | null;
     created_at: string;
   }[];
+}
+
+interface VendorBank {
+  connection_id: string;
+  provider_name: string;
+  account_name: string;
+  is_default: boolean;
+  is_preferred: boolean;
+  can_pay: boolean;
+  payee: { recipient_name: string; method: string; destination: string; decided_by: string | null } | null;
+}
+
+/** The vendor's preferred paying bank: release pays through it when the vendor
+ *  has a payee there, and auto-pay uses it, else the company's default. */
+function PreferredBank({ vendorId, banks, preferred, onChanged }: {
+  vendorId: string;
+  banks: VendorBank[];
+  preferred: string | null;
+  onChanged: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const payable = banks.filter((b) => b.can_pay);
+  if (payable.length < 2) return null;
+  return (
+    <Allowed command="vendor.set_preferred_bank">
+      <Selector
+        label="Preferred bank"
+        value={preferred ?? ''}
+        isDisabled={busy}
+        onChange={async (v) => {
+          setBusy(true);
+          try {
+            await run('vendor.set_preferred_bank', { vendor_id: vendorId, connection_id: v || null });
+            await onChanged();
+          } catch (e) {
+            toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+          } finally {
+            setBusy(false);
+          }
+        }}
+        options={[
+          { value: '', label: "The company's default bank" },
+          ...payable.map((b) => ({ value: b.connection_id, label: `${b.provider_name} · ${b.account_name}` })),
+        ]}
+      />
+    </Allowed>
+  );
 }
 
 /** Company-wide roles see everything about a vendor; a Vendor owner alone
@@ -213,9 +266,16 @@ function CompanyVendorPage() {
       setAccountBusy(false);
     }
   }
-  const active = detail.payees.find((p) => p.status === 'active');
+  // Accepted payees at live banks; one left on a disconnected bank no longer applies.
+  const active = detail.payees.find((p) => p.status === 'active' && p.is_current_connection);
   const proposed = detail.payees.filter((p) => p.status === 'proposed');
-  const stalePayee = Boolean(active && !active.is_current_connection);
+  const stalePayee = !active && detail.payees.some((p) => p.status === 'active' && !p.is_current_connection);
+  const banks = detail.banks ?? [];
+  const severalBanks = banks.length > 1;
+  const bankName = (connectionId: string) => {
+    const b = banks.find((x) => x.connection_id === connectionId);
+    return b ? `${b.provider_name} · ${b.account_name}` : null;
+  };
   const paymentAttention = proposed.length + (stalePayee ? 1 : 0);
   const workflowAttention = detail.workflow.proposals.length;
 
@@ -379,7 +439,33 @@ function CompanyVendorPage() {
                 <Heading level={2}>Paid to</Heading>
                 <Card>
                   <VStack gap={3}>
-                    {active ? (
+                    {severalBanks ? (
+                      <VStack gap={3}>
+                        <MetadataList>
+                          {banks.map((b) => (
+                            <MetadataListItem
+                              key={b.connection_id}
+                              label={`${b.provider_name}${b.is_default ? ' (default)' : ''}`}
+                            >
+                              <HStack gap={2} vAlign="center" wrap="wrap">
+                                <Text>
+                                  {b.payee
+                                    ? `${b.payee.recipient_name} · ${METHOD[b.payee.method] ?? b.payee.method} · ${b.payee.destination}`
+                                    : 'No payee here'}
+                                </Text>
+                                {b.is_preferred && <Badge label="Preferred" variant="info" />}
+                              </HStack>
+                            </MetadataListItem>
+                          ))}
+                        </MetadataList>
+                        <PreferredBank
+                          vendorId={vendor.id}
+                          banks={banks}
+                          preferred={detail.preferred_connection_id ?? null}
+                          onChanged={loadVendor}
+                        />
+                      </VStack>
+                    ) : active ? (
                       <MetadataList>
                         <MetadataListItem label="Recipient">{active.recipient_name}</MetadataListItem>
                         <MetadataListItem label="How">
@@ -398,6 +484,7 @@ function CompanyVendorPage() {
                       <VStack key={p.id} gap={2}>
                         <HStack gap={2} vAlign="center" wrap="wrap">
                           <Badge variant="warning" label={p.is_current_connection ? 'Change proposed' : 'Previous connection'} />
+                          {severalBanks && p.is_current_connection && <Badge variant="info" label={bankName(p.connection_id) ?? 'Bank'} />}
                           <Text>
                             {p.recipient_name} · {METHOD[p.method] ?? p.method} · {p.destination}, by{' '}
                             {people?.find((x) => x.value === p.origin)?.label ?? p.origin} on {date(p.created_at)}.

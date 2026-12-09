@@ -130,7 +130,10 @@ fn owner_summary(v: &store::Vendor, payment_setup: &str) -> Value {
 /// Whether the vendor can be paid: an accepted payee (`ready`), an
 /// invitation out (`invite_pending`), or neither (`not_set`).
 async fn payment_setup(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<&'static str, CommandError> {
-    if store::active_payee(&mut cx.tx, vendor_id).await?.is_some() {
+    if !store::active_payees(&mut cx.tx, vendor_id)
+        .await?
+        .is_empty()
+    {
         return Ok("ready");
     }
     let invites = store::vendor_payee_invites(&mut cx.tx, vendor_id).await?;
@@ -206,12 +209,11 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let workflow = workflows::current(cx, Some(v.id)).await?;
     let payees = store::vendor_payees(&mut cx.tx, v.id).await?;
     let accepters = super::bank::payee_accepters(cx).await?;
-    let current_bank = store::live_paying_connection(&mut cx.tx).await?;
+    let banks_live = store::live_paying_connections(&mut cx.tx).await?;
+    let preferred = store::vendor_preferred_connection(&mut cx.tx, v.id).await?;
     let mut payee_views: Vec<Value> = Vec::with_capacity(payees.len());
     for p in payees {
-        let is_current = current_bank
-            .as_ref()
-            .is_some_and(|c| c.id == p.connection_id);
+        let is_current = banks_live.iter().any(|c| c.id == p.connection_id);
         let mut value = super::bank::payee_view(cx, &p, &accepters);
         value["is_current_connection"] = json!(is_current);
         if p.status == "proposed" {
@@ -219,6 +221,24 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
                 json!(super::portal_payee::notice_recipients(cx, &p).await?);
         }
         payee_views.push(value);
+    }
+    // Payees grouped by paying bank (#242): one accepted payee per bank,
+    // and the proposals waiting there.
+    let mut banks: Vec<Value> = Vec::with_capacity(banks_live.len());
+    for c in &banks_live {
+        let p = super::provider::Provider::of(c)?;
+        let here: Vec<&Value> = payee_views
+            .iter()
+            .filter(|x| x["connection_id"] == c.id.to_string())
+            .collect();
+        banks.push(json!({
+            "connection_id": c.id, "provider": c.provider, "provider_name": p.name(),
+            "account_name": c.account_name, "is_default": c.is_default,
+            "is_preferred": preferred == Some(c.id),
+            "can_pay": p.can(super::provider::Capability::Pay),
+            "payee": here.iter().find(|x| x["status"] == "active"),
+            "proposals": here.iter().filter(|x| x["status"] == "proposed").collect::<Vec<_>>(),
+        }));
     }
     let payees = payee_views;
     let card = super::cards::on_file(cx, v.id).await?;
@@ -241,15 +261,16 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     });
     let field_examples =
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
-    let pending_card_issue = if cx.can("vendor.link_card")
-        && let Some(c) = store::live_paying_connection(&mut cx.tx).await?
-    {
-        store::cards::pending_issue(&mut cx.tx, v.id, c.id)
-            .await?
-            .map(|(id, _)| id)
-    } else {
-        None
-    };
+    // An uncertain card issue on any live bank that issues cards.
+    let mut pending_card_issue = None;
+    if cx.can("vendor.link_card") {
+        for c in &banks_live {
+            if let Some((id, _)) = store::cards::pending_issue(&mut cx.tx, v.id, c.id).await? {
+                pending_card_issue = Some(id);
+                break;
+            }
+        }
+    }
     let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
     let mut vendor_json = json!(v);
     super::custom_fields::attach_read_fields(
@@ -259,7 +280,8 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         &v.custom,
         false,
     );
-    let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "workflow": workflow, "payees": payees, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
+    let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "workflow": workflow, "payees": payees,
+               "banks": banks, "preferred_connection_id": preferred, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
                "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "card_charges": card_charges,
                "open_disputes": open_disputes, "unapplied_credit_cents": unapplied, "field_examples": field_examples, "page_rules": page_rules,
                "documents": doc_summary["documents"], "document_requests": doc_summary["document_requests"],
@@ -816,4 +838,83 @@ pub async fn page_rule_retire(
     )
     .await?;
     Ok(json!(rule))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPreferredBank {
+    vendor_id: Uuid,
+    /// A live paying connection that can send payments, or null to go
+    /// back to the company's default bank.
+    #[serde(deserialize_with = "explicit_option")]
+    connection_id: Option<Uuid>,
+    reason: Option<String>,
+}
+
+fn explicit_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
+    Option::deserialize(d)
+}
+
+/// `vendor.set_preferred_bank` (#242): the bank this vendor is paid
+/// through when it has an accepted payee there; release offers the others,
+/// and auto-pay uses it, else the default, never another. Person-only.
+pub async fn set_preferred_bank(
+    cx: &mut Cx<'_>,
+    input: SetPreferredBank,
+) -> Result<Value, CommandError> {
+    use super::provider::{Capability, Provider};
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    let vendor = store::lock_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let bank = match input.connection_id {
+        Some(id) => {
+            let c = super::bank::live_by_id(cx, id).await?;
+            if !Provider::of(&c)?.can(Capability::Pay) {
+                return Err(Provider::of(&c)?.unsupported(Capability::Pay));
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    let before = store::vendor_preferred_connection(&mut cx.tx, vendor.id).await?;
+    if !store::set_vendor_preferred_connection(&mut cx.tx, vendor.id, input.connection_id).await? {
+        return Err(CommandError::Conflict(match &bank {
+            Some(c) => format!(
+                "{} is already {}'s preferred bank",
+                c.account_name, vendor.name
+            ),
+            None => format!("{} has no preferred bank", vendor.name),
+        }));
+    }
+    let payee = match &bank {
+        Some(c) => store::active_payee_on(&mut cx.tx, vendor.id, c.id).await?,
+        None => None,
+    };
+    cx.emit(
+        "vendor.preferred_bank_set",
+        vendor.id,
+        json!({ "vendor_id": vendor.id, "connection_id": input.connection_id,
+                "account_name": bank.as_ref().map(|c| c.account_name.clone()),
+                "previous_connection_id": before, "reason": text(input.reason) }),
+    )
+    .await?;
+    let note = match (&bank, &payee) {
+        (Some(c), Some(_)) => format!(
+            "{} is paid through {} from now on, by release and by auto-pay.",
+            vendor.name, c.account_name
+        ),
+        (Some(c), None) => format!(
+            "{} has no accepted payee at {} yet: until a person accepts one there, release offers its other banks and auto-pay uses the default bank.",
+            vendor.name, c.account_name
+        ),
+        (None, _) => format!(
+            "{} is paid through the company's default bank.",
+            vendor.name
+        ),
+    };
+    Ok(
+        json!({ "vendor_id": vendor.id, "preferred_connection_id": input.connection_id,
+               "note": note }),
+    )
 }

@@ -180,33 +180,32 @@ pub(super) async fn connect(
     let client = Airwallex::new(base, &client_id, &api_key, login_as)?;
     let can = probe(&client).await?;
     let account_id = login_as.unwrap_or("primary");
-    let previous = store::live_paying_connection(&mut cx.tx).await?;
-    let same_account = previous.as_ref().is_some_and(|prev| {
-        Provider::of(prev).ok() == Some(Provider::Airwallex)
-            && prev.environment == environment
-            && prev.account_id == account_id
-    });
-    if same_account && !input.replace {
+    // Added beside the other paying banks (#242); only this same account
+    // again replaces its connection.
+    let previous = store::live_paying_for_account(
+        &mut cx.tx,
+        Provider::Airwallex.as_str(),
+        environment,
+        account_id,
+    )
+    .await?;
+    if previous.is_some() && !input.replace {
         return Err(CommandError::Conflict(
             "this Airwallex account is already connected. To swap its key without detaching its payees, use bank.replace_token; pass replace: true only to retire this connection and start clean".into(),
         ));
     }
     let detaches = match &previous {
-        Some(prev) => {
-            let (payees, cards) = store::connection_dependents(&mut cx.tx, prev.id).await?;
-            Some(json!({ "accepted_payees": payees, "cards_on_file": cards,
-                         "note": "retiring this connection stops those payees and cards applying; bank.replace_token keeps them" }))
-        }
+        Some(prev) => Some(bank::detaches(cx, prev).await?),
         None => None,
     };
     let id = Uuid::new_v4();
     let secret =
         serde_json::to_string(&Credentials { client_id, api_key }).map_err(anyhow::Error::from)?;
     let sealed = bank.sealer.seal(cx.org, &bank::sealed_as(id), &secret)?;
-    let replaced = store::retire_paying_connection(&mut cx.tx, cx.now, &cx.actor.name).await?;
-    if let Some(old) = &previous {
-        bank::remove_webhook(cx, old).await;
-    }
+    let replaced = match &previous {
+        Some(old) => bank::retire_replaced(cx, old).await?,
+        None => json!(null),
+    };
     let account_name = match login_as {
         Some(_) => "Airwallex USD wallet (chosen account)",
         None => "Airwallex USD wallet",
@@ -232,8 +231,9 @@ pub(super) async fn connect(
         "bank.connected",
         c.id,
         json!({ "connection_id": c.id, "provider": "airwallex", "environment": environment,
-                "mode": "api", "account_name": account_name, "replaced_previous": replaced,
-                "can": abilities_view(&details) }),
+                "mode": "api", "account_name": account_name,
+                "replaced_previous": !replaced.is_null(), "replaced": replaced,
+                "is_default": c.is_default, "can": abilities_view(&details) }),
     )
     .await?;
     let mut out = json!({
@@ -242,6 +242,7 @@ pub(super) async fn connect(
         "warnings": ability_warnings(&can),
         "how_payments_work": "Payvy creates each transfer from the USD wallet to the vendor's saved Airwallex beneficiary. If your Airwallex account sends API transfers through its approval rules, each one waits there for approval. Creating transfers needs Transfers Write; Payvy learns whether the key has it from the first payment.",
         "payment_updates": "Payvy checks payments with Airwallex every minute.",
+        "default": bank::default_note(&c),
     });
     if let Some(d) = detaches {
         out["detaches"] = d;
