@@ -160,3 +160,29 @@ test('richer reader checks source and quantity and pins reviewed metadata', asyn
   expect(bill.invoice_review.payload.rows[0]!.details.quantity).toBe('2.5');
   expect(bill.invoice_review.payload.rows[0]!.details.unit_price).toBe('12.345');
 });
+
+test('a manual saved review keeps its null extraction when a reading arrives', async ({ page }) => {
+  await enabled(page, true);
+  const chosen = await vendor('Clover Ledge');
+  const doc = await agent<{id: string}>('document.upload', {
+    filename: 'clover.pdf', content_base64: pdf(['Clover Ledge - East', 'Invoice CL-41', 'Account CL-7', 'Service 12.00']).toString('base64'),
+  });
+  await agent('document.review_save', { document_id: doc.id, extraction_id: null, request_id: crypto.randomUUID(),
+    expected_version: 0, arrangement_version: 0, payload: { vendor_id: chosen, invoice_number: 'CL-41',
+      invoice_date: '2026-11-11', due_date: null, total: '12.00', currency: 'USD', memo: '', tax: '',
+      tax_basis: 'included', source_checked: true, rows: [{id: 'service', description: 'Service', amount: '12.00'}] },
+  });
+  await agent('document.submit_reading', { document_id: doc.id, reading: {
+    kind: 'invoice', vendor_name: 'Clover Ledge - East', account_number: 'CL-7', invoice_number: 'CL-41',
+    invoice_date: '2026-11-11', total: '12.00', currency: 'USD', lines: [{description: 'Service', amount: '12.00'}],
+  } });
+  await page.goto(`/inbox/${doc.id}`);
+  await expect(page.getByText('A newer reading is available', { exact: true })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Remember account/ })).toHaveCount(0);
+  const request = page.waitForRequest('**/api/commands/bill.create');
+  await page.getByRole('button', { name: 'Create bill', exact: true }).click();
+  const input = (await request).postDataJSON().input;
+  expect(input).not.toHaveProperty('extraction_id');
+  expect(input).not.toHaveProperty('remember_account');
+  await expect(page).toHaveURL(/\/bills\//);
+});

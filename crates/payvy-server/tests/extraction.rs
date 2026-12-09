@@ -1100,7 +1100,8 @@ async fn remembering_a_printed_account_is_atomic_and_company_scoped() {
         .iter()
         .find(|e| e["kind"] == "bill.created")
         .unwrap();
-    assert_eq!(created["payload"]["account_remembered"], true);
+    assert_eq!(created["payload"]["account_remembered"], "WH-0041");
+    assert_eq!(bill["result"]["account_remembered"], "WH-0041");
     assert_eq!(created["payload"]["bill_id"], bill["result"]["bill"]["id"]);
 
     let next = branch_reading(&db, "D-702", Some("wh41")).await;
@@ -1113,6 +1114,7 @@ async fn remembering_a_printed_account_is_atomic_and_company_scoped() {
     )
     .await
     .unwrap();
+    assert!(existing["result"].get("account_remembered").is_none());
     assert!(
         !existing["events"]
             .as_array()
@@ -1154,6 +1156,21 @@ async fn remembering_requires_a_person_an_extraction_and_an_unclaimed_account() 
     );
     commit(
         &db.state,
+        &clerk,
+        "person.add",
+        json!({
+            "actor":"reviewer","name":"Reviewer","email":"reviewer@example.com","roles":["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+    let reviewer = payvy_server::Actor::person(clerk.org_id, "reviewer");
+    assert!(matches!(
+        commit(&db.state, &reviewer, "bill.create", input.clone()).await,
+        Err(CommandError::Forbidden(_))
+    ));
+    commit(
+        &db.state,
         &reader,
         "vendor.add_account",
         json!({"vendor_id":other,"account_number":"wh82"}),
@@ -1193,5 +1210,113 @@ async fn remembering_requires_a_person_an_extraction_and_an_unclaimed_account() 
         .await
         .unwrap();
     assert_eq!(got["result"]["accounts"], json!([]));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn remembering_on_a_resend_or_revision_reports_the_recorded_number() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let clerk = person("clerk");
+    let chosen = vendor(&db.state, &clerk, "Wren Hollow").await;
+    let original = commit(&db.state, &clerk, "bill.create", json!({
+        "vendor_id":chosen, "invoice_number":"D-901", "amount_cents":1200, "invoice_date":"2027-01-10"
+    })).await.unwrap();
+    for (amount, kind, number) in [(1200, "resend", "WH-71"), (1300, "revision", "WH-72")] {
+        let read = branch_reading(&db, "D-901", Some(number)).await;
+        let mut input = corrected_bill(&read, &chosen);
+        input["amount_cents"] = json!(amount);
+        let reply = commit(&db.state, &clerk, "bill.create", input)
+            .await
+            .unwrap();
+        let result = &reply["result"];
+        assert_eq!(result["bill"]["id"], original["result"]["bill"]["id"]);
+        assert_eq!(result["arrival"]["kind"], kind);
+        assert_eq!(result["account_remembered"], number);
+        let event = result["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "bill.invoice_received" && e["payload"]["kind"] == kind)
+            .unwrap();
+        assert_eq!(event["payload"]["account_remembered"], number);
+        let v = commit(&db.state, &clerk, "vendor.get", json!({"vendor_id":chosen}))
+            .await
+            .unwrap();
+        assert!(
+            v["result"]["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["account_number"] == number)
+        );
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn remembering_uses_the_saved_reviews_extraction() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let clerk = person("clerk");
+    let chosen = vendor(&db.state, &clerk, "Wren Hollow").await;
+    commit(
+        &db.state,
+        &clerk,
+        "invoice_review.configure",
+        json!({"enabled":true}),
+    )
+    .await
+    .unwrap();
+    let read = branch_reading(&db, "D-902", Some("WH-81")).await;
+    let doc = &read["extraction"]["document_id"];
+    let review = commit(
+        &db.state,
+        &clerk,
+        "document.review_get",
+        json!({"document_id":doc}),
+    )
+    .await
+    .unwrap();
+    let mut payload = review["result"]["initial"].clone();
+    payload["source_checked"] = json!(true);
+    payload["vendor_id"] = json!(chosen);
+    let saved = commit(
+        &db.state,
+        &clerk,
+        "document.review_save",
+        json!({
+            "document_id":doc, "extraction_id":read["extraction"]["id"], "expected_version":0,
+            "arrangement_version":0, "request_id":uuid::Uuid::new_v4(), "payload":payload
+        }),
+    )
+    .await
+    .unwrap();
+    let mut changed = read["extraction"]["answer"].clone();
+    changed["account_number"] = json!("WH-82");
+    let newer = commit(
+        &db.state,
+        &clerk,
+        "document.submit_reading",
+        json!({
+            "document_id":doc, "reading":changed, "again":true
+        }),
+    )
+    .await
+    .unwrap();
+    let mut input = corrected_bill(&read, &chosen);
+    input["review_id"] = saved["result"]["review"]["id"].clone();
+    input["extraction_id"] = newer["result"]["extraction"]["id"].clone();
+    assert!(
+        matches!(commit(&db.state, &clerk, "bill.create", input.clone()).await,
+        Err(CommandError::Invalid(s)) if s.contains("saved review's extraction_id"))
+    );
+    input["extraction_id"] = read["extraction"]["id"].clone();
+    let result = commit(&db.state, &clerk, "bill.create", input)
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["account_remembered"], "WH-81");
     db.drop().await;
 }

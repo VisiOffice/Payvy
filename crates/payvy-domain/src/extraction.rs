@@ -1420,6 +1420,10 @@ fn name_words(name: &str) -> Vec<String> {
 /// A business name compared loosely: case, punctuation and the legal
 /// suffix don't matter, so "King Environmental, LLC" is "king environmental".
 pub fn name_key(name: &str) -> String {
+    name_key_words(name).join(" ")
+}
+
+fn name_key_words(name: &str) -> Vec<String> {
     const SUFFIXES: &[&str] = &[
         "inc",
         "incorporated",
@@ -1440,21 +1444,20 @@ pub fn name_key(name: &str) -> String {
     while words.len() > 1 && words.last().is_some_and(|w| SUFFIXES.contains(&w.as_str())) {
         words.pop();
     }
-    words.join(" ")
+    words
 }
 
 /// A whole business name at the start of the printed name can suggest a
 /// vendor for a person to choose. This is deliberately outside match_vendor.
 pub fn suggests_existing_vendor(printed: &str, existing: &str) -> bool {
     let printed = printed.trim();
-    let existing_words = name_words(existing);
+    let existing_words = name_key_words(existing);
     if existing_words.is_empty() {
         return false;
     }
-    if name_words(printed).starts_with(&existing_words) {
+    if existing_words.len() >= 2 && name_words(printed).starts_with(&existing_words) {
         return true;
     }
-    let existing = name_key(existing);
     [
         printed.rsplit_once(" - "),
         printed.rsplit_once(','),
@@ -1462,7 +1465,7 @@ pub fn suggests_existing_vendor(printed: &str, existing: &str) -> bool {
     ]
     .into_iter()
     .flatten()
-    .any(|(base, suffix)| !suffix.trim().is_empty() && name_key(base) == existing)
+    .any(|(base, suffix)| !suffix.trim().is_empty() && name_key_words(base) == existing_words)
 }
 
 impl<Id> Candidate<Id> {
@@ -2350,6 +2353,15 @@ mod tests {
         ));
         assert!(!suggests_existing_vendor("Wren Supply - West", "Wren Co."));
         assert!(!suggests_existing_vendor("Wren Hollow", "---"));
+        assert!(!suggests_existing_vendor("United Rentals", "United"));
+        assert!(!suggests_existing_vendor("ABC Supply Co", "ABC"));
+        assert!(suggests_existing_vendor(
+            "Wren Hollow East Branch",
+            "Wren Hollow LLC"
+        ));
+        for printed in ["United - East", "United, East", "United (East)"] {
+            assert!(suggests_existing_vendor(printed, "United"), "{printed}");
+        }
     }
 
     #[test]

@@ -519,7 +519,8 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
             // Keep enrollment changes atomic with document-backed bill creation.
             // Manual bills do not participate in enrollment or take its lock.
             store::lock_invoice_settings(&mut cx.tx, cx.org).await?;
-            super::invoice_reviews::for_bill(cx, doc, input.review_id).await?
+            super::invoice_reviews::for_bill(cx, doc, input.review_id, input.remember_account)
+                .await?
         }
         None if input.review_id.is_some() => {
             return Err(CommandError::Invalid(
@@ -657,13 +658,23 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 .map(str::to_owned),
         )
     };
-    let account_remembered = if input.remember_account {
+    let account_reading = if input.remember_account {
+        let row = reading.as_ref().ok_or_else(|| {
+            CommandError::Invalid("remember_account requires extraction_id".into())
+        })?;
+        if row.draft.as_ref().and_then(|d| d["kind"].as_str()) != Some("invoice")
+            || extract::multiple_invoices(row)
+        {
+            return Err(CommandError::Invalid(
+                "The reading must identify a single invoice to remember the account".into(),
+            ));
+        }
         let number = printed("account_number").ok_or_else(|| {
             CommandError::Invalid("the reading has no printed account number to remember".into())
         })?;
-        super::vendors::remember_account(cx, vendor.id, &number).await?
+        Some((row.arrangement_version, number))
     } else {
-        false
+        None
     };
     let po_reference = text(input.po_number.take()).or_else(|| printed("po_number"));
     let service_address = text(input.service_address.take()).or_else(|| printed("service_address"));
@@ -681,15 +692,27 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     // Some pages of a document: they become a document of their own first,
     // in this transaction, so a refused bill leaves no split behind.
     let (document_id, split_from) = match input.document_id {
-        Some(doc) => documents::for_bill(cx, doc, input.pages.as_deref(), input.expected_version)
-            .await
-            .map(|(d, from)| (Some(d), from))?,
+        Some(doc) => documents::for_bill(
+            cx,
+            doc,
+            input.pages.as_deref(),
+            input.expected_version,
+            account_reading.as_ref().map(|(version, _)| *version),
+        )
+        .await
+        .map(|(d, from)| (Some(d), from))?,
         None if input.pages.is_some() || input.expected_version.is_some() => {
             return Err(CommandError::Invalid(
                 "pages and expected_version need document_id".into(),
             ));
         }
         None => (None, None),
+    };
+    let account_remembered = match account_reading {
+        Some((_, number)) if super::vendors::remember_account(cx, vendor.id, &number).await? => {
+            Some(number)
+        }
+        _ => None,
     };
     // A bill from a document pins the page arrangement it was entered from.
     let arrangement_id = match document_id {
@@ -726,6 +749,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 &invoice_number,
                 document_id,
                 corrected,
+                account_remembered.as_deref(),
             )
             .await;
         }
@@ -746,8 +770,8 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 "extraction_id": input.extraction_id, "corrected": corrected, "review_id": input.review_id,
                 "arrangement_id": arrangement_id, "document_id": document_id,
                 "split_from": split_from });
-    if account_remembered {
-        created_payload["account_remembered"] = json!(true);
+    if let Some(number) = &account_remembered {
+        created_payload["account_remembered"] = json!(number);
     }
     if !custom_outcome.after.is_empty() {
         created_payload["custom"] = Value::Object(custom_outcome.after);
@@ -771,6 +795,9 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     .await?;
     let matched = super::purchase_orders::auto_match_bill(cx, id).await?;
     let mut result = detail(cx, id).await?;
+    if let Some(number) = account_remembered {
+        result["account_remembered"] = json!(number);
+    }
     if let Some(m) = matched {
         result["auto_matched"] = m;
     }
@@ -797,6 +824,7 @@ async fn stack_arrival(
     invoice_number: &str,
     document_id: Option<Uuid>,
     corrected: Option<Vec<String>>,
+    account_remembered: Option<&str>,
 ) -> Result<Value, CommandError> {
     // Locks the bill, so two copies arriving at once stack in order.
     let bill = store::get_bill(&mut cx.tx, existing)
@@ -834,19 +862,21 @@ async fn stack_arrival(
     let received_count = store::bill_arrivals::list_arrivals(&mut cx.tx, bill.id)
         .await?
         .len();
-    cx.emit(
-        "bill.invoice_received",
-        bill.id,
-        json!({ "bill_id": bill.id, "invoice_number": invoice_number,
+    let mut payload = json!({ "bill_id": bill.id, "invoice_number": invoice_number,
                 "received_count": received_count, "arrival_id": arrival_id,
                 "amount_cents": amount_cents,
                 "current_amount_cents": bill.amount_cents,
                 "kind": if revised { "revision" } else { "resend" },
                 "pending": pending, "document_id": document_id,
-                "extraction_id": extraction_id, "corrected": corrected }),
-    )
-    .await?;
+                "extraction_id": extraction_id, "corrected": corrected });
+    if let Some(number) = account_remembered {
+        payload["account_remembered"] = json!(number);
+    }
+    cx.emit("bill.invoice_received", bill.id, payload).await?;
     let mut out = detail(cx, bill.id).await?;
+    if let Some(number) = account_remembered {
+        out["account_remembered"] = json!(number);
+    }
     out["arrival"] = json!({ "received_count": received_count,
         "kind": if revised { "revision" } else { "resend" }, "pending": pending });
     Ok(out)

@@ -382,10 +382,6 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   const printedAccount = billReading?.extraction.draft?.account_number;
   const owners = billReading?.account_owners;
   const otherOwners = owners?.filter(v => v.id !== form.vendor_id) ?? [];
-  const accountVendor = printedAccount && owners?.length === 0 && billReading?.failed_checks.includes('vendor')
-    ? vendors.find(v => v.id === form.vendor_id) : undefined;
-  const accountChoice = `${billReading?.extraction.id}/${form.vendor_id}`;
-  const rememberAccount = !!accountVendor && declinedAccount !== accountChoice;
   const visible = visiblePages(detail);
   const invoiceReading = x?.answer?.kind === 'invoice';
   const hasInvoicePages = visible.length === 0 ? invoiceReading : visible.some(page => {
@@ -414,6 +410,13 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   // Some pages, not all: they become their own document, filed with the bill.
   const partial = visible.length > 1 && picked.length > 0 && picked.length < visible.length;
   const groups = doc.status === 'inbox' ? invoicesHere(detail) : [];
+  const wholeInvoice = !partial && groups.length <= 1 && !billReading?.out_of_date
+    && billReading?.extraction.draft?.kind === 'invoice' && billReading.invoices.length <= 1
+    && !billReading.failed_checks.includes('one_invoice');
+  const accountVendor = wholeInvoice && printedAccount && owners?.length === 0 && billReading?.failed_checks.includes('vendor')
+    ? vendors.find(v => v.id === form.vendor_id) : undefined;
+  const accountChoice = `${billReading?.extraction.id}/${form.vendor_id}`;
+  const rememberAccount = !!accountVendor && declinedAccount !== accountChoice;
   multi.current = groups.length > 1;
   // The suggested lines only add up while the amount is the one they were read with.
   const lines: BillLine[] | undefined =
@@ -538,7 +541,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         ...(allowDuplicate ? { allow_duplicate: true } : {}),
         ...(partial ? { pages: picked, expected_version: detail!.pages.version } : {}),
       };
-      type Created = { bill: { id: string }; arrival?: { kind: string; received_count: number } };
+      type Created = { bill: { id: string }; account_remembered?: string; arrival?: { kind: string; received_count: number } };
       let accountUnsupported = false;
       const r = await run<Created>('bill.create', {
         ...input, ...(rememberAccount ? { remember_account: true } : {}),
@@ -557,6 +560,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         });
       } else {
         toast({ body: partial ? 'Bill created. The other pages stay in To review.' : 'Bill created' });
+      }
+      if (r.result.account_remembered && accountVendor) {
+        toast({ body: `Account ${r.result.account_remembered} saved for ${accountVendor.name}` });
       }
       if (accountUnsupported) toast({ body: 'The account was not remembered. This server does not support remembering accounts during bill creation.' });
       let offers: PageRuleOfferItem[] = [];
@@ -828,6 +834,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   value={form.vendor_id || undefined}
                   onChange={(v) => {
                     if (v !== form.vendor_id) copying.chose('vendor_name');
+                    setDeclinedAccount(null);
                     set({ vendor_id: v });
                   }}
                   placeholder="Choose a vendor"
@@ -847,7 +854,10 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               {billReading?.new_vendor && !form.vendor_id && (<>
                 {billReading.suggested_vendors?.map((v, i) => <Button key={v.id}
                   label={`Use ${v.name}`} size="sm" variant={i === 0 ? 'primary' : 'secondary'}
-                  clickAction={() => set({ vendor_id: v.id })}
+                  clickAction={() => {
+                    setDeclinedAccount(`${billReading.extraction.id}/${v.id}`);
+                    set({ vendor_id: v.id });
+                  }}
                 />)}
                 <Button
                   label={`Add ${billReading.new_vendor.name} as a ${billReading.suggested_vendors?.length ? 'new ' : ''}vendor`}

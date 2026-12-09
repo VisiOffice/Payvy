@@ -669,15 +669,23 @@ pub(super) async fn for_bill(
     document_id: Uuid,
     pages: Option<&[u32]>,
     expected_version: Option<i32>,
+    account_reading_version: Option<i32>,
 ) -> Result<(Uuid, Option<Uuid>), CommandError> {
     let doc = store::get_document(&mut cx.tx, document_id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
-    if let Some(expected) = expected_version {
+    if expected_version.is_some() || account_reading_version.is_some() {
         let version = current_arrangement(cx, doc.id)
             .await?
             .map_or(0, |a| a.version);
-        if version != expected {
+        if account_reading_version.is_some_and(|v| v != version) {
+            return Err(CommandError::Invalid(
+                "Read the current pages before remembering the account".into(),
+            ));
+        }
+        if let Some(expected) = expected_version
+            && version != expected
+        {
             return Err(CommandError::Conflict(format!(
                 "the pages changed since version {expected}: they are at version {version}. \
                  Get the document again."
@@ -704,6 +712,11 @@ pub(super) async fn for_bill(
         && pages.len() == visible.len()
     {
         return Ok((doc.id, None));
+    }
+    if account_reading_version.is_some() {
+        return Err(CommandError::Invalid(
+            "A bill must include every visible page to remember the account".into(),
+        ));
     }
     let parts = split_pages(cx, &doc, expected_version, &[pages.to_vec()]).await?;
     let part = parts

@@ -1,7 +1,8 @@
 // Adding an invoice from the browser: it's uploaded, read, and opened for review.
 import { expect, test, type Page } from '@playwright/test';
 import { agent, vendor } from './api';
-import { pdf } from './pdf';
+import { pdf, pdfPages } from './pdf';
+import { personCommand } from './po-enabled';
 
 /** A file drag on the inbox. `dragenter` shows the overlay; `drop` hands the file over. */
 async function dragFile(page: Page, kind: 'dragenter' | 'drop', file: { name: string; type: string; base64?: string; bytes?: number }) {
@@ -82,9 +83,14 @@ test('correcting a branch invoice remembers its account for the next invoice', a
   await uploadInvoice('WH-701');
   await expect(page.getByRole('button', { name: 'Add Wren Hollow - East as a new vendor' })).toBeVisible();
   await page.getByRole('button', { name: 'Use Wren Hollow', exact: true }).click();
-  await expect(page.getByRole('checkbox', { name: 'Remember account WH-0041 for Wren Hollow' })).toBeChecked();
+  const remember = page.getByRole('checkbox', { name: 'Remember account WH-0041 for Wren Hollow' });
+  await expect(remember).toBeVisible();
+  await expect(remember).not.toBeChecked();
+  await remember.check();
   await page.getByRole('button', { name: 'Create bill', exact: true }).click();
   await expect(page).toHaveURL(/\/bills\/[0-9a-f-]{36}$/);
+
+  await expect(page.getByRole('region', { name: 'Notifications' }).getByText('Account WH-0041 saved for Wren Hollow')).toBeVisible();
 
   await uploadInvoice('WH-702');
   await expect(page.getByText(/Matched Wren Hollow: account number WH-0041 is on file/)).toBeVisible();
@@ -111,7 +117,8 @@ test('bill creation retries only an older API refusing the remember_account fiel
     invoice_date: '2026-11-11', currency: 'USD', total: '8.00', lines: [{ description: 'Service', amount: '8.00' }],
   } });
   await page.goto(`/inbox/${doc.id}`);
-  await page.getByRole('button', { name: 'Use ' + name, exact: true }).click();
+  await page.getByRole('button', { name: /^Vendor/ }).click();
+  await page.getByRole('option', { name, exact: true }).click();
   const checkbox = page.getByRole('checkbox', { name: /Remember account L-09/ });
   await expect(checkbox).toBeChecked();
 
@@ -137,4 +144,53 @@ test('bill creation retries only an older API refusing the remember_account fiel
   expect(inputs).toEqual([inputs[0], inputs[0], bill]);
   const got = await agent<{ accounts: unknown[] }>('vendor.get', { vendor_id: id });
   expect(got.accounts).toEqual([]);
+});
+
+test('a file-wide account is hidden on a group, partial selection or older reading', async ({ page }) => {
+  const name = 'Fern Quay';
+  const chosen = await vendor(name);
+  const doc = await agent<{id: string}>('document.upload', {
+    filename: 'two-vendors.pdf', content_base64: pdfPages([
+      ['Mallow Ridge', 'Invoice MR-1', 'Account 4417', 'Total 12.00'],
+      [name, 'Invoice FQ-2', 'Total 9.00'],
+    ]).toString('base64'),
+  });
+  const single = { kind: 'invoice', vendor_name: 'Mallow Ridge', account_number: '4417', invoice_number: 'MR-1',
+    invoice_date: '2026-11-11', currency: 'USD', total: '12.00', lines: [{ description: 'Service', amount: '12.00' }] };
+  const multi = await personCommand<{extraction: {id: string}}>(page, 'document.submit_reading', {
+    document_id: doc.id, reading: { ...single, invoices: [
+      { pages: [1], invoice_number: 'MR-1', total: '12.00' }, { pages: [2], invoice_number: 'FQ-2', total: '9.00' },
+    ] },
+  });
+  await page.goto(`/inbox/${doc.id}`);
+  await page.getByRole('button', { name: 'Select Invoice FQ-2' }).click();
+  const pickVendor = async () => {
+    await page.getByRole('button', { name: /^Vendor/ }).click();
+    await page.getByRole('option', { name, exact: true }).click();
+  };
+  await pickVendor();
+  const checkbox = page.getByRole('checkbox', { name: /Remember account/ });
+  await expect(page.getByRole('textbox', { name: 'Invoice number' })).toHaveValue('FQ-2');
+  await expect(checkbox).toHaveCount(0);
+  const refused = await page.request.post('/api/commands/bill.create', {
+    headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: {
+      vendor_id: chosen, document_id: doc.id, pages: [2], extraction_id: multi.extraction.id,
+      invoice_number: 'FQ-2', invoice_date: '2026-11-11', amount_cents: 900, remember_account: true,
+    } },
+  });
+  expect((await refused.json()).error).toMatchObject({code: 'invalid_input', message: expect.stringContaining('single invoice')});
+  const strip = page.getByRole('region', { name: 'Pages' });
+  await strip.getByRole('button', { name: 'Select all pages' }).click();
+  await expect(checkbox).toHaveCount(0);
+
+  await agent('document.submit_reading', { document_id: doc.id, reading: single, again: true });
+  await page.reload();
+  await pickVendor();
+  await expect(checkbox).toBeChecked();
+  await strip.getByRole('checkbox', { name: 'Include page 1 in bill' }).uncheck();
+  await expect(checkbox).toHaveCount(0);
+  await agent('document.arrange', { document_id: doc.id, expected_version: 0, pages: [{page: 1, rotation: 90}, {page: 2}] });
+  await page.reload();
+  await pickVendor();
+  await expect(checkbox).toHaveCount(0);
 });

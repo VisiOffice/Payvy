@@ -1050,6 +1050,23 @@ fn bill_input(row: &Extraction, d: &Draft, matched: Option<&VendorMatch<Uuid>>) 
     Some(input)
 }
 
+/// Invalid group boundaries can fail one_invoice without producing any groups.
+pub(super) fn multiple_invoices(row: &Extraction) -> bool {
+    row.invoices
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|groups| groups.len() > 1)
+        || row
+            .checks
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|checks| {
+                checks
+                    .iter()
+                    .any(|c| c["check"] == "one_invoice" && c["ok"] == false)
+            })
+}
+
 /// Which fields of a new bill differ from what the extraction suggested:
 /// the record of what a reviewer corrected.
 pub(super) fn corrections(

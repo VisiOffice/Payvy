@@ -921,3 +921,85 @@ async fn the_reader_leaves_a_file_of_too_many_invoices_for_a_person() {
     assert_eq!(numbers(&d).len(), 21);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn remembering_requires_the_whole_current_single_invoice() {
+    let Some(db) = TestDb::with_storage().await else {
+        return;
+    };
+    let clerk = person("clerk");
+    let chosen = vendor(&db.state, &clerk, "Fern Quay").await;
+    let doc = upload(&db, &clerk, &pdf(2)).await;
+    let mut reading = json!({
+        "kind":"invoice","vendor_name":"Mallow Ridge","account_number":"4417","invoice_number":"MR-1",
+        "invoice_date":"2027-01-10","currency":"USD","total":"12.00",
+        "invoices":[{"pages":[1],"invoice_number":"MR-1","total":"12.00"},
+                    {"pages":[2],"invoice_number":"FQ-2","total":"9.00"}]
+    });
+    let mut input = json!({"document_id":doc,"vendor_id":chosen,"invoice_number":"FQ-2",
+        "invoice_date":"2027-01-10","amount_cents":900,"remember_account":true});
+    let mut submit = json!({"document_id":doc, "again":true, "reading":reading});
+    let groups = commit(&db.state, &clerk, "document.submit_reading", submit.clone())
+        .await
+        .unwrap();
+    assert_eq!(groups["result"]["invoices"].as_array().unwrap().len(), 2);
+    input["extraction_id"] = groups["result"]["extraction"]["id"].clone();
+    for pages in [json!([2]), json!([1, 2])] {
+        input["pages"] = pages;
+        assert!(
+            matches!(commit(&db.state, &clerk, "bill.create", input.clone()).await,
+            Err(CommandError::Invalid(s)) if s.contains("single invoice"))
+        );
+    }
+    // An invalid group boundary leaves the finding but no accepted groups.
+    submit["reading"]["invoices"][1]["pages"] = json!([1]);
+    let invalid = commit(&db.state, &clerk, "document.submit_reading", submit.clone())
+        .await
+        .unwrap();
+    assert_eq!(invalid["result"]["invoices"], json!([]));
+    input["extraction_id"] = invalid["result"]["extraction"]["id"].clone();
+    assert!(
+        matches!(commit(&db.state, &clerk, "bill.create", input.clone()).await,
+        Err(CommandError::Invalid(s)) if s.contains("single invoice"))
+    );
+
+    reading.as_object_mut().unwrap().remove("invoices");
+    submit["reading"] = reading;
+    let single = commit(&db.state, &clerk, "document.submit_reading", submit.clone())
+        .await
+        .unwrap();
+    input["extraction_id"] = single["result"]["extraction"]["id"].clone();
+    input["pages"] = json!([2]);
+    assert!(
+        matches!(commit(&db.state, &clerk, "bill.create", input.clone()).await,
+        Err(CommandError::Invalid(s)) if s.contains("every visible page"))
+    );
+    commit(
+        &db.state,
+        &clerk,
+        "document.arrange",
+        json!({"document_id":doc,"expected_version":0,
+        "pages":[{"page":1,"hidden":true},{"page":2}]}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(commit(&db.state, &clerk, "bill.create", input.clone()).await,
+        Err(CommandError::Invalid(s)) if s.contains("current pages"))
+    );
+    let got = commit(&db.state, &clerk, "vendor.get", json!({"vendor_id":chosen}))
+        .await
+        .unwrap();
+    assert_eq!(got["result"]["accounts"], json!([]));
+    // Explicitly selecting every remaining visible page is a whole bill.
+    submit["reading"]["account_number"] = json!("FQ-88");
+    let current = commit(&db.state, &clerk, "document.submit_reading", submit)
+        .await
+        .unwrap();
+    input["extraction_id"] = current["result"]["extraction"]["id"].clone();
+    let created = commit(&db.state, &clerk, "bill.create", input)
+        .await
+        .unwrap();
+    assert_eq!(created["result"]["account_remembered"], "FQ-88");
+    db.drop().await;
+}

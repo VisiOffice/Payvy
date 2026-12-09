@@ -22,12 +22,19 @@ with it.
    suffixes like LLC. If two vendors fit equally well, a person chooses. If the vendor already has
    a bill with this invoice number, the draft is flagged as a duplicate.
    When the printed name includes a branch or location, review can suggest an existing vendor
-   before offering to add a new one. A person chooses whether to use the suggestion.
+   before offering to add a new one. A bare prefix requires at least two words in the existing
+   name after removing legal suffixes. A single word needs a branch separated by a spaced dash,
+   comma or parentheses. A person chooses whether to use the suggestion.
    After a failed vendor check, choosing a vendor offers to remember an unclaimed printed
-   account number. Leaving the box ticked sends `remember_account: true` with the extraction ID.
+   account number when the reading identifies a single invoice at the current arrangement version
+   and the bill takes every visible page. A picker selection starts checked. A name-only
+   suggestion starts unchecked. Checking the box sends `remember_account: true` with the extraction ID.
    Payvy records the number from that reading and the bill in one transaction under the person's
-   name. Later invoices can match on the account. If another vendor in the company has the
-   number, review names it and the person can still enter the bill without remembering it.
+   name. When the number is newly saved, the result and the bill event (`bill.created` or
+   `bill.invoice_received` for a stacked copy) include the printed number as `account_remembered`.
+   The app confirms the number and vendor. Later invoices can match on the account. If another
+   vendor in the company has the number, review names it and the person can still enter the bill
+   without remembering it.
    Agents can maintain accounts explicitly with `vendor.add_account`.
 4. **The result is kept** on the document (`document.get` → `extractions`). It has every check with
    its reason, `ready` (true when every check passed) and `bill_input`: the exact `bill.create`
