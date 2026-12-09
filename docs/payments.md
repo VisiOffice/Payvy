@@ -14,7 +14,7 @@ Each bank connection is one provider (`commands/provider.rs`): `Provider` is bui
 | Read accounts | `bank.accounts` | | ✓ | ✓ | | |
 | Read transactions | `bank.transactions` | | ✓ | ✓ | | |
 | List payees | `bank.recipients`, `vendor.propose_payee` | ✓ | ✓ | | ✓ | |
-| Create payees | `vendor.create_recipient` | ✓ | | | | |
+| Create payees | `vendor.create_recipient` (`bank.recipient_form` for Airwallex) | ✓ | ✓ | | | |
 | Invite payees | `vendor.invite_payee`, `vendor.refresh_payee_invite` | ✓ | | | | |
 | Pay | `bill.release`, `bill.release_together`, `bill.auto_pay` | ✓ | ✓ | | | |
 | Payment status | `payment.refresh`, `payment.recheck`, the payment checker | ✓ | ✓ | | | |
@@ -262,6 +262,9 @@ one. If the answer is unclear, look in Mercury's recipients before entering the
 details again; if it's there, propose it with `vendor.propose_payee`. The token
 needs permission to create recipients. Prefer invitations where you can: they
 keep the numbers out of Payvy entirely.
+
+On an Airwallex connection the same command takes Airwallex's own fields; see
+[Entering bank details for Airwallex](#entering-bank-details-for-airwallex).
 
 ## Paying
 
@@ -514,7 +517,8 @@ Payvy never holds the money; it creates a transfer through Airwallex's API and w
 
 1. In Airwallex: Settings → Developer → API keys → create a restricted key with
    **Balances: Read**, **Financial Transactions: Read**, **Beneficiaries: Read** and
-   **Transfers: Write** (Beneficiaries: Write is optional; Payvy only reads beneficiaries). If
+   **Transfers: Write**. **Beneficiaries: Write** is optional: it lets a person enter a vendor's
+   bank details in Payvy (below). If
    you give the key an IP allowlist, add the address Settings → Bank shows (`PAYVY_OUTBOUND_IP`).
 2. A person connects it (`bank.connect` is person-only):
    `bank.connect { "provider": "airwallex", "client_id": "…", "api_key": "…",
@@ -525,13 +529,15 @@ Payvy never holds the money; it creates a transfer through Airwallex's API and w
    connection (`airwallex_connections`). Creating a transfer can't be probed without making one,
    so it is `unknown` until Airwallex first answers a transfer; once Airwallex refuses one for
    permissions it is `refused`, and every release says to replace the key with one that has
-   Transfers Write. `bank.get` shows the abilities and the approval mode.
+   Transfers Write. Creating beneficiaries (Beneficiaries Write) is recorded the same way, from
+   the first beneficiary form, validation or creation. `bank.get` shows the abilities and the
+   approval mode.
 4. The client ID and key are sealed together under `PAYVY_SECRETS_KEY`, bound to the org and
    connection, like Mercury's token. They never appear in a result, event, error or log; Payvy
    keeps Airwallex's 30-minute bearer token in memory only, one login per connection.
 5. `bank.replace_token { "client_id": "…", "api_key": "…" }` swaps the key on the same
-   connection: payees stay, the read abilities are probed again, and transfers go back to
-   `unknown`.
+   connection: payees stay, the read abilities are probed again, and transfers and creating
+   beneficiaries go back to `unknown`.
 
 `PAYVY_AIRWALLEX_SANDBOX_URL` points sandbox connections at a local fake (debug builds only, an
 `http://127.0.0.1` address; a release build refuses to start with it set), as
@@ -559,8 +565,61 @@ never an account number; only USD beneficiaries can be paid. `vendor.propose_pay
 beneficiary id and a method the beneficiary has, and records the beneficiary's fingerprint (its
 country, currency, rail, routing and account, not its name) on the proposal
 (`vendor_payees.destination_fingerprint`). `vendor.accept_payee` reads the beneficiary again and
-refuses if it changed since the proposal. Payvy never creates or invites beneficiaries: add them
-in Airwallex.
+refuses if it changed since the proposal. Beneficiaries are added in Airwallex, or created from
+bank details a person types (below); Airwallex has no invitation.
+
+### Entering bank details for Airwallex
+
+The fields a beneficiary needs differ by bank country, currency, rail and whether the payee is a
+company or a person, so Payvy asks Airwallex instead of keeping a form per country:
+
+```
+bank.recipient_form { "method": "ach", "entity_type": "company" }
+```
+
+answers with Airwallex's form schema (`POST /beneficiary_form_schemas/generate`): each field's
+`path`, label, whether it is required, its validation pattern and any options. Fields Payvy sets
+itself from the scenario (entity type, bank country, currency, rail, transfer method, address
+country, beneficiary type) and fields Airwallex marks disabled (it sends their default, e.g.
+routing type `aba`) are not shown. The web form on the vendor page (**Enter bank details…**) is
+built from this answer. Phase 1 offers US bank accounts in USD with a US address, by ACH, Fedwire
+(`domestic_wire`), FedNow and paper check; another country is a new scenario, not new form code.
+
+Payvy keeps each form in memory for 30 days per connection and scenario (Airwallex recommends
+refreshing cached schemas monthly, and says schemas can differ by account). It is Airwallex's
+description of a form, neither company data nor secret, so there is no table: a restart costs one
+call per form. The month is measured on Payvy's clock (`Cx::now`).
+
+Then a person (person-only, confirmed) sends the values keyed by path:
+
+```
+vendor.create_recipient { "vendor_id": "…", "method": "ach", "entity_type": "company",
+  "fields": { "beneficiary.bank_details.account_name": "Acme Supply LLC",
+              "beneficiary.bank_details.account_routing_value1": "…",
+              "beneficiary.bank_details.account_number": "…",
+              "beneficiary.address.street_address": "1 Main Street", "beneficiary.address.city": "Mesa",
+              "beneficiary.address.state": "US-AZ", "beneficiary.address.postcode": "85201" } }
+```
+
+- Payvy first checks the values against the form: every missing required field, unknown path and
+  attempt to set a field Payvy sets is named in one answer.
+- The **preview** asks Airwallex to validate the beneficiary (`POST /beneficiaries/validate`),
+  which lists every field error at once (by the form's labels) and creates nothing. It shows the
+  destination as `USD ACH ••4321`.
+- The **commit** creates the beneficiary (`POST /beneficiaries/create`) and proposes it as the
+  vendor's payee with its fingerprint, exactly as `vendor.propose_payee` does. A person accepts it
+  as usual (`vendor.accept_payee` reads the beneficiary again).
+- The numbers go straight to Airwallex and are never stored, logged, or put in a result, event or
+  error: Payvy keeps the beneficiary id, the last four and the fingerprint, and every Airwallex
+  error passes through `redact_numbers`.
+- **Never retried.** Airwallex documents no idempotency key for creating beneficiaries. An unclear
+  answer (timeout, 5xx) tells the person to look for the beneficiary in Airwallex first, and to
+  propose it with `vendor.propose_payee` if it is there, instead of entering the details again.
+- **Beneficiaries Write** can't be probed without creating one, so like Transfers Write it is
+  `unknown` until Airwallex first answers a form, validation or creation. A permission refusal is
+  recorded as `refused` (in its own transaction, so it stands although the command fails), and
+  from then on Payvy asks for a key with Beneficiaries Write before sending anything again;
+  `bank.replace_token` sets it back to `unknown`.
 
 ### Paying
 
@@ -600,8 +659,8 @@ The approval mode (`on`, `off`, `unknown`) is what the latest created transfer s
 transfer that starts `IN_APPROVAL` means the company's Airwallex sends API transfers through its
 approval rules.
 
-Not yet: webhooks (the payment checker asks every minute), paying several currencies, and
-FedNow's per-state restrictions.
+Not yet: webhooks (the payment checker asks every minute), paying several currencies,
+beneficiaries outside the US, and FedNow's per-state restrictions.
 
 ## Vendors that charge a card on file
 

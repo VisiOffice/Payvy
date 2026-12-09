@@ -183,10 +183,17 @@ impl Provider {
             // Setup only: no payment submission or auto-pay (#152).
             Provider::Ramp => matches!(what, ListPayees),
             Provider::Nacha => matches!(what, ExportFiles),
-            // Beneficiaries are read, never created or invited from Payvy.
+            // Beneficiaries are read, and created from details a person
+            // types (#212); Airwallex has no invitation.
             Provider::Airwallex => matches!(
                 what,
-                ReadAccounts | ReadTransactions | ListPayees | Pay | PaymentStatus | ReplaceToken
+                ReadAccounts
+                    | ReadTransactions
+                    | ListPayees
+                    | CreatePayees
+                    | Pay
+                    | PaymentStatus
+                    | ReplaceToken
             ),
         }
     }
@@ -217,8 +224,8 @@ impl Provider {
             (Provider::Nacha, ListPayees | CreatePayees | InvitePayees) => {
                 " Add ACH bank details with nacha.recipient_create."
             }
-            (Provider::Airwallex, CreatePayees | InvitePayees) => {
-                " Add the beneficiary in Airwallex, then choose it with bank.recipients and vendor.propose_payee."
+            (Provider::Airwallex, InvitePayees) => {
+                " Enter the vendor's bank details with vendor.create_recipient, or add the beneficiary in Airwallex and choose it with bank.recipients and vendor.propose_payee."
             }
             (_, ExportFiles) => " Connect a NACHA originator with bank.connect first.",
             (_, ReplaceToken) => " Reconnect this bank with bank.connect.",
@@ -274,12 +281,13 @@ mod tests {
             .filter(|p| p.can(Capability::Pay))
             .collect();
         assert_eq!(paying, [Provider::Mercury, Provider::Airwallex]);
-        // Airwallex pays and reads, but never creates or invites payees.
+        // Airwallex pays, reads and creates payees from typed details,
+        // but has no invitation.
         let airwallex: Vec<_> = EVERY
             .into_iter()
             .filter(|w| Provider::Airwallex.can(*w))
             .collect();
-        assert!(!airwallex.contains(&Capability::CreatePayees));
+        assert!(airwallex.contains(&Capability::CreatePayees));
         assert!(!airwallex.contains(&Capability::InvitePayees));
         assert!(airwallex.contains(&Capability::ReadTransactions));
         assert!(!Provider::Airwallex.read_only());

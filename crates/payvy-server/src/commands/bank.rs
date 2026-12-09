@@ -1101,7 +1101,12 @@ pub struct CreateRecipient {
     /// ACH only: business_checking (default), business_savings,
     /// personal_checking or personal_savings.
     account_type: Option<String>,
-    address: payvy_pay::Address,
+    /// Mercury (required there).
+    address: Option<payvy_pay::Address>,
+    /// Airwallex: company (default) or personal.
+    entity_type: Option<String>,
+    /// Airwallex: values keyed by the path `bank.recipient_form` gives.
+    fields: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// ABA routing numbers carry a check digit: 3·(d1+d4+d7) + 7·(d2+d5+d8) +
@@ -1122,11 +1127,54 @@ fn last4(n: &str) -> String {
 /// Mercury and proposes it as the vendor's payee, which a person still
 /// accepts. The numbers go straight to Mercury: they are never stored,
 /// logged, or put in a result or event. Mercury has no idempotency key for
-/// this, so an unclear answer is never retried.
+/// this, so an unclear answer is never retried. On Airwallex the details
+/// are its form schema's fields (`airwallex_beneficiaries`).
 pub async fn create_recipient(
     cx: &mut Cx<'_>,
     input: CreateRecipient,
 ) -> Result<Value, CommandError> {
+    const WHAT: Capability = Capability::CreatePayees;
+    let c = live(cx).await?;
+    match provider::require(&c, WHAT)? {
+        Provider::Mercury => {}
+        Provider::Airwallex => {
+            if input.name.is_some()
+                || input.email.is_some()
+                || !input.account_number.is_empty()
+                || !input.routing_number.is_empty()
+                || input.account_type.is_some()
+                || input.address.is_some()
+            {
+                return Err(CommandError::Invalid(
+                    "Airwallex takes the bank details as fields, keyed by the paths bank.recipient_form lists".into(),
+                ));
+            }
+            return super::airwallex_beneficiaries::create_recipient(
+                cx,
+                &c,
+                super::airwallex_beneficiaries::Create {
+                    vendor_id: input.vendor_id,
+                    method: input.method,
+                    entity_type: input.entity_type,
+                    fields: input.fields.unwrap_or_default(),
+                },
+            )
+            .await;
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(WHAT));
+        }
+    }
+    if input.entity_type.is_some() || input.fields.is_some() {
+        return Err(CommandError::Invalid(
+            "entity_type and fields are for Airwallex; Mercury takes name, email, account_number, routing_number, account_type and address".into(),
+        ));
+    }
+    let Some(address) = input.address else {
+        return Err(CommandError::Invalid(
+            "Mercury needs the vendor's address".into(),
+        ));
+    };
     let method = Method::parse(&input.method).ok_or_else(|| {
         CommandError::Invalid("method is ach, check, domestic_wire or real_time_payment".into())
     })?;
@@ -1180,7 +1228,7 @@ pub async fn create_recipient(
             ));
         }
     };
-    let a = &input.address;
+    let a = &address;
     if [&a.address1, &a.city, &a.region, &a.postal_code, &a.country]
         .iter()
         .any(|f| f.trim().is_empty())
@@ -1189,14 +1237,7 @@ pub async fn create_recipient(
             "the address needs a street, city, state, ZIP and country".into(),
         ));
     }
-    const WHAT: Capability = Capability::CreatePayees;
-    let c = live(cx).await?;
-    let client = match provider::require(&c, WHAT)? {
-        Provider::Mercury => mercury(cx, &c, WHAT)?,
-        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha | Provider::Airwallex) => {
-            return Err(p.unsupported(WHAT));
-        }
-    };
+    let client = mercury(cx, &c, WHAT)?;
     let destination = if method == Method::Check {
         format!("check to {}, {}", a.city.trim(), a.region.trim())
     } else {

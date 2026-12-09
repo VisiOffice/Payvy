@@ -1610,6 +1610,29 @@ async fn a_person_enters_bank_details_and_a_person_accepts_the_payee() {
             .unwrap_err(),
         CommandError::NeedsConfirmation(_)
     ));
+    // Airwallex's schema-driven fields aren't Mercury's.
+    let mut airwallex_shaped = input.clone();
+    airwallex_shaped["fields"] =
+        json!({ "beneficiary.bank_details.account_number": "000987654321" });
+    let err = confirm(
+        &db.state,
+        &robert,
+        "vendor.create_recipient",
+        airwallex_shaped,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
+    assert!(!err.to_string().contains("000987654321"), "{err}");
+    let err = commit(
+        &db.state,
+        &robert,
+        "bank.recipient_form",
+        json!({ "method": "ach" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(_)), "{err:?}");
     // A mistyped routing number is caught before Mercury.
     let mut bad = input.clone();
     bad["routing_number"] = json!("121000249");
