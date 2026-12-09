@@ -56,6 +56,7 @@ test('a site keeps its card across periods and shows the invoice that is missing
     await page.getByRole('option', { name: 'North warehouse' }).click();
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Link card', exact: true }).click();
+    await page.getByRole('button', {name: 'Leave the limit at the bank'}).click();
     const cardRow = page.getByRole('row').filter({ hasText: '••4242' });
     await expect(cardRow.getByRole('cell', { name: 'North warehouse', exact: true })).toBeVisible();
     for (const week of [0, 1]) {

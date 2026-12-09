@@ -142,6 +142,14 @@ body { -webkit-font-smoothing: antialiased; }
   .payvy-section-heading { flex-wrap: wrap; }
   .payvy-workflow-summary { flex-direction: column; }
 }
+/* Keep the action column in reach inside the vendor's payment panel. */
+.payvy-card-table { min-width: 0; max-width: 100%; }
+.payvy-card-table td, .payvy-card-table th { padding: 8px 6px; white-space: normal; overflow-wrap: break-word; }
+.payvy-card-table ul { padding-inline-start: 1em; }
+.payvy-card-table td:last-child, .payvy-card-table th:last-child { padding-inline: 2px; }
+.payvy-card-table .astryx-button { max-width: 100%; white-space: normal; }
+/* The dialog caps its height; the full table scrolls inside it so every row stays in reach. */
+.payvy-card-table-full { max-height: calc(75dvh - 72px); overflow: auto; }
 @media (prefers-reduced-motion: no-preference) {
   .payvy-shell .astryx-side-nav-item { transition: background-color 120ms ease; }
 }

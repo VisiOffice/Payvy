@@ -26,7 +26,7 @@ async function activePo(page: Page, vendorId: string, number: string, address?: 
   return created.id;
 }
 
-test('three cards show their scopes and a row menu changes only its card', async ({ page }) => {
+test('the panel shows five cards and the full table can change the scope of one card', async ({ page }) => {
   test.setTimeout(90_000);
   const settings = await personCommand<{ enabled: boolean }>(page, 'po.settings', {});
   if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: true });
@@ -59,13 +59,21 @@ test('three cards show their scopes and a row menu changes only its card', async
       await page.getByRole('option', { name: poNumber }).click();
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: 'Link card' }).click();
+      if (cardLabel === '••4242') {
+        await page.getByRole('button', {name: 'Leave the limit at the bank'}).click();
+      }
       await expect(page.getByRole('row').filter({hasText:cardLabel})).toContainText('1 purchase order');
     }
     await agent('site.create', {vendor_id:v, name:'Birch yard', service_address:'17 Birch Road'});
     const fuel = page.getByRole('row').filter({hasText:'••1111'});
-    await fuel.getByRole('button', {name:'Actions for card 1111'}).click();
+    await page.getByRole('button', {name: 'View all cards'}).click();
+    const fullTable = page.getByRole('dialog', {name: 'All cards on file'});
+    await expect(fullTable.getByRole('columnheader', {name: 'Linked'})).toBeVisible();
+    await expect(fullTable.getByRole('columnheader', {name: 'Match charges from'})).toBeVisible();
+    await fullTable.getByRole('button', {name:'Actions for card 1111'}).click();
     await page.getByRole('menuitem', {name:'Change scope…'}).click();
     const dialog = page.getByRole('dialog');
+    await expect(fullTable).toHaveCount(0);
     await dialog.getByRole('combobox', {name:'This card is for'}).click();
     await page.getByRole('option', {name:'Specific sites'}).click();
     await dialog.getByRole('combobox', {name:'Sites',exact:true}).click();
@@ -84,6 +92,24 @@ test('three cards show their scopes and a row menu changes only its card', async
     await page.goto(`/bills/${b}`);
     await expect(page.getByText('Card on file')).toBeVisible();
     await expect(page.getByText('••4242').first()).toBeVisible();
+
+    // More than five links: keep the whole portfolio accessible from the compact panel.
+    for (let i = 1; i <= 3; i++) {
+      const po = await activePo(page, v, `PO-EXTRA-${i}`);
+      await personCommand(page, 'vendor.issue_card', {
+        vendor_id: v, user_id: holders[0]!.user_id, kind: 'credit', po_ids: [po],
+      }, true);
+    }
+    await page.goto(`/vendors/${v}?tab=payment`);
+    const panel = page.locator('.payvy-card-table');
+    await expect(panel.locator('tbody tr')).toHaveCount(5);
+    await page.getByRole('button', {name: 'View all 6 cards'}).click();
+    await expect(fullTable.locator('tbody tr')).toHaveCount(6);
+    await page.setViewportSize({width: 390, height: 844});
+    const last = fullTable.locator('tbody tr').last();
+    await last.getByRole('button', {name: 'Change', exact: true}).click();
+    await expect(fullTable).toHaveCount(0);
+    await expect(dialog.getByRole('button', {name: /Change limit|Stop following bills/})).toBeVisible();
   } finally {
     await personCommand(page, 'bank.disconnect', { provider: 'mercury' }).catch(() => undefined);
     if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: false }).catch(() => undefined);

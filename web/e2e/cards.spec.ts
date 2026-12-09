@@ -32,7 +32,13 @@ test('a person links the card a vendor keeps, then matches and dismisses its cha
     await page.getByRole('combobox', { name: 'Card at the bank' }).click();
     await page.getByRole('option', { name: /••4242 · Bins/ }).click();
     await page.getByRole('button', { name: 'Link card' }).click();
-    await expect(page.getByRole('button', { name: 'Link card' })).toHaveCount(0);
+    const funding = page.getByRole('dialog');
+    await expect(funding.getByText("How should this card's limit work?")).toBeVisible();
+    await expect(funding.getByText(/Nothing is released for this card right now, so its limit becomes \$0.00/)).toBeVisible();
+    await funding.getByRole('button', { name: 'Leave the limit at the bank' }).click();
+    await expect(page.getByText('Limit set at the bank', {exact: true})).toBeVisible();
+    const linked = await agent<{cards: {funding: string}[]}>('vendor.get', {vendor_id: id});
+    expect(linked.cards.map(c => c.funding)).toEqual(['open']);
     await expect(page.getByRole('cell').filter({ hasText: '••4242 · Bins' })).toBeVisible();
     await expect(page.getByText(/releasing a bill sends no transfer/)).toBeVisible();
 
@@ -65,6 +71,11 @@ test('a person links the card a vendor keeps, then matches and dismisses its cha
 
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    const panel = page.locator('.payvy-card-table');
+    expect(await panel.locator('.astryx-table-scroll-wrapper').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const actions = await panel.getByRole('button', {name: 'Actions for card 4242'}).boundingBox();
+    const bounds = await panel.boundingBox();
+    expect(actions!.x + actions!.width).toBeLessThanOrEqual(bounds!.x + bounds!.width);
     await page.getByRole('heading', { name: 'Card on file' }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: 'test-results/card-on-file-mobile.png', fullPage: true });
   } finally {
@@ -98,7 +109,8 @@ test('a site card funds its released bill and rests at zero after the vendor cha
       await page.screenshot({path:info.outputPath(`issue-funded-card-${scheme}.png`),animations:'disabled'});
     }
     await dialog.getByRole('button', { name: 'Confirm and issue card' }).click();
-    await expect(page.getByText('Funded by bill', { exact: true })).toBeVisible();
+    // The review names the mode too, so wait for the card's own row.
+    await expect(page.locator('.payvy-card-table').getByText('Limit follows released bills', { exact: true })).toBeVisible();
     const { cards } = await agent<{ cards: { id: string; last_four: string; on_file_with?: { vendor_id: string } }[] }>('bank.cards', {});
     const issued = cards.find(c => c.on_file_with?.vendor_id === vendorId)!;
     expect(issued.last_four).toBe('8402');
@@ -116,7 +128,7 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     const invoice = await agent<{bill:{id:string}}>('bill.create', {vendor_id:vendorId,invoice_number:'NORTH-100',invoice_date:today,amount_cents:10000,po_number:'NORTH-FUNDED'});
     await page.goto(`/bills/${invoice.bill.id}`);
     await page.getByRole('button', {name:'Pay…',exact:true}).click();
-    await expect(page.getByText('Funds card ••8402 with $100.00 · daily limit $100.00')).toBeVisible();
+    await expect(page.getByText("••8402 · Sets the card's limit to cover this bill's $100.00")).toBeVisible();
     await page.screenshot({path:info.outputPath('funded-release.png'),animations:'disabled'});
     await page.getByRole('button',{name:'Release', exact:true}).click();
     await expect(page.getByText(/Funded · waiting for the charge since/)).toBeVisible();
@@ -156,5 +168,53 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     fs.rmSync(TEST_CLOCK, {force:true});
     await personCommand(page, 'bank.disconnect', {provider:'mercury'}, expect.soft);
     if (!settings.enabled) await personCommand(page, 'po.configure', {enabled:false}, expect.soft);
+  }
+});
+
+test('releasing on a card with its limit set at the bank explains what the vendor can charge', async ({ page }) => {
+  const name = 'Card release vendor';
+  const id = await vendor(name);
+  const proposal = await agent<{proposal_id: string}>('workflow.propose', {
+    vendor_id: id, workflow: {steps: [{id: 'pay', type: 'pay', release: 'manual'}]},
+  });
+  await personCommand(page, 'workflow.accept', {proposal_id: proposal.proposal_id});
+  await personCommand(page, 'bank.connect', {provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token'});
+  try {
+    await personCommand(page, 'vendor.link_card', {vendor_id: id, card_id: 'card-bins'});
+    const number = 'CARD-RELEASE';
+    const b = await bill({vendor_id: id, invoice_number: number, invoice_date: new Date().toISOString().slice(0, 10), amount_cents: 22995});
+    const note = `This card's limit is set at the bank, so releasing won't change what ${name} can charge.`;
+    const dialog = page.getByRole('dialog');
+    await page.goto('/bills');
+    await page.getByLabel('Search bills').fill(number);
+    await page.getByRole('checkbox', {name: new RegExp(`invoice ${number}$`)}).check();
+    await page.getByRole('button', {name: 'Release…'}).click();
+    await expect(dialog.getByText(note)).toBeVisible();
+
+    await page.goto(`/bills/${b}`);
+    await page.getByRole('button', {name: 'Pay…', exact: true}).click();
+    await expect(dialog.getByText(note)).toBeVisible();
+    await dialog.getByRole('button', {name: 'Release', exact: true}).click();
+    await expect(dialog).toHaveCount(0);
+    await page.goto(`/vendors/${id}?tab=payment`);
+    const funding = page.getByRole('cell').filter({hasText: 'Limit set at the bank'});
+    await funding.getByRole('button', {name: 'Change', exact: true}).click();
+    await expect(dialog.getByRole('heading', {name: "Let ••4242's limit follow released bills"})).toBeVisible();
+    await expect(dialog.getByText(/will be able to charge \$229\.95: the bill you've released that they haven't charged yet/)).toBeVisible();
+    await expect(dialog.getByText(/At the bank: .* yearly now, \$229\.95 daily after/)).toBeVisible();
+    // Following bills is routine, so the preview carries no confirmation token.
+    await dialog.getByRole('button', {name: 'Change limit'}).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText('Limit follows released bills', {exact: true})).toBeVisible();
+    const after = await agent<{cards: {id: string; funding: string}[]}>('vendor.get', {vendor_id: id});
+    expect(after.cards.map(c => c.funding)).toEqual(['per_bill']);
+    // Hand the limit back so the bank can be disconnected.
+    await page.getByRole('cell').filter({hasText: 'Limit follows released bills'}).getByRole('button', {name: 'Change', exact: true}).click();
+    await expect(dialog.getByText(/Payvy will stop changing this card's limit/)).toBeVisible();
+    await dialog.getByRole('button', {name: 'Stop following bills'}).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText('Limit set at the bank', {exact: true})).toBeVisible();
+  } finally {
+    await personCommand(page, 'bank.disconnect', {provider: 'mercury'});
   }
 });

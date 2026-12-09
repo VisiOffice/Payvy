@@ -9,6 +9,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ApiError, preview, run } from '../api/client';
+import { cardFunding, type FundingMode } from '../cards/funding';
 import { money } from '../money';
 import { useCan } from '../permissions';
 import { useSession } from '../session';
@@ -29,7 +30,8 @@ export interface Plan {
 }
 
 export interface CardPlan {
-  funding?: 'per_bill';
+  // The release command adds funding only when it schedules a limit update.
+  funding?: FundingMode;
   amount_cents?: number;
   target?: { limit_cents: number };
   state?: 'unknown' | 'applied' | 'failed';
@@ -43,8 +45,8 @@ export function describeRelease(plan: Plan | null, outsidePlan: OutsidePlan | nu
   if (plan) return `To ${plan.to} · ${METHOD[plan.method] ?? plan.method} · ${plan.destination}`;
   if (outsidePlan) return `Paid outside Payvy per declaration on ${outsidePlan.po_number}; releasing sends no payment and marks it paid`;
   if (cardPlan?.funding === 'per_bill' && cardPlan.amount_cents != null && cardPlan.target)
-    return `Funds card ${cardPlan.card} with ${money(cardPlan.amount_cents)} · daily limit ${money(cardPlan.target.limit_cents)}`;
-  if (cardPlan) return `${cardPlan.card} charges the card on file`;
+    return `${cardPlan.card} · Sets the card's limit to cover this bill's ${money(cardPlan.amount_cents)}`;
+  if (cardPlan) return `${cardPlan.card} · ${cardPlan.then}`;
   return "Payvy won't send this payment. Pay it however you normally do, then mark it paid.";
 }
 
@@ -301,7 +303,10 @@ export function ReleaseDialog({
                 <MetadataListItem label="Then">{state.plan.then}</MetadataListItem>
               </MetadataList>
             ) : state.cardPlan ? (
-              <Text>{describeRelease(null, null, state.cardPlan)}</Text>
+              <VStack gap={1}>
+                <Text>{describeRelease(null, null, state.cardPlan)}</Text>
+                {state.cardPlan.funding !== 'per_bill' && <Text>{cardFunding.open.releaseNote(bill.vendor_name)}</Text>}
+              </VStack>
             ) : state.outsidePlan ? (
               <Text>
                 Paid outside Payvy per declaration on {state.outsidePlan.po_number}. Releasing sends no payment and marks this bill paid immediately.
