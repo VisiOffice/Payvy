@@ -221,13 +221,13 @@ access, and nothing needs to reach it except the Payvy server.
   no converter configured is refused, so it never succeeds where the
   commit must fail.
 
-On every outcome except `converted`, Payvy also deletes the
-original it stored before calling: the object has no document row
-then. It first checks by the original's content hash whether a
-document row already references that object (the same file filed
-earlier), and never deletes an object a row references. The
-temporary PDF object under `orgs/{org}/converter-temp/` is
-deleted on every path. If Payvy is killed between the service
+The original the service reads is a temporary copy under
+`orgs/{org}/converter-temp/`, never the content-addressed key a
+document row points at, so a file that has not been scanned is
+never at a key a row could reference. Both temporary objects, the
+original and the PDF, are deleted on every outcome; each removal
+gives up after ten seconds. Only after `converted` verifies does
+Payvy file the original under its own hash. If Payvy is killed between the service
 uploading the PDF and Payvy deleting it, one temporary object
 can be left behind; the storage layer cannot list objects, so
 Payvy cannot sweep them itself. Put a bucket lifecycle rule on

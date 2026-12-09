@@ -177,9 +177,6 @@ pub(super) async fn prepare_file(
                 let ctx = crate::convert::ConvertContext {
                     org_id: cx.org,
                     storage: cx.storage().ok(),
-                    // The duplicate check above found no row using
-                    // this original, so a failed call may delete it.
-                    original_referenced: false,
                 };
                 match cx
                     .converter()
@@ -188,23 +185,7 @@ pub(super) async fn prepare_file(
                     .await
                 {
                     Ok(pdf) => pdf,
-                    Err(error) => {
-                        // The remote backend stored the original
-                        // before converting and removes it on
-                        // failure; re-check here in case a row has
-                        // since come to reference that object, and
-                        // remove it only when none has.
-                        if store::document_by_original_hash(&mut cx.tx, &sha256)
-                            .await?
-                            .is_none()
-                            && let Ok(storage) = cx.storage()
-                        {
-                            let original_key =
-                                rules::original_storage_key(&cx.org.to_string(), &sha256, office);
-                            let _ = storage.delete(&original_key).await;
-                        }
-                        return Err(PrepareError::Conversion(error));
-                    }
+                    Err(error) => return Err(PrepareError::Conversion(error)),
                 }
             };
             Ok(Box::new(Prepared {

@@ -120,8 +120,9 @@ Conventions follow Visirent (`~/Code/visirent`).
   declares the wordprocessing or spreadsheet main part, again from the bytes; macro-enabled
   and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. Conversion
   normally runs in the separate converter service (`payvy-convert`, `docs/converter.md`):
-  Payvy stores the original, signs a two-minutes read link for it and a write link for a
-  temporary key under the company's prefix, and calls `POST /convert` inside the
+  Payvy puts the original under a temporary key in the company's prefix (never the
+  content-addressed key, so an unscanned file is never where a document row could point),
+  signs a two-minute read link for it and a write link for a second temporary key, and calls `POST /convert` inside the
   command's transaction but bounded (at most `PAYVY_OFFICE_CONVERTER_CONCURRENCY`
   calls at once, default 2, a 30-second wait then busy, and the whole exchange gives
   up at 90 seconds; the service's own 75-second deadline is shorter, so its download,
@@ -139,8 +140,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   attachment as not read). Payvy reads the PDF back with a capped get, runs
   `documents::check` and the page count, verifies size and SHA-256 against the
   verdict, files it under its own hash and deletes the temporary object on every
-  path; on every outcome except success it also deletes the stored original,
-  after checking by content hash that no existing document row references it;
+  path, along with the temporary original (each removal gives up after ten seconds);
   a failed call leaves no document row. The containment lives in `payvy-convert` with
   LibreOffice (hostile archives refused from the bytes first; cleared environment;
   strict profile; fresh 0700 temp directory removed on every path including a drop;

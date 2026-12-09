@@ -28,6 +28,8 @@ const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(90);
 /// The deadline Payvy asks the service to keep, in milliseconds.
 const REMOTE_DEADLINE_MS: u64 = 75_000;
+/// Each temporary object's removal gives up after this long.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A verdict is a few short fields; anything larger is refused.
 const MAX_VERDICT_BYTES: usize = 8 * 1024;
 
@@ -37,10 +39,6 @@ const MAX_VERDICT_BYTES: usize = 8 * 1024;
 pub struct ConvertContext<'a> {
     pub org_id: Uuid,
     pub storage: Option<&'a payvy_storage::Storage>,
-    /// A document row already references the original's object, so
-    /// a failed conversion must not delete it. Callers check by the
-    /// original's hash before converting.
-    pub original_referenced: bool,
 }
 
 /// Bytes and kind in, PDF bytes out.
@@ -228,20 +226,23 @@ impl RemoteConverter {
         // get a slot in time is busy, and holds no database
         // connection-hogging call open past the wait.
         let _permit = self.limiter.acquire().await?;
-        // Store the original first, content-addressed as always.
-        let original_sha = hex::encode(Sha256::digest(bytes));
-        let original_key = payvy_domain::documents::original_storage_key(
-            &ctx.org_id.to_string(),
-            &original_sha,
-            kind,
-        );
-        let temp_key = format!(
-            "orgs/{}/converter-temp/{}.pdf",
+        // The service reads the original through a signed link, so it
+        // has to be in storage first. It goes under a temporary key,
+        // never the content-addressed one: an unscanned file is then
+        // never at a key a document row could reference, two uploads
+        // of the same file can't delete each other's object, and
+        // cleaning up is always safe. The caller files the original
+        // under its own hash only after the conversion succeeded.
+        let call_id = Uuid::new_v4().simple().to_string();
+        let original_key = format!(
+            "orgs/{}/converter-temp/{call_id}.{}",
             ctx.org_id,
-            Uuid::new_v4().simple()
+            kind.extension()
         );
-        // The whole exchange (store, POST, read back, deletes) is
-        // bounded; on timeout the objects are still cleaned up below.
+        let temp_key = format!("orgs/{}/converter-temp/{call_id}.pdf", ctx.org_id);
+        // The whole exchange (store, POST, read back) is bounded; the
+        // temporary objects are removed on every outcome, and that
+        // too is bounded, because the caller's transaction is open.
         let exchanged = tokio::time::timeout(
             REMOTE_TIMEOUT,
             self.exchange(storage, bytes, kind, &original_key, &temp_key),
@@ -251,19 +252,12 @@ impl RemoteConverter {
             Ok(result) => result,
             Err(_) => Err(ConvertError::Unavailable),
         };
-        if let Err(e) = storage.delete(&temp_key).await {
-            let key_hash = hex::encode(Sha256::digest(temp_key.as_bytes()));
-            tracing::warn!(key_hash, "converter temporary object not deleted: {e:#}");
-        }
-        // The stored original has no row on any outcome except
-        // success, so it is removed — unless a document row already
-        // references that object (the same file filed earlier).
-        if result.is_err()
-            && !ctx.original_referenced
-            && let Err(e) = storage.delete(&original_key).await
-        {
-            let key_hash = hex::encode(Sha256::digest(original_key.as_bytes()));
-            tracing::warn!(key_hash, "converter original object not deleted: {e:#}");
+        for key in [&temp_key, &original_key] {
+            let deleted = tokio::time::timeout(CLEANUP_TIMEOUT, storage.delete(key)).await;
+            if !matches!(deleted, Ok(Ok(()))) {
+                let key_hash = hex::encode(Sha256::digest(key.as_bytes()));
+                tracing::warn!(key_hash, "converter temporary object not deleted");
+            }
         }
         result
     }
@@ -696,7 +690,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         let pdf = converter
             .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
@@ -704,14 +697,10 @@ mod tests {
             .unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         let keys: Vec<String> = s3.objects.lock().unwrap().keys().cloned().collect();
-        assert!(
-            keys.iter().all(|k| !k.contains("converter-temp")),
-            "temp object left behind: {keys:?}"
-        );
-        assert!(
-            keys.iter().any(|k| k.ends_with(".docx")),
-            "original not stored first: {keys:?}"
-        );
+        // The unscanned original and the PDF both sat under temporary
+        // keys and are gone; filing the original under its own hash
+        // is the caller's step after this succeeds.
+        assert!(keys.is_empty(), "temporary objects left behind: {keys:?}");
     }
 
     #[tokio::test]
@@ -720,7 +709,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -748,7 +736,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -762,7 +749,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -776,7 +762,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -803,7 +788,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         assert_eq!(
             converter
@@ -819,7 +803,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         let err = converter
             .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
@@ -835,7 +818,6 @@ mod tests {
         let ctx = ConvertContext {
             org_id: Uuid::new_v4(),
             storage: Some(&storage),
-            original_referenced: false,
         };
         let err = converter
             .convert_with_context(&ctx, b"word bytes", OfficeKind::Docx)
