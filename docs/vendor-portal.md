@@ -2,7 +2,8 @@
 
 A company's vendors check on their invoices in a portal (issue #191). This
 page covers who at a vendor may sign in, how they sign in, the wall between
-the portal and the company app, and the invoices a signed-in contact sees.
+the portal and the company app, the invoices a signed-in contact sees, and
+the invoices they upload.
 
 The portal is **off by default** for every company, and the same code runs
 self-hosted and hosted.
@@ -164,6 +165,85 @@ The portal shows the label and the value (text, a number as text, or yes/no).
 The key is not shown. Nested values are skipped. The field still never
 drives approval, matching, or payment.
 
+## Uploads
+
+A signed-in contact can send the company an invoice (`portal.upload`), when
+an Admin has turned uploads on (`vendor_portal.configure_uploads`,
+person-only; off by default). The Settings → Vendor portal page has the
+switch and the limits.
+
+- **The same intake as everything else.** The file goes through
+  `documents::receive_from`, like `document.upload` and email: its type is
+  read from the bytes (PDF, PNG, JPEG, GIF, WebP or TIFF; anything else is
+  refused), it is stored in object storage by content hash, and it lands in
+  the inbox. The background reader reads it, or the company's own model key,
+  or its own agent through `document.submit_reading`, exactly as it reads an
+  emailed invoice; a file of several invoices is split the same way. Payvy
+  never makes a bill from an upload: a person or agent still calls
+  `bill.create`.
+- **Where it came from.** The document has `source = 'portal'`,
+  `portal_vendor_id` (the vendor the contact signs in for) and
+  `submitted_by_contact`; a document split from it copies both. `document.get`
+  shows them as `portal` (vendor, contact, PO number). The inbox has a
+  **From portal** filter (`document.list { source: "portal" }`).
+- **The vendor is a hint, never a match by itself**
+  (`payvy_domain::portal_upload::hinted_match`, applied in
+  `extract::check_reading`, so every reader gets it):
+  - The reading matches that vendor, matches no vendor on file, or ties
+    between vendors including it: matched to that vendor at high confidence,
+    with the reason "uploaded through the vendor portal by a contact of …".
+  - The reading points to another vendor: the document stays with the
+    signed-in vendor at medium confidence, never re-guessed to the other one,
+    and the `portal_vendor` check fails, naming the other vendor. Nothing is
+    ready until a person decides, and neither vendor sees it in
+    `portal.invoices` meanwhile.
+- **A PO number** the vendor types is only a matching hint. It becomes the
+  bill's `po_reference` when neither the invoice nor `bill.create` gives one,
+  and only on a bill of the vendor who sent it.
+- **What the vendor is told** (`portal.upload` and `portal.uploads`):
+  - *Received*: a new document. Once read as described under Invoices, it
+    also shows in `portal.invoices` as Received, then as its bill;
+    `invoice_id` points there.
+  - *Duplicate, already received on <date>*: the same file arrived earlier
+    from this vendor (uploaded by one of its contacts, or filed with one of
+    its bills). No second document. The same bytes from someone else are
+    answered *Received*, so an upload never says who else sent a file or
+    when. A different file with the same invoice number is a new document,
+    and the reading's duplicate check and `bill_arrivals` treat it like any
+    resent invoice.
+  - *Not accepted*: the malware scan refused it (below).
+- **Limits.** Each file at most `upload_max_mb` (1 to 25, default 20), and
+  each vendor at most `uploads_per_day` files (1 to 500, default 50) over the
+  last 24 hours, counting every upload that was received, a duplicate, or
+  refused by the scan (a file refused for its type or size isn't counted). The count is
+  taken under a per-vendor lock, so two uploads at once can't both slip
+  under it. Past the limit the answer is `rate_limited` (429). The portal's
+  command route reads its body only after the session check, up to the same
+  36 MB as `/api/commands`.
+- **Events.** Each upload appends `portal.uploaded` (entity the vendor;
+  outcome `received`, `duplicate` or `rejected`) in the same transaction, and
+  a new document also `document.received` with `source: "portal"`. The
+  vendor page's portal activity shows uploads. `portal_uploads` (migration
+  0077) has forced row-level security, and every read of it from the portal
+  is a method on the portal scope, bound to the company and the vendor.
+
+### Malware scan
+
+Optional and off unless configured. Set `PAYVY_CLAMAV_ADDR` to a `clamd`
+listening on TCP (`host:port`); every portal upload is then streamed to it
+(`INSTREAM`) before it is stored. A file it refuses is never stored and never
+reaches the inbox: the upload is recorded as `rejected` with what the scanner
+found (the company's record only) and the vendor is told it wasn't accepted.
+When the scanner can't be reached the upload is refused for now, so a
+configured scan is never skipped. Files people upload or email aren't
+scanned.
+
+### Not done
+
+- Images are stored and read as images, like a phone photo uploaded in the
+  app; there is no conversion to PDF, and PDFs aren't re-rendered before
+  reading. Payvy has no such step for any intake yet.
+
 ## Self-hosting
 
 - `PAYVY_PORTAL_URL`: where vendors open the portal, a scheme and host only
@@ -177,3 +257,5 @@ drives approval, matching, or payment.
   invited.
 - The portal needs `PAYVY_PUBLIC_URL` and an outgoing mail sender, like the
   company app's sign-in.
+- `PAYVY_CLAMAV_ADDR`: optional `host:port` of a `clamd` that scans portal
+  uploads. Unset, uploads aren't scanned.

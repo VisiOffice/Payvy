@@ -36,6 +36,7 @@ mod columns {
     }
 }
 pub mod portal;
+pub mod portal_uploads;
 mod reader_keys;
 pub mod requests;
 mod roles;
@@ -1413,11 +1414,16 @@ pub struct Document {
     /// original file (`storage_key`, `sha256`) and shows only its own pages.
     pub derived_from: Option<Uuid>,
     pub merged_into: Option<Uuid>,
+    /// Set exactly when `source` is "portal": the vendor whose contact
+    /// uploaded it. A hint the reading is checked against, never a match.
+    pub portal_vendor_id: Option<Uuid>,
+    /// Set exactly when `source` is "portal": the vendor contact who sent it.
+    pub submitted_by_contact: Option<Uuid>,
 }
 
 macro_rules! document_cols {
     () => {
-        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into"
+        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into, portal_vendor_id, submitted_by_contact"
     };
 }
 
@@ -1440,6 +1446,8 @@ fn document(r: &PgRow) -> Document {
         page_count: r.get("page_count"),
         derived_from: r.get("derived_from"),
         merged_into: r.get("merged_into"),
+        portal_vendor_id: r.get("portal_vendor_id"),
+        submitted_by_contact: r.get("submitted_by_contact"),
     }
 }
 
@@ -1502,6 +1510,27 @@ pub async fn insert_document(
     Ok(row.as_ref().map(document))
 }
 
+/// Marks a document just received as uploaded through the vendor portal:
+/// by `contact`, a contact of `vendor`. Same transaction as the insert.
+pub async fn mark_portal_document(
+    tx: &mut Tx,
+    id: Uuid,
+    vendor: Uuid,
+    contact: Uuid,
+) -> anyhow::Result<Document> {
+    let row = sqlx::query(concat!(
+        "UPDATE documents SET source = 'portal', portal_vendor_id = $2, submitted_by_contact = $3
+          WHERE id = $1 AND source = 'upload' AND derived_from IS NULL RETURNING ",
+        document_cols!()
+    ))
+    .bind(id)
+    .bind(vendor)
+    .bind(contact)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(document(&row))
+}
+
 /// A new document holding some pages of `source`: the same original file,
 /// in the inbox, received when the source was. Its pages are its first
 /// arrangement, written by the caller.
@@ -1515,8 +1544,9 @@ pub async fn insert_derived_document(
 ) -> anyhow::Result<Document> {
     let row = sqlx::query(concat!(
         "INSERT INTO documents (id, org_id, sha256, content_type, size_bytes, filename, storage_key, source,
-                                email_id, received_at, created_by, page_count, derived_from)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING ",
+                                email_id, received_at, created_by, page_count, derived_from,
+                                portal_vendor_id, submitted_by_contact)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING ",
         document_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -1532,6 +1562,8 @@ pub async fn insert_derived_document(
     .bind(created_by)
     .bind(page_count)
     .bind(source.id)
+    .bind(source.portal_vendor_id)
+    .bind(source.submitted_by_contact)
     .fetch_one(&mut **tx)
     .await?;
     Ok(document(&row))
@@ -1593,15 +1625,19 @@ pub async fn get_document(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Docume
 pub async fn list_documents(
     tx: &mut Tx,
     status: &str,
+    source: Option<&str>,
     limit: i64,
 ) -> anyhow::Result<Vec<Document>> {
     let rows = sqlx::query(concat!(
         "SELECT ",
         document_cols!(),
-        " FROM documents WHERE status = $1 OR ($1 = 'filed' AND status = 'supporting') ORDER BY received_at, id LIMIT $2"
+        " FROM documents WHERE (status = $1 OR ($1 = 'filed' AND status = 'supporting'))
+            AND ($3::text IS NULL OR source = $3)
+          ORDER BY received_at, id LIMIT $2"
     ))
     .bind(status)
     .bind(limit)
+    .bind(source)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(document).collect())

@@ -13,6 +13,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { InvoiceList, InvoicePage } from './Invoices';
+import { UploadPage } from './Uploads';
 import { PortalError, portal, type Whoami } from './api';
 
 type State = { kind: 'loading' } | { kind: 'signed_out' } | { kind: 'signed_in'; me: Whoami };
@@ -51,6 +52,7 @@ export function PortalApp() {
   return (
     <Routes>
       <Route path="/portal/invoices/:id" element={<InvoicePage me={state.me} onSignedOut={signedOut} />} />
+      <Route path="/portal/upload" element={<UploadPage me={state.me} onSignedOut={signedOut} />} />
       <Route path="/portal" element={<InvoiceList me={state.me} onSignedOut={signedOut} />} />
       <Route path="*" element={<Navigate to="/portal" replace />} />
     </Routes>

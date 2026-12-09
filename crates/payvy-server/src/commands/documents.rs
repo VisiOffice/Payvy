@@ -55,6 +55,28 @@ pub(super) enum Received {
     AlreadyHere(store::Document),
 }
 
+/// Where a file came from.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Origin {
+    Upload,
+    Email(Uuid),
+    /// Uploaded through the vendor portal by `contact`, a contact of `vendor`.
+    Portal {
+        vendor: Uuid,
+        contact: Uuid,
+    },
+}
+
+impl Origin {
+    fn source(self) -> &'static str {
+        match self {
+            Origin::Upload => "upload",
+            Origin::Email(_) => "email",
+            Origin::Portal { .. } => "portal",
+        }
+    }
+}
+
 /// Stores a checked file and puts it in the inbox, unless this organization
 /// already has it. `email_id` is set for an email attachment.
 pub(super) async fn receive(
@@ -63,6 +85,18 @@ pub(super) async fn receive(
     kind: rules::Kind,
     filename: &str,
     email_id: Option<Uuid>,
+) -> Result<Received, CommandError> {
+    let origin = email_id.map_or(Origin::Upload, Origin::Email);
+    receive_from(cx, bytes, kind, filename, origin).await
+}
+
+/// [`receive`], for any origin.
+pub(super) async fn receive_from(
+    cx: &mut Cx<'_>,
+    bytes: Vec<u8>,
+    kind: rules::Kind,
+    filename: &str,
+    origin: Origin,
 ) -> Result<Received, CommandError> {
     let storage = cx.storage()?;
     let sha = hex::encode(Sha256::digest(&bytes));
@@ -79,10 +113,9 @@ pub(super) async fn receive(
     if !cx.preview {
         storage.put(&key, bytes, kind.content_type()).await?;
     }
-    let source = if email_id.is_some() {
-        "email"
-    } else {
-        "upload"
+    let email_id = match origin {
+        Origin::Email(id) => Some(id),
+        _ => None,
     };
     let new = NewDocument {
         sha256: &sha,
@@ -90,24 +123,34 @@ pub(super) async fn receive(
         size_bytes,
         filename,
         storage_key: &key,
-        source,
+        // A portal file is inserted as an upload and marked in the same
+        // transaction, with its vendor and contact.
+        source: if email_id.is_some() {
+            "email"
+        } else {
+            "upload"
+        },
         email_id,
         received_at: cx.now,
         created_by: &cx.actor.name,
         page_count: Some(page_count),
     };
-    let Some(doc) = store::insert_document(&mut cx.tx, cx.org, &new).await? else {
+    let Some(mut doc) = store::insert_document(&mut cx.tx, cx.org, &new).await? else {
         let existing = store::document_by_hash(&mut cx.tx, &sha)
             .await?
             .ok_or_else(|| anyhow::anyhow!("document {sha} conflicted but can't be read"))?;
         return Ok(Received::AlreadyHere(existing));
     };
-    cx.emit(
-        "document.received",
-        doc.id,
-        json!({ "document_id": doc.id, "filename": doc.filename, "source": source, "email_id": email_id, "size_bytes": doc.size_bytes }),
-    )
-    .await?;
+    if let Origin::Portal { vendor, contact } = origin {
+        doc = store::mark_portal_document(&mut cx.tx, doc.id, vendor, contact).await?;
+    }
+    let source = origin.source();
+    let mut payload = json!({ "document_id": doc.id, "filename": doc.filename, "source": source, "email_id": email_id, "size_bytes": doc.size_bytes });
+    if let Origin::Portal { vendor, contact } = origin {
+        payload["vendor_id"] = json!(vendor);
+        payload["contact_id"] = json!(contact);
+    }
+    cx.emit("document.received", doc.id, payload).await?;
     Ok(Received::New(doc))
 }
 
@@ -143,6 +186,8 @@ pub(super) fn where_is(existing: &store::Document) -> String {
 #[serde(deny_unknown_fields)]
 pub struct List {
     status: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
     limit: Option<i64>,
 }
 
@@ -153,8 +198,15 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             "status is inbox, filed, trashed, supporting, merged or split".into(),
         ));
     }
+    if let Some(source) = input.source.as_deref()
+        && !["upload", "email", "portal"].contains(&source)
+    {
+        return Err(CommandError::Invalid(
+            "source is upload, email or portal".into(),
+        ));
+    }
     let limit = input.limit.unwrap_or(100).clamp(1, 500);
-    let docs = store::list_documents(&mut cx.tx, &status, limit).await?;
+    let docs = store::list_documents(&mut cx.tx, &status, input.source.as_deref(), limit).await?;
     let sources: Vec<Uuid> = docs.iter().filter_map(|d| d.derived_from).collect();
     let names = store::document_filenames(&mut cx.tx, &sources).await?;
     let ids: Vec<Uuid> = docs.iter().map(|d| d.id).collect();
@@ -316,6 +368,11 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
     let mut document = json!(&doc);
     document["recorded_credits"] =
         json!(store::credits::for_documents(&mut cx.tx, &[doc.id]).await?);
+    // Uploaded through the vendor portal: who sent it, and the PO number
+    // they typed (a matching hint only).
+    if doc.source == "portal" {
+        document["portal"] = json!(store::portal_uploads::origin(&mut cx.tx, doc.id).await?);
+    }
     Ok(
         json!({ "document": document, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "download_url": url, "download_url_expires_in_seconds": 900,
                "pages": pages, "extractions": extractions, "history": history,

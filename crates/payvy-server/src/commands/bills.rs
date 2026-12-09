@@ -696,7 +696,19 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     } else {
         None
     };
-    let po_reference = text(input.po_number.take()).or_else(|| printed("po_number"));
+    let mut po_reference = text(input.po_number.take()).or_else(|| printed("po_number"));
+    // A PO number the vendor typed with a portal upload is only a matching
+    // hint, kept when neither the invoice nor the caller gives one, and only
+    // on a bill of the vendor who sent it.
+    if po_reference.is_none()
+        && let Some(doc) = input
+            .document_id
+            .or_else(|| reading.as_ref().map(|r| r.document_id))
+        && let Some(origin) = store::portal_uploads::origin(&mut cx.tx, doc).await?
+        && origin.vendor_id == vendor.id
+    {
+        po_reference = origin.po_number;
+    }
     let service_address = text(input.service_address.take()).or_else(|| printed("service_address"));
     let key = rules::invoice_key(&invoice_number);
     let external_ref = text(input.external_ref);

@@ -97,6 +97,8 @@ pub fn routes() -> Router<AppState> {
             "/portal/auth/session",
             post(start_session).get(current).delete(end_session),
         )
+        // `run_command` reads the body itself, after the session check, with
+        // its own limit.
         .route("/portal/api/commands/{name}", post(run_command))
 }
 
@@ -423,6 +425,27 @@ async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Respo
     res
 }
 
+/// A 25 MB document arrives as about 34 MB of base64 in JSON, like
+/// `/api/commands`.
+const MAX_BODY: usize = 36 * 1024 * 1024;
+
+async fn read_body(body: axum::body::Body) -> Result<RunBody, Box<Response>> {
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
+        Box::new(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "That request is too large.",
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        Box::new(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            &format!("the request isn't valid JSON: {e}"),
+        ))
+    })
+}
+
 #[derive(Deserialize)]
 struct RunBody {
     #[serde(default = "empty_object")]
@@ -441,7 +464,7 @@ async fn run_command(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<RunBody>,
+    body: axum::body::Body,
 ) -> Response {
     if state.portal.is_none() {
         return not_configured();
@@ -457,6 +480,12 @@ async fn run_command(
         Ok(Some(actor)) => actor,
         Ok(None) => return signed_out(),
         Err(e) => return internal(e),
+    };
+    // Read only once signed in: an invoice upload is a large body, so the
+    // limit is the company app's, and nobody signed out gets to send one.
+    let body = match read_body(body).await {
+        Ok(body) => body,
+        Err(res) => return *res,
     };
     match commands::run(
         &state,

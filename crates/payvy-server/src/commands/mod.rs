@@ -40,6 +40,7 @@ mod payee_invites;
 mod payments;
 mod people;
 mod portal_commands;
+mod portal_uploads;
 pub(crate) mod provider;
 mod purchase_orders;
 mod ramp;
@@ -94,6 +95,9 @@ pub enum CommandError {
     /// The company's hosted plan doesn't include this (`entitlements.rs`).
     #[error("{0}")]
     NotEntitled(&'static str),
+    /// Too many of something in a while (a vendor's daily uploads).
+    #[error("{0}")]
+    RateLimited(String),
     /// The customer's bank refused or didn't answer.
     #[error("{0}")]
     Bank(String),
@@ -122,6 +126,7 @@ impl CommandError {
             CommandError::Forbidden(_) => "forbidden",
             CommandError::NotConfigured(_) => "not_configured",
             CommandError::NotEntitled(_) => "not_entitled",
+            CommandError::RateLimited(_) => "rate_limited",
             CommandError::Bank(_) => "bank_error",
             CommandError::Billing(_) => "billing_error",
             CommandError::Ledger { code, .. } => code,
@@ -147,6 +152,7 @@ impl CommandError {
             | CommandError::Forbidden(_)
             | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
             CommandError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CommandError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             CommandError::Bank(_) | CommandError::Billing(_) => StatusCode::BAD_GATEWAY,
             CommandError::Ledger { code, .. } => match *code {
                 "conflict" => StatusCode::CONFLICT,
@@ -300,6 +306,7 @@ pub async fn run(
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
         portal: state.portal.as_deref(),
+        scanner: state.scanner.as_deref(),
     };
     // Serialize credit balance decisions and release before locking bill rows.
     if matches!(
@@ -468,6 +475,9 @@ where
         "portal.whoami" => Box::pin(portal_commands::whoami(cx, parse(input)?)),
         "portal.invoices" => Box::pin(portal_commands::invoices(cx, parse(input)?)),
         "portal.invoice" => Box::pin(portal_commands::invoice(cx, parse(input)?)),
+        "portal.upload" => Box::pin(portal_uploads::upload(cx, parse(input)?)),
+        "portal.uploads" => Box::pin(portal_uploads::uploads(cx, parse(input)?)),
+        "vendor_portal.configure_uploads" => Box::pin(portal_uploads::configure(cx, parse(input)?)),
         "vendor.create" => Box::pin(vendors::create(cx, parse(input)?)),
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),
@@ -772,6 +782,8 @@ pub(crate) struct Cx<'a> {
     txt_resolver: &'a dyn crate::dns::TxtResolver,
     /// None when this server doesn't offer the vendor portal.
     portal: Option<&'a crate::portal::Portal>,
+    /// None when no malware scan is configured for portal uploads.
+    scanner: Option<&'a crate::scan::Scanner>,
 }
 
 impl<'a> Cx<'a> {

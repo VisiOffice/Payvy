@@ -173,7 +173,7 @@
       "name": "vendor_portal.settings",
       "permission": "read",
       "person_only": false,
-      "summary": "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), and whether this server offers the portal.",
+      "summary": "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), whether vendors may upload invoices and its limits (uploads), and whether this server offers the portal.",
       "tier": "read"
     },
     {
@@ -207,6 +207,30 @@
       "person_only": false,
       "summary": "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist.",
       "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"filename\",\"content_base64\"],\"properties\":{\"filename\":{\"type\":\"string\",\"maxLength\":500},\"content_base64\":{\"type\":\"string\",\"description\":\"The file, base64-encoded (standard alphabet). PDF, PNG, JPEG, GIF, WebP or TIFF, read from the bytes.\"},\"po_number\":{\"type\":[\"string\",\"null\"],\"maxLength\":64,\"description\":\"The company's PO number, if the vendor has one. Only a hint for matching.\"}}}",
+      "name": "portal.upload",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: send the company an invoice, a PDF or image as base64, when the company takes uploads. It becomes a document in the company's inbox, read, matched and duplicate-checked like an emailed invoice, with this vendor as a hint a person checks when the invoice names another. The answer is received, duplicate (the same file arrived earlier from this vendor, with the date), or not accepted (refused by the malware scan). An optional PO number is only a hint for matching. Limited in size and in files a day per vendor.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "portal.uploads",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: this vendor's uploads, newest first, each received, duplicate (with the date the earlier copy arrived) or not accepted; whether the company takes uploads, its file size limit, and how many more files may be sent today.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"accept_uploads\"],\"properties\":{\"accept_uploads\":{\"type\":\"boolean\"},\"max_file_mb\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":25,\"description\":\"Omit to keep the current limit.\"},\"files_per_day\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500,\"description\":\"Per vendor, over the last 24 hours. Omit to keep the current limit.\"}}}",
+      "name": "vendor_portal.configure_uploads",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Choose whether vendors may upload invoices through the vendor portal (off by default), the largest file (1 to 25 MB, default 20) and how many files a vendor may send in 24 hours (1 to 500, default 50). Uploads become inbox documents read like emailed invoices; Payvy never makes a bill from one by itself.",
+      "tier": "routine"
     },
     {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
@@ -1633,11 +1657,11 @@
       "tier": "routine"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"inbox\",\"filed\",\"trashed\",\"split\",\"supporting\",\"merged\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}}}",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"inbox\",\"filed\",\"trashed\",\"split\",\"supporting\",\"merged\"]},\"source\":{\"type\":\"string\",\"enum\":[\"upload\",\"email\",\"portal\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}}}",
       "name": "document.list",
       "permission": "read",
       "person_only": false,
-      "summary": "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. A filing with a credit has credit_id. Each document lists its recorded_credits. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail.",
+      "summary": "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. source narrows to how they arrived: upload, email, or portal (uploaded by a vendor contact through the vendor portal). A filing with a credit has credit_id. Each document lists its recorded_credits. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail.",
       "tier": "read"
     },
     {
@@ -1645,7 +1669,7 @@
       "name": "document.get",
       "permission": "read",
       "person_only": false,
-      "summary": "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each.",
+      "summary": "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, for a file a vendor uploaded through the vendor portal who sent it and the PO number they typed (document.portal), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each.",
       "tier": "read"
     },
     {

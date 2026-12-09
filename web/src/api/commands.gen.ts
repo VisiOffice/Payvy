@@ -269,6 +269,32 @@ export interface PortalInvoiceInput {
   id: string;
 }
 
+export interface PortalUploadInput {
+  filename: string;
+  /**
+   * The file, base64-encoded (standard alphabet). PDF, PNG, JPEG, GIF, WebP or TIFF, read from the bytes.
+   */
+  content_base64: string;
+  /**
+   * The company's PO number, if the vendor has one. Only a hint for matching.
+   */
+  po_number?: string | null;
+}
+
+export interface PortalUploadsInput {}
+
+export interface VendorPortalConfigureUploadsInput {
+  accept_uploads: boolean;
+  /**
+   * Omit to keep the current limit.
+   */
+  max_file_mb?: number;
+  /**
+   * Per vendor, over the last 24 hours. Omit to keep the current limit.
+   */
+  files_per_day?: number;
+}
+
 export interface NotificationQueueInput {
   bill_id: string;
 }
@@ -2072,6 +2098,7 @@ export interface DocumentUploadInput {
 
 export interface DocumentListInput {
   status?: "inbox" | "filed" | "trashed" | "split" | "supporting" | "merged";
+  source?: "upload" | "email" | "portal";
   limit?: number;
 }
 
@@ -3449,6 +3476,9 @@ export interface CommandInputs {
   "portal.whoami": PortalWhoamiInput;
   "portal.invoices": PortalInvoicesInput;
   "portal.invoice": PortalInvoiceInput;
+  "portal.upload": PortalUploadInput;
+  "portal.uploads": PortalUploadsInput;
+  "vendor_portal.configure_uploads": VendorPortalConfigureUploadsInput;
   "notification.queue": NotificationQueueInput;
   "notification.deliver": NotificationDeliverInput;
   "request_notification.list": RequestNotificationListInput;
@@ -3726,11 +3756,14 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.contact_set_access": { tier: "routine", personOnly: true, summary: "Allow or stop a vendor contact signing in to the vendor portal. Stopping it ends the contact's portal sessions and unused links at once." },
   "vendor.contact_remove": { tier: "routine", personOnly: true, summary: "Remove a vendor contact. Their portal sessions and unused links stop working at once." },
   "vendor.portal_invite": { tier: "routine", personOnly: true, summary: "Email a vendor contact an invitation to the vendor portal: a link that opens once and lasts 7 days. Person-only, because it emails someone outside the company. Needs the company's vendor portal on. A new invitation replaces the contact's earlier unused one." },
-  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), and whether this server offers the portal." },
+  "vendor_portal.settings": { tier: "read", personOnly: false, summary: "The company's vendor portal settings: whether it is on (off by default), the sender name on portal emails, the reply-to address (shared with remittance emails), whether vendors see invoice due dates (off by default; a due date, not a promised payment date), whether vendors may upload invoices and its limits (uploads), and whether this server offers the portal." },
   "vendor_portal.configure": { tier: "routine", personOnly: true, summary: "Turn the vendor portal on or off for the company, set the sender name and reply-to address on portal emails (the reply-to is the one remittance emails use), and choose whether vendors see invoice due dates. Turning it off stops every portal link and session at once. Due dates are off by default and are never a promised payment date." },
   "portal.whoami": { tier: "read", personOnly: false, summary: "Vendor portal: the signed-in vendor contact, the vendor they sign in for, and the company. Only a vendor contact's portal session can run portal commands." },
   "portal.invoices": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's invoices, newest first. Each shows its number, date, invoiced amount, payable amount when a dispute or credit withholds part, site or account when there is exactly one, and a public status (received, in review, approved, scheduled, paid, partly paid, needs your attention, not payable, or duplicate). Never the company's workflow, an approver, a hold, or a field that is not vendor-visible. Search q matches the invoice number or the invoiced amount in dollars." },
   "portal.invoice": { tier: "read", personOnly: false, summary: "Vendor portal: one invoice of this vendor, with the same public fields as portal.invoices. An id that is not this vendor's is not found, the same as an id that does not exist." },
+  "portal.upload": { tier: "routine", personOnly: false, summary: "Vendor portal: send the company an invoice, a PDF or image as base64, when the company takes uploads. It becomes a document in the company's inbox, read, matched and duplicate-checked like an emailed invoice, with this vendor as a hint a person checks when the invoice names another. The answer is received, duplicate (the same file arrived earlier from this vendor, with the date), or not accepted (refused by the malware scan). An optional PO number is only a hint for matching. Limited in size and in files a day per vendor." },
+  "portal.uploads": { tier: "read", personOnly: false, summary: "Vendor portal: this vendor's uploads, newest first, each received, duplicate (with the date the earlier copy arrived) or not accepted; whether the company takes uploads, its file size limit, and how many more files may be sent today." },
+  "vendor_portal.configure_uploads": { tier: "routine", personOnly: true, summary: "Choose whether vendors may upload invoices through the vendor portal (off by default), the largest file (1 to 25 MB, default 20) and how many files a vendor may send in 24 hours (1 to 500, default 50). Uploads become inbox documents read like emailed invoices; Payvy never makes a bill from one by itself." },
   "notification.queue": { tier: "routine", personOnly: false, summary: "Queue only due notifications for eligible people on the current pinned workflow step. Company opt-in required; deduplicated." },
   "notification.deliver": { tier: "routine", personOnly: false, summary: "Deliver a queued workflow notification after rechecking eligibility. No arbitrary recipient or content. Uncertain delivery is never automatically retried." },
   "request_notification.list": { tier: "read", personOnly: false, summary: "Workflow email history for one request: who was emailed, about which step or outcome, and how delivery went. Sent means accepted by the provider, not confirmed delivery." },
@@ -3909,8 +3942,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "card.match_charge": { tier: "routine", personOnly: true, summary: "Say which bill a card charge paid, when Payvy couldn't tell (two bills for the same amount, say). Same vendor and exact amount. The bill is marked paid once it is released and the charge has posted." },
   "card.dismiss_charge": { tier: "routine", personOnly: true, summary: "Set aside a card charge that pays no bill (a fee, a mistake the vendor refunded), with the reason." },
   "document.upload": { tier: "routine", personOnly: false, summary: "Add a file to the inbox: a PDF or image (PNG, JPEG, GIF, WebP, TIFF) of a bill, up to 25 MB, as base64. Its type is read from the file itself. Refused if the same file is already here, naming the existing document." },
-  "document.list": { tier: "read", personOnly: false, summary: "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. A filing with a credit has credit_id. Each document lists its recorded_credits. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail." },
-  "document.get": { tier: "read", personOnly: false, summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each." },
+  "document.list": { tier: "read", personOnly: false, summary: "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. source narrows to how they arrived: upload, email, or portal (uploaded by a vendor contact through the vendor portal). A filing with a credit has credit_id. Each document lists its recorded_credits. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail." },
+  "document.get": { tier: "read", personOnly: false, summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, for a file a vendor uploaded through the vendor portal who sent it and the PO number they typed (document.portal), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each." },
   "document.extract": { tier: "routine", personOnly: false, summary: "Read an inbox document with the configured model: vendor, invoice number, dates, lines and total, checked against each other and matched to a vendor on file. Returns the checks, whether it is ready, and bill_input: the bill.create input it suggests, to enter as is or corrected. Nothing becomes a bill until bill.create. New documents are read automatically when the server's reader is on. Refused if the document was already read, unless again is true. A multi-file arrangement sends its visible source files in one request with an ordered physical-to-arrangement page map. For a single-file arrangement the model gets the original file and, when the document is only some of its pages (split from it, or with pages hidden), is told which pages to read. When it finds several invoices in the file, the reading lists them (invoices) and fails the one_invoice check; an agent's reading then splits the file straight away into one document per invoice (split.to_read: read each next), which document.unsplit undoes. A person's reading only suggests. A document already split from another is never split again this way." },
   "document.submit_reading": { tier: "routine", personOnly: false, summary: "Submit your own agent's reading of an inbox document, for companies that read invoices with their own agent and model (Payvy makes no model call, so no reader plan is needed). Read the file yourself (document.get has a download link) and report only what is printed, in the same schema Payvy's reader fills: every field, null when not printed, amounts and dates exactly as printed, as strings. Payvy converts and checks it exactly like its own reading (arithmetic, dates, vendor on file, duplicates, several invoices in one file) and keeps it as an extraction with provider agent: same answer as document.extract, with the checks, whether it is ready, and bill_input for bill.create. A file with several invoices is split as with document.extract. Refused if the document was already read, unless again is true. Nothing becomes a bill until bill.create." },
   "document.arrange": { tier: "routine", personOnly: false, summary: "Set a document's page order, rotation and hidden pages in one change, as a new version of its arrangement; the original file never changes. List every page of this document once, by its stable arrangement page number, in the order to show them; at least one must stay visible. expected_version is the version from document.get: if someone changed the pages since, it is refused and you get the document again. Refused for a document set aside as not a bill, and once its bill has an approval or is no longer open (pages lock after approval). A bill still waiting for its first approval moves to the new version, and its history says so." },

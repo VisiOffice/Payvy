@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Kbd } from '@astryxdesign/core/Kbd';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
@@ -118,6 +119,8 @@ export function Documents() {
   const readerOff = !!plan?.hosted && !plan.reader;
   const [view, setView] = useInboxView();
   const [status, setStatus] = useState<Status>('inbox');
+  // Only documents vendors uploaded through the vendor portal.
+  const [fromPortal, setFromPortal] = useState(false);
   const show = (s: Status) => { setStatus(s); setSearch(''); };
   // R, F and N pick To review, Filed and Not bills; those are lists, so the table shows.
   useEffect(() => {
@@ -150,10 +153,10 @@ export function Documents() {
     const current = ++request.current;
     if (!quiet) setDocs(null);
     setError(null);
-    readWithin(run<{ documents: Row[] }>('document.list', { status, limit: 200 }))
+    readWithin(run<{ documents: Row[] }>('document.list', { status, limit: 200, ...(fromPortal ? { source: 'portal' } : {}) }))
       .then(r => { if (current === request.current) setDocs(r.result.documents); })
       .catch(e => { if (current === request.current) setError(e.message); });
-  }, [status]);
+  }, [status, fromPortal]);
   useEffect(() => { load(); return () => { request.current++; }; }, [load]);
   const roomy = useRoomy();
   // The board's last column: documents filed with bills or credits, latest first.
@@ -223,6 +226,9 @@ export function Documents() {
             <SegmentedControlItem value="trashed" label="Not bills" aria-keyshortcuts="N" icon={<Kbd keys="n" aria-hidden />} />
           </SegmentedControl>
         </div>}
+        <div className="payvy-view-switch">
+          <CheckboxInput label="From portal" value={fromPortal} onChange={setFromPortal} />
+        </div>
         <div className="payvy-view-switch">
           <SegmentedControl label="View" value={view} onChange={v => setView(v as View)}>
             <SegmentedControlItem value="table" label="Table" aria-keyshortcuts="T" icon={<Kbd keys="t" aria-hidden />} />

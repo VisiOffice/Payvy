@@ -53,6 +53,7 @@ const ACTIVITY: Record<string, string> = {
   'vendor.portal_invited': 'sent a portal invitation',
   'portal.signed_in': 'signed in to the portal',
   'portal.signed_out': 'signed out of the portal',
+  'portal.uploaded': 'uploaded an invoice',
 };
 
 export function VendorContacts({ vendorId }: { vendorId: string }) {

@@ -56,6 +56,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   results show only `type` and `last4`, events carry only the type, and the value never appears in results,
   events, errors, or logs. W-9 and W-8 files carry the full number, so a Vendor owner never sees them
   (`commands::tax_form` filters both reads; the file route refuses them). See `docs/vendor-documents.md`.
+- **A vendor's portal upload is an ordinary inbox document; the vendor is a hint, never a match.**
+  `portal.upload` goes through `documents::receive_from` (`source = 'portal'`, `portal_vendor_id`,
+  `submitted_by_contact`), and `extract::check_reading` applies `portal_upload::hinted_match` for every
+  reader: a reading pointing to another vendor stays with the signed-in vendor at medium confidence
+  and fails `portal_vendor` for a person. Uploads never make a bill, are off by default, size- and
+  daily-limited per vendor, and optionally clamd-scanned (`scan.rs`, `PAYVY_CLAMAV_ADDR`). See
+  "Uploads" in `docs/vendor-portal.md`.
 - **A resent invoice stacks, never pays twice.** Every copy of an invoice (vendor +
   normalized number, as `bill.create` detects) files with its bill in `bill_arrivals`
   and emits `bill.invoice_received`; same amount with the same lines is a recorded

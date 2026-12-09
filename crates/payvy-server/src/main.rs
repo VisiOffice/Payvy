@@ -675,6 +675,10 @@ async fn main() -> anyhow::Result<()> {
                             let portal = payvy_server::portal::Portal::new(portal_url)?;
                             tracing::info!(url = %portal.sign_in_page(), "vendor portal");
                             state = state.with_portal(portal);
+                            if let Some(scanner) = payvy_server::scan::Scanner::from_env()? {
+                                tracing::info!("vendor portal uploads are scanned by clamd");
+                                state = state.with_scanner(scanner);
+                            }
                         }
                     }
                 }

@@ -13,6 +13,7 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { Page } from '../Page';
 import { run } from '../api/client';
 import { useCan } from '../permissions';
+import { VendorPortalUploads, type UploadSettings } from './VendorPortalUploads';
 
 interface Data {
   settings: {
@@ -23,6 +24,7 @@ interface Data {
     updated_by: string | null;
     updated_at: string | null;
   };
+  uploads: UploadSettings;
   available: boolean;
   sign_in_page: string | null;
   sender: 'unconfigured' | 'log' | 'email';
@@ -138,6 +140,7 @@ export function VendorPortalSettings() {
               )}
             </VStack>
           </Card>
+          <VendorPortalUploads key={JSON.stringify(data.uploads)} uploads={data.uploads} onSaved={() => void load()} />
           {data.settings.updated_by && (
             <Text type="supporting">
               Last changed by {data.settings.updated_by}

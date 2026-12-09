@@ -17,6 +17,7 @@ pub mod nacha;
 pub mod pages;
 pub mod permissions;
 pub mod portal_invoice;
+pub mod portal_upload;
 pub mod purchase_orders;
 pub mod quantity;
 pub mod requests;

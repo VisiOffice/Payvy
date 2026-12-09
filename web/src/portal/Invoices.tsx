@@ -52,7 +52,7 @@ function paidLine(invoice: PublicInvoice): string | null {
   return parts.join(' · ');
 }
 
-function Frame({
+export function Frame({
   me,
   onSignedOut,
   children,
@@ -120,7 +120,10 @@ export function InvoiceList({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   return (
     <Frame me={me} onSignedOut={onSignedOut}>
       <VStack gap={4}>
-        <Heading level={1}>Invoices</Heading>
+        <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
+          <Heading level={1}>Invoices</Heading>
+          <Link href="/portal/upload">Send an invoice</Link>
+        </HStack>
         <TextInput label="Search" value={q} onChange={setQ} placeholder="Invoice number or amount" />
         {error && <Banner status="error" title={error} />}
         {invoices === null && !error && <Spinner label="Loading invoices" />}
