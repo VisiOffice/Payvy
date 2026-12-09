@@ -149,10 +149,10 @@ field. The first match wins:
 | --- | --- |
 | Received | Not a bill yet. Only an inbox document whose latest reading is one invoice, matched to this vendor at high confidence, with a number, a date, and a positive total. A medium or ambiguous match is not shown. |
 | Duplicate | That same unread invoice matches an earlier non-void bill of this vendor (the duplicate key). `duplicate_of` is that bill. |
-| Not payable | The bill was rejected or voided. No reason is shown: what a person writes when rejecting, voiding or disputing is internal (vendor-facing dispute notes are #186). |
+| Not payable | The bill was rejected or voided. No reason is shown. What a person writes on reject, void, or a dispute's reason is internal and is never copied here. |
 | Partly paid | The bill is paid, or a payment the bank has sent, and a dispute (open, written off, credited, or split onto a remainder bill) left it short of the invoiced amount. A credit alone is not this status; the payable amount is still shown when it is lower. |
 | Paid | The bill is paid, or a payment the bank has sent. A posted card charge counts as sent. |
-| Needs your attention | An open dispute, or a question the company asked. This beats in review, approved, and a payment that has only been submitted. A sent or paid invoice stays paid. Questions have no record yet; the mapper's flag stays false until one exists. |
+| Needs your attention | An open dispute, or a question the company asked. A question is the latest message on the bill having been written to the vendor; a reply clears it, and an open dispute still keeps this status. This beats in review, approved, and a payment that has only been submitted. A sent or paid invoice stays paid. |
 | Scheduled | A payment is submitted and not yet sent. |
 | Approved | Waiting for release, ready to pay, or released with nothing submitted. |
 | In review | Waiting for approval, held, waiting for something, or waiting until a date. Purchase-order matching and holds are this status. The step is not shown. |
@@ -432,6 +432,72 @@ check invoice and payment status without anyone signing in
   `vendor_api_key.created` or `vendor_api_key.revoked` on the vendor in the
   same transaction, naming the key by id and never the secret, and a revoke
   that changes nothing (already revoked) is an error.
+
+## Messages
+
+`portal.messages` is the conversation on one invoice of this vendor, oldest
+first, plus the amount a dispute withholds and the note a person wrote for
+the vendor. The dispute's reason is not included, and neither is a rejection
+or a void reason. A draft the company has not sent is a different table and
+is not selected. An id that is not this vendor's is not found, the same as
+an id that does not exist.
+
+Each message is `id`, `direction` (`to_vendor` or `from_vendor`), `body`,
+`created_at`, `yours` (this contact wrote it), and `attachments`
+(`document_id`, `filename`, `kind`). The body is text. The portal shows it
+as text. It is never interpreted as markup. No person name and no actor id
+is included.
+
+`portal.reply` stores the vendor's words the same way and may attach up to
+three files: an ordinary file, a credit memo, or one corrected invoice. A
+file or a credit memo is a supporting document on the bill, recorded on both
+the bill and the document as `bill.attach_document` records it. A credit memo
+does not record a credit. A corrected invoice is not filed on the bill: it
+goes to the company's inbox like any portal upload, the reader reads what it
+prints, and a person files it. Because it carries the same invoice number,
+filing it stacks it on the bill as a revision under the existing rules
+(`bill.revision_accept`). Nothing the vendor types becomes an amount. The
+reply answers `corrected_invoice_received: true` and never the company's bill.
+
+A file on a reply is an upload like any other. It needs the company to take
+uploads (`vendor_portal.configure_uploads`), obeys the same size limit, counts
+against the same files-a-day limit, and goes through the same malware scan
+when one is configured. A file the scan refuses is recorded for the company
+like a refused upload, kept out of storage, and named in the reply's
+`not_accepted`; the words and the other files still go. The exact file the
+company already holds is not filed twice; the reply still goes, and the
+message links the file only when this vendor sent the earlier copy. A void or
+rejected invoice takes no files. A reply with no file needs none of that, on
+any invoice of the vendor, whether or not the company wrote first; a vendor
+may write 50 replies in 24 hours. Messages are ordered by the order they were
+written (`bill_messages.seq`), not by their timestamps.
+
+`portal.attachment` signs a 15-minute download link for a file that is on a
+message of this vendor. A company document that is not on such a message is
+not found, the same as a missing id. The storage key is not returned.
+
+On the company side, the bill's Vendor tab reads `bill.messages` (the
+thread, the unsent draft, and notice status). `bill.message_draft` saves a
+draft; an agent may do that, and the same words as the current draft are an
+error. `bill.message_send` is person-only. It requires the portal on and at
+least one contact who can sign in, deletes the draft, and queues one notice
+per such contact. A second send of the same words is a new message. The
+company may attach up to five files, each one filed on this bill (a copy of
+the invoice or a supporting document): the vendor can download what is
+attached, so a document from anywhere else in the company is refused. Sending a message to a
+vendor is the person-only act that emails an outsider; the email itself
+does not contain the message (see `docs/notifications.md`).
+
+While the latest message was written to the vendor, the invoice's public
+status is "Needs your attention" (unless a paid or sent payment, or not
+payable, already won). The company bill page shows the same words in
+`visible_to_vendor`.
+
+A dispute the vendor can see adds `withheld_cents` on the invoice, and
+`vendor_note` when a person wrote one. Counting disputes (open, written
+off, credited, or split onto a remainder bill) supply the amount. Only an
+open dispute sets the public "needs your attention" flag. The reason stays
+on the company bill.
 
 ## Self-hosting
 

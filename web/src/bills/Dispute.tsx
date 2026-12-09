@@ -10,6 +10,7 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
+import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
@@ -20,6 +21,7 @@ export interface Dispute {
   id: string;
   disputed_cents: number;
   reason: string;
+  vendor_note: string | null;
   evidence_document_id: string | null;
   status: 'open' | 'closed';
   outcome: string | null;
@@ -82,8 +84,14 @@ export function DisputeCard({ dispute, invoiced, documents, onChanged }: {
       <VStack gap={3}>
         <Text weight="semibold">{dispute.status === 'open' ? 'Part of this bill is disputed' : 'Dispute closed'}</Text>
         <Text>
-          {money(dispute.disputed_cents)} of {money(invoiced)} withheld — {dispute.reason}
+          {money(dispute.disputed_cents)} of {money(invoiced)} withheld
         </Text>
+        <Text type="supporting">Internal. The vendor never sees this: {dispute.reason}</Text>
+        {dispute.vendor_note ? (
+          <Text>Shown to the vendor: {dispute.vendor_note}</Text>
+        ) : (
+          <Text type="supporting">The vendor sees only the amount withheld.</Text>
+        )}
         <Text type="supporting">
           Opened by {dispute.opened_by} on {date(dispute.opened_at)}
           {dispute.status === 'closed' && dispute.outcome
@@ -126,6 +134,7 @@ export function DisputeDialog({ billId, invoiced, payableNow, documents, onClose
 }) {
   const [pay, setPay] = useState(dollars(payableNow));
   const [reason, setReason] = useState('');
+  const [vendorNote, setVendorNote] = useState('');
   const [evidence, setEvidence] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -139,6 +148,7 @@ export function DisputeDialog({ billId, invoiced, payableNow, documents, onClose
     try {
       await run('bill.dispute', {
         bill_id: billId, disputed_cents: withheld!, reason: reason.trim(),
+        ...(vendorNote.trim() ? { vendor_note: vendorNote.trim() } : {}),
         ...(evidence ? { evidence_document_id: evidence } : {}),
       });
       onDone();
@@ -158,7 +168,9 @@ export function DisputeDialog({ billId, invoiced, payableNow, documents, onClose
           <Text type="supporting">Withheld as disputed: {money(withheld)}</Text>
         )}
         <TextInput label="Reason (required)" value={reason} onChange={setReason}
-          description="The vendor is told this with the payment." />
+          description="Internal. The vendor never sees this." />
+        <TextArea label="Note for the vendor" isOptional value={vendorNote} onChange={setVendorNote}
+          description="Shown to the vendor with the amount withheld. Leave it blank and the vendor sees only the amount." />
         {documents.length > 0 && (
           <Selector label="Evidence (optional)" value={evidence ?? ''} onChange={(v) => setEvidence(v || undefined)}
             options={[{ value: '', label: 'None' }, ...documents.map((d) => ({ value: d.id, label: d.filename }))]} />

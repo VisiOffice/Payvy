@@ -30,6 +30,7 @@ import { matchCheckCount, matchCheckInterval, shouldCheckCreditBill } from '../c
 import { ApplyCredit, CreditCard } from '../credits/BillCredits';
 import type { BillCredits } from '../credits/types';
 import { DisputeCard, DisputeDialog, type Dispute } from '../bills/Dispute';
+import { VendorMessages } from '../bills/VendorMessages';
 import { cardFunding, type FundingMode } from '../cards/funding';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
 import { METHOD, type Bill as BillT } from '../inbox/types';
@@ -207,7 +208,7 @@ const STEP_STATE: Record<Step['state'], { label: string; variant: 'success' | 'i
   skipped: { label: 'Skipped', variant: 'neutral' },
 };
 
-type BillTab = 'details' | 'purchase-orders' | 'activity';
+type BillTab = 'details' | 'purchase-orders' | 'activity' | 'vendor';
 
 export function BillPage() {
   const access = useAccessVersion();
@@ -375,7 +376,9 @@ export function BillPage() {
       ? 'purchase-orders'
       : rawTab === 'activity'
         ? 'activity'
-        : 'details';
+        : rawTab === 'vendor'
+          ? 'vendor'
+          : 'details';
 
   function selectTab(next: string) {
     setParams(next === 'details' ? {} : { tab: next }, { replace: true });
@@ -514,6 +517,7 @@ export function BillPage() {
         <Tab value="details" label="Details" panelId="bill-details" />
         {poOn && <Tab value="purchase-orders" label={poTabLabel} panelId="bill-purchase-orders" />}
         <Tab value="activity" label="Activity" panelId="bill-activity" />
+        <Tab value="vendor" label="Vendor" panelId="bill-vendor" />
       </TabList>
 
       {tab === 'details' && (
@@ -664,6 +668,12 @@ export function BillPage() {
               onChange={load}
             />
           </VStack>
+        </div>
+      )}
+
+      {tab === 'vendor' && (
+        <div role="tabpanel" id="bill-vendor">
+          <VendorMessages key={b.id} billId={b.id} documents={detail.documents} onChanged={() => void load()} />
         </div>
       )}
 

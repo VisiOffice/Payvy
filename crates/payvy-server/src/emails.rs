@@ -434,6 +434,61 @@ pub fn portal_invitation(p: &PortalLink<'_>) -> Mail {
     }
 }
 
+/// Tells a vendor contact that the company left a message in the portal.
+/// The message itself is not a field: this mail names the company and the
+/// invoice and links to the sign-in page, never a one-time token and never
+/// the words that were written.
+pub struct PortalMessageNotice<'a> {
+    pub to: &'a str,
+    pub company: &'a str,
+    pub vendor: &'a str,
+    pub invoice_number: &'a str,
+    pub sign_in_page: &'a str,
+    pub from_name: &'a str,
+    pub reply_to: Option<&'a str>,
+}
+
+pub fn portal_message_notice(p: &PortalMessageNotice<'_>) -> Mail {
+    let subject = format!("{} sent you a message", p.company);
+    let text = format!(
+        "{company} sent you a message about invoice {invoice}, for {vendor}.\n\nThe message is in the vendor portal, not in this email. Sign in to read it and reply:\n\n{page}\n",
+        company = p.company,
+        invoice = p.invoice_number,
+        vendor = p.vendor,
+        page = p.sign_in_page,
+    );
+    let body = format!(
+        concat!(
+            "<h1 style=\"margin:0 0 12px;font-size:24px;font-weight:650;letter-spacing:-0.5px;line-height:1.25;\">{company} sent you a message</h1>\n",
+            "<p style=\"margin:0 0 24px;\">It is about invoice {invoice}, for {vendor}. The message is in the vendor portal, not in this email.</p>\n",
+            "{button}",
+        ),
+        company = escape(p.company),
+        invoice = escape(p.invoice_number),
+        vendor = escape(p.vendor),
+        button = button(
+            p.sign_in_page,
+            "Sign in to read it",
+            "The message is in the portal, not in this email."
+        ),
+    );
+    Mail {
+        to: p.to.to_owned(),
+        reply_to: p.reply_to.map(str::to_owned),
+        from_name: Some(p.from_name.to_owned()),
+        html: Some(plain_frame(
+            &escape(&subject),
+            &escape(&format!(
+                "A message from {} about invoice {}.",
+                p.company, p.invoice_number
+            )),
+            &body,
+        )),
+        subject,
+        text,
+    }
+}
+
 /// The sign-in link a vendor contact asked for.
 pub fn portal_sign_in(p: &PortalLink<'_>) -> Mail {
     let subject = format!("Sign in to {}'s vendor portal", p.company);
@@ -597,7 +652,10 @@ pub struct Invoice {
     pub paid_cents: i64,
     pub invoiced_cents: i64,
     pub credits: Vec<(String, i64)>,
-    pub dispute: Option<(i64, String)>,
+    /// Cents withheld, and the note a person wrote for the vendor. The
+    /// note is omitted when they left it blank. The dispute's internal
+    /// reason is not a field and is never printed.
+    pub dispute: Option<(i64, Option<String>)>,
 }
 
 /// The frame for mail that carries no link at all: the wordmark, the
@@ -687,9 +745,11 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
             for (number, cents) in &inv.credits {
                 lines.push(format!("Credit: {number}, {}", money(*cents)));
             }
-            if let Some((withheld, reason)) = &inv.dispute {
+            if let Some((withheld, note)) = &inv.dispute {
                 lines.push(format!("Withheld as disputed: {}", money(*withheld)));
-                lines.push(format!("Dispute reason: {reason}"));
+                if let Some(note) = note {
+                    lines.push(format!("Note: {note}"));
+                }
             }
             lines.push(format!("Amount paid: {}", money(inv.paid_cents)));
         }
@@ -1209,5 +1269,107 @@ mod remittance_tests {
         assert!(html.contains(address));
         assert!(!html.contains("href="));
         assert!(!html.contains("<a"));
+    }
+
+    #[test]
+    fn a_short_payment_shows_the_vendor_note_and_not_an_internal_reason() {
+        let mail = remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: None,
+            kind: "bank",
+            company: "Quarry",
+            vendor: "Acme",
+            amount_cents: 8500,
+            method: "ach",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 20).unwrap(),
+            invoice: Invoice {
+                number: "INV-9".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+                paid_cents: 8500,
+                invoiced_cents: 10000,
+                credits: Vec::new(),
+                dispute: Some((1500, Some("<script>alert(1)</script>".into()))),
+            },
+            other_invoices: Vec::new(),
+            bill_memo: None,
+            bank_memo: None,
+            card_last_four: None,
+            reference: None,
+            portal_address: None,
+        });
+        assert!(
+            mail.text.contains("Withheld as disputed: $15.00"),
+            "{}",
+            mail.text
+        );
+        assert!(
+            mail.text.contains("Note: <script>alert(1)</script>"),
+            "{}",
+            mail.text
+        );
+        assert!(!mail.text.contains("Dispute reason"), "{}", mail.text);
+        assert!(!mail.text.contains("SECRET-INTERNAL"), "{}", mail.text);
+        let html = mail.html.unwrap();
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{html}"
+        );
+        assert!(!html.contains("<script>"), "{html}");
+
+        let blank = remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: None,
+            kind: "bank",
+            company: "Quarry",
+            vendor: "Acme",
+            amount_cents: 8500,
+            method: "ach",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 20).unwrap(),
+            invoice: Invoice {
+                number: "INV-9".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+                paid_cents: 8500,
+                invoiced_cents: 10000,
+                credits: Vec::new(),
+                dispute: Some((1500, None)),
+            },
+            other_invoices: Vec::new(),
+            bill_memo: None,
+            bank_memo: None,
+            card_last_four: None,
+            reference: None,
+            portal_address: None,
+        });
+        assert!(blank.text.contains("Withheld as disputed: $15.00"));
+        assert!(!blank.text.contains("Note:"));
+        assert!(!blank.text.contains("Dispute reason"));
+    }
+
+    #[test]
+    fn a_message_notice_names_the_company_and_leaves_the_words_out() {
+        let sentinel = "VENDOR-ONLY-BODY <b>no</b>";
+        let mail = portal_message_notice(&PortalMessageNotice {
+            to: "pat@quarry.example",
+            company: "Quarry & Sons",
+            vendor: "Acme <Supply>",
+            invoice_number: "INV-9",
+            sign_in_page: "https://vendors.example.com/portal/sign-in",
+            from_name: "Quarry Payables",
+            reply_to: Some("ap@quarry.example"),
+        });
+        assert!(!mail.text.contains(sentinel), "{}", mail.text);
+        let html = mail.html.unwrap();
+        assert!(!html.contains(sentinel), "{html}");
+        assert!(html.contains("Quarry &amp; Sons"), "{html}");
+        assert!(html.contains("Acme &lt;Supply&gt;"), "{html}");
+        assert!(
+            mail.text
+                .contains("https://vendors.example.com/portal/sign-in")
+        );
+        assert!(!mail.text.contains("#token="));
+        assert!(!html.contains("#token="));
+        assert_eq!(mail.subject, "Quarry & Sons sent you a message");
+        assert_eq!(mail.from_name.as_deref(), Some("Quarry Payables"));
+        assert_eq!(mail.reply_to.as_deref(), Some("ap@quarry.example"));
     }
 }
