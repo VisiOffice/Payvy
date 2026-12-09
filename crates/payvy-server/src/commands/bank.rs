@@ -1366,70 +1366,23 @@ pub async fn decide_payee(
             p.status
         )));
     }
-    let accepters = payee_accepters(cx).await?;
-    let mut sole_approver = false;
-    if accept {
-        let check = check_payee_accept(cx, &p, &accepters);
-        if let Some(refusal) = check.refusal {
-            return Err(CommandError::Forbidden(refusal.refusal_message().into()));
-        }
-        sole_approver = check.sole_approver;
-        let live = store::live_paying_connection(&mut cx.tx).await?;
-        if live.as_ref().map(|c| c.id) != Some(p.connection_id) {
-            return Err(CommandError::Conflict(
-                "this was proposed for a bank connection that has since been replaced; propose it again".into(),
-            ));
-        }
-        // Banks whose payee is a destination Payvy fingerprinted read it
-        // again: a change since the proposal needs a new one.
-        // (`live` is the proposal's connection, checked just above.)
-        if let Some(c) = live {
-            match Provider::of(&c)? {
-                Provider::Ramp => {
-                    let instrument = p.instrument_id.ok_or_else(|| {
-                        CommandError::Conflict("Propose a specific Ramp account again".into())
-                    })?;
-                    let vendor = Uuid::parse_str(&p.recipient_id).map_err(|_| {
-                        CommandError::Conflict("Invalid Ramp vendor mapping".into())
-                    })?;
-                    let details = super::ramp::destination(cx, &c, vendor, instrument).await?;
-                    if details["fingerprint"].as_str() != p.instrument_fingerprint.as_deref() {
-                        return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
-                    }
-                }
-                Provider::Airwallex => super::airwallex::check_accept(cx, &c, &p).await?,
-                Provider::Mercury | Provider::Nacha | Provider::Rho => {}
-            }
-        }
-    }
-    let previous = store::active_payee(&mut cx.tx, p.vendor_id).await?;
-    store::decide_payee(
-        &mut cx.tx,
-        p.id,
-        p.vendor_id,
-        accept,
-        &cx.actor.name,
-        cx.now,
-    )
-    .await?;
-    let kind = if accept {
-        "vendor.payee_accepted"
+    let reason = text(input.reason);
+    let sole_approver = if accept {
+        let notify_vendor = input.notify_vendor.unwrap_or(true);
+        accept_proposal(cx, &p, Acceptor::Person { notify_vendor }, reason, None).await?
     } else {
-        "vendor.payee_declined"
+        store::decide_payee(&mut cx.tx, p.id, p.vendor_id, false, &cx.actor.name, cx.now).await?;
+        cx.emit(
+            "vendor.payee_declined",
+            p.vendor_id,
+            json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
+                    "method": p.method, "destination": p.destination, "origin": p.origin(),
+                    "replaced": null, "reason": reason }),
+        )
+        .await?;
+        false
     };
-    let mut event = json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
-            "method": p.method, "destination": p.destination, "origin": p.origin(),
-            "replaced": if accept { previous.map(|x| json!({ "recipient_name": x.recipient_name, "method": x.method, "destination": x.destination })) } else { None },
-            "reason": text(input.reason) });
-    let notify = input.notify_vendor.unwrap_or(true);
-    if accept {
-        event["sole_approver"] = json!(sole_approver);
-        event["notify_vendor"] = json!(notify);
-    }
-    cx.emit(kind, p.vendor_id, event).await?;
-    if accept {
-        super::portal_payee::accepted(cx, &p, notify).await?;
-    }
+    let accepters = payee_accepters(cx).await?;
     let payees: Vec<Value> = store::vendor_payees(&mut cx.tx, p.vendor_id)
         .await?
         .into_iter()
@@ -1440,4 +1393,104 @@ pub async fn decide_payee(
     } else {
         Ok(json!({ "payees": payees }))
     }
+}
+
+/// Who accepts a payee proposal.
+pub(crate) enum Acceptor<'a> {
+    /// A person at the company, under the two-person payee rule
+    /// ([`check_payee_accept`]). They may untick the change email.
+    Person { notify_vendor: bool },
+    /// The vendor contact the details came from (`vendor_contact:<id>`), in
+    /// the same transaction as the proposal, because the company has not
+    /// turned on `require_payee_approval` (#234; the caller checked it with
+    /// `portal_payee::accepts_as`). Nobody at the company accepts, so the
+    /// two-person rule is deliberately not applied: the company's setting
+    /// is the authority. The change email always goes out and the company
+    /// is told.
+    VendorContact(&'a str),
+}
+
+/// Accepts open proposal `p`: every check an acceptance makes, the write
+/// and its event, then what follows (held portal details close, the change
+/// email, and for a vendor contact the company's notice). `held` is the
+/// portal submission the payee was created from, if any. Takes the bank
+/// lock. Returns whether a sole approver accepted.
+pub(crate) async fn accept_proposal(
+    cx: &mut Cx<'_>,
+    p: &store::Payee,
+    by: Acceptor<'_>,
+    reason: Option<String>,
+    held: Option<Uuid>,
+) -> Result<bool, CommandError> {
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    let (actor, notify, sole_approver, auto) = match by {
+        Acceptor::Person { notify_vendor } => {
+            let accepters = payee_accepters(cx).await?;
+            let check = check_payee_accept(cx, p, &accepters);
+            if let Some(refusal) = check.refusal {
+                return Err(CommandError::Forbidden(refusal.refusal_message().into()));
+            }
+            (
+                cx.actor.name.clone(),
+                notify_vendor,
+                check.sole_approver,
+                false,
+            )
+        }
+        // No check_payee_accept here, on purpose (see `Acceptor`). Only the
+        // contact the details came from accepts its own proposal.
+        Acceptor::VendorContact(contact) => {
+            if !payvy_domain::portal_payee::from_vendor_portal(contact) || p.origin() != contact {
+                return Err(anyhow::anyhow!(
+                    "a payee is accepted without a person only as the vendor contact it came from"
+                )
+                .into());
+            }
+            (contact.to_owned(), true, false, true)
+        }
+    };
+    let live = store::live_paying_connection(&mut cx.tx).await?;
+    if live.as_ref().map(|c| c.id) != Some(p.connection_id) {
+        return Err(CommandError::Conflict(
+            "this was proposed for a bank connection that has since been replaced; propose it again".into(),
+        ));
+    }
+    // Banks whose payee is a destination Payvy fingerprinted read it
+    // again: a change since the proposal needs a new one.
+    // (`live` is the proposal's connection, checked just above.)
+    if let Some(c) = live {
+        match Provider::of(&c)? {
+            Provider::Ramp => {
+                let instrument = p.instrument_id.ok_or_else(|| {
+                    CommandError::Conflict("Propose a specific Ramp account again".into())
+                })?;
+                let vendor = Uuid::parse_str(&p.recipient_id)
+                    .map_err(|_| CommandError::Conflict("Invalid Ramp vendor mapping".into()))?;
+                let details = super::ramp::destination(cx, &c, vendor, instrument).await?;
+                if details["fingerprint"].as_str() != p.instrument_fingerprint.as_deref() {
+                    return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
+                }
+            }
+            Provider::Airwallex => super::airwallex::check_accept(cx, &c, p).await?,
+            Provider::Mercury | Provider::Nacha | Provider::Rho => {}
+        }
+    }
+    let previous = store::active_payee(&mut cx.tx, p.vendor_id).await?;
+    store::decide_payee(&mut cx.tx, p.id, p.vendor_id, true, &actor, cx.now).await?;
+    let event = json!({ "vendor_id": p.vendor_id, "proposal_id": p.id, "recipient_name": p.recipient_name,
+            "method": p.method, "destination": p.destination, "origin": p.origin(),
+            "replaced": previous.as_ref().map(|x| json!({ "recipient_name": x.recipient_name, "method": x.method, "destination": x.destination })),
+            "reason": reason, "sole_approver": sole_approver, "notify_vendor": notify,
+            "auto_accepted": auto });
+    if auto {
+        cx.emit_as(&actor, "vendor.payee_accepted", p.vendor_id, event)
+            .await?;
+    } else {
+        cx.emit("vendor.payee_accepted", p.vendor_id, event).await?;
+    }
+    super::portal_payee::accepted(cx, p, notify, &actor, held).await?;
+    if auto {
+        super::portal_payee::tell_company(cx, p, previous.as_ref(), &actor).await?;
+    }
+    Ok(sole_approver)
 }

@@ -16,7 +16,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { Page } from '../Page';
-import { run } from '../api/client';
+import { preview, run } from '../api/client';
 import { ChangeNoticeCheckbox } from '../inbox/ChangeNotice';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { ReleaseDialog } from '../inbox/ReleaseDialog';
@@ -239,9 +239,28 @@ export function Inbox() {
                   <MetadataListItem label="Sent">{date(d.submitted_at)}</MetadataListItem>
                   {d.expires_at && <MetadataListItem label="Held until">{date(d.expires_at)}</MetadataListItem>}
                 </MetadataList>
-                <Banner status="warning" title="Nothing changes until a person accepts" description={`${d.next} Then enter them on the vendor's page (Enter bank details…); once a second person accepts a payee with the same account, these close as accepted.`} />
+                {d.create_attempt ? (
+                  <Banner status="error" title="Airwallex didn't answer clearly" description={d.next} />
+                ) : (
+                  <Banner status="warning" title="Nothing changes until a person accepts" description={`${d.next} Accepting creates the beneficiary in Airwallex from these details and makes it this vendor's payee.`} />
+                )}
                 <HStack gap={2} hAlign="end">
                   <Button label="Open vendor" variant="ghost" href={`/vendors/${d.vendor_id}`} />
+                  {d.can_accept && (
+                    <Allowed command="vendor.accept_portal_details">
+                      <Button
+                        label="Accept"
+                        variant="primary"
+                        clickAction={() =>
+                          act(async () => {
+                            const p = await preview('vendor.accept_portal_details', { details_id: d.id });
+                            if (!p.confirm_token) throw new Error('Could not prepare this. Try again.');
+                            await run('vendor.accept_portal_details', { details_id: d.id }, p.confirm_token);
+                          }, `${d.vendor_name} will be paid to ${d.destination ?? 'these details'}`)
+                        }
+                      />
+                    </Allowed>
+                  )}
                   {d.can_decline && (
                     <Button
                       label="Decline"
@@ -254,6 +273,37 @@ export function Inbox() {
                       }
                     />
                   )}
+                </HStack>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
+
+      {data && (view === 'all' || view === 'changes') && !!data.vendor_payee_changes?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Vendors who changed where they are paid</Heading>
+          {data.vendor_payee_changes.map((n) => (
+            <Card key={n.id}>
+              <VStack gap={3}>
+                <Text weight="semibold">{n.title}</Text>
+                <MetadataList>
+                  <MetadataListItem label="Was">{n.previous_last_four ? `••${n.previous_last_four}` : 'No bank account'}</MetadataListItem>
+                  <MetadataListItem label="Now">{n.new_last_four ? `••${n.new_last_four}` : 'Bank details'}</MetadataListItem>
+                  <MetadataListItem label="Changed">{date(n.changed_at)} in the vendor portal</MetadataListItem>
+                </MetadataList>
+                <Text type="supporting">
+                  It took effect at once; the vendor's other contacts were emailed. If the vendor didn't ask for this, call them at a number you already had on file.
+                </Text>
+                <HStack gap={2} hAlign="end">
+                  <Button label="Open vendor" variant="ghost" href={`/vendors/${n.vendor_id}`} />
+                  <Allowed command="vendor.acknowledge_payee_change">
+                    <Button
+                      label="Seen"
+                      variant="secondary"
+                      clickAction={() => act(() => run('vendor.acknowledge_payee_change', { notice_id: n.id }), 'Marked as seen')}
+                    />
+                  </Allowed>
                 </HStack>
               </VStack>
             </Card>
@@ -644,6 +694,7 @@ function changes(d: InboxData) {
     (d.request_workflow_proposals?.length ?? 0) +
     (d.site_notices?.length ?? 0) +
     (d.portal_payment_details?.length ?? 0) +
+    (d.vendor_payee_changes?.length ?? 0) +
     (d.funding_withdrawn?.length ?? 0) +
     (d.requests?.length ?? 0) +
     (d.requests_sent_back?.length ?? 0)

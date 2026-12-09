@@ -61,7 +61,24 @@ export interface PortalPaymentDetails {
   submitted_at: string;
   expires_at: string | null;
   can_decline: boolean;
+  /** Held details a person may accept: Airwallex then creates the beneficiary. */
+  can_accept: boolean;
+  /** Payvy's one attempt to create the beneficiary, if made (`unclear`: look in Airwallex). */
+  create_attempt: string | null;
   next: string;
+}
+
+/** A vendor contact changed where the vendor is paid, with no person accepting it. */
+export interface VendorPayeeChange {
+  id: string;
+  vendor_id: string;
+  vendor_name: string;
+  title: string;
+  payee_id: string;
+  changed_by: string;
+  previous_last_four: string | null;
+  new_last_four: string | null;
+  changed_at: string;
 }
 
 export interface PayeeChange {
@@ -113,6 +130,8 @@ export interface Inbox {
   bank_notices?: BankNotice[];
   /** Bank details from the vendor portal, held for a person to decide on. */
   portal_payment_details?: PortalPaymentDetails[];
+  /** Vendors whose contacts changed where they are paid, not yet marked seen. */
+  vendor_payee_changes?: VendorPayeeChange[];
   /** Requests on a step you review, or approved and waiting for you to complete. */
   requests?: import('../requests/model').RequestSummary[];
   /** Your own requests, sent back to you for changes. */

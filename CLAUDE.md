@@ -159,7 +159,10 @@ Conventions follow Visirent (`~/Code/visirent`).
   are never polled by `payment_worker`, `payment.refresh`, `payment.recheck`, or Mercury webhooks,
   and raw numbers or file bytes never appear in any result, event, error, or log. Payees are
   proposed by anyone and accepted only by a person,
-  and not by the person it came from when someone else can.
+  and not by the person it came from when someone else can. The one exception is
+  deliberate and owner-approved (#234): bank details a vendor contact enters in the
+  vendor portal are accepted by that contact, unless the company turns on
+  `require_payee_approval` (see the vendor portal rule below).
   Every attempt has a deterministic idempotency key; an unclear answer (`BankError::Unclear`)
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the
   bank's answer marks a released bill paid (`payments::apply`). New banks implement the same
@@ -175,7 +178,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   and confirmed. It commits an unknown attempt, its event and the consumed token
   before calling Mercury; a crash or unclear response must never automatically
   resend. This is an intentional two-transaction command. Its preview skips the
-  checkpoint and the POST. Completion only proposes a payee; the payment worker checks open invitations every five minutes (`check_invites`), and only a person recovers one by its Mercury ID. Invite error bodies
+  checkpoint and the POST. Completion only proposes a payee (except a portal contact's own invitation, accepted as that contact; see the vendor portal rule); the payment worker checks open invitations every five minutes (`check_invites`), and only a person recovers one by its Mercury ID. Invite error bodies
   and onboarding links must never reach events or logs. See `docs/payments.md`.
 - **Several bills can pay as one bank payment; automatic payments never group**
   (`bill.release_together`, person-only Confirmed, migration 0054). Every bill keeps its own
@@ -482,15 +485,32 @@ Conventions follow Visirent (`~/Code/visirent`).
   open dispute. The notice email names the company and the invoice and links to the portal
   sign-in page; it does not contain the message, and a cancelled notice is not sent later.
   See `docs/vendor-portal.md`.
-- **Portal payment details are proposals, never payees** (`commands/portal_payee.rs`,
-  `payvy_domain::portal_payee`, migration 0083). Mercury: the contact's own Mercury invitation
-  (`payee_invites::start`/`send`, never resent). Airwallex: its form's values validated, sealed
-  under `PAYVY_SECRETS_KEY` (purpose `portal_payment_details:<id>`) and held for a person; only
-  the display, last four and fingerprint are clear, and the sealed values are deleted whenever the
-  submission closes (declined, replaced, 30 days, or a person accepts a payee with the same
-  fingerprint). Origin is `vendor_contact:<id>`; a person accepts. Every accepted payee emails the
-  vendor's other portal contacts and remittance address a link-free change notice. Three a day per
-  vendor. Creating the beneficiary from held values on accept is #213.
+- **Portal payment details are accepted by the vendor contact unless the company requires a
+  person** (`commands/portal_payee.rs`, `payvy_domain::portal_payee`, migrations 0083, 0084).
+  A submission becomes a payee proposal with origin `vendor_contact:<id>`. With
+  `require_payee_approval` off (the default, `vendor_portal.configure`, person-only), it is
+  accepted in the same transaction by that contact: `bank::accept_proposal` with
+  `Acceptor::VendorContact`, which deliberately skips the two-person rule
+  (`check_payee_accept`) — nobody at the company accepts, the setting is the authority. The
+  `vendor.payee_accepted` event's actor is the contact, with `auto_accepted: true`; the change
+  email always goes (no opt-out), and Waiting on you shows "<vendor> changed where it is paid"
+  with old and new last four (`payee_change_notices`) until a person marks it seen
+  (`vendor.acknowledge_payee_change`). It needs the portal on and able to email, and the
+  contact still live; otherwise a person accepts. With the setting on, a person accepts
+  (`vendor.accept_payee`, `vendor.accept_portal_details`). Payments already released keep
+  their payee. Mercury: the contact's own Mercury invitation (`payee_invites::start`/`send`,
+  never resent); the invitation checker proposes, and accepts as the contact. Airwallex: its
+  form's values validated, sealed under `PAYVY_SECRETS_KEY` (purpose
+  `portal_payment_details:<id>`); only the display, last four and fingerprint are clear. The
+  beneficiary is created from them (#213) on submission, or when a person accepts them:
+  `details::take_sealed` reads and deletes the sealed values and records `create_attempt =
+  'sending'`, committed before the one create POST, so a crash or an unclear answer never sends
+  them again (`unclear` waits in Waiting on you for a person to look in Airwallex; a refusal
+  closes the submission as `refused`). Otherwise the sealed values are deleted whenever the
+  submission closes (declined, replaced, 30 days, or a payee with the same fingerprint is
+  accepted). Every accepted payee emails the vendor's other portal contacts and remittance
+  address a link-free change notice; a person may untick it, a contact's own change can't.
+  Three a day per vendor.
 - **A vendor's API key is read-only and belongs to one vendor** (`vendor_api_keys`,
   `commands/vendor_api_keys.rs`, migration 0082). A signed-in contact creates and revokes its
   vendor's keys in the portal (`portal.key_create`/`portal.key_list`/`portal.key_revoke`); the

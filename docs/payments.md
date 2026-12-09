@@ -169,7 +169,10 @@ proposal after confirming the details with the vendor by phone; the acceptance a
 `sole_approver: true`. A proposal from an agent can be accepted by any person with the role, and
 declining is open to anyone who can decline (including the proposer). The event log records the
 payee it replaced. Changing where a vendor is paid is the classic AP fraud, so it always gets a
-second pair of eyes whenever one exists. Methods: `ach`, `check`, `domestic_wire`,
+second pair of eyes whenever one exists. **The one exception** is bank details a vendor contact
+enters in the vendor portal: unless the company turns on `require_payee_approval`, they are accepted
+at once by that contact (`auto_accepted: true`), the vendor is always emailed, and the company sees
+the change in Waiting on you. See "Payment details" in `docs/vendor-portal.md`. Methods: `ach`, `check`, `domestic_wire`,
 `real_time_payment`.
 
 ## Inviting a vendor to supply payment details
@@ -204,7 +207,9 @@ vendor.accept_payee         { "proposal_id": "…" }
 The checker skips invitations whose delivery is uncertain and ones on a
 replaced bank connection; both need a person. When Mercury reports completion and the recipient is
 active with the requested method, refresh creates one payee proposal. Review
-and accept it in **Waiting on you** before it can be used to pay. Refresh previews
+and accept it in **Waiting on you** before it can be used to pay. (An invitation a vendor contact
+started in the vendor portal is accepted at once as that contact, unless the company requires a
+person to accept portal bank details; see `docs/vendor-portal.md`.) Refresh previews
 roll back the proposal; repeated or concurrent refreshes cannot create another.
 Expired and declined invitations can be replaced with a new invitation. A bank
 connection change requires a new invitation on that connection.

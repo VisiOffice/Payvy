@@ -1,5 +1,8 @@
 //! A person initiates an invitation. Mercury collects the banking details;
-//! completing it proposes a payee, and never accepts or pays one.
+//! completing it proposes a payee, and never pays one. It accepts one only
+//! when a vendor contact started the invitation in the vendor portal and
+//! the company doesn't require a person to accept portal bank details
+//! (#234): then it is accepted at once, as that contact.
 use payvy_pay::{BankError, Method};
 use payvy_store::{self as store, ActorKind, NewPayee, PayeeInvite};
 use serde::Deserialize;
@@ -225,6 +228,7 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
         ));
     }
     let changed = invite.status != remote.status || invite.mercury_invite_id.is_none();
+    let mut accepted = false;
     if remote.status == "completed" {
         let recipient_id = remote
             .recipient_id
@@ -276,6 +280,19 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
         cx.emit("vendor.payee_proposed", invite.vendor_id, json!({ "vendor_id": invite.vendor_id,
             "proposal_id": proposal.id, "recipient_name": proposal.recipient_name, "method": proposal.method,
             "destination": proposal.destination, "origin": proposal.origin(), "invite_id": invite.id })).await?;
+        // From the vendor portal, and no person needs to accept it: the
+        // contact who started it accepts it in this transaction.
+        if let Some(contact) = super::portal_payee::accepts_invite_as(cx, &invite).await? {
+            bank::accept_proposal(
+                cx,
+                &proposal,
+                bank::Acceptor::VendorContact(&contact),
+                None,
+                None,
+            )
+            .await?;
+            accepted = true;
+        }
     } else if !changed {
         return Err(CommandError::Conflict(
             "the vendor has not responded yet; the invitation is unchanged".into(),
@@ -286,7 +303,10 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
     store::update_payee_invite(&mut cx.tx, &invite).await?;
     cx.emit("vendor.payee_invite_updated", invite.vendor_id,
         json!({ "invite_id": invite.id, "status": invite.status, "proposal_id": invite.proposal_id })).await?;
-    Ok(
-        json!({ "invite": invite, "next": "a person reviews any proposal with vendor.accept_payee" }),
-    )
+    let next = if accepted {
+        "the vendor contact's details are the vendor's payee now; its other contacts were emailed"
+    } else {
+        "a person reviews any proposal with vendor.accept_payee"
+    };
+    Ok(json!({ "invite": invite, "accepted": accepted, "next": next }))
 }

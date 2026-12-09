@@ -6,9 +6,11 @@
 //! company's reads (Waiting on you, the vendor page) and a person's
 //! decisions are plain functions in the company's scoped transaction.
 //!
-//! Nothing here ever reads or returns the sealed details: they are written
-//! once, and deleted when the submission closes. Only the masked display,
-//! the last four and the destination fingerprint come back.
+//! The sealed details are written once and read once: [`take_sealed`]
+//! returns them while deleting them and recording the one attempt to create
+//! the beneficiary from them (#213). Otherwise they are deleted when the
+//! submission closes. Only the masked display, the last four and the
+//! destination fingerprint come back from any other read.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -35,6 +37,9 @@ pub struct PaymentDetails {
     pub last_four: Option<String>,
     pub fingerprint: Option<String>,
     pub outcome: Option<String>,
+    /// Held: Payvy's one attempt to create the beneficiary from the held
+    /// values (`sending`, `unclear`, `created`, `refused`), if made.
+    pub create_attempt: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub created_by: String,
@@ -53,7 +58,7 @@ pub struct PaymentDetails {
 macro_rules! details_cols {
     () => {
         "d.id, d.vendor_id, d.contact_id, d.connection_id, d.route, d.method, d.invite_id,
-         d.entity_type, d.destination, d.last_four, d.fingerprint, d.outcome, d.expires_at,
+         d.entity_type, d.destination, d.last_four, d.fingerprint, d.outcome, d.create_attempt, d.expires_at,
          d.created_at, d.created_by, d.closed_at, d.closed_by,
          (d.details_sealed IS NOT NULL) AS holding,
          i.status AS invite_status,
@@ -78,6 +83,7 @@ fn details_from(r: &PgRow) -> PaymentDetails {
         last_four: r.get("last_four"),
         fingerprint: r.get("fingerprint"),
         outcome: r.get("outcome"),
+        create_attempt: r.get("create_attempt"),
         expires_at: r.get("expires_at"),
         created_at: r.get("created_at"),
         created_by: r.get("created_by"),
@@ -351,6 +357,200 @@ pub async fn settle_held(
     .bind(connection)
     .bind(fingerprint)
     .bind(payee)
+    .bind(at)
+    .bind(by)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// The submission that started invitation `invite`, if a vendor contact
+/// started it from the portal.
+pub async fn for_invite(tx: &mut Tx, invite: Uuid) -> anyhow::Result<Option<PaymentDetails>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        details_cols!(),
+        " WHERE d.invite_id = $1 AND d.route = 'bank_invite'"
+    ))
+    .bind(invite)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(details_from))
+}
+
+/// The one read of held sealed details: returns them and, in the same
+/// statement, deletes them and records that Payvy is creating the
+/// beneficiary from them (`sending`). The caller commits that before
+/// asking the bank, so they are never sent twice. None unless the
+/// submission is open, still holds them and was never tried.
+pub async fn take_sealed(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(sqlx::query_scalar(
+        "WITH old AS (
+             SELECT id, details_sealed FROM portal_payment_details
+              WHERE id = $1 AND route = 'held' AND outcome IS NULL
+                AND create_attempt IS NULL AND details_sealed IS NOT NULL
+              FOR UPDATE)
+         UPDATE portal_payment_details d
+            SET create_attempt = 'sending', details_sealed = NULL
+           FROM old WHERE d.id = old.id
+         RETURNING old.details_sealed",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Records how the attempt to create the beneficiary ended
+/// (`unclear` or `created`). False unless it was `sending`.
+pub async fn set_create_attempt(tx: &mut Tx, id: Uuid, attempt: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE portal_payment_details SET create_attempt = $2
+          WHERE id = $1 AND route = 'held' AND create_attempt = 'sending'",
+    )
+    .bind(id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Airwallex clearly refused to create the beneficiary (it created
+/// nothing): closes the submission as refused. False unless it was being
+/// sent.
+pub async fn refuse_held(
+    tx: &mut Tx,
+    id: Uuid,
+    at: DateTime<Utc>,
+    by: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE portal_payment_details
+            SET outcome = 'refused', create_attempt = 'refused', details_sealed = NULL,
+                closed_at = $2, closed_by = $3
+          WHERE id = $1 AND route = 'held' AND outcome IS NULL AND create_attempt = 'sending'",
+    )
+    .bind(id)
+    .bind(at)
+    .bind(by)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Closes held submission `id` as accepted by payee `payee` (the
+/// beneficiary Payvy created from it), whatever its fingerprint. False
+/// when it was not open.
+pub async fn settle_held_id(
+    tx: &mut Tx,
+    id: Uuid,
+    payee: Uuid,
+    at: DateTime<Utc>,
+    by: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE portal_payment_details
+            SET outcome = 'accepted', payee_id = $2, details_sealed = NULL,
+                create_attempt = CASE WHEN create_attempt IS NULL THEN NULL ELSE 'created' END,
+                closed_at = $3, closed_by = $4
+          WHERE id = $1 AND route = 'held' AND outcome IS NULL",
+    )
+    .bind(id)
+    .bind(payee)
+    .bind(at)
+    .bind(by)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+// ── What the company is told (#234) ─────────────────────────────────────────
+
+/// A vendor contact changed where its vendor is paid, with no person
+/// accepting it: Waiting on you until a person has seen it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeNotice {
+    pub id: Uuid,
+    pub vendor_id: Uuid,
+    pub vendor_name: String,
+    pub payee_id: Uuid,
+    pub changed_by: String,
+    pub previous_last_four: Option<String>,
+    pub new_last_four: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+pub struct NewChangeNotice<'a> {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub vendor_id: Uuid,
+    pub payee_id: Uuid,
+    pub changed_by: &'a str,
+    pub previous_last_four: Option<&'a str>,
+    pub new_last_four: Option<&'a str>,
+    pub created_at: DateTime<Utc>,
+}
+
+pub async fn insert_change_notice(tx: &mut Tx, n: &NewChangeNotice<'_>) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO payee_change_notices
+            (id, org_id, vendor_id, payee_id, changed_by, previous_last_four, new_last_four, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(n.id)
+    .bind(n.org_id)
+    .bind(n.vendor_id)
+    .bind(n.payee_id)
+    .bind(n.changed_by)
+    .bind(n.previous_last_four)
+    .bind(n.new_last_four)
+    .bind(n.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Notices nobody has marked seen, oldest first.
+pub async fn unseen_change_notices(tx: &mut Tx) -> anyhow::Result<Vec<ChangeNotice>> {
+    let rows = sqlx::query(
+        "SELECT n.id, n.vendor_id, v.name AS vendor_name, n.payee_id, n.changed_by,
+                n.previous_last_four, n.new_last_four, n.created_at
+           FROM payee_change_notices n
+           JOIN vendors v ON v.id = n.vendor_id AND v.org_id = n.org_id
+          WHERE n.seen_at IS NULL
+          ORDER BY n.created_at, n.id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| ChangeNotice {
+            id: r.get("id"),
+            vendor_id: r.get("vendor_id"),
+            vendor_name: r.get("vendor_name"),
+            payee_id: r.get("payee_id"),
+            changed_by: r.get("changed_by"),
+            previous_last_four: r.get("previous_last_four"),
+            new_last_four: r.get("new_last_four"),
+            created_at: r.get("created_at"),
+        })
+        .collect())
+}
+
+/// Marks a notice seen. Its vendor, or None when it was missing or
+/// already seen.
+pub async fn see_change_notice(
+    tx: &mut Tx,
+    id: Uuid,
+    at: DateTime<Utc>,
+    by: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE payee_change_notices SET seen_at = $2, seen_by = $3
+          WHERE id = $1 AND seen_at IS NULL RETURNING vendor_id",
+    )
+    .bind(id)
     .bind(at)
     .bind(by)
     .fetch_optional(&mut **tx)
