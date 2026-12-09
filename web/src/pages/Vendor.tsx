@@ -439,7 +439,7 @@ function CompanyVendorPage() {
                 </Card>
               </VStack>
 
-              <VStack gap={3} width={420} maxWidth="100%">
+              <VStack gap={3} width={680} maxWidth="100%">
                 <Heading level={2}>Card on file</Heading>
                 <Card>
                   <VendorCardOnFile
