@@ -30,6 +30,7 @@ test('a person views a vendor portal read-only from the vendor page', async ({ p
   await expect(off).toHaveCount(settings.settings.enabled ? 0 : 1);
   await expect(page.getByRole('heading', { name: 'Invoices' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0);
+  if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/preview-invoices.png`, fullPage: true });
 
   // The invoice as the vendor sees it, and nothing to send.
   await page.getByRole('link', { name: 'PRE-1' }).click();
@@ -45,6 +46,7 @@ test('a person views a vendor portal read-only from the vendor page', async ({ p
   await page.getByRole('link', { name: 'Payment details' }).click();
   await expect(page.getByRole('heading', { name: 'Payment details' })).toBeVisible();
   await expect(page.getByText(/Preview: this is what Preview Vendor sees/)).toBeVisible();
+  if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/preview-details.png`, fullPage: true });
 
   await page.getByRole('link', { name: 'API keys' }).click();
   await expect(page.getByText('No API keys yet.')).toBeVisible();
