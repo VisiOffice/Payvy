@@ -6,6 +6,7 @@
 use payvy_domain::bills::invoice_key;
 use payvy_domain::extraction::{self as rules, Check, Draft, VendorMatch};
 use payvy_domain::invoice_evidence as evidence;
+use payvy_domain::portal_upload;
 use payvy_store::{self as store, ActorKind, Extraction, ExtractionRead, NewExtraction};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -430,7 +431,17 @@ pub(super) async fn check_reading(
         None => None,
     };
     let candidates = store::vendor_candidates(&mut cx.tx).await?;
-    let matched = rules::match_vendor(&draft, sender.as_deref(), &candidates);
+    let mut matched = rules::match_vendor(&draft, sender.as_deref(), &candidates);
+    // Uploaded through the vendor portal: the signed-in vendor is a hint.
+    // It settles a reading that names no other vendor on file, and is
+    // flagged for a person, never silently taken, when the reading points
+    // to another (`payvy_domain::portal_upload`).
+    if let Some(hint) = doc.portal_vendor_id {
+        let vendor = candidates.iter().find(|c| c.id == hint);
+        let (hinted, check) = portal_upload::hinted_match(matched, &hint, vendor);
+        matched = hinted;
+        checks.push(check);
+    }
     vendor_checks(cx, &draft, &matched, &mut checks).await?;
     let page_kinds = if doc_pages.is_empty() {
         Vec::new()

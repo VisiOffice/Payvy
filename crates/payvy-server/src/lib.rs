@@ -21,6 +21,7 @@ pub mod operator;
 pub mod page_count;
 pub mod payment_worker;
 pub mod portal;
+pub mod scan;
 pub mod secrets;
 pub mod sigv4;
 pub mod source_text;
@@ -251,6 +252,10 @@ pub struct AppState {
     /// or no `PAYVY_PUBLIC_URL`): portal routes answer `not_configured` and
     /// nobody can be invited.
     pub portal: Option<Arc<portal::Portal>>,
+    /// None when no malware scan is configured (`PAYVY_CLAMAV_ADDR`): files
+    /// vendors upload through the portal go to the inbox unscanned, like
+    /// every other upload.
+    pub scanner: Option<Arc<scan::Scanner>>,
 }
 
 /// Paying through the customer's bank: the key bank tokens are sealed with,
@@ -390,7 +395,13 @@ impl AppState {
             jwks_cache: oidc::JwksCache::new(),
             txt_resolver: Arc::new(dns::SystemTxtResolver),
             portal: None,
+            scanner: None,
         }
+    }
+
+    pub fn with_scanner(mut self, scanner: scan::Scanner) -> Self {
+        self.scanner = Some(Arc::new(scanner));
+        self
     }
 
     pub fn with_portal(mut self, portal: portal::Portal) -> Self {

@@ -17,13 +17,14 @@ use uuid::Uuid;
 use crate::hash_key;
 
 /// The events that make up a vendor's portal activity.
-const ACTIVITY: [&str; 6] = [
+const ACTIVITY: [&str; 7] = [
     "vendor.contact_added",
     "vendor.contact_removed",
     "vendor.contact_access_changed",
     "vendor.portal_invited",
     "portal.signed_in",
     "portal.signed_out",
+    "portal.uploaded",
 ];
 
 #[derive(Deserialize)]
@@ -274,6 +275,7 @@ pub async fn settings(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> 
         "settings": { "enabled": s.enabled, "sender_name": s.sender_name, "reply_to": reply_to,
                       "show_due_dates": s.show_due_dates,
                       "updated_at": s.updated_at, "updated_by": s.updated_by },
+        "uploads": store::portal_uploads::settings(&mut cx.tx, cx.org).await?,
         "available": cx.portal.is_some() && cx.auth.is_some(),
         "sign_in_page": cx.portal.map(crate::portal::Portal::sign_in_page),
         "sender": super::remittances::sender(cx),
