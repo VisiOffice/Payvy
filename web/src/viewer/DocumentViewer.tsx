@@ -222,6 +222,7 @@ export interface Paging {
 export interface Copying {
   onCopy: (text: string) => void;
   /** Whether the document has text to copy, once it has loaded. */
+  onText?: (documentId: string, text: string) => void;
   onHasText?: (hasText: boolean) => void;
 }
 
@@ -434,6 +435,10 @@ export function DocumentViewer({
   }, [focus, found, s, currentPage]);
 
   const hasText = ready && loaded.pages.some((p) => p.items.length > 0);
+  const onText = copy?.onText;
+  useEffect(() => {
+    if (onText) onText(documentId, shown.flatMap(({ page }) => runsOf(page).map(run => run.str)).join('\n'));
+  }, [documentId, shown, onText]);
   const onHasText = copy?.onHasText;
   useEffect(() => {
     if (ready) onHasText?.(hasText);

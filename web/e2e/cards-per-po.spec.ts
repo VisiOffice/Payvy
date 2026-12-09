@@ -18,42 +18,65 @@ async function personCommand<T = unknown>(page: Page, command: string, input: ob
   return ((await res.json()) as { result: T }).result;
 }
 
-async function activePo(page: Page, vendorId: string, number: string): Promise<string> {
+async function activePo(page: Page, vendorId: string, number: string, address?: string): Promise<string> {
   const created = await agent<{ id: string }>('po.create', {
-    vendor_id: vendorId, po_number: number, owner: 'robert', authorized_cents: 100_000,
+    vendor_id: vendorId, po_number: number, owner: 'robert', authorized_cents: 100_000, service_address: address,
   });
   await personCommand(page, 'po.activate', { po_id: created.id });
   return created.id;
 }
 
-test('two cards scoped to two POs, and each bill shows its card', async ({ page }) => {
+test('three cards show their scopes and a row menu changes only its card', async ({ page }) => {
   test.setTimeout(90_000);
   const settings = await personCommand<{ enabled: boolean }>(page, 'po.settings', {});
   if (!settings.enabled) await personCommand(page, 'po.configure', { enabled: true });
   const v = await vendor('Scoped Card Vendor');
   await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
   try {
-    const poA = await activePo(page, v, 'PO-SCA');
-    await activePo(page, v, 'PO-SCB');
+    const poA = await activePo(page, v, 'PO-SCA', '22 Maple Road');
+    await activePo(page, v, 'PO-SCB', '17 Birch Road');
+
+    const { holders } = await personCommand<{holders:{user_id:string}[]}>(page, 'bank.card_holders', {});
+    await personCommand(page, 'vendor.issue_card', {vendor_id:v, user_id:holders[0]!.user_id, kind:'credit'}, true);
 
     await page.goto(`/vendors/${v}?tab=payment`);
     for (const [cardLabel, poNumber] of [['••4242', 'PO-SCA'], ['••1111', 'PO-SCB']] as const) {
+      const scopeRead = cardLabel === '••4242' ? 'site.list' : 'po.list';
+      const path = `**/api/commands/${scopeRead}`;
+      await page.route(path, route => route.fulfill({status:503,json:{error:{message:'Scope list unavailable'}}}));
       await page.getByRole('button', { name: 'Link a card…' }).click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog.getByText('Scope list unavailable')).toBeVisible();
+      await page.unroute(path);
+      await dialog.getByRole('button',{name:'Retry'}).click();
       await page.getByRole('combobox', { name: 'Card at the bank' }).click();
       await page.getByRole('option', { name: new RegExp(cardLabel.replace('•', '\\•')) }).click();
+      await expect(page.getByRole('button', {name:'Link card',exact:true})).toBeDisabled();
       await page.getByRole('combobox', { name: 'This card is for' }).click();
+      await expect(page.getByText('Takes every bill no other card claims.')).toBeVisible();
       await page.getByRole('option', { name: 'Specific purchase orders' }).click();
       await page.getByRole('combobox', { name: 'Purchase orders' }).click();
       await page.getByRole('option', { name: poNumber }).click();
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: 'Link card' }).click();
-      await expect(page.getByText(poNumber, { exact: false }).first()).toBeVisible();
+      await expect(page.getByRole('row').filter({hasText:cardLabel})).toContainText('1 purchase order');
     }
-    // The linked cards show in the page's list (a <dd> each). A bare
-    // text match also hits the still-open link form's selector and its
-    // options, so assert on the list entries themselves.
-    await expect(page.locator('dd').filter({ hasText: '••4242' })).toBeVisible();
-    await expect(page.locator('dd').filter({ hasText: '••1111' })).toBeVisible();
+    await agent('site.create', {vendor_id:v, name:'Birch yard', service_address:'17 Birch Road'});
+    const fuel = page.getByRole('row').filter({hasText:'••1111'});
+    await fuel.getByRole('button', {name:'Actions for card 1111'}).click();
+    await page.getByRole('menuitem', {name:'Change scope…'}).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('combobox', {name:'This card is for'}).click();
+    await page.getByRole('option', {name:'Specific sites'}).click();
+    await dialog.getByRole('combobox', {name:'Sites',exact:true}).click();
+    await page.getByRole('option', {name:'Birch yard'}).click();
+    await page.keyboard.press('Escape');
+    await dialog.getByRole('button', {name:'Save scope'}).click();
+    await expect(fuel).toContainText('Birch yard');
+    await expect(page.getByRole('row').filter({hasText:'••8402'})).toContainText('General');
+    const scoped = page.getByRole('row').filter({hasText:'••4242'});
+    await scoped.getByText('1 purchase order').click();
+    await expect(scoped.getByRole('listitem')).toContainText('PO-SCA · 22 Maple Road');
 
     // A bill on PO-SCA shows the first card on its Details tab.
     const b = await bill({ vendor_id: v, invoice_number: 'SC-1', invoice_date: '2026-11-01', amount_cents: 10_000 });

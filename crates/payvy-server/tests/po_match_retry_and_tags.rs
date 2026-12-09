@@ -788,6 +788,21 @@ async fn a_hand_match_teaches_the_sites_reference_and_waiting_bills_match() {
         .unwrap();
     assert_eq!(learned["result"]["site"]["vendor_reference"], "CN-55");
 
+    let wrong_order = commit(&db.state,&robert,"po.match_tag",json!({
+        "bill_id":feb_bill,"po_id":january,"evidence":[{"field":"vendor_reference","quote":"Y-JAN"}]
+    })).await.unwrap_err();
+    assert!(matches!(wrong_order, CommandError::Conflict(_)));
+    let tagged = commit(&db.state,&robert,"po.match_tag",json!({
+        "bill_id":feb_bill,"po_id":february,"evidence":[
+            {"field":"vendor_reference","quote":"Y-FEB"},{"field":"po_reference","quote":"CN-55"}
+        ]
+    })).await.unwrap();
+    assert_eq!(
+        tagged["result"]["outcomes"],
+        json!([
+            {"field":"vendor_reference","status":"saved"},{"field":"po_reference","status":"saved"}
+        ])
+    );
     // The January bill was waiting on that reference: it lands on its own
     // period, not the nearer-numbered one.
     let placed = get_bill(&db, &jan_bill).await;

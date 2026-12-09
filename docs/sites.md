@@ -31,7 +31,7 @@ Supply an expectation at creation or update. Send `expectation: null` to clear i
 
 Monthly periods advance from the original anchor day. A January 31 anchor starts the next period on February 28 or 29 and the following period on March 31. Each period ends the day before the next begins. Periods and their missing-invoice
 grace are measured in calendar days in the company's time zone (UTC by default).
-Changing the zone in Settings → Company also applies to existing expectations. An invoice is counted once per period, through its live allocations on dated POs overlapping that period.
+Changing the zone in Settings → Company also applies to existing expectations. Each cadence slot counts distinct invoices allocated to POs that overlap it by more than half the shorter of the PO and slot lengths, counting both end dates. If no slot qualifies, the PO joins the slot with the most overlapping days, choosing the earlier slot on a tie.
 
 - **Missing invoice** appears once the period ended more than the grace interval ago. The default is ten days.
 - **Extra invoice** appears when two or more distinct bills cover the same period.

@@ -1,18 +1,9 @@
 // Paid outside Payvy declarations: an agent key declares an outside payment on
 // a PO, a person confirms it in the browser, releases the bill, and sees it
 // paid with no bank transfer sent.
-import { expect, test, type Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
+import { personCommand, test } from './po-enabled';
 import { agent, bill, vendor } from './api';
-
-async function personCommand<T = unknown>(page: Page, command: string, input: object): Promise<T> {
-  const res = await page.request.post(`/api/commands/${command}`, {
-    headers: { 'x-payvy-client': 'web' },
-    data: { mode: 'commit', input },
-  });
-  expect(res.ok(), await res.text()).toBeTruthy();
-  const body = (await res.json()) as { result: T };
-  return body.result;
-}
 
 async function confirmPersonCommand<T = unknown>(page: Page, command: string, input: object): Promise<T> {
   const prev = await page.request.post(`/api/commands/${command}`, {
@@ -31,7 +22,6 @@ async function confirmPersonCommand<T = unknown>(page: Page, command: string, in
 }
 
 test('agent declares outside payment, person confirms and releases bill with no transfer sent', async ({ page }) => {
-  await personCommand(page, 'po.configure', { enabled: true });
   const vendorId = await vendor('Outside Paid Vendor');
   const proposed = await agent<{ proposal_id: string }>('workflow.propose', {
     vendor_id: vendorId,

@@ -28,6 +28,8 @@ card charge with the card's id ([cards](https://docs.mercury.com/reference/listc
    `vendor.unlink_card`), and each change is an event naming the card it
    replaced.
 
+The Payment tab lists each card’s scope, funding and linking history in one row. Expand the PO count to see its orders. The row menu changes funding or scope, or removes that card. When linking a card for a vendor with live sites or multiple active PO addresses, choose its scope explicitly. The general card takes every bill no other card claims. If the dialog cannot load the cards, sites or purchase orders, choose **Retry** to reload the choices.
+
 Payvy keeps Mercury's card id and the last four digits, never a card number;
 Mercury's API doesn't return one. A card is on file with one vendor at a
 time: a card shared by several vendors can't say which vendor a charge paid.

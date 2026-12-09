@@ -157,6 +157,8 @@ and every exception are unchanged, and `po.allocation_reverse` undoes it.
 It is recorded as `po.match_applied` by Payvy's `workflow` agent, with
 `automatic`, the `rule` and the caller in `triggered_by`.
 
+On the bill page, **Available purchase orders** puts orders with a matching site, address or reference first when their period includes the invoice date. Each row shows its address and service period. A reference counts as printed when it matches the invoice’s vendor reference, account number or PO number, or a whole token in the invoice text with at least five normalized letters and digits. If a different available order agrees with a printed address or reference, the reservation offers both orders. **Reserve all** checks each allocation before saving the batch. When the alternate order has less room, choose the amount and review the shortfall. After a hand match, a person can click matching invoice text to save an example or skip the form. These comparisons use the same street and reference keys as automatic matching.
+
 If a match or reservation is refused on the bill page, the page refreshes the
 bill, its funding status and the available purchase orders before showing the
 reason. If another reservation already covers the payable amount, the message
@@ -187,10 +189,9 @@ missing hint onto the bill first and emits `bill.po_hints_filled` (source
   `po.match_apply` accepts an optional `evidence` array (`{ field, quote, page? }`),
   and **`po.match_tag`** (Routine, person-only, `Prepare`) records evidence
   for a bill that already has allocations. Supported fields are
-  `po_reference`, `service_address`, and `vendor_reference`. Every quote must
-  normalize (`reference_key` or `street_key`) to an allocated PO's own
-  identifier; otherwise it is refused naming what the PO has. Quotes are
-  checked against the document's extracted text (`grounded`), emit
+  `po_reference`, `service_address`, and `vendor_reference`. The two reference fields accept the PO number, the PO’s vendor reference or its live site’s reference. A vendor reference can also teach a live site its first reference if the quote is found in the invoice text. Service addresses use the same street key as PO matching.
+  `po.match_evidence` reports `matches`, `teaches` or `differs` per field. The form sends the first two kinds to `po.match_tag` with the selected allocated `po_id`. The command returns the saved examples and a per-field outcome in one transaction. If a teaching quote cannot be found, the other valid examples still save. A call that saves nothing returns an error.
+  Saved quotes record whether they occur in the document’s extracted text (`grounded`), emit
   `vendor.field_example_added`, and fill NULL `po_reference`/`service_address`
   hints on the bill (`bill.po_hints_filled`, source `person_tag`).
   **`po.example_retire`** (Routine, person-only, `Admin`, with a reason)

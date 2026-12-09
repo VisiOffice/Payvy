@@ -417,8 +417,9 @@ export function startFakeModel(port: number): Promise<http.Server> {
       if (file.includes('MERGE-155') && file.includes('Final charge 42.00')) {
         read = {...blank, kind:'invoice', vendor_name:'Joined Scans', invoice_number:'MERGE-155', invoice_date:'2026-11-03', currency:'USD', total:'42.00', lines:[{description:'Service',amount:'42.00'}]};
       }
-      if (file.includes('V2-UI')) {
-        read = {...blank, kind:'invoice',vendor_name:'Richer review vendor',invoice_number:'V2-UI',invoice_date:'2026-11-11',currency:'USD',total:'30.86',
+      const yardInvoice = file.includes('FY-330');
+      if (file.includes('V2-UI') || yardInvoice) {
+        read = {...blank, kind:'invoice',vendor_name:yardInvoice ? 'Flint Yard Rental' : 'Richer review vendor',invoice_number:yardInvoice ? 'FY-330' : 'V2-UI',invoice_date:'2026-11-11',currency:'USD',total:'30.86',
           lines:[{description:'Disposal',amount:'30.86',details:{quantity:'2.5',unit:'ton',unit_price:'12.345'}}]};
         const rows=read.lines as {description:string;amount:string;details:Record<string,unknown>}[];
         for(const row of rows){

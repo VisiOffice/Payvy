@@ -311,6 +311,50 @@ async fn a_site_reference_explains_a_failed_match_even_with_an_unrecognized_bill
     )
     .await["bill"]["id"]
         .clone();
+    let preview = call(&db, "po.match_preview", json!({"bill_id":inv})).await;
+    let candidate = &preview["candidates"][0];
+    assert_eq!(candidate["same_site"], true);
+    assert_eq!(candidate["same_reference"], true);
+    assert_eq!(candidate["address_conflict"], true);
+    assert_eq!(candidate["same_address"], false);
+    assert_eq!(candidate["in_period"], false);
+    assert_eq!(candidate["reference_conflict"], false);
+    assert_eq!(
+        candidate["printed"],
+        json!({"service_address":false,"po_reference":false,"vendor_reference":true})
+    );
+    assert_eq!(preview["invoice_address"], "75 Walnut Road");
+    assert_eq!(preview["invoice_reference"], "WH-85902");
+    let checked = call(
+        &db,
+        "po.match_evidence",
+        json!({
+            "po_id":po["id"], "service_address":"71 WALNUT ROAD", "vendor_reference":"wh #85902",
+            "po_reference":"S30"
+        }),
+    )
+    .await;
+    assert_eq!(
+        checked["matches"],
+        json!({"service_address":"matches","po_reference":"differs","vendor_reference":"matches"})
+    );
+    assert_eq!(
+        call(
+            &db,
+            "po.match_preview",
+            json!({"bill_id":inv,"invoice_text":"PO: S-3\n71 Walnut Road\nRef: WH-859021"})
+        )
+        .await["candidates"][0]["printed"],
+        json!({"service_address":true,"po_reference":false,"vendor_reference":true})
+    );
+    let swapped = call(
+        &db,
+        "po.match_evidence",
+        json!({"po_id":po["id"],"po_reference":"WH85902","vendor_reference":"s-3"}),
+    )
+    .await;
+    assert_eq!(swapped["matches"]["vendor_reference"], "matches");
+    assert_eq!(swapped["matches"]["po_reference"], "matches");
     let diagnosis = call(&db, "po.match_retry", json!({"bill_id":inv})).await;
     assert!(diagnosis["matched"].is_null());
     assert_eq!(diagnosis["diagnosis"]["site"]["id"], site);
@@ -614,5 +658,143 @@ async fn an_unused_site_can_be_deleted_and_a_used_one_cannot() {
             .to_string()
             .contains("retire it instead")
     );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn consecutive_orders_count_invoices_in_their_allocated_period() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    call(
+        &db,
+        "person.add",
+        json!({"name":"Owner","actor":"owner","email":"owner@example.com","roles":["admin"]}),
+    )
+    .await;
+    let v = vendor(&db.state, &person("admin"), "Lantern service").await;
+    set_workflow(
+        &db.state,
+        &agent("setup"),
+        Some(&v),
+        json!([{"id":"pay","type":"pay","release":"auto"}]),
+    )
+    .await;
+    call(
+        &db,
+        "po.policy_set",
+        json!({"vendor_id":v,"site_expectation":"enforce"}),
+    )
+    .await;
+    let site = call(&db,"site.create",json!({
+        "vendor_id":v,"name":"Workshop","service_address":"42 Birch Road",
+        "expectation":{"expected_cents":1200,"cadence":"every_days","every_days":28,"anchor_date":"2026-10-28"}
+    })).await["site"]["id"].clone();
+    for (number, start, end) in [
+        ("P1", "2026-10-27", "2026-11-23"),
+        ("P2", "2026-11-24", "2026-12-21"),
+    ] {
+        let po = call(&db,"po.create",json!({"vendor_id":v,"po_number":number,"owner":"owner",
+            "authorized_cents":12000,"service_address":"42 Birch Rd","period_start":start,"period_end":end})).await;
+        assert_eq!(po["street_key"], "42 birch");
+        call(&db, "po.activate", json!({"po_id":po["id"]})).await;
+    }
+    let invoice = async |number: &str, date: &str, order: &str| {
+        call(
+            &db,
+            "bill.create",
+            json!({"vendor_id":v,"invoice_number":number,"invoice_date":date,
+            "amount_cents":1200,"po_number":order,"service_address":"42 Birch Rd."}),
+        )
+        .await["bill"]["id"]
+            .clone()
+    };
+    let a = invoice("A", "2026-10-28", "P1").await;
+    let b = invoice("B", "2026-11-29", "P2").await;
+    let periods = async || {
+        call(&db, "site.get", json!({"site_id":site})).await["site"]["periods"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let rows = periods().await;
+    for (start, end, po_start, po_end, id) in [
+        ("2026-10-28", "2026-11-24", "2026-10-27", "2026-11-23", &a),
+        ("2026-11-25", "2026-12-22", "2026-11-24", "2026-12-21", &b),
+    ] {
+        let p = rows.iter().find(|p| p["start"] == start).unwrap();
+        assert_eq!(p["end"], end);
+        assert_eq!(p["bill_ids"], json!([id]));
+        assert_eq!(p["extra"], false);
+        let bill = call(&db, "bill.get", json!({"bill_id":id})).await;
+        let allocation = &bill["purchase_orders"]["allocations"][0];
+        assert_eq!(allocation["po_id"], p["po_ids"][0]);
+        assert_eq!(allocation["service_address"], "42 Birch Rd");
+        assert_eq!(allocation["period_start"], po_start);
+        assert_eq!(allocation["period_end"], po_end);
+        assert!(
+            !bill["purchase_orders"]["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["kind"] == "extra")
+        );
+    }
+    let bill_b = async || call(&db, "bill.get", json!({"bill_id":b})).await;
+    let before = bill_b().await;
+    assert_eq!(before["progress"]["status"], "ready_to_pay");
+    assert_eq!(before["purchase_orders"]["exceptions"], json!([]));
+    let third = invoice("C", "2026-11-29", "unknown").await;
+    let unallocated = call(&db, "bill.get", json!({"bill_id":third})).await;
+    assert_eq!(unallocated["purchase_orders"]["allocations"], json!([]));
+    assert_eq!(periods().await, rows);
+    let after = bill_b().await;
+    assert_eq!(after["progress"], before["progress"]);
+    assert_eq!(after["purchase_orders"]["exceptions"], json!([]));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_quantity_is_not_a_printed_site_reference() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    call(&db, "po.configure", json!({"enabled":true})).await;
+    call(
+        &db,
+        "person.add",
+        json!({"name":"Owner","actor":"owner","email":"owner@example.com","roles":["admin"]}),
+    )
+    .await;
+    let v = vendor(&db.state, &person("admin"), "Birch Works").await;
+    for (number, address, reference) in [
+        ("PO-WEST", "71 Birch Rd", "3"),
+        ("PO-EAST", "17 Birch Rd", "AC-4409"),
+    ] {
+        call(&db,"site.create",json!({"vendor_id":v,"name":number,"service_address":address,"vendor_reference":reference})).await;
+        let po = call(&db,"po.create",json!({"vendor_id":v,"po_number":number,"owner":"owner","authorized_cents":12000,"service_address":address})).await;
+        call(&db, "po.activate", json!({"po_id":po["id"]})).await;
+    }
+    let bill = call(&db,"bill.create",json!({"vendor_id":v,"invoice_number":"Q-1","invoice_date":"2026-11-01","amount_cents":1200})).await;
+    for (text, expected) in [
+        ("Quantity: 3", false),
+        ("Quantity: 3\nReport AC-44099", false),
+        ("Quantity: 3\nService AC-4409 today", true),
+        ("Ref:AC-4409", true),
+    ] {
+        let p = call(
+            &db,
+            "po.match_preview",
+            json!({"bill_id":bill["bill"]["id"],"invoice_text":text}),
+        )
+        .await;
+        for c in p["candidates"].as_array().unwrap() {
+            let east = c["po_number"] == "PO-EAST";
+            assert_eq!(c["same_reference"], expected && east);
+            assert_eq!(c["printed"]["vendor_reference"], expected && east);
+            assert_eq!(c["reference_conflict"], expected && !east);
+        }
+    }
     db.drop().await;
 }

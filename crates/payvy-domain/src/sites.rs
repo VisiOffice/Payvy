@@ -69,24 +69,51 @@ impl Expectation {
         tolerance: Cents,
         pos: &[PeriodPo],
     ) -> Vec<Period> {
-        let mut periods = Vec::new();
-        if !self.valid() {
-            return periods;
+        if !self.valid() || today < self.anchor_date {
+            return Vec::new();
         }
+        let mut slots = Vec::new();
         for index in 0.. {
             let Some(start) = self.start(index) else {
                 break;
             };
-            if start > today {
-                break;
-            }
             let end = self
                 .start(index + 1)
                 .and_then(|d| d.pred_opt())
                 .unwrap_or(NaiveDate::MAX);
+            slots.push((start, end, Vec::new()));
+            // Include the next slot in the overlap decision so a PO starting
+            // on the last day of this slot cannot temporarily raise an extra.
+            if start > today {
+                break;
+            }
+        }
+        for po in pos {
+            let po_days = (po.end - po.start).num_days() + 1;
+            let mut best = None;
+            let mut joined = false;
+            for (index, (start, end, members)) in slots.iter_mut().enumerate() {
+                let overlap = (po.end.min(*end) - po.start.max(*start)).num_days() + 1;
+                if overlap <= 0 {
+                    continue;
+                }
+                if best.is_none_or(|(_, days)| overlap > days) {
+                    best = Some((index, overlap));
+                }
+                if 2 * overlap > po_days.min((*end - *start).num_days() + 1) {
+                    members.push(po);
+                    joined = true;
+                }
+            }
+            if !joined && let Some((index, _)) = best {
+                slots[index].2.push(po);
+            }
+        }
+        let mut periods = Vec::new();
+        for (start, end, members) in slots.into_iter().take_while(|(s, _, _)| *s <= today) {
             let mut bills = BTreeMap::new();
             let mut po_ids = Vec::new();
-            for po in pos.iter().filter(|po| po.start <= end && start <= po.end) {
+            for po in members {
                 po_ids.push(po.id);
                 bills.extend(po.bills.iter().copied());
             }
@@ -169,5 +196,73 @@ mod tests {
                 .amount_differs
                 .is_empty()
         );
+    }
+
+    fn order(id: u128, start: &str, end: &str) -> PeriodPo {
+        let id = Uuid::from_u128(id);
+        PeriodPo {
+            id,
+            start: date(start),
+            end: date(end),
+            bills: vec![(id, 100)],
+        }
+    }
+
+    #[test]
+    fn consecutive_orders_follow_their_majority_slot_even_before_the_second_slot_opens() {
+        let e = Expectation {
+            expected_cents: 100,
+            anchor_date: date("2026-10-28"),
+            cadence: Cadence::EveryDays { every_days: 28 },
+        };
+        let orders = [
+            order(1, "2026-10-27", "2026-11-23"),
+            order(2, "2026-11-24", "2026-12-21"),
+        ];
+        let slots = e.periods(date("2026-11-25"), 10, 0, &orders);
+        assert_eq!(slots[1].bill_ids, [orders[0].id]);
+        assert_eq!(slots[0].bill_ids, [orders[1].id]);
+        assert!(slots.iter().all(|p| !p.extra));
+        assert_eq!(
+            e.periods(date("2026-11-24"), 10, 0, &orders)[0].po_ids,
+            [orders[0].id]
+        );
+    }
+
+    #[test]
+    fn long_orders_join_every_covered_slot_and_near_identical_orders_share_one() {
+        let e = Expectation {
+            expected_cents: 100,
+            anchor_date: date("2026-01-01"),
+            cadence: Cadence::Monthly,
+        };
+        let year = order(1, "2026-01-01", "2026-12-31");
+        let slots = e.periods(date("2026-12-31"), 10, 0, std::slice::from_ref(&year));
+        assert_eq!(slots.len(), 12);
+        assert!(slots.iter().all(|p| p.po_ids == [year.id]));
+        let orders = [
+            order(1, "2026-11-01", "2026-11-30"),
+            order(2, "2026-11-01", "2026-12-01"),
+        ];
+        let slots = e.periods(date("2026-12-31"), 10, 0, &orders);
+        assert_eq!(slots[1].po_ids, [orders[0].id, orders[1].id]);
+        assert!(slots[1].extra);
+        assert!(slots[0].po_ids.is_empty());
+    }
+
+    #[test]
+    fn half_overlaps_tie_to_the_earlier_slot_and_a_clipped_order_still_counts() {
+        let e = Expectation {
+            expected_cents: 100,
+            anchor_date: date("2026-11-01"),
+            cadence: Cadence::Monthly,
+        };
+        let orders = [
+            order(1, "2026-11-30", "2026-12-01"),
+            order(2, "2026-10-20", "2026-11-01"),
+        ];
+        let slots = e.periods(date("2026-12-01"), 10, 0, &orders);
+        assert_eq!(slots[1].po_ids, [orders[0].id, orders[1].id]);
+        assert!(slots[0].po_ids.is_empty());
     }
 }
