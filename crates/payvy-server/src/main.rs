@@ -645,9 +645,26 @@ async fn main() -> anyhow::Result<()> {
                     ));
                 }
             }
-            if let Some(converter) = payvy_server::convert::LibreOffice::from_env()? {
-                tracing::info!("Word and Excel files are converted to PDF");
-                state = state.with_office_converter(std::sync::Arc::new(converter));
+            // One converter backend or none: local LibreOffice on this
+            // host, or the remote converter service. Both is an error.
+            let local = payvy_server::convert::LibreOffice::from_env()?;
+            let remote = payvy_server::convert::RemoteConverter::from_env()?;
+            match (local, remote) {
+                (Some(_), Some(_)) => anyhow::bail!(
+                    "set only one converter: PAYVY_OFFICE_CONVERTER (local) or \
+                     PAYVY_OFFICE_CONVERTER_URL + PAYVY_OFFICE_CONVERTER_TOKEN (remote), not both"
+                ),
+                (Some(converter), None) => {
+                    tracing::info!("Word and Excel files are converted to PDF locally");
+                    state = state.with_office_converter(std::sync::Arc::new(converter));
+                }
+                (None, Some(converter)) => {
+                    tracing::info!(
+                        "Word and Excel files are converted to PDF by the converter service"
+                    );
+                    state = state.with_office_converter(std::sync::Arc::new(converter));
+                }
+                (None, None) => {}
             }
             if let Some(raw_origins) = &web.mcp_allowed_origins {
                 let origins: Vec<String> = raw_origins

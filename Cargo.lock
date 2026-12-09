@@ -1731,6 +1731,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "payvy-convert"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "hex",
+ "http-body-util",
+ "libc",
+ "lopdf",
+ "payvy-domain",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "payvy-domain"
 version = "0.5.0"
 dependencies = [
@@ -1810,6 +1835,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "lopdf",
+ "payvy-convert",
  "payvy-domain",
  "payvy-extract",
  "payvy-ledger",

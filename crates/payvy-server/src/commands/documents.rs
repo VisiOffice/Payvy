@@ -165,9 +165,17 @@ pub(super) async fn prepare_file(
             let pdf = if cx.preview {
                 b"%PDF-1.4\n%%EOF\n".to_vec()
             } else {
+                // No database lock is held during this call: callers
+                // convert before taking their locks, and the duplicate
+                // check above is a plain read. The surrounding
+                // transaction is still open (see the PR body).
+                let ctx = crate::convert::ConvertContext {
+                    org_id: cx.org,
+                    storage: cx.storage().ok(),
+                };
                 cx.converter()
                     .map_err(|e| PrepareError::Invalid(e.to_string()))?
-                    .convert(&bytes, office)
+                    .convert_with_context(&ctx, &bytes, office)
                     .await
                     .map_err(PrepareError::Conversion)?
             };

@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# The converter service: LibreOffice and nothing of Payvy's. It holds no
+# database, no Payvy keys and no bank credentials; its only secret is
+# the caller token. See docs/converter.md.
+
+FROM rust:1.99.0-trixie AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,id=payvy-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=payvy-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=payvy-target,target=/src/target,sharing=locked \
+    cargo build --locked --release -p payvy-convert --bin payvy-converter \
+    && mkdir -p /out && cp target/release/payvy-converter /out/
+
+FROM debian:trixie-slim AS app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl \
+        libreoffice-writer-nogui libreoffice-calc-nogui \
+        fonts-liberation fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --user-group --create-home converter
+COPY --from=build /out/payvy-converter /usr/local/bin/payvy-converter
+USER converter
+ENV PAYVY_CONVERTER_BIND=0.0.0.0:7432
+EXPOSE 7432
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
+    CMD curl --fail --silent http://127.0.0.1:7432/health || exit 1
+CMD ["payvy-converter"]
+
+# Running it (see docs/converter.md for the full text). The LibreOffice
+# child needs network isolation (`unshare -n`), so the container needs
+# the sys_admin capability and no seccomp confinement of unshare:
+#
+#   docker run --security-opt seccomp=unconfined \
+#     -e PAYVY_CONVERTER_TOKEN=... \
+#     -e PAYVY_CONVERTER_STORAGE_HOST=storage.example.com \
+#     payvy-converter
+#
+# Without that, the service refuses to start unless
+# PAYVY_CONVERTER_ALLOW_NETWORK=true is set explicitly. The service's
+# own container needs outbound access only to the storage host and,
+# when configured, to clamd; it needs no other network access, and
+# nothing needs to reach it except the Payvy server.

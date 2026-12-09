@@ -176,6 +176,11 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
     // it wasn't accepted.
     let rejected_reason: Option<serde_json::Value> = match (&infected, &ready) {
         (Some(signature), _) => Some(json!({ "scan": signature })),
+        // The remote converter scanned the file itself: recorded as a
+        // scan refusal, without the scanner's signature (tool output).
+        (_, Some(Ready::ConversionFailed(crate::convert::ConvertError::Infected))) => {
+            Some(json!({ "scan": "infected" }))
+        }
         (_, Some(Ready::ConversionFailed(e))) => Some(json!({ "conversion": e.to_string() })),
         _ => None,
     };

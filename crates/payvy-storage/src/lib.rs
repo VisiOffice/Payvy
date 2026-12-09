@@ -106,6 +106,39 @@ impl Storage {
             .to_string()
     }
 
+    /// A signed link that reads the object, valid for `valid_for`. A
+    /// secret: never log it, put it in a result, event or error.
+    pub fn presigned_get(&self, key: &str, valid_for: Duration) -> String {
+        self.bucket
+            .get_object(Some(&self.credentials), key)
+            .sign(valid_for)
+            .to_string()
+    }
+
+    /// A signed link that writes the object once, valid for `valid_for`.
+    /// A secret, like [`Storage::presigned_get`].
+    pub fn presigned_put(&self, key: &str, valid_for: Duration) -> String {
+        self.bucket
+            .put_object(Some(&self.credentials), key)
+            .sign(valid_for)
+            .to_string()
+    }
+
+    /// Deletes the object. Deleting a missing object is not an error.
+    pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        let url = self
+            .bucket
+            .delete_object(Some(&self.credentials), key)
+            .sign(SIGN_FOR);
+        let res = self
+            .http
+            .delete(url)
+            .send()
+            .await
+            .context("storage unreachable")?;
+        check(res, "delete").await
+    }
+
     /// Creates the bucket if it isn't there. For development and tests; in
     /// production the bucket is made once in the provider's console.
     pub async fn ensure_bucket(&self) -> anyhow::Result<()> {
