@@ -235,6 +235,7 @@ pub async fn try_lock_pos(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Option<Ve
 pub struct NewPo<'a> {
     pub vendor_id: Uuid,
     pub po_number: &'a str,
+    pub currency: &'a str,
     pub owner: Option<&'a str>,
     pub external_source: Option<&'a str>,
     pub external_id: Option<&'a str>,
@@ -251,8 +252,8 @@ pub async fn insert_po(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Uuid> {
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO purchase_orders (id, org_id, vendor_id, po_number, owner, external_source, external_id, service_address, period_start, period_end, created_by, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12)")
-        .bind(id).bind(org).bind(n.vendor_id).bind(n.po_number).bind(n.owner)
+    sqlx::query("INSERT INTO purchase_orders (id, org_id, vendor_id, po_number, currency, owner, external_source, external_id, service_address, period_start, period_end, created_by, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)")
+        .bind(id).bind(org).bind(n.vendor_id).bind(n.po_number).bind(n.currency).bind(n.owner)
         .bind(n.external_source).bind(n.external_id).bind(n.service_address)
         .bind(n.period_start).bind(n.period_end).bind(n.created_by).bind(now)
         .execute(&mut **tx).await?;

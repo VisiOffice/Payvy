@@ -40,7 +40,7 @@ pub async fn adjusted_bills(
              AND (status='open' OR outcome IN ('written_off','credited') OR remainder_bill_id IS NOT NULL)
            UNION ALL
            SELECT a.bill_id, 0, a.amount_cents, NULL, c.credit_number, false
-           FROM vendor_credit_applications a JOIN vendor_credits c ON c.id=a.credit_id
+           FROM vendor_credit_applications a JOIN vendor_credits c ON c.id=a.credit_id JOIN bills bc ON bc.id=a.bill_id AND bc.currency=c.currency
            WHERE a.removed_at IS NULL AND ($1::uuid[] IS NULL OR a.bill_id=ANY($1))
          )
          SELECT b.id,b.amount_cents,sum(r.disputed)::bigint,sum(r.credited)::bigint,min(r.reason),min(r.number),bool_or(r.credited_dispute)

@@ -545,7 +545,7 @@ pub async fn bills_awaiting_a_charge(
 ) -> anyhow::Result<Vec<(Uuid, Cents, NaiveDate)>> {
     Ok(sqlx::query_as(
         "SELECT b.id, b.amount_cents, b.invoice_date FROM bills b
-         WHERE b.vendor_id = $1 AND b.state = 'open'
+         WHERE b.vendor_id = $1 AND b.state = 'open' AND b.currency = 'USD'
            AND NOT EXISTS (SELECT 1 FROM card_charges c WHERE c.bill_id = b.id)
          ORDER BY b.invoice_date, b.id",
     )

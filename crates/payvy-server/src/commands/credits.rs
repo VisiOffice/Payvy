@@ -133,7 +133,13 @@ async fn should_file(
     Ok(remaining.is_empty())
 }
 
-pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, CommandError> {
+pub async fn create(cx: &mut Cx<'_>, mut input: db::NewCredit) -> Result<Value, CommandError> {
+    input.currency = payvy_domain::currency::normalize(&input.currency).ok_or_else(|| {
+        CommandError::Invalid(format!(
+            "currency {:?} isn't an ISO 4217 code Payvy knows",
+            input.currency
+        ))
+    })?;
     let key = invoice_key(&input.credit_number);
     if key.is_empty() || input.amount_cents <= 0 {
         return Err(CommandError::Invalid(
@@ -163,7 +169,7 @@ pub async fn create(cx: &mut Cx<'_>, input: db::NewCredit) -> Result<Value, Comm
         "credit.created",
         id,
         json!({ "credit_id": id, "vendor_id": input.vendor_id,
-                "credit_number": input.credit_number, "amount_cents": input.amount_cents }),
+                "credit_number": input.credit_number, "amount_cents": input.amount_cents, "currency": input.currency }),
     )
     .await?;
     if let Some(document) = filing {
@@ -244,6 +250,12 @@ pub async fn apply(cx: &mut Cx<'_>, input: db::Apply) -> Result<Value, CommandEr
         return Err(CommandError::Conflict(
             "the credit and bill must have the same vendor".into(),
         ));
+    }
+    if bill.currency != credit.currency {
+        return Err(CommandError::Conflict(format!(
+            "this credit is in {} and the bill is in {}; a credit only pays down bills in its own currency",
+            credit.currency, bill.currency
+        )));
     }
     bills::ensure_no_pending_revision(cx, &bill).await?;
     let payable = bills::payable(cx, bill.id, bill.amount_cents)

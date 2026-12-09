@@ -44,17 +44,49 @@ enum ListTab {
 
 const CEILING: usize = 5000;
 
-#[derive(Default, Copy, Clone, Serialize)]
+#[derive(Default, Clone, Serialize)]
 struct Total {
+    count: i64,
+    /// Sum when every bill shares one currency; 0 when mixed (never a
+    /// cross-currency sum). Grouped sums are in `by_currency`, which the
+    /// list returns beside `total`/`tabs`, keeping this shape unchanged.
+    total_cents: i64,
+    #[serde(skip)]
+    currency: Option<String>,
+    #[serde(skip)]
+    by_currency: Vec<CurrencyTotal>,
+}
+
+#[derive(Clone, Serialize)]
+struct CurrencyTotal {
+    currency: String,
     count: i64,
     total_cents: i64,
 }
+
 impl Total {
-    fn add(&mut self, count: i64, cents: i64) -> Result<(), CommandError> {
+    fn add_currency(&mut self, currency: &str, count: i64, cents: i64) -> Result<(), CommandError> {
         self.count += count;
-        self.total_cents = self.total_cents.checked_add(cents).ok_or_else(|| {
-            CommandError::Invalid("list total exceeds integer cents range".into())
-        })?;
+        if let Some(row) = self.by_currency.iter_mut().find(|r| r.currency == currency) {
+            row.count += count;
+            row.total_cents = row.total_cents.checked_add(cents).ok_or_else(|| {
+                CommandError::Invalid("list total exceeds integer cents range".into())
+            })?;
+        } else {
+            self.by_currency.push(CurrencyTotal {
+                currency: currency.to_owned(),
+                count,
+                total_cents: cents,
+            });
+        }
+        self.currency = match self.by_currency.as_slice() {
+            [only] => Some(only.currency.clone()),
+            _ => None,
+        };
+        self.total_cents = match self.by_currency.as_slice() {
+            [only] => only.total_cents,
+            _ => 0,
+        };
         Ok(())
     }
 }
@@ -166,7 +198,9 @@ async fn matching_open(
             _ => "",
         };
         if input.counts && !tab.is_empty() && index < workflow_window {
-            tabs.entry(tab).or_default().add(1, r.payable)?;
+            tabs.entry(tab)
+                .or_default()
+                .add_currency(&r.bill.currency, 1, r.payable)?;
         }
         if index >= workflow_window || !permitted_status(input, status) {
             continue;
@@ -450,22 +484,30 @@ async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError>
         .map(|s| s.as_str().to_owned())
         .collect();
     if input.counts {
-        for (s, n, cents) in query::totals(&mut cx.tx, &f, None, None).await? {
-            tabs.get_mut("all").unwrap().add(n, cents)?;
+        for (s, currency, n, cents) in query::totals(&mut cx.tx, &f, None, None).await? {
+            tabs.get_mut("all")
+                .unwrap()
+                .add_currency(&currency, n, cents)?;
             if let Some(tab) = tabs.get_mut(s.as_str()) {
-                tab.add(n, cents)?;
+                tab.add_currency(&currency, n, cents)?;
             }
         }
         f.recorded = Some(true);
-        for (_, n, cents) in query::totals(&mut cx.tx, &f, Some(&open), None).await? {
-            tabs.get_mut("released").unwrap().add(n, cents)?;
-            tabs.get_mut("open").unwrap().add(-n, -cents)?;
+        for (_, currency, n, cents) in query::totals(&mut cx.tx, &f, Some(&open), None).await? {
+            tabs.get_mut("released")
+                .unwrap()
+                .add_currency(&currency, n, cents)?;
+            tabs.get_mut("open")
+                .unwrap()
+                .add_currency(&currency, -n, -cents)?;
         }
     }
     f.recorded = input.tab.map(|tab| tab == ListTab::InPayment);
     let mut total = Total::default();
-    for (_, n, cents) in query::totals(&mut cx.tx, &f, Some(&states), open_ids.as_deref()).await? {
-        total.add(n, cents)?;
+    for (_, currency, n, cents) in
+        query::totals(&mut cx.tx, &f, Some(&states), open_ids.as_deref()).await?
+    {
+        total.add_currency(&currency, n, cents)?;
     }
     let limit = input.limit.unwrap_or(100).clamp(1, 500);
     let mut page = query::page(
@@ -487,9 +529,15 @@ async fn list_inner(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError>
         } else {
             None
         };
-    let mut result = json!({"bills":list_rows(cx,&page,&mut evaluated.progress).await?,"total":total,"next_cursor":next,"truncated":truncated});
+    let total_by_currency = total.by_currency.clone();
+    let tabs_by_currency: std::collections::HashMap<_, _> = tabs
+        .iter()
+        .map(|(k, v)| (*k, v.by_currency.clone()))
+        .collect();
+    let mut result = json!({"bills":list_rows(cx,&page,&mut evaluated.progress).await?,"total":total,"total_by_currency":total_by_currency,"next_cursor":next,"truncated":truncated});
     if input.counts {
         result["tabs"] = json!(tabs);
+        result["tabs_by_currency"] = json!(tabs_by_currency);
     }
     Ok(result)
 }

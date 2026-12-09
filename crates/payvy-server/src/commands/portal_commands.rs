@@ -276,6 +276,7 @@ struct PublicInvoice {
     invoice_number: String,
     invoice_date: chrono::NaiveDate,
     amount_cents: i64,
+    currency: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     payable_cents: Option<i64>,
     status: PublicStatus,
@@ -329,6 +330,7 @@ fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice
         invoice_number: bill.invoice_number.clone(),
         invoice_date: bill.invoice_date,
         amount_cents: bill.amount_cents,
+        currency: bill.currency.clone(),
         payable_cents: (payable < bill.amount_cents).then_some(payable),
         status,
         label: status.label(),
@@ -370,6 +372,7 @@ fn unread_invoice(
         invoice_number: doc.invoice_number.clone(),
         invoice_date: doc.invoice_date,
         amount_cents: doc.amount_cents,
+        currency: "USD".into(),
         payable_cents: None,
         status,
         label: status.label(),

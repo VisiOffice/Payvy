@@ -107,6 +107,7 @@ async fn post_bill_at(
         due_date: bill.due_date,
         memo: bill.memo.unwrap_or_default(),
         amount_cents: bill.amount_cents,
+        currency: bill.currency.clone(),
         lines: lines
             .into_iter()
             .map(|line| DraftLine {
@@ -351,6 +352,7 @@ pub async fn post_payment(cx: &mut Cx<'_>, input: PaymentId) -> Result<Value, Co
     let draft = payvy_ledger::PaymentDraft {
         payment_id: payment.id,
         amount_cents: payment.amount_cents,
+        currency: bill.currency.clone(),
         tran_date: cx.date_of(payment.updated_at),
         // The poller can fill transaction_id after this post. It stays out of
         // the memo so a later post is still the same payment.
@@ -1516,6 +1518,7 @@ async fn post_outside_leg(cx: &mut Cx<'_>, job: &store::LedgerJob) -> Result<(),
     let draft = payvy_ledger::PaymentDraft {
         payment_id,
         amount_cents: payable_cents,
+        currency: bill.currency.clone(),
         tran_date,
         memo: method.to_owned(),
         bank_account_id: account,

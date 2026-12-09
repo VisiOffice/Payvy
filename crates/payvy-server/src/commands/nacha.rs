@@ -507,6 +507,12 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
     let mut candidates: Vec<Candidate> = Vec::with_capacity(ids.len());
     for id in &ids {
         let (bill, _, progress) = bills::open_bill(cx, *id).await?;
+        if bill.currency != "USD" {
+            return Err(CommandError::Conflict(format!(
+                "bill {} ({}): NACHA batches pay USD bills only; this bill is in {} and can't be paid through any bank yet",
+                bill.invoice_number, bill.id, bill.currency
+            )));
+        }
         bills::check_pay_step(cx, &progress).map_err(|e| bills::named_refusal(&bill, e))?;
         bills::check_multi_bill_bank_release(cx, &bill).await?;
 
