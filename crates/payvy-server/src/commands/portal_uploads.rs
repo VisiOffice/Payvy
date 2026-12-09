@@ -155,6 +155,13 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
         Some(match prepare_file(cx, bytes, &filename).await {
             Ok(p) => Ready::File(p),
             Err(PrepareError::AlreadyHere(existing)) => Ready::AlreadyHere(existing),
+            // The converter being down or busy is not the file's
+            // fault: nothing is filed, no not-accepted upload is
+            // recorded and the daily limit is not charged.
+            Err(PrepareError::Conversion(
+                e
+                @ (crate::convert::ConvertError::Unavailable | crate::convert::ConvertError::Busy),
+            )) => return Err(CommandError::Invalid(e.to_string())),
             Err(PrepareError::Conversion(e)) => Ready::ConversionFailed(e),
             Err(e) => return Err(e.into()),
         })
@@ -176,6 +183,11 @@ pub async fn upload(cx: &mut Cx<'_>, input: Upload) -> Result<Value, CommandErro
     // it wasn't accepted.
     let rejected_reason: Option<serde_json::Value> = match (&infected, &ready) {
         (Some(signature), _) => Some(json!({ "scan": signature })),
+        // The remote converter scanned the file itself: recorded as a
+        // scan refusal, without the scanner's signature (tool output).
+        (_, Some(Ready::ConversionFailed(crate::convert::ConvertError::Infected))) => {
+            Some(json!({ "scan": "infected" }))
+        }
         (_, Some(Ready::ConversionFailed(e))) => Some(json!({ "conversion": e.to_string() })),
         _ => None,
     };

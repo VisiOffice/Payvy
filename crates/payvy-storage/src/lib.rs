@@ -97,6 +97,38 @@ impl Storage {
         Ok(res.bytes().await?.to_vec())
     }
 
+    /// Like [`Storage::get`], but refuses an object over `cap`:
+    /// a larger declared length is refused before reading, and a
+    /// streamed body is cut off as soon as it passes the cap.
+    pub async fn get_capped(&self, key: &str, cap: usize) -> anyhow::Result<Vec<u8>> {
+        let url = self
+            .bucket
+            .get_object(Some(&self.credentials), key)
+            .sign(SIGN_FOR);
+        let mut res = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .context("storage unreachable")?;
+        if !res.status().is_success() {
+            bail!("storage download failed: {}", res.status());
+        }
+        if res.content_length().is_some_and(|n| n as usize > cap) {
+            bail!("storage object is over the size limit");
+        }
+        let mut out = Vec::new();
+        loop {
+            let chunk = res.chunk().await.context("storage unreachable")?;
+            let Some(chunk) = chunk else { break };
+            if out.len() + chunk.len() > cap {
+                bail!("storage object is over the size limit");
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     /// A link that downloads the object for the next 15 minutes, for the web
     /// app's viewer. It carries no other permission.
     pub fn download_url(&self, key: &str) -> String {
@@ -104,6 +136,39 @@ impl Storage {
             .get_object(Some(&self.credentials), key)
             .sign(SIGN_FOR)
             .to_string()
+    }
+
+    /// A signed link that reads the object, valid for `valid_for`. A
+    /// secret: never log it, put it in a result, event or error.
+    pub fn presigned_get(&self, key: &str, valid_for: Duration) -> String {
+        self.bucket
+            .get_object(Some(&self.credentials), key)
+            .sign(valid_for)
+            .to_string()
+    }
+
+    /// A signed link that writes the object once, valid for `valid_for`.
+    /// A secret, like [`Storage::presigned_get`].
+    pub fn presigned_put(&self, key: &str, valid_for: Duration) -> String {
+        self.bucket
+            .put_object(Some(&self.credentials), key)
+            .sign(valid_for)
+            .to_string()
+    }
+
+    /// Deletes the object. Deleting a missing object is not an error.
+    pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        let url = self
+            .bucket
+            .delete_object(Some(&self.credentials), key)
+            .sign(SIGN_FOR);
+        let res = self
+            .http
+            .delete(url)
+            .send()
+            .await
+            .context("storage unreachable")?;
+        check(res, "delete").await
     }
 
     /// Creates the bucket if it isn't there. For development and tests; in

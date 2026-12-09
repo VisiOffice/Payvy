@@ -116,15 +116,42 @@ Conventions follow Visirent (`~/Code/visirent`).
   database are skipped when `cx.preview`; the object is written before the row, so a failed
   transaction leaves only an unreferenced object.
 - **Word and Excel invoices become PDFs on the way in** (`documents::sniff_office`,
-  `convert.rs`, migration 0085). A `.docx`/`.xlsx` is a ZIP whose `[Content_Types].xml`
+  server `convert.rs`, `payvy-convert`, migration 0085). A `.docx`/`.xlsx` is a ZIP whose `[Content_Types].xml`
   declares the wordprocessing or spreadsheet main part, again from the bytes; macro-enabled
-  and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. When
-  `PAYVY_OFFICE_CONVERTER` names a LibreOffice program, the file is converted headless
-  (hostile archives refused from the bytes first; cleared environment; strict profile;
-  isolation decided once at start-up with no fallback; process group always killed;
-  bounded concurrency with a busy refusal; timed, page- and size-limited; macro-free;
-  spreadsheets on the workbook's saved page setup; skipped in preview but a preview with
-  no converter is refused) and the PDF is filed as
+  and old binary (`.doc`/`.xls`) files are refused and told to send a PDF. Conversion
+  normally runs in the separate converter service (`payvy-convert`, `docs/converter.md`):
+  Payvy puts the original under a temporary key in the company's prefix (never the
+  content-addressed key, so an unscanned file is never where a document row could point),
+  signs a two-minute read link for it and a write link for a second temporary key, and calls `POST /convert` inside the
+  command's transaction but bounded (at most `PAYVY_OFFICE_CONVERTER_CONCURRENCY`
+  calls at once, default 2, a 30-second wait then busy, and the whole exchange gives
+  up at 90 seconds; the service's own 75-second deadline is shorter, so its download,
+  scan, convert and upload finish or are abandoned first); the service (token in
+  constant time, checked before the body is read, never logged; links only `https` on
+  its one storage host with an exact port rule, checked before any request,
+  resolved-and-checked with `webhooks::refused_ip` — private and loopback storage
+  only with `PAYVY_CONVERTER_ALLOW_PRIVATE_STORAGE=true` — and connected to the
+  checked address with proxies disabled; redirects never followed; streamed size
+  cap) scans with clamd when configured and converts, and answers only a verdict,
+  never file bytes or tool output: `failed` is only LibreOffice failing on the file,
+  while a refused link, a failed storage transfer or a scanner error is
+  `unavailable`, which Payvy maps to `ConvertError::Unavailable` (portal uploads
+  then file nothing and count nothing; email keeps the message and records the
+  attachment as not read). Payvy reads the PDF back with a capped get, runs
+  `documents::check` and the page count, verifies size and SHA-256 against the
+  verdict, files it under its own hash and deletes the temporary object on every
+  path, along with the temporary original (each removal gives up after ten seconds);
+  a failed call leaves no document row. The containment lives in `payvy-convert` with
+  LibreOffice (hostile archives refused from the bytes first; cleared environment;
+  strict profile; fresh 0700 temp directory removed on every path including a drop;
+  process group always killed; bounded concurrency with a busy answer; timed, page-
+  and size-limited; macro-free; spreadsheets on the workbook's saved page setup). In
+  the service, network isolation for the child is required unless
+  `PAYVY_CONVERTER_ALLOW_NETWORK=true`. The local backend stays
+  (`PAYVY_OFFICE_CONVERTER` names a LibreOffice program; setting both backends is a
+  start-up error; the server image carries no LibreOffice), the clamd client is shared
+  from `payvy-convert` (never copied), and conversion is skipped in preview but a
+  preview with no converter is refused. The PDF is filed as
   the document; the original is stored under its own hash and recorded on the row
   (`original_kind`/`original_sha256`/`original_filename`/`original_size_bytes`), duplicates
   are caught by the original's hash before converting, and the original is downloaded

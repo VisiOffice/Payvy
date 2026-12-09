@@ -50,23 +50,33 @@ page setup (its paper, orientation, margins and scaling), so a long sheet runs o
 several ordinary pages and the normal page limit applies; hidden sheets are not printed
 by Calc and stay only in the original, as do comments and formulas.
 
-Conversion is optional and isolated. It runs only when `PAYVY_OFFICE_CONVERTER` names a
-LibreOffice program; unset, Word and Excel files are refused with the PDFs-and-images
-message. A hostile archive (too many entries, too much declared uncompressed data, or a
-`vbaProject.bin` part whatever its content types say) is refused from its bytes before
-anything runs. Conversion runs headless in a fresh temp directory with a cleared
-environment and its own profile carrying the strict security settings (macro security at
-the highest level, no trusted locations, link updates never, untrusted-link blocking on),
-a 60-second limit that kills the whole process group, a 200-page limit, an output size
-limit, and the network and memory isolation decided once at start-up (there is no
-fallback to a less isolated run). At most `PAYVY_OFFICE_CONVERTER_CONCURRENCY` (default
-2) conversions run at once; a caller that waits over 30 seconds is refused as busy.
-Formulas are not recalculated and external links are not refreshed, so the PDF shows the
-values the file was saved with. For portal uploads the malware scan runs on the original
-before conversion, and a conversion that fails, times out or is over a limit is recorded
-as a not-accepted upload that counts against the vendor's daily limit. Like every effect
-outside the database, conversion is skipped in preview, but a preview with no converter
-configured is refused, so it never succeeds where the commit must fail.
+Conversion is optional and isolated, and normally runs in the separate converter
+service (see `docs/converter.md`): Payvy stores the original, signs a read link for it
+and a write link for a temporary key under the company's prefix, and the service scans
+and converts it and answers only a verdict. Payvy reads the PDF back, checks it like
+any document and verifies its page count, size and SHA-256 against the verdict before
+filing it under its own content hash, and deletes the temporary object on every path.
+A self-hoster who prefers one box can instead name a local LibreOffice program
+(`PAYVY_OFFICE_CONVERTER`); setting both backends is a start-up error, and with neither,
+Word and Excel files are refused with the PDFs-and-images message. A hostile archive
+(too many entries, too much declared uncompressed data, or a `vbaProject.bin` part
+whatever its content types say) is refused from its bytes before anything runs.
+Conversion runs headless in a fresh temp directory with a cleared environment and its
+own profile carrying the strict security settings (macro security at the highest
+level, no trusted locations, link updates never, untrusted-link blocking on), a
+60-second limit that kills the whole process group, a 200-page limit, an output size
+limit, and — in the service — network isolation for the LibreOffice child that is
+required, not best-effort (the local backend decides its isolation once at start-up).
+Conversions at once are bounded on both backends; a caller that finds no slot is
+refused as busy, and when the service is down the file is refused with "try again in
+a few minutes" and nothing is filed. Formulas are not recalculated and external
+links are not refreshed, so the PDF shows the values the file was saved with. For
+portal uploads a scan refusal from the service is recorded as the malware scan
+refusing the file, and a conversion that fails, times out or is over a limit is
+recorded as a not-accepted upload that counts against the vendor's daily limit.
+Like every effect outside the database, conversion is skipped in preview, but a
+preview with no converter configured is refused, so it never succeeds where the
+commit must fail.
 
 ## Filing a credit memo
 

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::documents::{self, Received};
+use super::documents::{self, Origin, PrepareError, Received};
 use super::{CommandError, Cx, text};
 
 #[derive(Deserialize)]
@@ -131,10 +131,14 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
             }),
         }
     }
-    // Word and Excel attachments are converted to PDF by `receive`; a file
-    // that can't be converted is skipped, like any other refused attachment,
-    // and the rest of the email still comes in. At most five are converted
-    // per email; the rest are listed as skipped.
+    // Word and Excel attachments are converted to PDF on the way in; a
+    // file that can't be converted is skipped, like any other refused
+    // attachment, and the rest of the email still comes in. At most
+    // five are converted per email, and converting all of them gets
+    // one total budget, not one per file, because the calls are made
+    // inside this command's transaction.
+    const CONVERT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+    let convert_started = std::time::Instant::now();
     let mut office_seen = 0usize;
     for a in parsed.office_attachments {
         office_seen += 1;
@@ -145,17 +149,60 @@ pub async fn import(cx: &mut Cx<'_>, input: Import) -> Result<Value, CommandErro
             });
             continue;
         }
-        match documents::receive(cx, a.bytes, &a.filename, Some(id)).await {
-            Ok(Received::New(doc)) => document_ids.push(doc.id),
-            Ok(Received::AlreadyHere(existing)) => skipped.push(Skipped {
+        if convert_started.elapsed() > CONVERT_BUDGET {
+            skipped.push(Skipped {
+                filename: a.filename,
+                reason: "this file was not converted because this email's conversion time was used up; send it again on its own".into(),
+            });
+            continue;
+        }
+        // `prepare_file` keeps the converter's verdict distinct, so an
+        // unavailable converter is recorded differently from a file
+        // the converter refused. The email itself is kept either way.
+        // A resend of this same message is answered as already here
+        // and is not retried, so the words say to upload it again.
+        let prepared = match documents::prepare_file(cx, a.bytes, &a.filename).await {
+            Ok(p) => p,
+            Err(PrepareError::AlreadyHere(existing)) => {
+                skipped.push(Skipped {
+                    filename: a.filename,
+                    reason: format!("already here as {}", documents::where_is(&existing)),
+                });
+                continue;
+            }
+            Err(PrepareError::Conversion(
+                crate::convert::ConvertError::Unavailable | crate::convert::ConvertError::Busy,
+            )) => {
+                skipped.push(Skipped {
+                    filename: a.filename,
+                    reason:
+                        "the converter was unavailable, so this file was not read; upload it again"
+                            .into(),
+                });
+                continue;
+            }
+            Err(PrepareError::Conversion(e)) => {
+                skipped.push(Skipped {
+                    filename: a.filename,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+            Err(PrepareError::Invalid(reason)) => {
+                skipped.push(Skipped {
+                    filename: a.filename,
+                    reason,
+                });
+                continue;
+            }
+            Err(PrepareError::Internal(e)) => return Err(e.into()),
+        };
+        match documents::receive_prepared(cx, prepared, Origin::Email(id)).await? {
+            Received::New(doc) => document_ids.push(doc.id),
+            Received::AlreadyHere(existing) => skipped.push(Skipped {
                 filename: a.filename,
                 reason: format!("already here as {}", documents::where_is(&existing)),
             }),
-            Err(CommandError::Invalid(reason)) => skipped.push(Skipped {
-                filename: a.filename,
-                reason,
-            }),
-            Err(e) => return Err(e),
         }
     }
     if !skipped.is_empty() {

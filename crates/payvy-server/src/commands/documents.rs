@@ -165,11 +165,28 @@ pub(super) async fn prepare_file(
             let pdf = if cx.preview {
                 b"%PDF-1.4\n%%EOF\n".to_vec()
             } else {
-                cx.converter()
+                // This call is made inside the command's transaction,
+                // which is why it is bounded so tightly: the remote
+                // backend allows at most two calls at once with a
+                // 30-second wait, and the whole exchange (store,
+                // convert, read back, delete) gives up well under
+                // two minutes, so an open transaction cannot hold a
+                // pool connection (of ten) for longer than that.
+                // Callers convert before taking their row locks, and
+                // the duplicate check above is a plain read.
+                let ctx = crate::convert::ConvertContext {
+                    org_id: cx.org,
+                    storage: cx.storage().ok(),
+                };
+                match cx
+                    .converter()
                     .map_err(|e| PrepareError::Invalid(e.to_string()))?
-                    .convert(&bytes, office)
+                    .convert_with_context(&ctx, &bytes, office)
                     .await
-                    .map_err(PrepareError::Conversion)?
+                {
+                    Ok(pdf) => pdf,
+                    Err(error) => return Err(PrepareError::Conversion(error)),
+                }
             };
             Ok(Box::new(Prepared {
                 bytes: pdf,
