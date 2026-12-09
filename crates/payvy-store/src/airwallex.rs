@@ -69,7 +69,7 @@ pub async fn insert(
     .await?;
     sqlx::query(
         "INSERT INTO airwallex_webhook_routes (connection_id, org_id) VALUES ($1, $2)
-         ON CONFLICT (connection_id) DO UPDATE SET org_id = EXCLUDED.org_id",
+         ON CONFLICT (connection_id) DO NOTHING",
     )
     .bind(connection)
     .bind(org)
@@ -267,7 +267,7 @@ pub async fn set_webhook_secret(
     .await?;
     sqlx::query(
         "INSERT INTO airwallex_webhook_routes (connection_id, org_id) VALUES ($1, $2)
-         ON CONFLICT (connection_id) DO UPDATE SET org_id = EXCLUDED.org_id",
+         ON CONFLICT (connection_id) DO NOTHING",
     )
     .bind(connection)
     .bind(org)

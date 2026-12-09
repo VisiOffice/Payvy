@@ -35,3 +35,5 @@ CREATE TABLE airwallex_webhook_routes (
 -- Rows arrive with new connections, and again when a person sets the
 -- webhook secret, so connections from before this migration are routed
 -- as soon as their secret is set (a webhook can't verify before that).
+-- A connection never changes company, so an existing route is never
+-- rewritten (inserts are ON CONFLICT DO NOTHING).
