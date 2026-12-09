@@ -22,7 +22,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "bills": [], "payee_changes": [], "workflow_proposals": [],
             "request_workflow_proposals": [],
             "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
-            "stale_nacha_batches": [],
+            "stale_nacha_batches": [], "bank_notices": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
         }));
@@ -156,6 +156,14 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
     }
 
+    // Airwallex payments a person should look at: no clear answer for a
+    // day (Payvy won't create them again), or a wallet that can't fund one.
+    let bank_notices = if cx.can("bill.release") {
+        super::airwallex::notices(cx).await?
+    } else {
+        Vec::new()
+    };
+
     let uncharged_bills = if cx.can("bill.release") {
         store::cards::funding::overdue(&mut cx.tx, cx.org, cx.now).await?
     } else {
@@ -170,11 +178,12 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "request_workflow_proposals": request_workflow_proposals,
             "funding_withdrawn": funding_withdrawn,
             "stale_nacha_batches": stale_nacha_batches,
+            "bank_notices": bank_notices,
             "requests": requests,
             "requests_sent_back": requests_sent_back,
             "count": yours + actionable_payees + workflows.len()
                 + request_workflow_proposals.len() + funding_withdrawn.len()
-                + stale_nacha_batches.len() + uncharged_bills.len() + site_notices.len() + request_count,
+                + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + request_count,
         }),
     )
 }

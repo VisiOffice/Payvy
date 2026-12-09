@@ -218,6 +218,7 @@ async fn db() -> Option<Setup> {
         mercury_sandbox: base.clone(),
         rho_production: base.clone(),
         rho_sandbox: base.clone(),
+        airwallex: payvy_server::AirwallexConfig::default(),
         webhook_base: Some(base),
         outbound_ips: vec![],
     });

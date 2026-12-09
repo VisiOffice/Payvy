@@ -292,6 +292,12 @@ Conventions follow Visirent (`~/Code/visirent`).
   provider), its client has no pay method, and `bill.release` with only Rho behaves exactly
   as with no paying bank — paid elsewhere, then `bill.mark_paid`. Never route a payment,
   recipient or payee through it; tests use a fake Rho (`tests/rho.rs`), never a real one.
+- **Airwallex pays by beneficiary** (`commands/airwallex.rs`, mode `api`): the rail is the
+  saved beneficiary's, never sent with a transfer; the accepted beneficiary's fingerprint is
+  re-read at preview and commit, and a change blocks paying until the payee is accepted again.
+  A transfer's `request_id` is the attempt key; a `request_id_duplicate` is adopted only when
+  beneficiary, amount and currencies match, and after 24h Payvy only looks transfers up, never
+  creates. Client ID and key are sealed together; tests use a fake (`tests/airwallex.rs`).
 - **Ramp is setup-only** (`mode: setup`): no payment submission or auto-pay. Its
   independent checker runs `bank.maintain` for an already-authorized grant.
   Renewals serialize per grant, then recheck under the bank lock after HTTP. Never

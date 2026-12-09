@@ -71,6 +71,9 @@ enum Command {
         /// The same for a sandbox Rho connection.
         #[arg(long, env = "PAYVY_RHO_SANDBOX_URL")]
         rho_sandbox_url: Option<String>,
+        /// The same for a sandbox Airwallex connection.
+        #[arg(long, env = "PAYVY_AIRWALLEX_SANDBOX_URL")]
+        airwallex_sandbox_url: Option<String>,
         /// Debug builds only: local HTTP stub for SSO DNS TXT verification
         /// in end-to-end tests (`http://127.0.0.1:...`).
         #[arg(long, env = "PAYVY_SSO_TEST_DNS_URL")]
@@ -462,6 +465,7 @@ async fn main() -> anyhow::Result<()> {
             ref nacha_key,
             ref mercury_sandbox_url,
             ref rho_sandbox_url,
+            ref airwallex_sandbox_url,
             ref sso_test_dns_url,
             ref webhook_url,
             ref outbound_ip,
@@ -574,6 +578,11 @@ async fn main() -> anyhow::Result<()> {
                             "PAYVY_RHO_SANDBOX_URL",
                             rho_sandbox_url,
                             &mut bank.rho_sandbox,
+                        ),
+                        (
+                            "PAYVY_AIRWALLEX_SANDBOX_URL",
+                            airwallex_sandbox_url,
+                            &mut bank.airwallex.sandbox,
                         ),
                     ] {
                         let Some(url) = url else { continue };

@@ -393,6 +393,7 @@ async fn db() -> Option<(TestDb, Fake)> {
         mercury_sandbox: base.clone(),
         rho_production: base.clone(),
         rho_sandbox: base,
+        airwallex: payvy_server::AirwallexConfig::default(),
         webhook_base: Some("https://payvy.test".into()),
         outbound_ips: vec!["203.0.113.7".parse().unwrap()],
     });

@@ -261,6 +261,7 @@ pub struct Bank {
     pub mercury_sandbox: String,
     pub rho_production: String,
     pub rho_sandbox: String,
+    pub airwallex: AirwallexConfig,
     /// Where Mercury can reach this server (PAYVY_WEBHOOK_URL, e.g.
     /// https://dev.payvy.com). With it, connecting Mercury registers a
     /// webhook so payment updates arrive at once; without it the payment
@@ -292,6 +293,51 @@ pub fn parse_outbound_ips(value: &str) -> anyhow::Result<Vec<std::net::IpAddr>> 
     Ok(ips)
 }
 
+/// Where Airwallex connections talk to, and the clients they share. One
+/// client per connection and key keeps Airwallex's 30-minute bearer token
+/// in memory, so every call for a connection reuses one login (Airwallex
+/// allows 100 logins a minute per key). The token is never stored.
+#[derive(Clone)]
+pub struct AirwallexConfig {
+    pub production: String,
+    /// `PAYVY_AIRWALLEX_SANDBOX_URL` points this at a local fake (debug
+    /// builds only).
+    pub sandbox: String,
+    pub(crate) clients: AirwallexClients,
+}
+
+/// Clients by connection, with a hash of the sealed key they were made
+/// from: a replaced key makes a new client.
+pub(crate) type AirwallexClients = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            uuid::Uuid,
+            ([u8; 32], std::sync::Arc<payvy_pay::airwallex::Airwallex>),
+        >,
+    >,
+>;
+
+impl AirwallexConfig {
+    /// Both environments at one base URL, for tests against a fake.
+    pub fn at(base: &str) -> Self {
+        Self {
+            production: base.into(),
+            sandbox: base.into(),
+            clients: Default::default(),
+        }
+    }
+}
+
+impl Default for AirwallexConfig {
+    fn default() -> Self {
+        Self {
+            production: payvy_pay::airwallex::AIRWALLEX_PRODUCTION.into(),
+            sandbox: payvy_pay::airwallex::AIRWALLEX_SANDBOX.into(),
+            clients: Default::default(),
+        }
+    }
+}
+
 impl Bank {
     pub fn new(sealer: secrets::Sealer) -> Self {
         Self {
@@ -301,6 +347,7 @@ impl Bank {
             mercury_sandbox: payvy_pay::MERCURY_SANDBOX.into(),
             rho_production: payvy_pay::RHO_PRODUCTION.into(),
             rho_sandbox: payvy_pay::RHO_SANDBOX.into(),
+            airwallex: AirwallexConfig::default(),
             webhook_base: None,
             outbound_ips: Vec::new(),
         }

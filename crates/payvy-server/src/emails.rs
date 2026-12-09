@@ -482,6 +482,7 @@ pub fn method_word(method: &str) -> &'static str {
         "check" => "Check",
         "domestic_wire" | "wire" => "Wire",
         "real_time_payment" => "Real-time payment",
+        "fednow" => "FedNow instant payment",
         "card" => "Card",
         "cash" => "Cash",
         _ => "Another way",
@@ -494,6 +495,7 @@ fn timing_line(method: &str) -> &'static str {
         "domestic_wire" | "wire" => "Wire payments usually arrive the same or next business day.",
         "check" => "A check payment is sent by mail and can take several days to arrive.",
         "real_time_payment" => "Real-time payments usually arrive within minutes.",
+        "fednow" => "FedNow payments usually arrive within minutes.",
         _ => "Payments can take a few business days to arrive.",
     }
 }

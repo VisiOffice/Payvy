@@ -1865,9 +1865,14 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     };
     store::release_bill(&mut cx.tx, bill.id, &cx.actor.name, cx.now).await?;
     let release_payable = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
-    let plan = pay
+    let mut plan = pay
         .as_ref()
         .map(|(c, p)| payments::plan_for(c, p, release_payable));
+    if let (Some((c, p)), Some(plan)) = (&pay, plan.as_mut())
+        && let Some(checked) = payments::check_destination(cx, c, p, release_payable).await?
+    {
+        plan["checked"] = checked;
+    }
     let card_plan = match card
         .as_ref()
         .filter(|_| !input.pay_elsewhere && outside_decl.is_none())
@@ -2082,7 +2087,10 @@ pub async fn release_together(
         payables.push(payable(cx, bill.id, bill.amount_cents).await?.payable_cents);
     }
     let total: payvy_domain::Cents = payables.iter().sum();
-    let plan = payments::plan_for(&connection, &payee, total);
+    let mut plan = payments::plan_for(&connection, &payee, total);
+    if let Some(checked) = payments::check_destination(cx, &connection, &payee, total).await? {
+        plan["checked"] = checked;
+    }
     let suppressed = match input.send_remittance {
         Some(false) if !cx.preview => Some(cx.actor.name.as_str()),
         _ => None,
@@ -2408,7 +2416,10 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
         })?;
     store::release_bill(&mut cx.tx, bill.id, "workflow", cx.now).await?;
     let auto_payable = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
-    let plan = payments::plan_for(&c, &payee, auto_payable);
+    let mut plan = payments::plan_for(&c, &payee, auto_payable);
+    if let Some(checked) = payments::check_destination(cx, &c, &payee, auto_payable).await? {
+        plan["checked"] = checked;
+    }
     cx.emit(
         "bill.auto_released",
         bill.id,

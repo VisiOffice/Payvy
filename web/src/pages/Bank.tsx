@@ -1,4 +1,4 @@
-// Bank settings: the bank bills are paid from (Mercury) and the banks Payvy
+// Bank settings: the bank bills are paid from (Mercury, Airwallex) and the banks Payvy
 // only reads (Rho). Connecting and disconnecting are a person's acts
 // (bank.connect and bank.disconnect are person_only), so they live here.
 import { useCallback, useEffect, useState } from 'react';
@@ -43,13 +43,21 @@ interface NachaOriginator {
   include_addenda: boolean;
 }
 
+/** What an Airwallex key was seen to do, and what its transfers showed. */
+interface AirwallexState {
+  can: { balances: boolean; transactions: boolean; beneficiaries: boolean; transfers: 'unknown' | 'allowed' | 'refused' };
+  approval: 'unknown' | 'on' | 'off';
+  unknown_status?: string | null;
+}
+
 interface Connection {
   health?: RampHealthState;
   nacha?: NachaOriginator;
+  airwallex?: AirwallexState | null;
   id: string;
-  provider: 'mercury' | 'rho' | 'ramp' | 'nacha';
+  provider: 'mercury' | 'rho' | 'ramp' | 'nacha' | 'airwallex';
   environment: 'production' | 'sandbox';
-  mode: 'request' | 'direct' | 'read_only' | 'setup' | 'file_export';
+  mode: 'request' | 'direct' | 'read_only' | 'setup' | 'file_export' | 'api';
   account_name: string;
   created_at: string;
   created_by: string;
@@ -133,8 +141,7 @@ function Disconnect({ c, consequence, onDone }: { c: Connection; consequence: st
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const toast = useToast();
-  const name =
-    c.provider === 'rho' ? 'Rho' : c.provider === 'ramp' ? 'Ramp' : c.provider === 'nacha' ? 'NACHA file export' : 'Mercury';
+  const name = providerName(c.provider);
   return (
     <>
       <Button label="Disconnect" variant="ghost" onClick={() => setOpen(true)} />
@@ -165,10 +172,30 @@ function Disconnect({ c, consequence, onDone }: { c: Connection; consequence: st
 
 // ── Pays bills ──────────────────────────────────────────────────────────────
 
+function providerName(p: Connection['provider']): string {
+  return p === 'rho' ? 'Rho' : p === 'ramp' ? 'Ramp' : p === 'nacha' ? 'NACHA file export' : p === 'airwallex' ? 'Airwallex' : 'Mercury';
+}
+
+const APPROVAL: Record<AirwallexState['approval'], string> = {
+  on: 'On: each payment waits in Airwallex for approval',
+  off: 'Off: Airwallex sends payments without approval',
+  unknown: 'Not seen yet: shown after the first payment',
+};
+
+/** The scopes to tick when making the Airwallex API key. */
+const AIRWALLEX_SCOPES = [
+  'Balances: Read',
+  'Financial Transactions: Read',
+  'Beneficiaries: Read',
+  'Transfers: Write',
+  'Beneficiaries: Write (optional; Payvy only reads them)',
+];
+
 const MODE: Record<string, string> = {
   request: 'Each payment waits in Mercury for an admin to approve it',
   direct: 'Payments are sent as soon as a bill is released',
   file_export: 'Exported as standard 94-character NACHA .ach batch files for your bank portal',
+  api: 'Payvy creates each transfer from the USD wallet when a bill is released',
 };
 
 function PayingBank({
@@ -183,7 +210,7 @@ function PayingBank({
   onChange: () => void;
 }) {
   const [replacing, setReplacing] = useState(false);
-  const [providerTab, setProviderTab] = useState<'mercury' | 'nacha'>('mercury');
+  const [providerTab, setProviderTab] = useState<'mercury' | 'airwallex' | 'nacha'>('mercury');
   const [tokenForm, setTokenForm] = useState(false);
   const c = connection;
   return (
@@ -202,9 +229,7 @@ function PayingBank({
         {c && !replacing ? (
           <VStack gap={4}>
             <HStack gap={2} vAlign="center" wrap="wrap">
-              <Text weight="semibold">
-                {c.provider === 'ramp' ? 'Ramp' : c.provider === 'nacha' ? 'NACHA file export' : 'Mercury'}
-              </Text>
+              <Text weight="semibold">{providerName(c.provider)}</Text>
               {c.environment === 'sandbox' && <Badge label="Sandbox" variant="warning" />}
               {c.provider === 'nacha' && <Badge label="File export" variant="info" />}
             </HStack>
@@ -238,6 +263,27 @@ function PayingBank({
                 <MetadataListItem label="Updates">
                   {c.provider === 'ramp' ? 'Access renews automatically' : c.webhook_id ? 'As they happen' : 'Checked every minute'}
                 </MetadataListItem>
+                {c.provider === 'airwallex' && c.airwallex && (
+                  <>
+                    <MetadataListItem label="Key can">
+                      <AirwallexAbilities a={c.airwallex} />
+                    </MetadataListItem>
+                    <MetadataListItem label="Approval in Airwallex">{APPROVAL[c.airwallex.approval]}</MetadataListItem>
+                    {c.airwallex.unknown_status && (
+                      <MetadataListItem label="Unrecognised status">
+                        Airwallex reported {c.airwallex.unknown_status}; Payvy changed nothing. Check the payment in Airwallex.
+                      </MetadataListItem>
+                    )}
+                  </>
+                )}
+                {c.provider === 'airwallex' && outboundIps.length > 0 && (
+                  <MetadataListItem label="Payvy's IP address">
+                    <VStack gap={1}>
+                      <AllowedAddresses ips={outboundIps} />
+                      <Text type="supporting">If the key has an IP allowlist in Airwallex, keep this address on it.</Text>
+                    </VStack>
+                  </MetadataListItem>
+                )}
                 {c.provider === 'mercury' && c.mode === 'direct' && outboundIps.length > 0 && (
                   <MetadataListItem label="Payvy's IP address">
                     <VStack gap={1}>
@@ -257,9 +303,9 @@ function PayingBank({
                     <Button label="View NACHA batches" variant="secondary" href="/nacha-batches" />
                   </Allowed>
                 )}
-                {c.provider === 'mercury' && (
+                {(c.provider === 'mercury' || c.provider === 'airwallex') && (
                   <Allowed command="bank.replace_token">
-                    <Button label="Replace token…" variant="ghost" onClick={() => setTokenForm(true)} />
+                    <Button label={c.provider === 'airwallex' ? 'Replace key…' : 'Replace token…'} variant="ghost" onClick={() => setTokenForm(true)} />
                   </Allowed>
                 )}
                 <Button label="Replace bank" variant="ghost" onClick={() => setReplacing(true)} />
@@ -270,7 +316,9 @@ function PayingBank({
                       ? 'Ramp setup is disconnected. Bills released afterwards are paid outside Payvy.'
                       : c.provider === 'nacha'
                         ? 'NACHA file export is disconnected. Bills released afterwards are paid outside Payvy.'
-                        : 'No new payments go through Mercury. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'
+                        : c.provider === 'airwallex'
+                          ? 'No new payments go through Airwallex. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'
+                          : 'No new payments go through Mercury. Payments already sent are still tracked until they finish. Bills released afterwards are paid outside Payvy.'
                   }
                   onDone={onChange}
                 />
@@ -278,6 +326,9 @@ function PayingBank({
             </HStack>
             {tokenForm && c.provider === 'mercury' && (
               <ReplaceToken c={c} onDone={() => { setTokenForm(false); onChange(); }} onCancel={() => setTokenForm(false)} />
+            )}
+            {tokenForm && c.provider === 'airwallex' && (
+              <ReplaceAirwallexKey c={c} onDone={() => { setTokenForm(false); onChange(); }} onCancel={() => setTokenForm(false)} />
             )}
           </VStack>
         ) : (
@@ -293,12 +344,22 @@ function PayingBank({
               label="Paying bank"
               size="sm"
               value={providerTab}
-              onChange={(v) => setProviderTab(v === 'nacha' ? 'nacha' : 'mercury')}
+              onChange={(v) => setProviderTab(v === 'nacha' ? 'nacha' : v === 'airwallex' ? 'airwallex' : 'mercury')}
             >
               <SegmentedControlItem value="mercury" label="Mercury" />
+              <SegmentedControlItem value="airwallex" label="Airwallex" />
               <SegmentedControlItem value="nacha" label="NACHA file export (any US bank)" />
             </SegmentedControl>
-            {providerTab === 'mercury' ? (
+            {providerTab === 'airwallex' ? (
+              <ConnectAirwallex
+                outboundIps={outboundIps}
+                onCancel={c ? () => setReplacing(false) : undefined}
+                onConnected={() => {
+                  setReplacing(false);
+                  onChange();
+                }}
+              />
+            ) : providerTab === 'mercury' ? (
               <ConnectMercury
                 outboundIps={outboundIps}
                 onCancel={c ? () => setReplacing(false) : undefined}
@@ -516,6 +577,160 @@ function ConnectMercury({ outboundIps, onConnected, onCancel }: { outboundIps: s
           clickAction={connect}
         />
         {onCancel && <Button label="Cancel" variant="ghost" onClick={onCancel} />}
+      </HStack>
+    </VStack>
+  );
+}
+
+function AirwallexAbilities({ a }: { a: AirwallexState }) {
+  const item = (ok: boolean, label: string) => `${ok ? '✓' : '✗'} ${label}`;
+  return (
+    <VStack gap={0}>
+      <Text>{item(a.can.balances, 'Read balances')}</Text>
+      <Text>{item(a.can.transactions, 'Read transactions')}</Text>
+      <Text>{item(a.can.beneficiaries, 'Read beneficiaries')}</Text>
+      <Text>
+        {a.can.transfers === 'unknown'
+          ? '? Create transfers (known after the first payment)'
+          : item(a.can.transfers === 'allowed', 'Create transfers')}
+      </Text>
+      {a.can.transfers === 'refused' && (
+        <Text type="supporting">Airwallex refused this key a transfer. Replace it with one that has Transfers: Write.</Text>
+      )}
+    </VStack>
+  );
+}
+
+function AirwallexScopes() {
+  return (
+    <VStack gap={1}>
+      <Text>In Airwallex: Settings → Developer → API keys → Create a restricted key, and tick:</Text>
+      <ul style={{ margin: 0, paddingLeft: 20 }}>
+        {AIRWALLEX_SCOPES.map((s) => <li key={s}><Text>{s}</Text></li>)}
+      </ul>
+    </VStack>
+  );
+}
+
+function ConnectAirwallex({ outboundIps, onConnected, onCancel }: { outboundIps: string[]; onConnected: () => void; onCancel?: () => void }) {
+  const [clientId, setClientId] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [accountId, setAccountId] = useState('');
+  const [sandbox, setSandbox] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
+
+  async function connect() {
+    setError(null);
+    try {
+      const r = await run<{ warnings?: string[] }>('bank.connect', {
+        provider: 'airwallex',
+        client_id: clientId,
+        api_key: apiKey,
+        environment: sandbox ? 'sandbox' : 'production',
+        ...(accountId.trim() ? { account_id: accountId.trim() } : {}),
+      });
+      setApiKey('');
+      const warnings = r.result.warnings ?? [];
+      toast({ body: warnings.length ? `Airwallex connected. ${warnings.join(' ')}` : 'Airwallex connected' });
+      onConnected();
+    } catch (e) {
+      setError(message(e));
+    }
+  }
+
+  return (
+    <VStack gap={4}>
+      <Text type="supporting">
+        Payvy pays from your Airwallex USD wallet to the beneficiaries you save in Airwallex, by ACH, wire, FedNow or
+        check. If your Airwallex account requires approval for transfers, each payment waits there for it.
+      </Text>
+      <AirwallexScopes />
+      {outboundIps.length > 0 && (
+        <VStack gap={2}>
+          <Text>Optional: to limit the key to this server, add {outboundIps.length === 1 ? 'this address' : 'these addresses'} to its IP allowlist.</Text>
+          <AllowedAddresses ips={outboundIps} />
+        </VStack>
+      )}
+      <TextInput label="Client ID" value={clientId} onChange={setClientId} autoComplete="off" />
+      <TextInput
+        label="API key"
+        type="password"
+        description="Airwallex shows the key once; Payvy keeps it encrypted and never shows it again."
+        value={apiKey}
+        onChange={setApiKey}
+        autoComplete="off"
+      />
+      <TextInput
+        label="Account ID (optional)"
+        description="Only for a key that reaches several Airwallex accounts: the one bills are paid from."
+        value={accountId}
+        onChange={setAccountId}
+        autoComplete="off"
+      />
+      <CheckboxInput label="Sandbox account" description="For testing with Airwallex's sandbox." value={sandbox} onChange={setSandbox} />
+      {error && <Banner status="error" title={error} />}
+      <HStack gap={2}>
+        <Button label="Connect Airwallex" variant="primary" isDisabled={!clientId.trim() || !apiKey.trim()} clickAction={connect} />
+        {onCancel && <Button label="Cancel" variant="ghost" onClick={onCancel} />}
+      </HStack>
+    </VStack>
+  );
+}
+
+function ReplaceAirwallexKey({ c, onDone, onCancel }: { c: Connection; onDone: () => void; onCancel: () => void }) {
+  const [clientId, setClientId] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [confirmToken, setConfirmToken] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
+  const input = { client_id: clientId, api_key: apiKey };
+  const reset = () => setConfirmToken(null);
+
+  async function review() {
+    setBusy(true);
+    setError(null);
+    try {
+      const p = await preview('bank.replace_token', input);
+      setConfirmToken(p.confirm_token ?? null);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function replace() {
+    if (!confirmToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await run('bank.replace_token', input, confirmToken);
+      setApiKey('');
+      toast({ body: 'Key replaced; payees on file keep applying' });
+      onDone();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <VStack gap={3}>
+      <Text weight="semibold">Replace the Airwallex key</Text>
+      <Text type="supporting">For {c.account_name}. Payees on file belong to this connection and keep applying.</Text>
+      <AirwallexScopes />
+      <TextInput label="Client ID" value={clientId} onChange={(v) => { setClientId(v); reset(); }} isDisabled={busy} autoComplete="off" />
+      <TextInput label="API key" type="password" value={apiKey} onChange={(v) => { setApiKey(v); reset(); }} isDisabled={busy} autoComplete="off" />
+      {confirmToken && <Banner status="info" title="Airwallex accepted the new key." />}
+      {error && <Banner status="error" title={error} />}
+      <HStack gap={2}>
+        {!confirmToken
+          ? <Button label="Review" variant="secondary" isDisabled={busy || !clientId.trim() || !apiKey.trim()} clickAction={review} />
+          : <Button label="Replace key" variant="primary" isDisabled={busy} clickAction={replace} />}
+        <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={onCancel} />
       </HStack>
     </VStack>
   );

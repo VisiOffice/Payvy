@@ -491,7 +491,10 @@ export interface VendorProposePayeeInput {
    * The recipient's id in the bank
    */
   recipient_id: string;
-  method: "ach" | "check" | "domestic_wire" | "real_time_payment";
+  /**
+   * fednow is Airwallex only; real_time_payment (RTP) is Mercury only
+   */
+  method: "ach" | "check" | "domestic_wire" | "real_time_payment" | "fednow";
   /**
    * Why, for the person reviewing it, e.g. where the new details came from
    */
@@ -1695,18 +1698,26 @@ export interface BankRenewInput {
 }
 
 export interface BankConnectInput {
-  provider: "mercury" | "rho" | "nacha";
+  provider: "mercury" | "rho" | "airwallex" | "nacha";
   /**
-   * Mercury or Rho API token (not used for NACHA)
+   * Mercury or Rho API token (not used for Airwallex or NACHA)
    */
   token?: string;
+  /**
+   * Airwallex: the API key's client ID
+   */
+  client_id?: string;
+  /**
+   * Airwallex: the API key
+   */
+  api_key?: string;
   environment?: "production" | "sandbox";
   /**
    * Mercury only: how payments are sent. Rho is always read-only; NACHA is always file_export.
    */
   mode?: "request" | "direct";
   /**
-   * The account to pay from (Mercury) or display (Rho), if there is more than one
+   * The account to pay from (Mercury) or display (Rho), if there is more than one; Airwallex: the account to act as (x-login-as), for a key that reaches several
    */
   account_id?: string;
   /**
@@ -1772,9 +1783,20 @@ export interface BankConnectInput {
 }
 
 export interface BankReplaceTokenInput {
-  token: string;
   /**
-   * Also change how payments are sent; omit to keep the current way
+   * Mercury: the new API token
+   */
+  token?: string;
+  /**
+   * Airwallex: the new key's client ID
+   */
+  client_id?: string;
+  /**
+   * Airwallex: the new API key
+   */
+  api_key?: string;
+  /**
+   * Mercury: also change how payments are sent; omit to keep the current way
    */
   mode?: "request" | "direct";
 }
@@ -1788,6 +1810,9 @@ export interface BankDisconnectInput {
 export interface BankAccountsInput {}
 
 export interface BankTransactionsInput {
+  /**
+   * Rho: an account id; Airwallex: a currency such as USD
+   */
   account_id?: string;
   /**
    * ISO 8601, inclusive
@@ -1800,7 +1825,7 @@ export interface BankTransactionsInput {
   initiated_after?: string;
   initiated_before?: string;
   /**
-   * Counterparty, memo or note text
+   * Counterparty, memo or note text (Rho only; Airwallex filters by account_id and posted dates)
    */
   search?: string;
   limit?: number;
@@ -3790,13 +3815,13 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.activate": { tier: "confirmed", personOnly: true, summary: "Select a staged Ramp connection for setup and payee mapping, explicitly replacing the current paying bank. Preview and confirm the exact account fingerprint and previous connection ID (null if none). Ramp sending and auto-pay remain disabled." },
   "bank.maintain": { tier: "routine", personOnly: false, summary: "Check or renew an existing Ramp grant when due. The background worker uses this command. It cannot authorize or activate connections, accept payees or send payments. Failures persist a bounded retry schedule or require reconnection. Preview sends nothing." },
   "bank.renew": { tier: "routine", personOnly: true, summary: "Check a live Ramp connection and renew access when needed. A person can resume checks paused after repeated temporary failures, once cooldown permits. Rejected grants require reconnecting. Preview sends nothing." },
-  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
-  "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token with a new one, on the same connection: accepted payees and cards on file keep applying, and the webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
+  "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Airwallex pays bills from the company's USD wallet via client_id and api_key (scopes: Balances Read, Financial Transactions Read, Beneficiaries Read, Transfers Write), and also answers bank.accounts and bank.transactions. Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
+  "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token (token) or Airwallex connection's key (client_id and api_key) with a new one, on the same connection: accepted payees and cards on file keep applying, and Mercury's webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
   "bank.get": { tier: "read", personOnly: false, summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
   "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank (the paying one by default, or provider rho for the read-only one). No new payments are sent through a disconnected paying bank; ones already sent are still tracked." },
-  "bank.accounts": { tier: "read", personOnly: false, summary: "Accounts at the read-only Rho connection, with balances in cents. Empty object input; refuses when no Rho connection is live." },
-  "bank.transactions": { tier: "read", personOnly: false, summary: "Transactions from the read-only Rho connection: signed amounts in cents (negative is money out), counterparty, status and posted time. Filter by account, date and search text." },
-  "bank.recipients": { tier: "read", personOnly: false, summary: "Discover existing bank payees. Ramp lists vendors first; pass recipient_id to list specific ACH instruments, masked destinations and fingerprints for vendor.propose_payee. Never guess an instrument or enter bank numbers here." },
+  "bank.accounts": { tier: "read", personOnly: false, summary: "Accounts with balances in cents: the paying Airwallex connection's wallets (one per currency), or else the read-only Rho connection's accounts. Empty object input; refuses when neither is live." },
+  "bank.transactions": { tier: "read", personOnly: false, summary: "Transactions from the paying Airwallex connection, or else the read-only Rho connection: signed amounts in cents (negative is money out), counterparty, status and posted time. Filter by account, date and search text." },
+  "bank.recipients": { tier: "read", personOnly: false, summary: "Discover existing bank payees. Airwallex lists its saved beneficiaries (display and fingerprint, never an account number; the rail belongs to the beneficiary). Ramp lists vendors first; pass recipient_id to list specific ACH instruments, masked destinations and fingerprints for vendor.propose_payee. Never guess an instrument or enter bank numbers here." },
   "payment.list": { tier: "read", personOnly: false, summary: "Payments sent through the bank, newest first, or only those still waiting on the bank." },
   "payment.refresh": { tier: "routine", personOnly: false, summary: "Ask the bank where a payment stands now and record it: sent marks the bill paid; failed, cancelled or rejected sends the bill back for release; returned reopens a paid bill. Payvy does this on its own every minute or two." },
   "payment.recheck": { tier: "routine", personOnly: true, summary: "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it." },

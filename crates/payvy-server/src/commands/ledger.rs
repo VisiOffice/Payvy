@@ -1122,13 +1122,14 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
             .iter()
             .map(|c| c.id.to_string())
             .collect();
-        const METHODS: [&str; 7] = [
+        const METHODS: [&str; 8] = [
             "ach",
             "wire",
             "domestic_wire",
             "check",
             "card",
             "real_time_payment",
+            "fednow",
             "other",
         ];
         for (k, v) in obj {

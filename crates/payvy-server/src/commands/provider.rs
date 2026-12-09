@@ -26,9 +26,10 @@ pub(crate) enum Provider {
     Ramp,
     /// NACHA file export: a person uploads the file to their bank.
     Nacha,
-    // Airwallex (#209, #210) goes here: its client is `payvy_pay::airwallex`.
-    // Add the variant, its name in `as_str`/`name`/`label`, its row in `can`,
-    // and answer each match the compiler then flags.
+    /// Pays from the company's USD wallet (ACH, Fedwire, FedNow, paper
+    /// check) and also reads balances and transactions. A paying
+    /// connection, not a read-only one.
+    Airwallex,
 }
 
 /// Something Payvy does through a bank.
@@ -96,11 +97,12 @@ impl Capability {
 }
 
 impl Provider {
-    pub(crate) const ALL: [Provider; 4] = [
+    pub(crate) const ALL: [Provider; 5] = [
         Provider::Mercury,
         Provider::Rho,
         Provider::Ramp,
         Provider::Nacha,
+        Provider::Airwallex,
     ];
 
     /// The stored and API name (`bank_connections.provider`, `bank.connect`).
@@ -110,6 +112,7 @@ impl Provider {
             Provider::Rho => "rho",
             Provider::Ramp => "ramp",
             Provider::Nacha => "nacha",
+            Provider::Airwallex => "airwallex",
         }
     }
 
@@ -137,6 +140,7 @@ impl Provider {
             Provider::Rho => "Rho",
             Provider::Ramp => "Ramp",
             Provider::Nacha => "NACHA file export",
+            Provider::Airwallex => "Airwallex",
         }
     }
 
@@ -146,14 +150,14 @@ impl Provider {
     pub(crate) fn read_only(self) -> bool {
         match self {
             Provider::Rho => true,
-            Provider::Mercury | Provider::Ramp | Provider::Nacha => false,
+            Provider::Mercury | Provider::Ramp | Provider::Nacha | Provider::Airwallex => false,
         }
     }
 
     /// What `bank.get` shows as the connection's `capability`.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Provider::Mercury | Provider::Nacha => "pay",
+            Provider::Mercury | Provider::Nacha | Provider::Airwallex => "pay",
             Provider::Rho => "read_only",
             Provider::Ramp => "setup",
         }
@@ -179,6 +183,11 @@ impl Provider {
             // Setup only: no payment submission or auto-pay (#152).
             Provider::Ramp => matches!(what, ListPayees),
             Provider::Nacha => matches!(what, ExportFiles),
+            // Beneficiaries are read, never created or invited from Payvy.
+            Provider::Airwallex => matches!(
+                what,
+                ReadAccounts | ReadTransactions | ListPayees | Pay | PaymentStatus | ReplaceToken
+            ),
         }
     }
 
@@ -207,6 +216,9 @@ impl Provider {
             }
             (Provider::Nacha, ListPayees | CreatePayees | InvitePayees) => {
                 " Add ACH bank details with nacha.recipient_create."
+            }
+            (Provider::Airwallex, CreatePayees | InvitePayees) => {
+                " Add the beneficiary in Airwallex, then choose it with bank.recipients and vendor.propose_payee."
             }
             (_, ExportFiles) => " Connect a NACHA originator with bank.connect first.",
             (_, ReplaceToken) => " Reconnect this bank with bank.connect.",
@@ -256,12 +268,21 @@ mod tests {
     }
 
     #[test]
-    fn only_mercury_pays_through_an_api() {
+    fn mercury_and_airwallex_pay_through_an_api() {
         let paying: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|p| p.can(Capability::Pay))
             .collect();
-        assert_eq!(paying, [Provider::Mercury]);
+        assert_eq!(paying, [Provider::Mercury, Provider::Airwallex]);
+        // Airwallex pays and reads, but never creates or invites payees.
+        let airwallex: Vec<_> = EVERY
+            .into_iter()
+            .filter(|w| Provider::Airwallex.can(*w))
+            .collect();
+        assert!(!airwallex.contains(&Capability::CreatePayees));
+        assert!(!airwallex.contains(&Capability::InvitePayees));
+        assert!(airwallex.contains(&Capability::ReadTransactions));
+        assert!(!Provider::Airwallex.read_only());
         // Rho never pays, holds payees or replaces the paying bank.
         for what in EVERY {
             assert_eq!(
