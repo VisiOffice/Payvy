@@ -7,12 +7,13 @@
 
 use payvy_domain::bills::State;
 use payvy_domain::workflow::AutoPayLimit;
-use payvy_pay::{BankError, Method, Mode, Observed, Payment, Status};
+use payvy_pay::{BankError, Mercury, Method, Mode, Observed, Payment, Status};
 use payvy_store::{self as store, Bill, NewPayment, Payee, PaymentRow, PaymentUpdate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::provider::{self, Capability, Provider};
 use super::{CommandError, Cx, bank};
 
 /// Going or gone: at most one per bill.
@@ -41,7 +42,7 @@ pub(super) fn plan_for(
         "bank": c.provider, "from_account": c.account_name, "mode": c.mode,
         "to": p.recipient_name, "destination": p.destination, "method": p.method,
         "amount_cents": payable_cents,
-        "then": if c.mode == "request" {
+        "then": if Mode::parse(&c.mode) == Some(Mode::Request) {
             "waits in Mercury until a Mercury admin approves it"
         } else {
             "sent at once"
@@ -310,7 +311,23 @@ async fn send_group(
     group: &store::PaymentGroup,
     bills: &[Bill],
 ) -> Result<Result<Observed, BankError>, CommandError> {
-    let client = bank::mercury(cx, c)?;
+    const WHAT: Capability = Capability::Pay;
+    match provider::require(c, WHAT)? {
+        Provider::Mercury => {
+            let client = bank::mercury(cx, c, WHAT)?;
+            send_group_mercury(&client, c, payee, group, bills).await
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
+    }
+}
+
+async fn send_group_mercury(
+    client: &Mercury,
+    c: &store::BankConnection,
+    payee: &Payee,
+    group: &store::PaymentGroup,
+    bills: &[Bill],
+) -> Result<Result<Observed, BankError>, CommandError> {
     let method = Method::parse(&payee.method)
         .ok_or_else(|| anyhow::anyhow!("payee {} has unknown method {}", payee.id, payee.method))?;
     let mode = Mode::parse(&c.mode)
@@ -338,7 +355,22 @@ async fn observe_group(
     c: &store::BankConnection,
     group: &store::PaymentGroup,
 ) -> Result<Result<Observed, BankError>, CommandError> {
-    let client = bank::mercury(cx, c)?;
+    const WHAT: Capability = Capability::PaymentStatus;
+    match provider::require(c, WHAT)? {
+        Provider::Mercury => {
+            let client = bank::mercury(cx, c, WHAT)?;
+            observe_group_mercury(&client, cx, c, group).await
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
+    }
+}
+
+async fn observe_group_mercury(
+    client: &Mercury,
+    cx: &mut Cx<'_>,
+    c: &store::BankConnection,
+    group: &store::PaymentGroup,
+) -> Result<Result<Observed, BankError>, CommandError> {
     let seen = client
         .status(
             &c.account_id,
@@ -536,7 +568,23 @@ async fn observe(
     row: &PaymentRow,
     bill: &Bill,
 ) -> Result<Result<Observed, BankError>, CommandError> {
-    let client = bank::mercury(cx, c)?;
+    const WHAT: Capability = Capability::PaymentStatus;
+    match provider::require(c, WHAT)? {
+        Provider::Mercury => {
+            let client = bank::mercury(cx, c, WHAT)?;
+            observe_mercury(&client, cx, c, row, bill).await
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
+    }
+}
+
+async fn observe_mercury(
+    client: &Mercury,
+    cx: &mut Cx<'_>,
+    c: &store::BankConnection,
+    row: &PaymentRow,
+    bill: &Bill,
+) -> Result<Result<Observed, BankError>, CommandError> {
     let seen = client
         .status(
             &c.account_id,
@@ -579,7 +627,23 @@ async fn send(
     row: &PaymentRow,
     bill: &Bill,
 ) -> Result<Result<Observed, BankError>, CommandError> {
-    let client = bank::mercury(cx, c)?;
+    const WHAT: Capability = Capability::Pay;
+    match provider::require(c, WHAT)? {
+        Provider::Mercury => {
+            let client = bank::mercury(cx, c, WHAT)?;
+            send_mercury(&client, c, payee, row, bill).await
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
+    }
+}
+
+async fn send_mercury(
+    client: &Mercury,
+    c: &store::BankConnection,
+    payee: &Payee,
+    row: &PaymentRow,
+    bill: &Bill,
+) -> Result<Result<Observed, BankError>, CommandError> {
     let method = Method::parse(&payee.method)
         .ok_or_else(|| anyhow::anyhow!("payee {} has unknown method {}", payee.id, payee.method))?;
     let mode = Mode::parse(&c.mode)
@@ -766,12 +830,7 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
     let c = store::get_connection(&mut cx.tx, row.connection_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("payment {} has no connection", row.id))?;
-    if c.provider == "nacha" {
-        return Err(CommandError::Conflict(
-            "NACHA batch payments have no bank API; mark the batch paid or record a return instead"
-                .into(),
-        ));
-    }
+    provider::require(&c, Capability::PaymentStatus)?;
     let before = row.status.clone();
     let outcome = if row.status == "submitting" {
         let payee = store::get_payee(&mut cx.tx, row.payee_id)

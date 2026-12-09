@@ -149,6 +149,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   leaves the payment `submitting` to be resent with the same key, never a new one. Only the
   bank's answer marks a released bill paid (`payments::apply`). New banks implement the same
   shape in `payvy-pay`; tests use a fake bank (`tests/payments.rs`), never a real one.
+- **A bank's abilities live in one table** (`commands/provider.rs`). Never compare
+  `bank_connections.provider` as a string to choose behaviour:
+  build `Provider::of(&connection)`, ask `provider::require(c, Capability::…)`, which gives the
+  one "not supported by <bank>" error, and match on `Provider` naming every variant (no `_`), so
+  a new bank fails to compile until each place answers for it. A new bank adds a variant, its
+  row in `Provider::can` and its client calls; it never weakens another bank's checks. See
+  "Providers" in `docs/payments.md`.
 - **Mercury invitations are non-idempotent.** `vendor.invite_payee` is person-only
   and confirmed. It commits an unknown attempt, its event and the consumed token
   before calling Mercury; a crash or unclear response must never automatically

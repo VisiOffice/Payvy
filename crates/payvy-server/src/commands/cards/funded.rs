@@ -1,4 +1,5 @@
 use super::{Link, link_known, mercury_connection};
+use crate::commands::provider::Capability;
 use crate::commands::{CommandError, Cx, bank};
 use payvy_pay::{
     BankError, Card,
@@ -48,7 +49,7 @@ pub async fn issue(cx: &mut Cx<'_>, input: Issue) -> Result<Value, CommandError>
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     let c = mercury_connection(cx).await?;
-    let client = bank::mercury(cx, &c)?;
+    let client = bank::mercury(cx, &c, Capability::Cards)?;
     if store::cards::pending_issue(&mut cx.tx, vendor.id, c.id)
         .await?
         .is_some()
@@ -195,7 +196,9 @@ pub(super) async fn recover(
         .filter(|(p, _)| *p == id)
         .ok_or(CommandError::NotFound("uncertain card issue"))?;
     let input: Issue = serde_json::from_value(scope).map_err(anyhow::Error::from)?;
-    let card = bank::mercury(cx, c)?.get_card(card_id).await?;
+    let card = bank::mercury(cx, c, Capability::Cards)?
+        .get_card(card_id)
+        .await?;
     if card.kind != input.kind
         || card.holder != input.user_id
         || input.account_id.is_some_and(|id| id != card.account_id)

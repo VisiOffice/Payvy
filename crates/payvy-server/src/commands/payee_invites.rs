@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::provider::{self, Capability};
 use super::{CommandError, Cx, bank, text};
 
 #[derive(Deserialize)]
@@ -37,9 +38,7 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     let c = bank::live(cx).await?;
-    if c.provider != "mercury" {
-        return Err(CommandError::Invalid("invitations require Mercury".into()));
-    }
+    provider::require(&c, Capability::InvitePayees)?;
     let existing = store::vendor_payee_invites(&mut cx.tx, vendor.id).await?;
     if existing.iter().any(|i| {
         i.connection_id == c.id
@@ -50,7 +49,7 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
             "this vendor already has an open invitation; check it before sending another".into(),
         ));
     }
-    let client = bank::mercury(cx, &c)?;
+    let client = bank::mercury(cx, &c, Capability::InvitePayees)?;
     if cx.preview {
         return Ok(
             json!({ "vendor_name": vendor.name, "email": email, "method": method,
@@ -153,7 +152,7 @@ pub async fn refresh(cx: &mut Cx<'_>, input: Refresh) -> Result<Value, CommandEr
                 "find the invitation in Mercury and enter its invitation ID to recover it".into(),
             )
         })?;
-    let client = bank::mercury(cx, &c)?;
+    let client = bank::mercury(cx, &c, Capability::InvitePayees)?;
     let remote = client.recipient_invite(remote_id).await?;
     let method = Method::parse(&invite.method)
         .ok_or_else(|| anyhow::anyhow!("invalid stored invite method"))?;

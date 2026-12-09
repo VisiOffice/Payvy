@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::provider::{self, Capability, Provider};
 use super::{CommandError, Cx, text};
 
 impl From<BankError> for CommandError {
@@ -82,10 +83,10 @@ async fn register_webhook(cx: &mut Cx<'_>, c: &BankConnection, client: &Mercury)
 /// already in flight can still refresh payments tied to that connection.
 pub(super) async fn remove_webhook(cx: &Cx<'_>, c: &BankConnection) {
     let Some(id) = &c.webhook_id else { return };
-    if cx.preview {
+    if cx.preview || !Provider::of(c).is_ok_and(|p| p.can(Capability::Webhooks)) {
         return;
     }
-    let result = match mercury(cx, c) {
+    let result = match mercury(cx, c, Capability::Webhooks) {
         Ok(client) => client
             .delete_webhook(id)
             .await
@@ -97,17 +98,19 @@ pub(super) async fn remove_webhook(cx: &Cx<'_>, c: &BankConnection) {
     }
 }
 
-/// A client for this connection, with its token unsealed.
-pub(super) fn mercury(cx: &Cx<'_>, c: &BankConnection) -> Result<Mercury, CommandError> {
-    if c.provider == "ramp" {
-        return Err(CommandError::Conflict(
-            "This operation requires Mercury; Ramp payments are not enabled".into(),
-        ));
-    }
-    if c.provider != "mercury" {
-        return Err(CommandError::Conflict(
-            "This operation requires an active Mercury connection".into(),
-        ));
+/// A Mercury client for this connection, with its token unsealed, for
+/// something it can do. Callers choose the Mercury arm of a match on
+/// [`Provider`] first; a connection of another bank is refused here too.
+pub(super) fn mercury(
+    cx: &Cx<'_>,
+    c: &BankConnection,
+    what: Capability,
+) -> Result<Mercury, CommandError> {
+    match provider::require(c, what)? {
+        Provider::Mercury => {}
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(what));
+        }
     }
     let bank = cx.bank()?;
     let token = bank
@@ -130,8 +133,19 @@ pub(super) async fn live(cx: &mut Cx<'_>) -> Result<BankConnection, CommandError
         })
 }
 
-/// A client for the live read-only Rho connection, with its token unsealed.
-pub(super) fn rho_client(cx: &Cx<'_>, c: &BankConnection) -> Result<Rho, CommandError> {
+/// A Rho client for this connection, with its token unsealed, for
+/// something it can do.
+pub(super) fn rho_client(
+    cx: &Cx<'_>,
+    c: &BankConnection,
+    what: Capability,
+) -> Result<Rho, CommandError> {
+    match provider::require(c, what)? {
+        Provider::Rho => {}
+        p @ (Provider::Mercury | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(what));
+        }
+    }
     let bank = cx.bank()?;
     let token = bank
         .sealer
@@ -143,14 +157,33 @@ pub(super) fn rho_client(cx: &Cx<'_>, c: &BankConnection) -> Result<Rho, Command
     Ok(Rho::new(base, &token)?)
 }
 
-pub(super) async fn live_rho(cx: &mut Cx<'_>) -> Result<BankConnection, CommandError> {
-    store::live_read_connection(&mut cx.tx, "rho")
+/// The live read-only connection of `p`.
+async fn live_read_only(cx: &mut Cx<'_>, p: Provider) -> Result<BankConnection, CommandError> {
+    store::live_read_connection(&mut cx.tx, p.as_str())
         .await?
         .ok_or_else(|| {
-            CommandError::Conflict(
-                "no read-only Rho connection; a person connects one with bank.connect".into(),
-            )
+            CommandError::Conflict(format!(
+                "no read-only {} connection; a person connects one with bank.connect",
+                p.name()
+            ))
         })
+}
+
+/// The live read-only connection that can do `what` (reading accounts
+/// or transactions sits beside the paying bank, never in it).
+async fn live_reader(cx: &mut Cx<'_>, what: Capability) -> Result<BankConnection, CommandError> {
+    let mut readers = Provider::ALL
+        .into_iter()
+        .filter(|p| p.read_only() && p.can(what));
+    let first = readers
+        .next()
+        .ok_or_else(|| Provider::Mercury.unsupported(what))?;
+    for p in std::iter::once(first).chain(readers) {
+        if let Some(c) = store::live_read_connection(&mut cx.tx, p.as_str()).await? {
+            return Ok(c);
+        }
+    }
+    live_read_only(cx, first).await
 }
 
 #[derive(Deserialize)]
@@ -235,7 +268,7 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
     };
     let id = Uuid::new_v4();
     let sealed = bank.sealer.seal(cx.org, &sealed_as(id), token)?;
-    let previous = store::live_read_connection(&mut cx.tx, "rho").await?;
+    let previous = store::live_read_connection(&mut cx.tx, Provider::Rho.as_str()).await?;
     let replaced = match &previous {
         Some(p) => store::retire_connection_by_id(&mut cx.tx, p.id, cx.now, &cx.actor.name).await?,
         None => false,
@@ -245,7 +278,7 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
         cx.org,
         &NewConnection {
             id,
-            provider: "rho",
+            provider: Provider::Rho.as_str(),
             environment,
             mode: "read_only",
             account_id: &account.id,
@@ -276,7 +309,7 @@ async fn connect_rho(cx: &mut Cx<'_>, input: &Connect) -> Result<Value, CommandE
 
 pub(super) async fn ensure_card_limits_can_disconnect(cx: &mut Cx<'_>) -> Result<(), CommandError> {
     if let Some(c) = store::live_paying_connection(&mut cx.tx).await?
-        && c.provider == "mercury"
+        && Provider::of(&c)?.can(Capability::Cards)
         && store::cards::funding::needs_connection(&mut cx.tx, c.id).await?
     {
         return Err(CommandError::Conflict("This connection is managing a funded or unconfirmed card limit. Settle the release, reconcile the card, or confirm a return to bank-managed funding before disconnecting.".into()));
@@ -286,10 +319,13 @@ pub(super) async fn ensure_card_limits_can_disconnect(cx: &mut Cx<'_>) -> Result
 
 pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
-    if input.provider != "rho" {
+    let provider = Provider::parse(&input.provider);
+    // A read-only connection never replaces the paying bank; anything
+    // else (an unknown name too, before it is refused) would.
+    if !provider.is_some_and(Provider::read_only) {
         ensure_card_limits_can_disconnect(cx).await?;
     }
-    if input.provider == "nacha" {
+    if provider == Some(Provider::Nacha) {
         if input.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             return Err(CommandError::Invalid(
                 "NACHA connections do not take an API token".into(),
@@ -316,15 +352,19 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
         )
         .await;
     }
-    let bank = cx.bank()?;
-    if input.provider == "rho" {
-        return connect_rho(cx, &input).await;
-    }
-    if input.provider != "mercury" {
-        return Err(CommandError::Invalid(
+    cx.bank()?;
+    match provider {
+        Some(Provider::Mercury) => connect_mercury(cx, input).await,
+        Some(Provider::Rho) => connect_rho(cx, &input).await,
+        // NACHA connected above, before the secrets key is needed.
+        Some(Provider::Ramp | Provider::Nacha) | None => Err(CommandError::Invalid(
             "provider is mercury, rho, or nacha (Ramp connects via OAuth)".into(),
-        ));
+        )),
     }
+}
+
+async fn connect_mercury(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandError> {
+    let bank = cx.bank()?;
     let environment = input.environment.unwrap_or_else(|| "production".into());
     let base = match environment.as_str() {
         "production" => &bank.mercury_production,
@@ -375,7 +415,7 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
     };
     let previous = store::live_paying_connection(&mut cx.tx).await?;
     let same_account = previous.as_ref().is_some_and(|prev| {
-        prev.provider == "mercury"
+        Provider::of(prev).ok() == Some(Provider::Mercury)
             && prev.environment == environment
             && prev.account_id == account.id
     });
@@ -404,7 +444,7 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
         cx.org,
         &NewConnection {
             id,
-            provider: "mercury",
+            provider: Provider::Mercury.as_str(),
             environment: &environment,
             mode: mode.as_str(),
             account_id: &account.id,
@@ -466,11 +506,11 @@ pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value
                 "no paying bank is connected; connect one with bank.connect".into(),
             )
         })?;
-    if current.provider != "mercury" {
-        return Err(CommandError::Invalid(
-            "only a Mercury token can be replaced this way; reconnect this bank with bank.connect"
-                .into(),
-        ));
+    match provider::require(&current, Capability::ReplaceToken)? {
+        Provider::Mercury => {}
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(Capability::ReplaceToken));
+        }
     }
     let token = input.token.trim();
     if token.is_empty() {
@@ -543,29 +583,22 @@ pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value
         "note": "payees and cards on file keep applying: they belong to this connection" }))
 }
 
-fn capability(c: &BankConnection) -> &'static str {
-    if c.mode == "setup" {
-        "setup"
-    } else if c.mode == "read_only" {
-        "read_only"
-    } else {
-        "pay"
-    }
-}
-
 pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let paying = store::live_paying_connection(&mut cx.tx).await?;
     let all = store::live_connections(&mut cx.tx).await?;
     let mut connections = Vec::new();
     for c in &all {
         let mut v = serde_json::to_value(c).map_err(anyhow::Error::from)?;
-        v["capability"] = json!(capability(c));
-        if c.provider == "ramp" {
-            v["health"] = super::ramp_health::get(cx, c).await?;
-        } else if c.provider == "nacha"
-            && let Some(orig) = store::nacha::get_originator(&mut cx.tx, c.id).await?
-        {
-            v["nacha"] = json!(orig);
+        let p = Provider::of(c)?;
+        v["capability"] = json!(p.label());
+        match p {
+            Provider::Ramp => v["health"] = super::ramp_health::get(cx, c).await?,
+            Provider::Nacha => {
+                if let Some(orig) = store::nacha::get_originator(&mut cx.tx, c.id).await? {
+                    v["nacha"] = json!(orig);
+                }
+            }
+            Provider::Mercury | Provider::Rho => {}
         }
         connections.push(v);
     }
@@ -594,18 +627,20 @@ pub struct Disconnect {
 
 pub async fn disconnect(cx: &mut Cx<'_>, input: Disconnect) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
-    let c = match input.provider.as_deref() {
+    let named = input.provider.as_deref().map(Provider::parse);
+    let c = match named {
         None => live(cx).await?,
-        Some("rho") => live_rho(cx).await?,
+        Some(Some(p)) if p.read_only() => live_read_only(cx, p).await?,
         Some(p) => {
             let paying = live(cx).await?;
-            if paying.provider != p {
+            if p != Some(Provider::of(&paying)?) {
                 return Err(CommandError::NotFound("live bank connection"));
             }
             paying
         }
     };
-    if c.provider == "mercury" {
+    let p = Provider::of(&c)?;
+    if p.can(Capability::Cards) {
         ensure_card_limits_can_disconnect(cx).await?;
     }
     store::retire_connection_by_id(&mut cx.tx, c.id, cx.now, &cx.actor.name).await?;
@@ -619,7 +654,7 @@ pub async fn disconnect(cx: &mut Cx<'_>, input: Disconnect) -> Result<Value, Com
     Ok(json!({
         "disconnected": c.id,
         "provider": c.provider,
-        "note": if c.mode == "read_only" {
+        "note": if p.read_only() {
             "This read-only connection stops reporting. Nothing about payments changes."
         } else {
             "No new payments are sent. Payments already sent are still tracked until they finish."
@@ -632,9 +667,14 @@ pub async fn disconnect(cx: &mut Cx<'_>, input: Disconnect) -> Result<Value, Com
 pub struct Accounts {}
 
 pub async fn accounts(cx: &mut Cx<'_>, _input: Accounts) -> Result<Value, CommandError> {
-    let c = live_rho(cx).await?;
-    let accounts = rho_client(cx, &c)?.accounts().await?;
-    Ok(json!({ "provider": "rho", "accounts": accounts }))
+    const WHAT: Capability = Capability::ReadAccounts;
+    let c = live_reader(cx, WHAT).await?;
+    let p = provider::require(&c, WHAT)?;
+    let accounts = match p {
+        Provider::Rho => json!(rho_client(cx, &c, WHAT)?.accounts().await?),
+        Provider::Mercury | Provider::Ramp | Provider::Nacha => return Err(p.unsupported(WHAT)),
+    };
+    Ok(json!({ "provider": p.as_str(), "accounts": accounts }))
 }
 
 #[derive(Deserialize, Default)]
@@ -650,19 +690,26 @@ pub struct Transactions {
 }
 
 pub async fn transactions(cx: &mut Cx<'_>, input: Transactions) -> Result<Value, CommandError> {
-    let c = live_rho(cx).await?;
-    let txns = rho_client(cx, &c)?
-        .transactions(&RhoTransactionQuery {
-            account_id: text(input.account_id),
-            posted_after: text(input.posted_after),
-            posted_before: text(input.posted_before),
-            initiated_after: text(input.initiated_after),
-            initiated_before: text(input.initiated_before),
-            search: text(input.search),
-            limit: input.limit.unwrap_or(100),
-        })
-        .await?;
-    Ok(json!({ "provider": "rho", "transactions": txns }))
+    const WHAT: Capability = Capability::ReadTransactions;
+    let c = live_reader(cx, WHAT).await?;
+    let p = provider::require(&c, WHAT)?;
+    let txns = match p {
+        Provider::Rho => json!(
+            rho_client(cx, &c, WHAT)?
+                .transactions(&RhoTransactionQuery {
+                    account_id: text(input.account_id),
+                    posted_after: text(input.posted_after),
+                    posted_before: text(input.posted_before),
+                    initiated_after: text(input.initiated_after),
+                    initiated_before: text(input.initiated_before),
+                    search: text(input.search),
+                    limit: input.limit.unwrap_or(100),
+                })
+                .await?
+        ),
+        Provider::Mercury | Provider::Ramp | Provider::Nacha => return Err(p.unsupported(WHAT)),
+    };
+    Ok(json!({ "provider": p.as_str(), "transactions": txns }))
 }
 
 #[derive(Deserialize)]
@@ -673,41 +720,54 @@ pub struct Recipients {
 }
 
 pub async fn recipients(cx: &mut Cx<'_>, input: Recipients) -> Result<Value, CommandError> {
+    const WHAT: Capability = Capability::ListPayees;
     let c = live(cx).await?;
-    if c.provider == "nacha" {
+    match provider::require(&c, WHAT)? {
+        Provider::Mercury => mercury_recipients(cx, &c, input).await,
+        Provider::Ramp => ramp_recipients(cx, &c, input).await,
+        p @ (Provider::Rho | Provider::Nacha) => Err(p.unsupported(WHAT)),
+    }
+}
+
+async fn ramp_recipients(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    input: Recipients,
+) -> Result<Value, CommandError> {
+    let client = super::ramp::client(cx, c).await?;
+    if let Some(id) = input.recipient_id {
+        let destinations = super::ramp::destinations(cx, c, id).await?;
+        return Ok(json!({"provider":"ramp","connection_id":c.id,"destinations":destinations}));
+    }
+    let search = text(input.search);
+    if search.as_ref().is_some_and(|s| s.len() > 120) {
         return Err(CommandError::Invalid(
-            "NACHA connections do not list recipients from a bank API; add ACH bank details with nacha.recipient_create".into(),
+            "Search is limited to 120 characters".into(),
         ));
     }
-    if c.provider == "ramp" {
-        let client = super::ramp::client(cx, &c).await?;
-        if let Some(id) = input.recipient_id {
-            let destinations = super::ramp::destinations(cx, &c, id).await?;
-            return Ok(json!({"provider":"ramp","connection_id":c.id,"destinations":destinations}));
-        }
-        let search = text(input.search);
-        if search.as_ref().is_some_and(|s| s.len() > 120) {
-            return Err(CommandError::Invalid(
-                "Search is limited to 120 characters".into(),
-            ));
-        }
-        let all = match &search {
-            Some(name) => client.search_vendors(name).await?,
-            None => client.vendors().await?,
-        };
-        let needle = search.map(|s| s.to_lowercase());
-        let vendors: Vec<_> = all
-            .into_iter()
-            .filter(|v| {
-                v.is_active
-                    && needle
-                        .as_ref()
-                        .is_none_or(|n| v.name.to_lowercase().contains(n))
-            })
-            .collect();
-        return Ok(json!({"provider":"ramp","connection_id":c.id,"vendors":vendors}));
-    }
-    let all = mercury(cx, &c)?.recipients().await?;
+    let all = match &search {
+        Some(name) => client.search_vendors(name).await?,
+        None => client.vendors().await?,
+    };
+    let needle = search.map(|s| s.to_lowercase());
+    let vendors: Vec<_> = all
+        .into_iter()
+        .filter(|v| {
+            v.is_active
+                && needle
+                    .as_ref()
+                    .is_none_or(|n| v.name.to_lowercase().contains(n))
+        })
+        .collect();
+    Ok(json!({"provider":"ramp","connection_id":c.id,"vendors":vendors}))
+}
+
+async fn mercury_recipients(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    input: Recipients,
+) -> Result<Value, CommandError> {
+    let all = mercury(cx, c, Capability::ListPayees)?.recipients().await?;
     let needle = text(input.search).map(|s| s.to_lowercase());
     let found: Vec<_> = all
         .into_iter()
@@ -790,61 +850,76 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
     let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
+    const WHAT: Capability = Capability::ListPayees;
     let c = live(cx).await?;
-    if c.provider == "nacha" {
+    match provider::require(&c, WHAT)? {
+        Provider::Mercury => propose_mercury_payee(cx, &c, &vendor, method, input).await,
+        Provider::Ramp => propose_ramp_payee(cx, &c, &vendor, input).await,
+        p @ (Provider::Rho | Provider::Nacha) => Err(p.unsupported(WHAT)),
+    }
+}
+
+async fn propose_ramp_payee(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    vendor: &store::Vendor,
+    input: ProposePayee,
+) -> Result<Value, CommandError> {
+    if input.method != "ach" || input.connection_id != Some(c.id) {
         return Err(CommandError::Invalid(
-            "Add NACHA bank details with nacha.recipient_create instead of vendor.propose_payee"
-                .into(),
+            "Choose an ACH account on the current Ramp connection".into(),
         ));
     }
-    if c.provider == "ramp" {
-        if input.method != "ach" || input.connection_id != Some(c.id) {
-            return Err(CommandError::Invalid(
-                "Choose an ACH account on the current Ramp connection".into(),
-            ));
-        }
-        let instrument = input
-            .instrument_id
-            .ok_or_else(|| CommandError::Invalid("Ramp needs an explicit instrument_id".into()))?;
-        let recipient = Uuid::parse_str(&input.recipient_id)
-            .map_err(|_| CommandError::Invalid("Ramp recipient_id must be a UUID".into()))?;
-        let details = super::ramp::destination(cx, &c, recipient, instrument).await?;
-        if details["fingerprint"].as_str() != input.instrument_fingerprint.as_deref() {
-            return Err(CommandError::Conflict(
-                "Ramp destination changed; choose the account again".into(),
-            ));
-        }
-        let fingerprint = details["fingerprint"].as_str().unwrap();
-        let p = store::insert_payee_proposal(
-            &mut cx.tx,
-            cx.org,
-            &NewPayee {
-                vendor_id: vendor.id,
-                connection_id: c.id,
-                recipient_id: &recipient.to_string(),
-                recipient_name: details["recipient_name"].as_str().unwrap(),
-                method: "ach",
-                destination: details["destination"].as_str().unwrap(),
-                reason: text(input.reason).as_deref(),
-                proposed_by: &cx.actor.name,
-                originated_by: None,
-                created_at: cx.now,
-            },
-        )
-        .await?;
-        let p = store::ramp::set_instrument(&mut cx.tx, p.id, instrument, fingerprint).await?;
-        let accepters = payee_accepters(cx).await?;
-        let view = payee_view(cx, &p, &accepters);
-        cx.emit(
-            "vendor.payee_proposed",
-            vendor.id,
-            json!({"vendor_id":vendor.id,"proposal_id":p.id,"provider":"ramp","origin":p.origin(),"details":details}),
-        )
-        .await?;
-        return Ok(
-            json!({"proposal":view,"next":"A person verifies the destination and accepts it with vendor.accept_payee. Ramp payments remain disabled."}),
-        );
+    let instrument = input
+        .instrument_id
+        .ok_or_else(|| CommandError::Invalid("Ramp needs an explicit instrument_id".into()))?;
+    let recipient = Uuid::parse_str(&input.recipient_id)
+        .map_err(|_| CommandError::Invalid("Ramp recipient_id must be a UUID".into()))?;
+    let details = super::ramp::destination(cx, c, recipient, instrument).await?;
+    if details["fingerprint"].as_str() != input.instrument_fingerprint.as_deref() {
+        return Err(CommandError::Conflict(
+            "Ramp destination changed; choose the account again".into(),
+        ));
     }
+    let fingerprint = details["fingerprint"].as_str().unwrap();
+    let p = store::insert_payee_proposal(
+        &mut cx.tx,
+        cx.org,
+        &NewPayee {
+            vendor_id: vendor.id,
+            connection_id: c.id,
+            recipient_id: &recipient.to_string(),
+            recipient_name: details["recipient_name"].as_str().unwrap(),
+            method: "ach",
+            destination: details["destination"].as_str().unwrap(),
+            reason: text(input.reason).as_deref(),
+            proposed_by: &cx.actor.name,
+            originated_by: None,
+            created_at: cx.now,
+        },
+    )
+    .await?;
+    let p = store::ramp::set_instrument(&mut cx.tx, p.id, instrument, fingerprint).await?;
+    let accepters = payee_accepters(cx).await?;
+    let view = payee_view(cx, &p, &accepters);
+    cx.emit(
+        "vendor.payee_proposed",
+        vendor.id,
+        json!({"vendor_id":vendor.id,"proposal_id":p.id,"provider":"ramp","origin":p.origin(),"details":details}),
+    )
+    .await?;
+    Ok(
+        json!({"proposal":view,"next":"A person verifies the destination and accepts it with vendor.accept_payee. Ramp payments remain disabled."}),
+    )
+}
+
+async fn propose_mercury_payee(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    vendor: &store::Vendor,
+    method: Method,
+    input: ProposePayee,
+) -> Result<Value, CommandError> {
     if input.instrument_id.is_some()
         || input.instrument_fingerprint.is_some()
         || input.connection_id.is_some_and(|id| id != c.id)
@@ -853,7 +928,7 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
             "These mapping details do not match the current bank".into(),
         ));
     }
-    let recipient = mercury(cx, &c)?
+    let recipient = mercury(cx, c, Capability::ListPayees)?
         .recipient_by_id(input.recipient_id.trim())
         .await?
         .ok_or(CommandError::NotFound("recipient in the bank"))?;
@@ -1007,13 +1082,12 @@ pub async fn create_recipient(
             "the address needs a street, city, state, ZIP and country".into(),
         ));
     }
+    const WHAT: Capability = Capability::CreatePayees;
     let c = live(cx).await?;
-    if c.provider != "mercury" {
-        return Err(CommandError::Invalid(
-            "creating recipients requires Mercury".into(),
-        ));
-    }
-    let client = mercury(cx, &c)?;
+    let client = match provider::require(&c, WHAT)? {
+        Provider::Mercury => mercury(cx, &c, WHAT)?,
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => return Err(p.unsupported(WHAT)),
+    };
     let destination = if method == Method::Check {
         format!("check to {}, {}", a.city.trim(), a.region.trim())
     } else {
@@ -1125,15 +1199,24 @@ pub async fn decide_payee(
                 "this was proposed for a bank connection that has since been replaced; propose it again".into(),
             ));
         }
-        if let Some(c) = live.filter(|c| c.provider == "ramp") {
-            let instrument = p.instrument_id.ok_or_else(|| {
-                CommandError::Conflict("Propose a specific Ramp account again".into())
-            })?;
-            let vendor = Uuid::parse_str(&p.recipient_id)
-                .map_err(|_| CommandError::Conflict("Invalid Ramp vendor mapping".into()))?;
-            let details = super::ramp::destination(cx, &c, vendor, instrument).await?;
-            if details["fingerprint"].as_str() != p.instrument_fingerprint.as_deref() {
-                return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
+        // Banks whose payee is a destination Payvy fingerprinted read it
+        // again: a change since the proposal needs a new one.
+        // (`live` is the proposal's connection, checked just above.)
+        if let Some(c) = live {
+            match Provider::of(&c)? {
+                Provider::Ramp => {
+                    let instrument = p.instrument_id.ok_or_else(|| {
+                        CommandError::Conflict("Propose a specific Ramp account again".into())
+                    })?;
+                    let vendor = Uuid::parse_str(&p.recipient_id).map_err(|_| {
+                        CommandError::Conflict("Invalid Ramp vendor mapping".into())
+                    })?;
+                    let details = super::ramp::destination(cx, &c, vendor, instrument).await?;
+                    if details["fingerprint"].as_str() != p.instrument_fingerprint.as_deref() {
+                        return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
+                    }
+                }
+                Provider::Mercury | Provider::Nacha | Provider::Rho => {}
             }
         }
     }

@@ -4,6 +4,37 @@ Payvy never holds or moves money. When a person releases a bill, Payvy asks **yo
 it, then watches the bank until the payment has gone. Mercury is the first bank; Ramp, Brex, Wise
 and Airwallex fit the same shape (`payvy-pay`).
 
+## Providers
+
+Each bank connection is one provider (`commands/provider.rs`): `Provider` is built from the
+`bank_connections` row, and `Provider::can` is the one table of what Payvy does through it.
+
+| Capability | Commands | Mercury | Rho | Ramp (setup) | NACHA |
+|---|---|---|---|---|---|
+| Read accounts | `bank.accounts` | | ✓ | | |
+| Read transactions | `bank.transactions` | | ✓ | | |
+| List payees | `bank.recipients`, `vendor.propose_payee` | ✓ | | ✓ | |
+| Create payees | `vendor.create_recipient` | ✓ | | | |
+| Invite payees | `vendor.invite_payee`, `vendor.refresh_payee_invite` | ✓ | | | |
+| Pay | `bill.release`, `bill.release_together`, `bill.auto_pay` | ✓ | | | |
+| Payment status | `payment.refresh`, `payment.recheck`, the payment checker | ✓ | | | |
+| Webhooks | registered on `bank.connect` | ✓ | | | |
+| Cards | `vendor.link_card`, `vendor.issue_card`, `card.*` | ✓ | | | |
+| Replace token | `bank.replace_token` | ✓ | | | |
+| Export files | `nacha.*` | | | | ✓ |
+
+A command asks the connection for the capability it needs (`provider::require`). A bank without
+it gets the same error from that one place: "<what> is not supported by <bank>.", followed by
+what to do instead where there is something (pay elsewhere, export a NACHA batch, add NACHA bank
+details). Setting up payees answers `invalid`, everything else `conflict`. Rho is read-only
+(`Provider::read_only`): it sits beside the paying bank and never replaces it.
+
+Where a command does something different per bank, it matches on `Provider` naming every variant,
+never `_`. Adding a bank (Airwallex is next) is therefore: a variant in `Provider` with its name,
+its row in `can`, a `bank_connections.provider` value in a migration, and its client calls in
+`payvy-pay`; the compiler then lists every match that has to answer for it (connect, payees,
+pay, status), and nothing else changes.
+
 ## NACHA batch ACH file export (any US commercial bank)
 
 Companies that pay bills by uploading NACHA `.ach` files to their commercial bank portal (Chase,

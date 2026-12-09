@@ -288,11 +288,7 @@ pub async fn recipient_create(
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     let c = bank::live(cx).await?;
-    if c.provider != "nacha" {
-        return Err(CommandError::Conflict(
-            "adding NACHA bank details requires an active NACHA connection".into(),
-        ));
-    }
+    super::provider::require(&c, super::provider::Capability::ExportFiles)?;
     let orig = store::nacha::get_originator(&mut cx.tx, c.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("NACHA connection {} missing originator row", c.id))?;
@@ -485,11 +481,7 @@ pub async fn batch_create(cx: &mut Cx<'_>, input: BatchCreate) -> Result<Value, 
     }
 
     let c = bank::live(cx).await?;
-    if c.provider != "nacha" {
-        return Err(CommandError::Conflict(
-            "exporting a NACHA batch requires an active NACHA connection".into(),
-        ));
-    }
+    super::provider::require(&c, super::provider::Capability::ExportFiles)?;
     let orig = store::nacha::get_originator(&mut cx.tx, c.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("NACHA connection {} missing originator row", c.id))?;

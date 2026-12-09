@@ -1,4 +1,5 @@
 //! Command-owned Ramp setup. There is deliberately no payment-write transport.
+use super::provider::Provider;
 use super::{CommandError, Cx};
 use chrono::{DateTime, Duration, Utc};
 use payvy_pay::ramp::{self as api, Ramp, Tokens};
@@ -333,7 +334,7 @@ pub(super) async fn client(
     cx: &mut Cx<'_>,
     c: &store::BankConnection,
 ) -> Result<Ramp, CommandError> {
-    if c.provider != "ramp" {
+    if Provider::of(c)? != Provider::Ramp {
         return Err(conflict("This is not a Ramp connection"));
     }
     let (app, _) = db::details(&mut cx.tx, c.id)
