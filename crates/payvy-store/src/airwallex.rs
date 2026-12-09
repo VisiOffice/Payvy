@@ -24,6 +24,17 @@ pub struct Details {
     pub unknown_status: Option<String>,
     pub unknown_status_at: Option<DateTime<Utc>>,
     pub checked_at: DateTime<Utc>,
+    /// The sealed Airwallex webhook endpoint secret, when a person set one.
+    #[serde(skip)]
+    pub webhook_secret_sealed: Option<Vec<u8>>,
+    /// When the last verified webhook event arrived, if any.
+    pub webhook_last_event_at: Option<DateTime<Utc>>,
+}
+
+macro_rules! details_cols {
+    () => {
+        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at, webhook_secret_sealed, webhook_last_event_at"
+    };
 }
 
 /// What a key can read, as connecting or replacing it found.
@@ -45,7 +56,7 @@ pub async fn insert(
     let row = sqlx::query_as::<_, Details>(concat!(
         "INSERT INTO airwallex_connections (connection_id, org_id, login_as, can_balances, can_transactions, can_beneficiaries, checked_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
-        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at"
+        details_cols!()
     ))
     .bind(connection)
     .bind(org)
@@ -56,13 +67,21 @@ pub async fn insert(
     .bind(at)
     .fetch_one(&mut **tx)
     .await?;
+    sqlx::query(
+        "INSERT INTO airwallex_webhook_routes (connection_id, org_id) VALUES ($1, $2)
+         ON CONFLICT (connection_id) DO NOTHING",
+    )
+    .bind(connection)
+    .bind(org)
+    .execute(&mut **tx)
+    .await?;
     Ok(row)
 }
 
 pub async fn get(tx: &mut Tx, connection: Uuid) -> anyhow::Result<Option<Details>> {
     Ok(sqlx::query_as::<_, Details>(concat!(
         "SELECT ",
-        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at",
+        details_cols!(),
         " FROM airwallex_connections WHERE connection_id = $1"
     ))
     .bind(connection)
@@ -229,4 +248,117 @@ pub async fn set_payee_fingerprint(
     .fetch_one(&mut **tx)
     .await?;
     Ok(super::payee(&r))
+}
+
+/// Seals a new webhook endpoint secret on the connection. Clearing the
+/// last-event time is left to the caller: a replaced secret starts fresh.
+pub async fn set_webhook_secret(
+    tx: &mut Tx,
+    org: Uuid,
+    connection: Uuid,
+    sealed: &[u8],
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE airwallex_connections SET webhook_secret_sealed = $2, webhook_last_event_at = NULL WHERE connection_id = $1",
+    )
+    .bind(connection)
+    .bind(sealed)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO airwallex_webhook_routes (connection_id, org_id) VALUES ($1, $2)
+         ON CONFLICT (connection_id) DO NOTHING",
+    )
+    .bind(connection)
+    .bind(org)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Records a verified webhook event once. `true` when this delivery is
+/// the first for its event id (and stamps the connection's last-event
+/// time); repeats change nothing.
+pub async fn record_webhook_event(
+    tx: &mut Tx,
+    org: Uuid,
+    connection: Uuid,
+    event_id: &str,
+    name: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO airwallex_webhook_events (connection_id, org_id, event_id, name, received_at)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (connection_id, event_id) DO NOTHING",
+    )
+    .bind(connection)
+    .bind(org)
+    .bind(event_id)
+    .bind(name)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        sqlx::query(
+            "UPDATE airwallex_connections SET webhook_last_event_at = $2 WHERE connection_id = $1",
+        )
+        .bind(connection)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(inserted == 1)
+}
+
+/// How many distinct verified events this connection has recorded.
+pub async fn webhook_event_count(tx: &mut Tx, connection: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM airwallex_webhook_events WHERE connection_id = $1",
+    )
+    .bind(connection)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Payments a transfer event may be about: the one whose Airwallex
+/// transfer id matches, or whose attempt (`request_id`, stored on the
+/// payment and also its idempotency key before the first answer is
+/// recorded) matches when the transfer id is not recorded yet.
+pub async fn payments_for_transfer(
+    tx: &mut Tx,
+    connection: Uuid,
+    transfer_id: Option<&str>,
+    request_id: Option<&str>,
+) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query(
+        "SELECT id FROM payments WHERE connection_id = $1 AND nacha_batch_id IS NULL
+           AND (($2::text IS NOT NULL AND transaction_id = $2)
+                OR ($3::text IS NOT NULL AND (request_id = $3 OR idempotency_key = $3)))
+         ORDER BY created_at",
+    )
+    .bind(connection)
+    .bind(transfer_id)
+    .bind(request_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(|r| r.get("id")).collect())
+}
+
+impl Store {
+    /// The company a webhook connection belongs to, for the unauthenticated
+    /// `/webhooks/airwallex/{connection}` route. The routing table holds
+    /// only ids; everything after this runs in an org-scoped transaction.
+    pub async fn airwallex_org_for_connection(
+        &self,
+        connection: Uuid,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let org: Option<Uuid> = sqlx::query_scalar(
+            "SELECT org_id FROM airwallex_webhook_routes WHERE connection_id = $1",
+        )
+        .bind(connection)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(org)
+    }
 }

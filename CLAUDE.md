@@ -304,6 +304,17 @@ Conventions follow Visirent (`~/Code/visirent`).
   (it forgets keys after 7 days); a found transfer or a `request_id_duplicate` is adopted only when
   beneficiary, amount and currencies match, and after 24h Payvy only looks transfers up, never
   creates. Client ID and key are sealed together; tests use a fake (`tests/airwallex.rs`).
+- **Airwallex webhooks are nudges, not truth** (`airwallex_webhook.rs`, migration 0075):
+  `POST /webhooks/airwallex/{connection}` verifies every delivery with
+  `payvy_pay::airwallex::verify_webhook` (5-minute tolerance, constant-time compare)
+  against the endpoint secret a person pasted (`bank.airwallex_webhook_secret`, person-only,
+  sealed like the key, never in a result, event, error or log). Bad signature, old timestamp
+  and unknown connection get the same refusal and change nothing. Verified event ids are
+  stored once (`airwallex_webhook_events`), so repeats and out-of-order deliveries are
+  harmless; a `payout.transfer.*` event only runs `payment.refresh` as agent `bank` for the
+  payment whose `transaction_id` or `request_id` matches, and an unknown transfer is accepted
+  and ignored. `bank.get` shows only when the last verified event arrived. Polling remains
+  and stays correct without webhooks.
 - **Ramp is setup-only** (`mode: setup`): no payment submission or auto-pay. Its
   independent checker runs `bank.maintain` for an already-authorized grant.
   Renewals serialize per grant, then recheck under the bank lock after HTTP. Never

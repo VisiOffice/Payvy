@@ -1829,6 +1829,13 @@ export interface BankReplaceTokenInput {
   mode?: "request" | "direct";
 }
 
+export interface BankAirwallexWebhookSecretInput {
+  /**
+   * The webhook endpoint secret from Airwallex
+   */
+  secret: string;
+}
+
 export interface BankGetInput {}
 
 export interface BankDisconnectInput {
@@ -3585,6 +3592,7 @@ export interface CommandInputs {
   "bank.renew": BankRenewInput;
   "bank.connect": BankConnectInput;
   "bank.replace_token": BankReplaceTokenInput;
+  "bank.airwallex_webhook_secret": BankAirwallexWebhookSecretInput;
   "bank.get": BankGetInput;
   "bank.disconnect": BankDisconnectInput;
   "bank.accounts": BankAccountsInput;
@@ -3866,6 +3874,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "bank.renew": { tier: "routine", personOnly: true, summary: "Check a live Ramp connection and renew access when needed. A person can resume checks paused after repeated temporary failures, once cooldown permits. Rejected grants require reconnecting. Preview sends nothing." },
   "bank.connect": { tier: "routine", personOnly: true, summary: "Connect a bank. Mercury pays bills via API token (mode request or direct). Airwallex pays bills from the company's USD wallet via client_id and api_key (scopes: Balances Read, Financial Transactions Read, Beneficiaries Read, Transfers Write), and also answers bank.accounts and bank.transactions. Rho is read-only via API token and never replaces the paying bank. NACHA (provider: nacha) configures batch ACH file export for any US commercial bank (requires PAYVY_NACHA_KEY; no API token)." },
   "bank.replace_token": { tier: "confirmed", personOnly: true, summary: "Replace the live Mercury connection's API token (token) or Airwallex connection's key (client_id and api_key) with a new one, on the same connection: accepted payees and cards on file keep applying, and Mercury's webhook is re-registered. The new token must reach the same account the connection pays from; for a different account use bank.connect. Preview reads the accounts with the new token and changes nothing; commit with the returned token." },
+  "bank.airwallex_webhook_secret": { tier: "routine", personOnly: true, summary: "Set (or replace) the Airwallex webhook endpoint secret on the live Airwallex connection, from Airwallex's Developer > Webhooks page for the URL Settings > Bank shows. The secret is sealed and never shown again; bank.get reports only when the last verified event arrived. Setting the same secret again is an error." },
   "bank.get": { tier: "read", personOnly: false, summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address)." },
   "bank.disconnect": { tier: "routine", personOnly: true, summary: "Disconnect a bank (the paying one by default, or provider rho for the read-only one). No new payments are sent through a disconnected paying bank; ones already sent are still tracked." },
   "bank.accounts": { tier: "read", personOnly: false, summary: "Accounts with balances in cents: the paying Airwallex connection's wallets (one per currency), or else the read-only Rho connection's accounts. Empty object input; refuses when neither is live." },

@@ -325,8 +325,63 @@ fn abilities_view(d: &store::airwallex::Details) -> Value {
 pub(super) async fn view(cx: &mut Cx<'_>, c: &BankConnection) -> Result<Value, CommandError> {
     Ok(store::airwallex::get(&mut cx.tx, c.id)
         .await?
-        .map(|d| abilities_view(&d))
+        .map(|d| {
+            let mut v = abilities_view(&d);
+            v["webhook_status"] = json!({
+                "configured": d.webhook_secret_sealed.is_some(),
+                "last_event_at": d.webhook_last_event_at,
+            });
+            v
+        })
         .unwrap_or(Value::Null))
+}
+
+/// The label the webhook endpoint secret is sealed under.
+fn webhook_sealed_as(connection: Uuid) -> String {
+    crate::airwallex_webhook::sealed_as(connection)
+}
+
+/// Seals the webhook endpoint secret a person pasted from Airwallex's
+/// Developer > Webhooks page. The secret never reaches a result, event,
+/// error or log; setting the same one again changes nothing and errors.
+pub(super) async fn set_webhook_secret(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+    secret: Option<&str>,
+) -> Result<Value, CommandError> {
+    let secret = secret.map(str::trim).unwrap_or("");
+    if secret.is_empty() {
+        return Err(CommandError::Invalid(
+            "secret can't be empty (Airwallex: Developer > Webhooks, the endpoint's secret)".into(),
+        ));
+    }
+    let bank = cx.bank()?;
+    let details = store::airwallex::get(&mut cx.tx, c.id)
+        .await?
+        .ok_or(CommandError::NotFound("Airwallex connection"))?;
+    if let Some(sealed) = &details.webhook_secret_sealed
+        && bank
+            .sealer
+            .open(cx.org, &webhook_sealed_as(c.id), sealed)
+            .is_ok_and(|current| current == secret)
+    {
+        return Err(CommandError::Conflict(
+            "that webhook secret is already set on this connection".into(),
+        ));
+    }
+    let sealed = bank.sealer.seal(cx.org, &webhook_sealed_as(c.id), secret)?;
+    store::airwallex::set_webhook_secret(&mut cx.tx, cx.org, c.id, &sealed).await?;
+    cx.emit(
+        "bank.airwallex_webhook_secret_set",
+        c.id,
+        json!({ "connection_id": c.id, "set_by": cx.actor.name, "at": cx.now }),
+    )
+    .await?;
+    Ok(json!({
+        "connection_id": c.id,
+        "webhook_status": { "configured": true, "last_event_at": null },
+        "note": "Payvy now accepts signed Airwallex webhooks for this connection. It still checks payments every minute, so a missed event is caught.",
+    }))
 }
 
 pub(super) async fn accounts(cx: &mut Cx<'_>, c: &BankConnection) -> Result<Value, CommandError> {

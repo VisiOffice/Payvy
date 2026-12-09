@@ -545,6 +545,9 @@ where
         "bank.maintain" => Box::pin(ramp_health::maintain(cx, parse(input)?, false)),
         "bank.connect" => Box::pin(bank::connect(cx, parse(input)?)),
         "bank.replace_token" => Box::pin(bank::replace_token(cx, parse(input)?)),
+        "bank.airwallex_webhook_secret" => {
+            Box::pin(bank::airwallex_webhook_secret(cx, parse(input)?))
+        }
         "bank.get" => Box::pin(bank::get(cx)),
         "bank.disconnect" => Box::pin(bank::disconnect(cx, parse(input)?)),
         "bank.recipients" => Box::pin(bank::recipients(cx, parse(input)?)),

@@ -1419,6 +1419,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","properties":{"token":{"type":"string","description":"Mercury: the new API token"},"client_id":{"type":"string","description":"Airwallex: the new key's client ID"},"api_key":{"type":"string","description":"Airwallex: the new API key"},"mode":{"type":"string","enum":["request","direct"],"description":"Mercury: also change how payments are sent; omit to keep the current way"}}}"#,
     },
     CommandSpec {
+        name: "bank.airwallex_webhook_secret",
+        summary: "Set (or replace) the Airwallex webhook endpoint secret on the live Airwallex connection, from Airwallex's Developer > Webhooks page for the URL Settings > Bank shows. The secret is sealed and never shown again; bank.get reports only when the last verified event arrived. Setting the same secret again is an error.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","required":["secret"],"properties":{"secret":{"type":"string","description":"The webhook endpoint secret from Airwallex"}}}"#,
+    },
+    CommandSpec {
         name: "bank.get",
         summary: "The selected bank and all live connections, with capabilities (pay, read_only, setup). Ramp includes connection health, retry time and recovery actions; setup never enables payments. outbound_ips are the addresses to allow on a Mercury token used in direct mode (empty when the server wasn't told its address).",
         tier: RiskTier::Read,

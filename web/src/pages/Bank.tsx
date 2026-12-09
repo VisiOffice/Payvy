@@ -52,6 +52,7 @@ interface AirwallexState {
   };
   approval: 'unknown' | 'on' | 'off';
   unknown_status?: string | null;
+  webhook_status?: { configured: boolean; last_event_at?: string | null };
 }
 
 interface Connection {
@@ -265,7 +266,15 @@ function PayingBank({
                   {c.mode === 'setup' ? 'Disabled — setup only' : MODE[c.mode] ?? c.mode}
                 </MetadataListItem>
                 <MetadataListItem label="Updates">
-                  {c.provider === 'ramp' ? 'Access renews automatically' : c.webhook_id ? 'As they happen' : 'Checked every minute'}
+                  {c.provider === 'ramp'
+                    ? 'Access renews automatically'
+                    : c.provider === 'airwallex'
+                      ? c.airwallex?.webhook_status?.configured
+                        ? 'As they happen, and checked every minute'
+                        : 'Checked every minute'
+                      : c.webhook_id
+                        ? 'As they happen'
+                        : 'Checked every minute'}
                 </MetadataListItem>
                 {c.provider === 'airwallex' && c.airwallex && (
                   <>
@@ -334,6 +343,7 @@ function PayingBank({
             {tokenForm && c.provider === 'airwallex' && (
               <ReplaceAirwallexKey c={c} onDone={() => { setTokenForm(false); onChange(); }} onCancel={() => setTokenForm(false)} />
             )}
+            {c.provider === 'airwallex' && <AirwallexWebhook c={c} onChange={onChange} />}
           </VStack>
         ) : (
           <VStack gap={4}>
@@ -419,6 +429,73 @@ function AllowedAddresses({ ips }: { ips: string[] }) {
           <Button label="Copy" variant="secondary" size="sm" onClick={() => void copy(ip)} />
         </HStack>
       ))}
+    </VStack>
+  );
+}
+
+/** Airwallex webhooks: the URL to register there, and the secret to paste here. */
+function AirwallexWebhook({ c, onChange }: { c: Connection; onChange: () => void }) {
+  const [secret, setSecret] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
+  const status = c.airwallex?.webhook_status;
+  const url = `${window.location.origin}/webhooks/airwallex/${c.id}`;
+
+  async function copyUrl() {
+    try {
+      await navigator.clipboard.writeText(url);
+      toast({ body: 'Copied' });
+    } catch {
+      toast({ body: "Couldn't copy. Select the address and copy it instead.", type: 'error' });
+    }
+  }
+
+  async function save() {
+    setBusy(true);
+    setError(null);
+    try {
+      await run('bank.airwallex_webhook_secret', { secret });
+      setSecret('');
+      toast({ body: 'Webhook secret saved' });
+      onChange();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <VStack gap={2}>
+      <Text weight="semibold">Payment updates as they happen</Text>
+      <Text type="supporting">
+        In Airwallex, open Developer → Webhooks, add this address, and choose the events{' '}
+        <code>payout.transfer.*</code>. Then paste the endpoint secret Airwallex shows for it here. Payvy still
+        checks every minute, so nothing is lost if an event is missed.
+      </Text>
+      <HStack gap={3} vAlign="center" wrap="wrap">
+        <code aria-label="Airwallex webhook address">{url}</code>
+        <Button label="Copy" variant="secondary" size="sm" onClick={() => void copyUrl()} />
+      </HStack>
+      <Text type="supporting">
+        {status?.configured
+          ? status.last_event_at
+            ? `Last verified event arrived ${date(status.last_event_at)}.`
+            : 'Secret saved; no verified event has arrived yet.'
+          : 'No webhook secret saved yet.'}
+      </Text>
+      <Allowed command="bank.airwallex_webhook_secret">
+        <TextInput
+          label={status?.configured ? 'Replace webhook secret' : 'Webhook secret'}
+          type="password"
+          value={secret}
+          onChange={(v) => setSecret(v)}
+          isDisabled={busy}
+        />
+        {error && <Banner status="error" title={error} />}
+        <Button label="Save secret" variant="secondary" isDisabled={busy || !secret.trim()} clickAction={save} />
+      </Allowed>
     </VStack>
   );
 }

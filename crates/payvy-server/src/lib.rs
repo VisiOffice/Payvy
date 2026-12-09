@@ -1,3 +1,4 @@
+pub mod airwallex_webhook;
 pub mod auth;
 pub mod bill_batch_worker;
 pub mod billing;
@@ -534,6 +535,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/webhooks/mercury/{org}/{connection}",
             post(mercury_webhook::webhook),
+        )
+        .route(
+            "/webhooks/airwallex/{connection}",
+            post(airwallex_webhook::webhook),
         )
         .layer(axum::extract::DefaultBodyLimit::max(
             email::MAX_RAW_BYTES + 1024,
