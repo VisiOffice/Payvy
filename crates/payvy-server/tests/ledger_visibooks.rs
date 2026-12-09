@@ -112,6 +112,7 @@ async fn setup(db: TestDb, origin: &str, post_when: &str) -> Fx {
             mercury_sandbox: "http://127.0.0.1:9".into(),
             rho_production: "https://rho.invalid".into(),
             rho_sandbox: "http://127.0.0.1:9".into(),
+            airwallex: payvy_server::AirwallexConfig::default(),
             webhook_base: None,
             outbound_ips: Vec::new(),
         })

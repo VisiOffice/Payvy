@@ -39,6 +39,12 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
         .ok_or(CommandError::NotFound("vendor"))?;
     let c = bank::live(cx).await?;
     provider::require(&c, Capability::InvitePayees)?;
+    if method == Method::FedNow {
+        return Err(CommandError::Invalid(
+            "Mercury doesn't send FedNow; choose ach, check, domestic_wire or real_time_payment"
+                .into(),
+        ));
+    }
     let existing = store::vendor_payee_invites(&mut cx.tx, vendor.id).await?;
     if existing.iter().any(|i| {
         i.connection_id == c.id

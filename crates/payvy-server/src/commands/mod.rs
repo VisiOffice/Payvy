@@ -2,6 +2,7 @@
 //! same validation, risk tiers, events and errors. Handlers live one module
 //! per area; the registry itself is `payvy_domain::commands::COMMANDS`.
 
+mod airwallex;
 mod approval_rules;
 mod auto_pay;
 mod bank;

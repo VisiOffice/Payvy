@@ -42,12 +42,34 @@ pub(super) fn plan_for(
         "bank": c.provider, "from_account": c.account_name, "mode": c.mode,
         "to": p.recipient_name, "destination": p.destination, "method": p.method,
         "amount_cents": payable_cents,
-        "then": if Mode::parse(&c.mode) == Some(Mode::Request) {
-            "waits in Mercury until a Mercury admin approves it"
-        } else {
-            "sent at once"
+        "then": match Provider::of(c) {
+            Ok(Provider::Airwallex) => {
+                "Airwallex sends it, or holds it for approval when the company's Airwallex approval rules apply"
+            }
+            _ if Mode::parse(&c.mode) == Some(Mode::Request) => {
+                "waits in Mercury until a Mercury admin approves it"
+            }
+            _ => "sent at once",
         },
     })
+}
+
+/// Checks a bank payment can go where the payee says, at release preview
+/// and again at commit: Airwallex re-reads the beneficiary and refuses a
+/// changed or missing one (and validates the transfer on preview). What
+/// it found joins the plan. Other banks have nothing to check here.
+pub(super) async fn check_destination(
+    cx: &mut Cx<'_>,
+    c: &store::BankConnection,
+    p: &Payee,
+    payable_cents: payvy_domain::Cents,
+) -> Result<Option<Value>, CommandError> {
+    match Provider::of(c)? {
+        Provider::Airwallex => Ok(Some(
+            super::airwallex::check_release(cx, c, p, payable_cents).await?,
+        )),
+        Provider::Mercury | Provider::Rho | Provider::Ramp | Provider::Nacha => Ok(None),
+    }
 }
 
 /// Who authorized a payment: a person's release, or a workflow's automatic
@@ -305,7 +327,7 @@ pub(super) async fn submit_group(
 }
 
 async fn send_group(
-    cx: &Cx<'_>,
+    cx: &mut Cx<'_>,
     c: &store::BankConnection,
     payee: &Payee,
     group: &store::PaymentGroup,
@@ -317,6 +339,7 @@ async fn send_group(
             let client = bank::mercury(cx, c, WHAT)?;
             send_group_mercury(&client, c, payee, group, bills).await
         }
+        Provider::Airwallex => super::airwallex::send(cx, c, payee, &group_attempt(group)).await,
         p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
     }
 }
@@ -360,6 +383,10 @@ async fn observe_group(
         Provider::Mercury => {
             let client = bank::mercury(cx, c, WHAT)?;
             observe_group_mercury(&client, cx, c, group).await
+        }
+        Provider::Airwallex => {
+            let payee = store::get_payee(&mut cx.tx, group.payee_id).await?;
+            super::airwallex::observe(cx, c, payee.as_ref(), &group_attempt(group)).await
         }
         p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
     }
@@ -574,6 +601,10 @@ async fn observe(
             let client = bank::mercury(cx, c, WHAT)?;
             observe_mercury(&client, cx, c, row, bill).await
         }
+        Provider::Airwallex => {
+            let payee = store::get_payee(&mut cx.tx, row.payee_id).await?;
+            super::airwallex::observe(cx, c, payee.as_ref(), &attempt(row, bill)).await
+        }
         p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
     }
 }
@@ -620,8 +651,36 @@ async fn observe_mercury(
     )
 }
 
+/// One payment as an Airwallex transfer: its attempt key is the
+/// transfer's `request_id`.
+fn attempt<'a>(row: &'a PaymentRow, bill: &Bill) -> super::airwallex::Attempt<'a> {
+    super::airwallex::Attempt {
+        payment: Some(row.id),
+        group: None,
+        key: &row.idempotency_key,
+        amount_cents: row.amount_cents,
+        reference: note(bill),
+        created_at: row.created_at,
+        status: &row.status,
+        transaction_id: row.transaction_id.as_deref(),
+    }
+}
+
+fn group_attempt(group: &store::PaymentGroup) -> super::airwallex::Attempt<'_> {
+    super::airwallex::Attempt {
+        payment: None,
+        group: Some(group.id),
+        key: &group.idempotency_key,
+        amount_cents: group.amount_cents,
+        reference: group_note(group),
+        created_at: group.created_at,
+        status: &group.status,
+        transaction_id: group.transaction_id.as_deref(),
+    }
+}
+
 async fn send(
-    cx: &Cx<'_>,
+    cx: &mut Cx<'_>,
     c: &store::BankConnection,
     payee: &Payee,
     row: &PaymentRow,
@@ -633,6 +692,7 @@ async fn send(
             let client = bank::mercury(cx, c, WHAT)?;
             send_mercury(&client, c, payee, row, bill).await
         }
+        Provider::Airwallex => super::airwallex::send(cx, c, payee, &attempt(row, bill)).await,
         p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => Err(p.unsupported(WHAT)),
     }
 }

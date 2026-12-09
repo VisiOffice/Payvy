@@ -65,6 +65,20 @@ export interface WorkflowProposal {
   current: Workflow | null;
 }
 
+export interface BankNotice {
+  kind: 'airwallex_check' | 'airwallex_unfunded';
+  message: string;
+  payment_id: string;
+  group_id: string | null;
+  bill_id: string;
+  vendor_id: string;
+  invoice_number: string;
+  amount_cents: number;
+  status: string;
+  bank_status: string | null;
+  since: string;
+}
+
 export interface Inbox {
   bills: BillItem[];
   payee_changes: PayeeChange[];
@@ -75,6 +89,8 @@ export interface Inbox {
   funding_withdrawn?: { bill_id: string; vendor_id: string; vendor_name: string; invoice_number: string; amount_cents: number; released_at: string | null; reason: string | null; unfunded_pos: { po_id: string; po_number: string }[] }[];
   /** Exported NACHA batches still unsettled more than 5 days past their effective date. */
   stale_nacha_batches?: import('../pages/NachaBatches').NachaBatchSummary[];
+  /** Airwallex payments to look at in Airwallex: no clear answer for a day, or a wallet that can't fund one. */
+  bank_notices?: BankNotice[];
   /** Requests on a step you review, or approved and waiting for you to complete. */
   requests?: import('../requests/model').RequestSummary[];
   /** Your own requests, sent back to you for changes. */
@@ -87,4 +103,5 @@ export const METHOD: Record<string, string> = {
   check: 'Check',
   domestic_wire: 'Wire',
   real_time_payment: 'Real-time payment',
+  fednow: 'FedNow',
 };

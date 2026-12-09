@@ -1,27 +1,30 @@
 # Paying bills through your bank
 
 Payvy never holds or moves money. When a person releases a bill, Payvy asks **your** bank to pay
-it, then watches the bank until the payment has gone. Mercury is the first bank; Ramp, Brex, Wise
-and Airwallex fit the same shape (`payvy-pay`).
+it, then watches the bank until the payment has gone. Mercury and Airwallex pay through their
+APIs; Ramp, Brex and Wise fit the same shape (`payvy-pay`).
 
 ## Providers
 
 Each bank connection is one provider (`commands/provider.rs`): `Provider` is built from the
 `bank_connections` row, and `Provider::can` is the one table of what Payvy does through it.
 
-| Capability | Commands | Mercury | Rho | Ramp (setup) | NACHA |
-|---|---|---|---|---|---|
-| Read accounts | `bank.accounts` | | ✓ | | |
-| Read transactions | `bank.transactions` | | ✓ | | |
-| List payees | `bank.recipients`, `vendor.propose_payee` | ✓ | | ✓ | |
-| Create payees | `vendor.create_recipient` | ✓ | | | |
-| Invite payees | `vendor.invite_payee`, `vendor.refresh_payee_invite` | ✓ | | | |
-| Pay | `bill.release`, `bill.release_together`, `bill.auto_pay` | ✓ | | | |
-| Payment status | `payment.refresh`, `payment.recheck`, the payment checker | ✓ | | | |
-| Webhooks | registered on `bank.connect` | ✓ | | | |
-| Cards | `vendor.link_card`, `vendor.issue_card`, `card.*` | ✓ | | | |
-| Replace token | `bank.replace_token` | ✓ | | | |
-| Export files | `nacha.*` | | | | ✓ |
+| Capability | Commands | Mercury | Airwallex | Rho | Ramp (setup) | NACHA |
+|---|---|---|---|---|---|---|
+| Read accounts | `bank.accounts` | | ✓ | ✓ | | |
+| Read transactions | `bank.transactions` | | ✓ | ✓ | | |
+| List payees | `bank.recipients`, `vendor.propose_payee` | ✓ | ✓ | | ✓ | |
+| Create payees | `vendor.create_recipient` | ✓ | | | | |
+| Invite payees | `vendor.invite_payee`, `vendor.refresh_payee_invite` | ✓ | | | | |
+| Pay | `bill.release`, `bill.release_together`, `bill.auto_pay` | ✓ | ✓ | | | |
+| Payment status | `payment.refresh`, `payment.recheck`, the payment checker | ✓ | ✓ | | | |
+| Webhooks | registered on `bank.connect` | ✓ | | | | |
+| Cards | `vendor.link_card`, `vendor.issue_card`, `card.*` | ✓ | | | | |
+| Replace token | `bank.replace_token` | ✓ | ✓ | | | |
+| Export files | `nacha.*` | | | | | ✓ |
+
+`bank.accounts` and `bank.transactions` answer from the paying bank when it can read (Airwallex),
+otherwise from a read-only connection beside it (Rho).
 
 A command asks the connection for the capability it needs (`provider::require`). A bank without
 it gets the same error from that one place: "<what> is not supported by <bank>.", followed by
@@ -30,7 +33,7 @@ details). Setting up payees answers `invalid`, everything else `conflict`. Rho i
 (`Provider::read_only`): it sits beside the paying bank and never replaces it.
 
 Where a command does something different per bank, it matches on `Provider` naming every variant,
-never `_`. Adding a bank (Airwallex is next) is therefore: a variant in `Provider` with its name,
+never `_`. Adding a bank is therefore: a variant in `Provider` with its name,
 its row in `can`, a `bank_connections.provider` value in a migration, and its client calls in
 `payvy-pay`; the compiler then lists every match that has to answer for it (connect, payees,
 pay, status), and nothing else changes.
@@ -230,8 +233,8 @@ Mercury's [invite endpoint](https://docs.mercury.com/reference/createrecipientin
 and [invite status endpoint](https://docs.mercury.com/reference/getrecipientinvite)
 define this flow (checked 2026-11-10). Tests use a local fake bank, never a live
 account. A debug server can point **only sandbox** connections at an HTTP
-loopback fake with `PAYVY_MERCURY_SANDBOX_URL` (and Rho with `PAYVY_RHO_SANDBOX_URL`);
-a release build refuses to start with either set.
+loopback fake with `PAYVY_MERCURY_SANDBOX_URL` (Rho with `PAYVY_RHO_SANDBOX_URL`, Airwallex with `PAYVY_AIRWALLEX_SANDBOX_URL`);
+a release build refuses to start with any of them set.
 
 ## Entering a vendor's bank details
 
@@ -502,6 +505,104 @@ reads fail with a clear "Rho refused this token" and a person reconnects.
 Stored transaction sync and matching bank transactions to bills are not
 built yet — reads are live from Rho each time.
 
+## Airwallex
+
+Airwallex pays bills from the company's own USD wallet by ACH, Fedwire, FedNow or paper check.
+Payvy never holds the money; it creates a transfer through Airwallex's API and watches it.
+
+### Connecting
+
+1. In Airwallex: Settings → Developer → API keys → create a restricted key with
+   **Balances: Read**, **Financial Transactions: Read**, **Beneficiaries: Read** and
+   **Transfers: Write** (Beneficiaries: Write is optional; Payvy only reads beneficiaries). If
+   you give the key an IP allowlist, add the address Settings → Bank shows (`PAYVY_OUTBOUND_IP`).
+2. A person connects it (`bank.connect` is person-only):
+   `bank.connect { "provider": "airwallex", "client_id": "…", "api_key": "…",
+   "environment": "production" | "sandbox", "account_id": "…" }`. `account_id` is only for a key
+   that reaches several accounts: Payvy acts as that account (`x-login-as`).
+3. Payvy logs in and reads the balances (refused with the list of scopes if that fails), then
+   probes financial transactions and beneficiaries and records what the key can do on the
+   connection (`airwallex_connections`). Creating a transfer can't be probed without making one,
+   so it is `unknown` until Airwallex first answers a transfer; once Airwallex refuses one for
+   permissions it is `refused`, and every release says to replace the key with one that has
+   Transfers Write. `bank.get` shows the abilities and the approval mode.
+4. The client ID and key are sealed together under `PAYVY_SECRETS_KEY`, bound to the org and
+   connection, like Mercury's token. They never appear in a result, event, error or log; Payvy
+   keeps Airwallex's 30-minute bearer token in memory only, one login per connection.
+5. `bank.replace_token { "client_id": "…", "api_key": "…" }` swaps the key on the same
+   connection: payees stay, the read abilities are probed again, and transfers go back to
+   `unknown`.
+
+`PAYVY_AIRWALLEX_SANDBOX_URL` points sandbox connections at a local fake (debug builds only, an
+`http://127.0.0.1` address; a release build refuses to start with it set), as
+`PAYVY_MERCURY_SANDBOX_URL` does for Mercury.
+
+### Who gets paid: beneficiaries
+
+A payee is a beneficiary saved in Airwallex. The rail belongs to the beneficiary
+(`local_clearing_system`), not to the transfer, so paying by a rail means choosing a
+beneficiary that has it:
+
+| Payvy method | Airwallex rail |
+|---|---|
+| `ach` | ACH (or next-day ACH) |
+| `domestic_wire` | Fedwire |
+| `fednow` | FedNow |
+| `check` | Paper check |
+| `real_time_payment` | refused: Airwallex sends FedNow, not RTP |
+
+`fednow` is its own method (the Federal Reserve's rail), never a relabelled RTP. Mercury refuses
+it; Airwallex refuses `real_time_payment`. FedNow sends at most $500,000 a payment.
+
+`bank.recipients` lists the beneficiaries with a display (`USD ACH ••6789`) and a fingerprint,
+never an account number; only USD beneficiaries can be paid. `vendor.propose_payee` takes a
+beneficiary id and a method the beneficiary has, and records the beneficiary's fingerprint (its
+country, currency, rail, routing and account, not its name) on the proposal
+(`vendor_payees.destination_fingerprint`). `vendor.accept_payee` reads the beneficiary again and
+refuses if it changed since the proposal. Payvy never creates or invites beneficiaries: add them
+in Airwallex.
+
+### Paying
+
+Release, release-together and auto-pay use the same durable payment rows as Mercury:
+
+- At **preview**, Payvy re-reads the beneficiary: missing, or a fingerprint that differs from the
+  one accepted, refuses the release until a person proposes and accepts the payee again. It then
+  asks Airwallex to validate the transfer (creating nothing) and shows the fee.
+- At **commit**, it re-reads the beneficiary again and creates the transfer with the payment's
+  attempt key as `request_id`, from USD to USD, to the beneficiary.
+- Before **every** create, Payvy first looks the `request_id` up in Airwallex (its last 30 days)
+  and adopts what it finds instead of posting. The key is deterministic and Airwallex refuses a
+  repeated `request_id` for only 7 days, so without the lookup a lost database write followed by
+  a later release could send the same key after Airwallex forgot it, and pay twice. A lookup
+  that fails sends nothing.
+- An unclear answer (timeout, 5xx, 429) leaves the payment `submitting`. The next check finds the
+  transfer under the same `request_id` (or Airwallex answers `request_id_duplicate`), and Payvy
+  adopts it **only** when its beneficiary, amount and currencies match (the wallet is the
+  login). Anything else is left `submitting` for a person, under Waiting on you.
+- A day after the first attempt Payvy never creates the transfer again: it only looks it up by
+  `request_id`, and Waiting on you says "Check Airwallex for this payment" until it turns up.
+
+### Statuses
+
+| Airwallex | Payvy |
+|---|---|
+| `IN_APPROVAL` | `awaiting_bank_approval` (the approval mode becomes "on") |
+| `APPROVAL_REJECTED`, `APPROVAL_BLOCKED` | `rejected`: the bill waits for release again |
+| `APPROVAL_RECALLED`, `CANCELLED` | `cancelled` |
+| `SCHEDULED`, `PROCESSING`, `SENT` | `pending` |
+| `OVERDUE` | `pending`, plus "Airwallex can't fund this payment" under Waiting on you |
+| `PAID` | `sent`: the bill is paid |
+| `FAILED` | `failed`; after `PAID`, `returned` and the bill opens again (watched 14 days) |
+| anything else | nothing changes; the status is shown on the connection in `bank.get` |
+
+The approval mode (`on`, `off`, `unknown`) is what the latest created transfer showed: a
+transfer that starts `IN_APPROVAL` means the company's Airwallex sends API transfers through its
+approval rules.
+
+Not yet: webhooks (the payment checker asks every minute), paying several currencies, and
+FedNow's per-state restrictions.
+
 ## Vendors that charge a card on file
 
 A vendor that keeps one of the company's cards charges it itself, so
@@ -511,6 +612,7 @@ a bill paid when one plainly pays it. See [cards.md](cards.md).
 ## Not yet
 
 - Bills in other currencies, and Wise and Airwallex for international payments.
+- Airwallex webhooks (transfers are checked every minute).
 - Ramp and Brex.
 - Paying through Rho (its current API doesn't offer it to us), and stored
   Rho transaction sync for reconciliation matching.

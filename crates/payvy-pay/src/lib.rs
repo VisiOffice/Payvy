@@ -15,8 +15,8 @@
 //!
 //! Ramp's read and OAuth client is in [`ramp`]. Payment submission is not
 //! enabled until its beta contract and durable submission path are verified.
-//! The Airwallex client exists in [`airwallex`] and is not wired into
-//! the server yet. Brex and Wise are planned.
+//! Airwallex ([`airwallex`]) pays from the company's own USD wallet
+//! (ACH, Fedwire, FedNow, paper check). Brex and Wise are planned.
 //!
 //! Rho is the exception that proves the capability split: its API only
 //! reads accounts and transactions, so its client below has no pay method
@@ -38,6 +38,11 @@ pub enum Method {
     Check,
     DomesticWire,
     RealTimePayment,
+    /// The Federal Reserve's instant rail. Its own method, never a
+    /// relabelled `real_time_payment` (RTP is The Clearing House's).
+    /// Airwallex sends it; Mercury doesn't.
+    #[serde(rename = "fednow")]
+    FedNow,
 }
 
 impl Method {
@@ -51,6 +56,31 @@ impl Method {
             Method::Check => "check",
             Method::DomesticWire => "domestic_wire",
             Method::RealTimePayment => "real_time_payment",
+            Method::FedNow => "fednow",
+        }
+    }
+
+    /// The Airwallex rail a payee of this method is paid by, or `None` for
+    /// a method Airwallex doesn't send (RTP). A rail belongs to the saved
+    /// beneficiary: paying by it means choosing a beneficiary that has it.
+    pub fn airwallex_rail(self) -> Option<airwallex::AirwallexRail> {
+        match self {
+            Method::Ach => Some(airwallex::AirwallexRail::Ach),
+            Method::DomesticWire => Some(airwallex::AirwallexRail::Fedwire),
+            Method::Check => Some(airwallex::AirwallexRail::PaperCheck),
+            Method::FedNow => Some(airwallex::AirwallexRail::FedNow),
+            Method::RealTimePayment => None,
+        }
+    }
+
+    /// Mercury doesn't send FedNow: refused before anything reaches it.
+    fn mercury_supported(self) -> Result<(), BankError> {
+        match self {
+            Method::FedNow => Err(BankError::Refused(
+                "Mercury doesn't send FedNow; choose ach, check, domestic_wire or real_time_payment"
+                    .into(),
+            )),
+            Method::Ach | Method::Check | Method::DomesticWire | Method::RealTimePayment => Ok(()),
         }
     }
 
@@ -60,6 +90,8 @@ impl Method {
             Method::Check => "check",
             Method::DomesticWire => "domesticWire",
             Method::RealTimePayment => "realTimePayment",
+            // Never sent: `mercury_supported` refuses it first.
+            Method::FedNow => "fedNow",
         }
     }
 }
@@ -448,6 +480,7 @@ impl Mercury {
         email: &str,
         method: Method,
     ) -> Result<RecipientInvite, BankError> {
+        method.mercury_supported()?;
         self.invite_call(
             self.http
                 .post(format!("{}/recipients/invites", self.base))
@@ -561,6 +594,7 @@ impl Mercury {
     /// Sends (direct) or asks to send (request). Retrying with the same
     /// idempotency key returns the payment already made instead of a second.
     pub async fn pay(&self, mode: Mode, p: &Payment<'_>) -> Result<Observed, BankError> {
+        p.method.mercury_supported()?;
         let amount = serde_json::Number::from_f64(p.amount_cents as f64 / 100.0)
             .ok_or_else(|| BankError::Refused("amount isn't a number".into()))?;
         let mut body = json!({
@@ -596,6 +630,7 @@ impl Mercury {
     /// never retried: an unclear answer means "look in Mercury first".
     /// Errors never carry Mercury's body unredacted.
     pub async fn create_recipient(&self, r: &NewRecipient<'_>) -> Result<Recipient, BankError> {
+        r.method.mercury_supported()?;
         let a = r.address;
         let address = json!({
             "address1": a.address1, "address2": a.address2, "city": a.city,
@@ -613,6 +648,8 @@ impl Mercury {
             }
             Method::DomesticWire => body["domesticWireRoutingInfo"] = routing,
             Method::RealTimePayment => body["realTimePaymentRoutingInfo"] = routing,
+            // Refused by `mercury_supported` above; never sent.
+            Method::FedNow => return Err(BankError::Refused("Mercury doesn't send FedNow".into())),
         }
         let (status, reply) = self
             .call(
@@ -1199,6 +1236,53 @@ impl Rho {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fednow_is_its_own_method_and_maps_to_airwallex_rails() {
+        assert_eq!(Method::parse("fednow"), Some(Method::FedNow));
+        assert_eq!(Method::FedNow.as_str(), "fednow");
+        assert_eq!(
+            Method::FedNow.airwallex_rail(),
+            Some(airwallex::AirwallexRail::FedNow)
+        );
+        assert_eq!(
+            Method::DomesticWire.airwallex_rail(),
+            Some(airwallex::AirwallexRail::Fedwire)
+        );
+        assert_eq!(
+            Method::Check.airwallex_rail(),
+            Some(airwallex::AirwallexRail::PaperCheck)
+        );
+        assert_eq!(
+            Method::Ach.airwallex_rail(),
+            Some(airwallex::AirwallexRail::Ach)
+        );
+        assert_eq!(Method::RealTimePayment.airwallex_rail(), None);
+    }
+
+    #[tokio::test]
+    async fn mercury_refuses_fednow_before_calling_it() {
+        // Nothing listens here: a call would be Unclear, not Refused.
+        let m = Mercury::new("http://127.0.0.1:9", "secret-token:x").unwrap();
+        let p = Payment {
+            account_id: "acc",
+            recipient_id: "rcp",
+            amount_cents: 100,
+            method: Method::FedNow,
+            idempotency_key: "k",
+            note: "n",
+            memo: "m",
+        };
+        assert!(matches!(
+            m.pay(Mode::Direct, &p).await,
+            Err(BankError::Refused(_))
+        ));
+        assert!(matches!(
+            m.invite_recipient("V", "v@example.com", Method::FedNow)
+                .await,
+            Err(BankError::Refused(_))
+        ));
+    }
 
     #[test]
     fn recipients_keep_only_the_last_four() {

@@ -2787,6 +2787,9 @@ pub struct Payee {
     pub recipient_name: String,
     pub instrument_id: Option<Uuid>,
     pub instrument_fingerprint: Option<String>,
+    /// The bank's fingerprint of the destination a person accepted
+    /// (Airwallex); release refuses when the beneficiary no longer has it.
+    pub destination_fingerprint: Option<String>,
     pub method: String,
     pub destination: String,
     pub status: String,
@@ -2809,7 +2812,7 @@ impl Payee {
 
 macro_rules! payee_cols {
     () => {
-        "id, vendor_id, connection_id, recipient_id, recipient_name, instrument_id, instrument_fingerprint, method, destination, status, reason, proposed_by, originated_by, decided_by, decided_at, created_at"
+        "id, vendor_id, connection_id, recipient_id, recipient_name, instrument_id, instrument_fingerprint, destination_fingerprint, method, destination, status, reason, proposed_by, originated_by, decided_by, decided_at, created_at"
     };
 }
 
@@ -2822,6 +2825,7 @@ fn payee(r: &PgRow) -> Payee {
         recipient_name: r.get("recipient_name"),
         instrument_id: r.get("instrument_id"),
         instrument_fingerprint: r.get("instrument_fingerprint"),
+        destination_fingerprint: r.get("destination_fingerprint"),
         method: r.get("method"),
         destination: r.get("destination"),
         status: r.get("status"),
@@ -4544,6 +4548,7 @@ pub async fn lock_invite_vendor(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<
     )
 }
 
+pub mod airwallex;
 pub mod bill_arrivals;
 pub mod cards;
 pub mod purchase_orders;

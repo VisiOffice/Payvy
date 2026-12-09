@@ -25,7 +25,7 @@ impl From<BankError> for CommandError {
     }
 }
 
-fn sealed_as(connection: Uuid) -> String {
+pub(super) fn sealed_as(connection: Uuid) -> String {
     format!("bank:{connection}")
 }
 
@@ -108,7 +108,7 @@ pub(super) fn mercury(
 ) -> Result<Mercury, CommandError> {
     match provider::require(c, what)? {
         Provider::Mercury => {}
-        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha | Provider::Airwallex) => {
             return Err(p.unsupported(what));
         }
     }
@@ -142,7 +142,7 @@ pub(super) fn rho_client(
 ) -> Result<Rho, CommandError> {
     match provider::require(c, what)? {
         Provider::Rho => {}
-        p @ (Provider::Mercury | Provider::Ramp | Provider::Nacha) => {
+        p @ (Provider::Mercury | Provider::Ramp | Provider::Nacha | Provider::Airwallex) => {
             return Err(p.unsupported(what));
         }
     }
@@ -169,9 +169,15 @@ async fn live_read_only(cx: &mut Cx<'_>, p: Provider) -> Result<BankConnection, 
         })
 }
 
-/// The live read-only connection that can do `what` (reading accounts
-/// or transactions sits beside the paying bank, never in it).
+/// The connection that answers `what`: the paying bank when it can
+/// (Airwallex reads its own wallet), otherwise a live read-only one
+/// beside it.
 async fn live_reader(cx: &mut Cx<'_>, what: Capability) -> Result<BankConnection, CommandError> {
+    if let Some(c) = store::live_paying_connection(&mut cx.tx).await?
+        && Provider::of(&c)?.can(what)
+    {
+        return Ok(c);
+    }
     let mut readers = Provider::ALL
         .into_iter()
         .filter(|p| p.read_only() && p.can(what));
@@ -191,6 +197,9 @@ async fn live_reader(cx: &mut Cx<'_>, what: Capability) -> Result<BankConnection
 pub struct Connect {
     provider: String,
     token: Option<String>,
+    /// Airwallex: the API key's client ID and the key, sealed together.
+    client_id: Option<String>,
+    api_key: Option<String>,
     environment: Option<String>,
     mode: Option<String>,
     account_id: Option<String>,
@@ -356,9 +365,27 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
     match provider {
         Some(Provider::Mercury) => connect_mercury(cx, input).await,
         Some(Provider::Rho) => connect_rho(cx, &input).await,
+        Some(Provider::Airwallex) => {
+            if input.token.is_some() || input.mode.is_some() {
+                return Err(CommandError::Invalid(
+                    "Airwallex takes client_id and api_key, not token or mode".into(),
+                ));
+            }
+            super::airwallex::connect(
+                cx,
+                super::airwallex::ConnectInput {
+                    client_id: input.client_id.as_deref(),
+                    api_key: input.api_key.as_deref(),
+                    environment: input.environment.as_deref(),
+                    account_id: input.account_id.as_deref(),
+                    replace: input.replace,
+                },
+            )
+            .await
+        }
         // NACHA connected above, before the secrets key is needed.
         Some(Provider::Ramp | Provider::Nacha) | None => Err(CommandError::Invalid(
-            "provider is mercury, rho, or nacha (Ramp connects via OAuth)".into(),
+            "provider is mercury, rho, airwallex or nacha (Ramp connects via OAuth)".into(),
         )),
     }
 }
@@ -486,7 +513,11 @@ async fn connect_mercury(cx: &mut Cx<'_>, input: Connect) -> Result<Value, Comma
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaceToken {
-    token: String,
+    /// Mercury's new token.
+    token: Option<String>,
+    /// Airwallex's new client ID and API key.
+    client_id: Option<String>,
+    api_key: Option<String>,
     /// Change how payments are sent (request/direct) with the token.
     mode: Option<String>,
 }
@@ -508,11 +539,30 @@ pub async fn replace_token(cx: &mut Cx<'_>, input: ReplaceToken) -> Result<Value
         })?;
     match provider::require(&current, Capability::ReplaceToken)? {
         Provider::Mercury => {}
+        Provider::Airwallex => {
+            if input.token.is_some() || input.mode.is_some() {
+                return Err(CommandError::Invalid(
+                    "Airwallex takes client_id and api_key, not token or mode".into(),
+                ));
+            }
+            return super::airwallex::replace_token(
+                cx,
+                &current,
+                input.client_id.as_deref(),
+                input.api_key.as_deref(),
+            )
+            .await;
+        }
         p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
             return Err(p.unsupported(Capability::ReplaceToken));
         }
     }
-    let token = input.token.trim();
+    if input.client_id.is_some() || input.api_key.is_some() {
+        return Err(CommandError::Invalid(
+            "Mercury takes a token, not client_id and api_key".into(),
+        ));
+    }
+    let token = input.token.as_deref().unwrap_or("").trim();
     if token.is_empty() {
         return Err(CommandError::Invalid("token can't be empty".into()));
     }
@@ -598,6 +648,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
                     v["nacha"] = json!(orig);
                 }
             }
+            Provider::Airwallex => v["airwallex"] = super::airwallex::view(cx, c).await?,
             Provider::Mercury | Provider::Rho => {}
         }
         connections.push(v);
@@ -672,6 +723,7 @@ pub async fn accounts(cx: &mut Cx<'_>, _input: Accounts) -> Result<Value, Comman
     let p = provider::require(&c, WHAT)?;
     let accounts = match p {
         Provider::Rho => json!(rho_client(cx, &c, WHAT)?.accounts().await?),
+        Provider::Airwallex => super::airwallex::accounts(cx, &c).await?,
         Provider::Mercury | Provider::Ramp | Provider::Nacha => return Err(p.unsupported(WHAT)),
     };
     Ok(json!({ "provider": p.as_str(), "accounts": accounts }))
@@ -707,6 +759,22 @@ pub async fn transactions(cx: &mut Cx<'_>, input: Transactions) -> Result<Value,
                 })
                 .await?
         ),
+        Provider::Airwallex => {
+            super::airwallex::transactions(
+                cx,
+                &c,
+                super::airwallex::TransactionsInput {
+                    filtered_otherwise: text(input.initiated_after).is_some()
+                        || text(input.initiated_before).is_some()
+                        || text(input.search).is_some(),
+                    account_id: text(input.account_id),
+                    posted_after: text(input.posted_after),
+                    posted_before: text(input.posted_before),
+                    limit: input.limit.unwrap_or(100),
+                },
+            )
+            .await?
+        }
         Provider::Mercury | Provider::Ramp | Provider::Nacha => return Err(p.unsupported(WHAT)),
     };
     Ok(json!({ "provider": p.as_str(), "transactions": txns }))
@@ -725,6 +793,14 @@ pub async fn recipients(cx: &mut Cx<'_>, input: Recipients) -> Result<Value, Com
     match provider::require(&c, WHAT)? {
         Provider::Mercury => mercury_recipients(cx, &c, input).await,
         Provider::Ramp => ramp_recipients(cx, &c, input).await,
+        Provider::Airwallex => {
+            if input.recipient_id.is_some() {
+                return Err(CommandError::Invalid(
+                    "recipient_id is for Ramp; Airwallex lists its beneficiaries".into(),
+                ));
+            }
+            super::airwallex::recipients(cx, &c, text(input.search)).await
+        }
         p @ (Provider::Rho | Provider::Nacha) => Err(p.unsupported(WHAT)),
     }
 }
@@ -845,7 +921,9 @@ pub struct ProposePayee {
 pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value, CommandError> {
     store::lock_bank(&mut cx.tx, cx.org).await?;
     let method = Method::parse(&input.method).ok_or_else(|| {
-        CommandError::Invalid("method is ach, check, domestic_wire or real_time_payment".into())
+        CommandError::Invalid(
+            "method is ach, check, domestic_wire, real_time_payment or fednow".into(),
+        )
     })?;
     let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
         .await?
@@ -853,8 +931,31 @@ pub async fn propose_payee(cx: &mut Cx<'_>, input: ProposePayee) -> Result<Value
     const WHAT: Capability = Capability::ListPayees;
     let c = live(cx).await?;
     match provider::require(&c, WHAT)? {
+        Provider::Mercury if method == Method::FedNow => Err(CommandError::Invalid(
+            "Mercury doesn't send FedNow; choose ach, check, domestic_wire or real_time_payment"
+                .into(),
+        )),
         Provider::Mercury => propose_mercury_payee(cx, &c, &vendor, method, input).await,
         Provider::Ramp => propose_ramp_payee(cx, &c, &vendor, input).await,
+        Provider::Airwallex => {
+            if input.instrument_id.is_some()
+                || input.instrument_fingerprint.is_some()
+                || input.connection_id.is_some_and(|id| id != c.id)
+            {
+                return Err(CommandError::Invalid(
+                    "These mapping details do not match the current bank".into(),
+                ));
+            }
+            super::airwallex::propose(
+                cx,
+                &c,
+                &vendor,
+                method,
+                &input.recipient_id,
+                text(input.reason),
+            )
+            .await
+        }
         p @ (Provider::Rho | Provider::Nacha) => Err(p.unsupported(WHAT)),
     }
 }
@@ -1029,6 +1130,12 @@ pub async fn create_recipient(
     let method = Method::parse(&input.method).ok_or_else(|| {
         CommandError::Invalid("method is ach, check, domestic_wire or real_time_payment".into())
     })?;
+    if method == Method::FedNow {
+        return Err(CommandError::Invalid(
+            "Mercury doesn't send FedNow; choose ach, check, domestic_wire or real_time_payment"
+                .into(),
+        ));
+    }
     let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
@@ -1086,7 +1193,9 @@ pub async fn create_recipient(
     let c = live(cx).await?;
     let client = match provider::require(&c, WHAT)? {
         Provider::Mercury => mercury(cx, &c, WHAT)?,
-        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => return Err(p.unsupported(WHAT)),
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha | Provider::Airwallex) => {
+            return Err(p.unsupported(WHAT));
+        }
     };
     let destination = if method == Method::Check {
         format!("check to {}, {}", a.city.trim(), a.region.trim())
@@ -1216,6 +1325,7 @@ pub async fn decide_payee(
                         return Err(CommandError::Conflict("The Ramp vendor or account details changed after this proposal; propose them again".into()));
                     }
                 }
+                Provider::Airwallex => super::airwallex::check_accept(cx, &c, &p).await?,
                 Provider::Mercury | Provider::Nacha | Provider::Rho => {}
             }
         }

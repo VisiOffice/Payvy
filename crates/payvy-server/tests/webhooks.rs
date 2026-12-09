@@ -90,6 +90,7 @@ async fn setup() -> Option<(TestDb, Recv, String)> {
         mercury_sandbox: "http://127.0.0.1:1".into(),
         rho_production: "http://127.0.0.1:1".into(),
         rho_sandbox: "http://127.0.0.1:1".into(),
+        airwallex: payvy_server::AirwallexConfig::default(),
         webhook_base: None,
         outbound_ips: vec![],
     });

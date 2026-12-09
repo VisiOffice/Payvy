@@ -142,6 +142,25 @@ export function Inbox() {
           </Card>)}
         </VStack>
       )}
+      {data && (view === 'all' || view === 'release') && !!data.bank_notices?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Check Airwallex</Heading>
+          {data.bank_notices.map((n) => (
+            <Card key={n.payment_id}>
+              <VStack gap={2}>
+                <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Link href={`/bills/${n.bill_id}`}>Invoice {n.invoice_number}</Link>
+                    <Badge label={n.kind === 'airwallex_unfunded' ? "Can't fund" : 'No clear answer'} variant="warning" />
+                  </HStack>
+                  <Text hasTabularNumbers weight="semibold">{money(n.amount_cents)}</Text>
+                </HStack>
+                <Text type="supporting">{n.message}. Since {date(n.since)}.</Text>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
       {data && (view === 'all' || view === 'release') && (data.stale_nacha_batches?.length ?? 0) > 0 && (
         <VStack gap={3}>
           <HStack gap={3} vAlign="center" wrap="wrap">
@@ -173,7 +192,7 @@ export function Inbox() {
         </VStack>
       )}
       {data && data.count > 0 && ((view === 'approve' && !data.bills.some(b => b.action === 'approve'))
-        || (view === 'release' && !data.bills.some(b => b.action === 'release') && !(data.stale_nacha_batches?.length) && !data.uncharged_bills?.length)
+        || (view === 'release' && !data.bills.some(b => b.action === 'release') && !(data.stale_nacha_batches?.length) && !data.bank_notices?.length && !data.uncharged_bills?.length)
         || view === 'changes' && !changes(data) && data.payee_changes.length === 0) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
 
