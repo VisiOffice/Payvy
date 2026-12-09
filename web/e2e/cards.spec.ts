@@ -23,7 +23,7 @@ async function charge(id: string, dollars: number) {
 test('a person links the card a vendor keeps, then matches and dismisses its charges', async ({ page }) => {
   const id = await vendor('Card vendor');
   await expect(agent('vendor.link_card', { vendor_id: id, card_id: 'card-bins' })).rejects.toThrow(/403|person/);
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     await page.goto(`/vendors/${id}`);
     await page.getByRole('tab', { name: /^Payment/ }).click();
@@ -89,7 +89,7 @@ test('a site card funds its released bill and rests at zero after the vendor cha
   if (!settings.enabled) await personCommand(page, 'po.configure', {enabled:true});
   const vendorId = await vendor('Harbor Maintenance');
   const site = await agent<{ site: { id: string } }>('site.create', { vendor_id: vendorId, name: 'North depot', service_address: '18 Harbor Way' });
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     await page.goto(`/vendors/${vendorId}?tab=payment`);
     await page.getByRole('button', { name: 'Issue a virtual card' }).click();
@@ -178,7 +178,7 @@ test('releasing on a card with its limit set at the bank explains what the vendo
     vendor_id: id, workflow: {steps: [{id: 'pay', type: 'pay', release: 'manual'}]},
   });
   await personCommand(page, 'workflow.accept', {proposal_id: proposal.proposal_id});
-  await personCommand(page, 'bank.connect', {provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token'});
+  await personCommand(page, 'bank.connect', {provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true});
   try {
     await personCommand(page, 'vendor.link_card', {vendor_id: id, card_id: 'card-bins'});
     const number = 'CARD-RELEASE';

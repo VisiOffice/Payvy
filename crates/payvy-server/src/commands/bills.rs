@@ -1935,11 +1935,18 @@ async fn bank_target(
         return Ok(Some((first, routes)));
     }
     // Nowhere to send it: explain with the bank it would have gone
-    // through (the preferred one, else the default, else the oldest).
+    // through (the preferred one, else one holding the vendor's accepted
+    // payee but unable to send, such as Ramp in setup or NACHA, else the
+    // default, else the oldest).
     let preferred = store::vendor_preferred_connection(&mut cx.tx, bill.vendor_id).await?;
+    let holding = store::active_payees(&mut cx.tx, bill.vendor_id)
+        .await?
+        .first()
+        .map(|p| p.connection_id);
     let target = all
         .iter()
         .find(|c| Some(c.id) == preferred)
+        .or_else(|| all.iter().find(|c| Some(c.id) == holding))
         .unwrap_or(&all[0]);
     // A bank that can't send a payment (Ramp in setup, NACHA's exported
     // batches) is refused here, in the one place both bill.release and
@@ -1992,7 +1999,7 @@ async fn credit_warnings(
 /// Where auto-pay may send a vendor's payment (#242).
 pub(super) enum AutoRoute {
     /// Through this bank, to this payee.
-    Go(Route),
+    Go(Box<Route>),
     /// The vendor's accepted payee is only at another bank: a person
     /// releases it (the reason says why).
     Hold(String),
@@ -2018,7 +2025,7 @@ pub(super) async fn auto_pay_route(
         if Provider::of(c)?.can(Capability::Pay)
             && let Some(p) = store::active_payee_on(&mut cx.tx, vendor_id, c.id).await?
         {
-            return Ok(AutoRoute::Go((c.clone(), p)));
+            return Ok(AutoRoute::Go(Box::new((c.clone(), p))));
         }
     }
     if let Some((other, _)) = bank_routes(cx, vendor_id).await?.first() {
@@ -2726,7 +2733,7 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
     super::purchase_orders::ensure_payable(cx, &bill).await?;
     // The vendor's preferred bank, else the default: never another.
     let (c, payee) = match auto_pay_route(cx, bill.vendor_id, &bill.vendor_name).await? {
-        AutoRoute::Go(route) => route,
+        AutoRoute::Go(route) => *route,
         AutoRoute::Hold(reason) => return Err(CommandError::Conflict(reason)),
         AutoRoute::Nowhere(e) => return Err(e),
     };

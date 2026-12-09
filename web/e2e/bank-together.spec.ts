@@ -25,7 +25,7 @@ test('two bills pay together as one payment, or separately when chosen', async (
   test.setTimeout(90_000);
   const name = 'Together Vendor';
   const v = await vendor(name);
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     const proposal = await agent<{ proposal: { id: string } }>('vendor.propose_payee', {
       vendor_id: v, recipient_id: 'recipient-1', method: 'ach',

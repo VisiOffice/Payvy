@@ -1,7 +1,19 @@
 import { expect, test } from '@playwright/test';
 import { agent, bill, vendor } from './api';
 
-test('Ramp OAuth stages funding selection, confirms replacement, and maps a specific payee', async ({ page }) => {
+// Ramp is added beside Mercury, never replacing it (#242). Lanes share one
+// database, so leave no paying bank behind: later specs connect Mercury
+// and expect it not to be live already.
+test.afterEach(async ({ page }) => {
+  const res = await page.request.post('/api/commands/bank.get', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: {} } });
+  if (!res.ok()) return;
+  const paying = ((await res.json()).result?.paying ?? []) as { id: string; provider: string; account_name: string }[];
+  for (const c of paying.filter((c) => c.provider === 'ramp' || c.account_name === 'Mercury Payroll')) {
+    await page.request.post('/api/commands/bank.disconnect', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: { connection_id: c.id } } });
+  }
+});
+
+test('Ramp OAuth stages funding selection beside Mercury, and maps a specific payee', async ({ page }) => {
   const vendorId = await vendor('Ramp mapping vendor');
   await page.goto('/settings/bank');
   await page.getByLabel('Mercury API token').fill('merc-good');
@@ -32,7 +44,8 @@ test('Ramp OAuth stages funding selection, confirms replacement, and maps a spec
   await page.getByRole('option', { name: 'US Operations · Operating …0042' }).click();
   await page.getByRole('button', { name: 'Review Ramp activation' }).click();
   const dialog = page.getByRole('alertdialog');
-  await expect(dialog).toContainText('Replaces mercury: Mercury Payroll');
+  await expect(dialog).toContainText('added beside any bank already connected; nothing is replaced');
+  await expect(dialog).not.toContainText('Replaces');
   await expect(dialog).toContainText('sending and auto-pay remain disabled');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: 'test-results/ramp-activation-mobile.png', fullPage: true });
@@ -85,7 +98,10 @@ test('Ramp OAuth stages funding selection, confirms replacement, and maps a spec
   await expect(release.getByText(/Payvy won't send this payment/)).toBeVisible();
   await release.getByRole('button', { name: 'Release', exact: true }).click();
   await expect(page.getByText('To be marked paid', { exact: true })).toBeVisible();
-  const mapping = await agent<{ connection_id: string; destinations: { recipient_id: string; instrument_id: string; fingerprint: string }[] }>('bank.recipients', { recipient_id: '00000000-0000-4000-8000-000000000001' });
+  // Mercury stays the default bank, so name the Ramp connection.
+  const banks = await page.request.post('/api/commands/bank.get', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: {} } });
+  const ramp = ((await banks.json()).result.paying as { id: string; provider: string }[]).find((c) => c.provider === 'ramp')!;
+  const mapping = await agent<{ connection_id: string; destinations: { recipient_id: string; instrument_id: string; fingerprint: string }[] }>('bank.recipients', { recipient_id: '00000000-0000-4000-8000-000000000001', connection_id: ramp.id });
   await agent('vendor.propose_payee', { vendor_id: vendorId, connection_id: mapping.connection_id, recipient_id: mapping.destinations[0]!.recipient_id,
     method: 'ach', instrument_id: mapping.destinations[0]!.instrument_id, instrument_fingerprint: mapping.destinations[0]!.fingerprint });
   const res = await page.request.post('/api/commands/bank.disconnect', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: { provider: 'ramp' } } });

@@ -25,7 +25,7 @@ async function transfers(): Promise<{ amount: number }[]> {
 test('three bills release together through the fake bank', async ({ page }) => {
   const name = 'Multi Release Vendor';
   const v = await vendor(name);
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     const proposal = await agent<{ proposal: { id: string } }>('vendor.propose_payee', {
       vendor_id: v, recipient_id: 'recipient-1', method: 'ach',
@@ -168,7 +168,7 @@ test('a plan without payments offers releasing to pay another way, with a link t
 test('a vendor with no payee gets a short reason, a link to its page, and paying another way', async ({ page }) => {
   const name = 'Multi No Payee Vendor';
   const v = await vendor(name);
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     for (const n of [1, 2]) {
       await bill({ vendor_id: v, invoice_number: `NY-${n}`, invoice_date: '2026-11-01', amount_cents: 11_109 });

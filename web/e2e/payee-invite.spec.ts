@@ -12,7 +12,7 @@ test('vendor invite previews, sends once, and still needs payee acceptance', asy
   const id = await vendor('Invited vendor');
   const input = { vendor_id: id, email: 'vendor@example.com', method: 'ach' };
   await expect(agent('vendor.invite_payee', input)).rejects.toThrow(/403|person/);
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     await page.goto(`/vendors/${id}`);
     await page.getByRole('tab', { name: /^Payment/ }).click();

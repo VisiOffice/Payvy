@@ -441,23 +441,26 @@ function CompanyVendorPage() {
                   <VStack gap={3}>
                     {severalBanks ? (
                       <VStack gap={3}>
-                        <MetadataList>
-                          {banks.map((b) => (
-                            <MetadataListItem
-                              key={b.connection_id}
-                              label={`${b.provider_name}${b.is_default ? ' (default)' : ''}`}
-                            >
-                              <HStack gap={2} vAlign="center" wrap="wrap">
-                                <Text>
-                                  {b.payee
-                                    ? `${b.payee.recipient_name} · ${METHOD[b.payee.method] ?? b.payee.method} · ${b.payee.destination}`
-                                    : 'No payee here'}
-                                </Text>
-                                {b.is_preferred && <Badge label="Preferred" variant="info" />}
-                              </HStack>
-                            </MetadataListItem>
-                          ))}
-                        </MetadataList>
+                        {banks.map((b) => (
+                          <VStack key={b.connection_id} gap={1}>
+                            <HStack gap={2} vAlign="center" wrap="wrap">
+                              <Text weight="semibold">{b.provider_name} · {b.account_name}</Text>
+                              {b.is_default && <Badge label="Default" variant="success" />}
+                              {b.is_preferred && <Badge label="Preferred" variant="info" />}
+                            </HStack>
+                            {b.payee ? (
+                              <MetadataList>
+                                <MetadataListItem label="Recipient">{b.payee.recipient_name}</MetadataListItem>
+                                <MetadataListItem label="How">
+                                  {METHOD[b.payee.method] ?? b.payee.method} · {b.payee.destination}
+                                </MetadataListItem>
+                                <MetadataListItem label="Accepted by">{b.payee.decided_by ?? '—'}</MetadataListItem>
+                              </MetadataList>
+                            ) : (
+                              <Text type="supporting">No payee at this bank.</Text>
+                            )}
+                          </VStack>
+                        ))}
                         <PreferredBank
                           vendorId={vendor.id}
                           banks={banks}

@@ -23,7 +23,7 @@ async function personCommand<T = unknown>(page: Page, command: string, input: ob
 test('a person disputes part of a bill and sees it everywhere it matters', async ({ page }) => {
   test.setTimeout(90_000);
   const v = await vendor('Dispute Vendor');
-  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token' });
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
   try {
     const proposal = await agent<{ proposal: { id: string } }>('vendor.propose_payee', {
       vendor_id: v, recipient_id: 'recipient-1', method: 'ach',
