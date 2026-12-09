@@ -26,6 +26,9 @@ pub(crate) enum Provider {
     Ramp,
     /// NACHA file export: a person uploads the file to their bank.
     Nacha,
+    // Airwallex (#209, #210) goes here: its client is `payvy_pay::airwallex`.
+    // Add the variant, its name in `as_str`/`name`/`label`, its row in `can`,
+    // and answer each match the compiler then flags.
 }
 
 /// Something Payvy does through a bank.
