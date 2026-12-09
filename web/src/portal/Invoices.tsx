@@ -81,6 +81,10 @@ export function Frame({
             <Text type="supporting">
               {me.company.name} · {me.vendor.name}
             </Text>
+            <HStack gap={3}>
+              <Link href="/portal">Invoices</Link>
+              <Link href="/portal/payments">Payments</Link>
+            </HStack>
           </div>
           <Button label="Sign out" variant="secondary" size="sm" isDisabled={busy} onClick={() => void signOut()} />
         </HStack>
