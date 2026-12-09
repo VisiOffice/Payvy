@@ -28,6 +28,9 @@ test('a site keeps its card across periods and shows the invoice that is missing
       new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + offset))
         .toISOString()
         .slice(0, 10);
+    const displayDay = (offset: number) => new Date(day(offset) + 'T12:00:00').toLocaleDateString('en-US', {
+      month: 'short', day: 'numeric', year: 'numeric',
+    });
     await page.goto(`/vendors/${v}?tab=sites`);
     await page.getByRole('button', { name: 'New site' }).click();
     const dialog = page.getByRole('dialog');
@@ -38,15 +41,7 @@ test('a site keeps its card across periods and shows the invoice that is missing
     await page.getByRole('option', { name: 'Every set number of days', exact: true }).click();
     await dialog.getByLabel('Days per period').fill('7');
     await dialog.getByLabel('Expected amount').fill('99.00');
-    await dialog
-      .getByLabel('First period starts')
-      .fill(
-        new Date(day(-31) + 'T12:00:00').toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        }),
-      );
+    await dialog.getByLabel('First period starts').fill(displayDay(-31));
     await dialog.getByRole('button', { name: 'Create site' }).click();
     const site = page.getByRole('link', { name: 'North warehouse' });
     await expect(site).toBeVisible();
@@ -61,7 +56,8 @@ test('a site keeps its card across periods and shows the invoice that is missing
     await page.getByRole('option', { name: 'North warehouse' }).click();
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Link card', exact: true }).click();
-    await expect(page.getByRole('definition').filter({ hasText: 'North warehouse' })).toBeVisible();
+    const cardRow = page.getByRole('row').filter({ hasText: '••4242' });
+    await expect(cardRow.getByRole('cell', { name: 'North warehouse', exact: true })).toBeVisible();
     for (const week of [0, 1]) {
       const number = 'WH-PO-' + week;
       const p = await agent<{ id: string; site_id: string }>('po.create', {
@@ -91,12 +87,19 @@ test('a site keeps its card across periods and shows the invoice that is missing
     // ten-day grace boundary on the server, while reading the same saved history.
     fs.writeFileSync(TEST_CLOCK, day(-1) + 'T23:59:00Z');
     await page.goto(`/vendors/${v}/sites/${id}`);
-    for (const m of [0, 1])
-      await expect(page.getByRole('link', { name: 'WH-' + m, exact: true })).toBeVisible();
+    const period = (start: number, end: number) => page.locator('section').filter({
+      has: page.getByText(`${displayDay(start)} – ${displayDay(end)}`, { exact: true }),
+    });
+    for (const week of [0, 1]) {
+      const slot = period(-31 + 7 * week, -25 + 7 * week);
+      await expect(slot.getByRole('link', { name: 'WH-' + week, exact: true })).toBeVisible();
+    }
+    await expect(period(-17, -11).getByText('No purchase order for this period.')).toBeVisible();
     await expect(page.getByText('Missing invoice', { exact: true })).toHaveCount(0);
     fs.writeFileSync(TEST_CLOCK, day(0) + 'T00:01:00Z');
     await page.reload();
     await expect(page.getByText('Missing invoice', { exact: true })).toBeVisible();
+    await expect(period(-17, -11).getByText('Missing invoice', { exact: true })).toBeVisible();
     for (const [width, scheme] of [
       [1280, 'light'],
       [390, 'dark'],

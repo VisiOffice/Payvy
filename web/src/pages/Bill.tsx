@@ -353,7 +353,7 @@ export function BillPage() {
   const po = detail.purchase_orders;
   const poOn = po.enabled;
   const siteAction = po.site_offer && can('site.create') &&
-    <InvoiceSiteAction key={b.id} billId={b.id} vendorId={b.vendor_id} offer={po.site_offer} refresh={load} />;
+    <InvoiceSiteAction key={`site-offer-${b.id}`} billId={b.id} vendorId={b.vendor_id} offer={po.site_offer} refresh={load} />;
   const openSuggestion = Boolean(po.suggestion && po.suggestion.po_id);
   const hasUnpermittedException = po.exceptions.some((e) => !e.overridden);
   const poNeedsPerson =
@@ -1053,12 +1053,21 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
     return () => onRegisterCopyTarget(null);
   }, [showExample, activeField, onRegisterCopyTarget]);
 
+  // A grounded suggestion already supplies printed text while the PDF loads
+  // or if it cannot open. Use the same candidate comparison in either case.
+  const previewText = invoiceText || po.suggestion?.evidence.locations
+    ?.filter(location => location.grounded)
+    .map(location => location.quote)
+    .join('\n');
   const previewRequest = useRef(0);
   const loadPreview = useCallback(async () => {
     const request = ++previewRequest.current;
     setPreviewError('');
     try {
-      const { result } = await run<PoPreview>('po.match_preview', { bill_id: billId, ...(invoiceText && {invoice_text: invoiceText}) });
+      const { result } = await run<PoPreview>('po.match_preview', {
+        bill_id: billId,
+        ...(previewText && { invoice_text: previewText }),
+      });
       if (request !== previewRequest.current) return;
       setPreview(result);
       const next: Record<string, string> = {};
@@ -1073,7 +1082,7 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
         setPreviewError(error instanceof Error ? error.message : String(error));
       }
     }
-  }, [billId, invoiceText]);
+  }, [billId, previewText]);
   useEffect(() => {
     void loadPreview();
     return () => { previewRequest.current++; };
