@@ -1086,6 +1086,8 @@ const PUBLIC_KEYS: &[&str] = &[
     "invoice_date",
     "amount_cents",
     "payable_cents",
+    "withheld_cents",
+    "vendor_note",
     "status",
     "label",
     "due",
@@ -1600,8 +1602,10 @@ async fn a_short_payment_under_a_dispute_is_partly_paid() {
     assert_eq!(invoice["label"], "Partly paid");
     assert_eq!(invoice["amount_cents"], 10_000);
     assert_eq!(invoice["payable_cents"], 7_500);
-    // A dispute's reason is internal; vendor-facing notes are #186.
+    // A dispute's reason is internal. With no vendor note, only the amount is shown.
     assert!(invoice.get("reason").is_none());
+    assert!(invoice.get("vendor_note").is_none());
+    assert_eq!(invoice["withheld_cents"], 2_500);
     assert!(!invoice.to_string().contains("Short the liner"));
     assert_eq!(invoice["method"], "Check");
     assert_eq!(invoice["paid_on"], "2027-01-20");

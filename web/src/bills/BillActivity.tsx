@@ -12,7 +12,7 @@ export interface BillEvent {
   kind: string;
   actor: string;
   at: string;
-  payload?: { credit_id?: string; credit_number?: string; filename?: string; summary?: string; status?: string; reason?: string; remittance_id?: string; notification_id?: string };
+  payload?: { credit_id?: string; credit_number?: string; filename?: string; summary?: string; status?: string; reason?: string; remittance_id?: string; notification_id?: string; body?: string };
 }
 
 interface ActivityItem {
@@ -20,6 +20,7 @@ interface ActivityItem {
   at: string;
   title: string;
   actor?: string;
+  body?: string;
   problem?: { recipient?: string; reason?: string };
 }
 
@@ -32,6 +33,12 @@ function timeline(history: BillEvent[], mail: BillEmail[]) {
       title: eventLabel(h.kind, h.payload),
     };
     if (h.kind === 'bill.pages_arranged' && h.payload?.summary) item.title += `: ${h.payload.summary}`;
+    if (
+      (h.kind === 'bill.message_drafted' || h.kind === 'bill.message_sent' || h.kind === 'bill.message_received') &&
+      h.payload?.body
+    ) {
+      item.body = h.payload.body;
+    }
     if (h.kind === 'bill.document_attached') item.title = `Attached supporting document ${h.payload?.filename ?? ''}`.trim();
     if (h.kind === 'bill.document_detached') item.title = `Returned supporting document ${h.payload?.filename ?? ''} to the inbox`.trim();
     const source = h.kind === 'remittance.delivery' ? 'remittance' : h.kind === 'notification.delivery' ? 'notification' : undefined;
@@ -131,6 +138,7 @@ export function BillActivity({ billId, history }: { billId: string; history: Bil
                     </div>
                   </details>
                 ) : <Text weight="semibold">{item.title}</Text>}
+                {item.body && <Text>{item.body}</Text>}
                 <div className="payvy-event-meta">
                   {item.actor && <>{item.actor} · </>}
                   <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>

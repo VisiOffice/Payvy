@@ -92,10 +92,21 @@ new payable bill.
 
 ## Telling the vendor
 
-Only the existing remittance email, only when one would be sent anyway.
-For a disputed bill it adds the invoiced amount, the amount paid, the
-amount withheld, and the reason as typed (escaped in the HTML part). No
-mail when a dispute is opened; nothing new is fetched; no links or ids.
+The dispute's `reason` is internal. The vendor never sees it: not on the
+portal, and not in the remittance.
+
+What the vendor sees is the amount withheld and, when a person wrote one,
+`vendor_note`. Leave the note blank and the vendor sees only the amount.
+The note is text, shown escaped, and it is not copied from the reason.
+
+The remittance email is unchanged otherwise: it goes out only when one
+would be sent anyway, and for a short payment it adds the invoiced amount,
+the amount paid, and the amount withheld. No mail when a dispute is
+opened; nothing new is fetched; no links or ids.
+
+A person can also write to the vendor on the bill (`bill.message_send`).
+That message, and `vendor_note`, are the only company prose a vendor sees.
+See `docs/vendor-portal.md`.
 
 ## The ledger
 

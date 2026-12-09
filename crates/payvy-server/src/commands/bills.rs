@@ -398,7 +398,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         state: Some(bill.state),
         payment: phase,
         open_dispute: dispute.as_ref().is_some_and(|d| d.status == "open"),
-        question: false,
+        question: store::bill_messages::has_open_question(&mut cx.tx, bill.id).await?,
         paid_short: settled && disputed_cents > 0 && payable_cents < bill.amount_cents,
         duplicate: false,
     });
@@ -888,7 +888,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
 /// `allow_duplicate` never reaches here: it makes a separate bill, as
 /// before, and that choice stays on its `bill.created` event.
 #[allow(clippy::too_many_arguments)]
-async fn stack_arrival(
+pub(crate) async fn stack_arrival(
     cx: &mut Cx<'_>,
     existing: Uuid,
     amount_cents: i64,
@@ -1417,6 +1417,10 @@ pub struct DisputeOpen {
     bill_id: Uuid,
     disputed_cents: i64,
     reason: String,
+    /// Shown to the vendor with the amount withheld. Omit it, or leave it
+    /// blank, and the vendor sees only the amount. `reason` is internal.
+    #[serde(default)]
+    vendor_note: Option<String>,
     evidence_document_id: Option<Uuid>,
 }
 
@@ -1426,6 +1430,19 @@ pub struct DisputeOpen {
 pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, CommandError> {
     let reason = text(Some(input.reason))
         .ok_or_else(|| CommandError::Invalid("a reason is required".into()))?;
+    let vendor_note = text(input.vendor_note);
+    if let Some(note) = &vendor_note {
+        if note.contains('\0') {
+            return Err(CommandError::Invalid(
+                "a vendor note cannot contain a null byte".into(),
+            ));
+        }
+        if note.chars().count() > 4000 {
+            return Err(CommandError::Invalid(
+                "a vendor note is at most 4000 characters".into(),
+            ));
+        }
+    }
     let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
     if (bill.released_at.is_some() || matches!(progress.status, Status::Released { .. }))
         && !recall_card_release(cx, bill.id).await?
@@ -1476,6 +1493,7 @@ pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, Comma
         bill.id,
         input.disputed_cents,
         &reason,
+        vendor_note.as_deref(),
         input.evidence_document_id,
         &cx.actor.name,
         cx.now,
@@ -1488,7 +1506,7 @@ pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, Comma
         bill.id,
         json!({ "bill_id": bill.id, "dispute_id": dispute.id,
                 "invoiced_cents": bill.amount_cents, "disputed_cents": input.disputed_cents,
-                "payable_cents": payable_now, "reason": reason,
+                "payable_cents": payable_now, "reason": reason, "vendor_note": vendor_note,
                 "evidence_document_id": input.evidence_document_id, "opened_by": cx.actor.name }),
     )
     .await?;

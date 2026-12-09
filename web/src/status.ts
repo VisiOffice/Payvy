@@ -91,6 +91,11 @@ const EVENT: Record<string, string> = {
   'bill.voided': 'Voided',
   'bill.pages_arranged': 'Pages rearranged',
   'bill.custom_changed': 'Details updated',
+  'bill.message_drafted': 'Message drafted',
+  'bill.message_sent': 'Message sent to the vendor',
+  'bill.message_received': 'Vendor replied',
+  'bill.message_sending': 'Message email sending',
+  'bill.message_delivery': 'Message email updated',
 };
 
 /** An event kind like `bill.created` as words. */

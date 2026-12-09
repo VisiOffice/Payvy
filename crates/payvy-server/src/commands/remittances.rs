@@ -605,7 +605,7 @@ async fn invoice_line(
             .collect();
         invoice.dispute = store::counting_for_bill(&mut cx.tx, bill.id)
             .await?
-            .map(|d| (d.disputed_cents, d.reason));
+            .map(|d| (d.disputed_cents, d.vendor_note));
     }
     Ok(invoice)
 }

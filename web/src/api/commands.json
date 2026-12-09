@@ -209,6 +209,30 @@
       "tier": "read"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "portal.messages",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: the messages on one invoice of this vendor, oldest first, and the amount withheld by a dispute with the note a person wrote for the vendor. An id that is not this vendor's is not found, the same as an id that does not exist. Nothing a person wrote as an internal reason is included.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"body\"],\"properties\":{\"id\":{\"type\":\"string\",\"format\":\"uuid\"},\"body\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4000},\"attachments\":{\"type\":\"array\",\"maxItems\":3,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"filename\",\"content_base64\",\"kind\"],\"properties\":{\"filename\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":200},\"content_base64\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"file\",\"credit_memo\",\"corrected_invoice\"]}}}}}}",
+      "name": "portal.reply",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: reply on one invoice of this vendor. The words are stored as text. Up to three files may go with it when the company takes uploads, under the same size limit, daily limit and malware scan as portal.upload: a file or a credit memo is filed beside the bill (a credit memo does not record a credit), and one corrected invoice goes to the company's inbox to be read and filed like any invoice, so nothing the vendor types becomes an amount. A file the scan refuses is listed in not_accepted and the words still go. No files on a void or rejected invoice.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"document_id\"],\"properties\":{\"document_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "portal.attachment",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: a download link for a file attached to a message on this vendor's invoice. A document that is not on such a message is not found, the same as one that does not exist. The link lasts 15 minutes.",
+      "tier": "read"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"filename\",\"content_base64\"],\"properties\":{\"filename\":{\"type\":\"string\",\"maxLength\":500},\"content_base64\":{\"type\":\"string\",\"description\":\"The file, base64-encoded (standard alphabet). PDF, PNG, JPEG, GIF, WebP or TIFF, read from the bytes.\"},\"po_number\":{\"type\":[\"string\",\"null\"],\"maxLength\":64,\"description\":\"The company's PO number, if the vendor has one. Only a hint for matching.\"}}}",
       "name": "portal.upload",
       "permission": "portal",
@@ -729,11 +753,11 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\",\"disputed_cents\",\"reason\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"disputed_cents\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Cents withheld: part of the bill, never all of it\"},\"reason\":{\"type\":\"string\"},\"evidence_document_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"A document of this company, as evidence\"}}}",
+      "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\",\"disputed_cents\",\"reason\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"disputed_cents\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Cents withheld: part of the bill, never all of it\"},\"reason\":{\"type\":\"string\",\"description\":\"Internal. The vendor never sees this.\"},\"vendor_note\":{\"type\":\"string\",\"maxLength\":4000,\"description\":\"Shown to the vendor with the amount withheld. Blank means the vendor sees only the amount.\"},\"evidence_document_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"A document of this company, as evidence\"}}}",
       "name": "bill.dispute",
       "permission": "approve",
       "person_only": true,
-      "summary": "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and shown to the vendor with the payment.",
+      "summary": "Dispute part of a bill (person only): the bill keeps the invoiced amount and Payvy pays the rest, until the dispute is closed. Requires an open bill with no live payment and no pending revision. A release to a per-bill card is recalled before the dispute opens. The reason is required and internal: the vendor never sees it. vendor_note, when set, is what the vendor sees with the amount withheld; leave it blank and the vendor sees only the amount.",
       "tier": "routine"
     },
     {
@@ -751,6 +775,38 @@
       "person_only": false,
       "summary": "Disputes across bills, newest first: who opened each, why, and how it closed. Filter by vendor and open/closed status.",
       "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"bill_id\",\"body\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"body\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4000}}}",
+      "name": "bill.message_draft",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Save a draft of a message to the vendor on this bill. An agent may draft; sending is separate and person-only. The same words as the current draft are an error. Drafting does not email anyone and does not require the vendor portal to be on.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"bill_id\",\"body\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"body\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4000},\"document_ids\":{\"type\":\"array\",\"maxItems\":5,\"items\":{\"type\":\"string\",\"format\":\"uuid\"},\"description\":\"Documents of this company to attach. At most 5.\"}}}",
+      "name": "bill.message_send",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Send a message to the vendor on this bill (person only): it is the text the vendor sees, and each contact who can sign in to the portal is emailed that a message is waiting. The email does not contain the message. Requires the portal on and at least one such contact. A second send of the same words is a new message.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "bill.messages",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Messages on a bill, oldest first, the unsent draft, and the email notices (status only; a notice does not carry the message). Company read.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"notice_id\"],\"properties\":{\"notice_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "bill.message_deliver",
+      "permission": "admin",
+      "person_only": false,
+      "summary": "Deliver a queued notice that a message is waiting in the vendor portal, after rechecking that the portal is on and the contact can still sign in. The email names the company and the invoice and links to the sign-in page; it does not contain the message. Uncertain delivery is never automatically retried. A notice cancelled because the portal is off is not sent later.",
+      "tier": "routine"
     },
     {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
@@ -781,7 +837,7 @@
       "name": "bill.reject",
       "permission": "approve",
       "person_only": true,
-      "summary": "Reject a bill: it will not be paid. Final. The reason is shown to the vendor in the portal.",
+      "summary": "Reject a bill: it will not be paid. Final. The reason is internal and is never shown to the vendor.",
       "tier": "routine"
     },
     {

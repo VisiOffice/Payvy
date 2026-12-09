@@ -383,6 +383,20 @@ async fn dispute(db: &TestDb, bill_id: &str, cents: i64, reason: &str) -> String
     r["result"]["dispute"]["id"].as_str().unwrap().to_owned()
 }
 
+/// A dispute with words for the vendor. `reason` stays internal, so a mail
+/// to the vendor can only ever carry `note`.
+async fn dispute_noted(db: &TestDb, bill_id: &str, cents: i64, reason: &str, note: &str) -> String {
+    let r = commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute",
+        json!({ "bill_id": bill_id, "disputed_cents": cents, "reason": reason, "vendor_note": note }),
+    )
+    .await
+    .unwrap();
+    r["result"]["dispute"]["id"].as_str().unwrap().to_owned()
+}
+
 async fn remit_on(db: &TestDb, v: &str) {
     commit(
         &db.state,
@@ -415,13 +429,26 @@ async fn dispute_20_of_455_pays_435_and_the_vendor_is_told() {
     accept_payee(db, &v).await;
     remit_on(db, &v).await;
     let b = bill(&db.state, &agent("setup"), &v, "INV-D1", 45_500).await;
-    dispute(db, &b, 2_000, "delivery fee above the quote").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute",
+        json!({
+            "bill_id": &b,
+            "disputed_cents": 2_000,
+            "reason": "delivery fee above the quote",
+            "vendor_note": "the liner was short"
+        }),
+    )
+    .await
+    .unwrap();
 
     let got = get_bill(db, &b).await;
     assert_eq!(got["invoiced_cents"], 45_500);
     assert_eq!(got["disputed_cents"], 2_000);
     assert_eq!(got["payable_cents"], 43_500);
     assert_eq!(got["dispute"]["reason"], "delivery fee above the quote");
+    assert_eq!(got["dispute"]["vendor_note"], "the liner was short");
 
     // The opener doesn't release it; the payer does, and the preview
     // itself shows 435.
@@ -491,7 +518,11 @@ async fn dispute_20_of_455_pays_435_and_the_vendor_is_told() {
         text.contains("$455.00") && text.contains("$435.00") && text.contains("$20.00"),
         "{text}"
     );
-    assert!(text.contains("delivery fee above the quote"), "{text}");
+    assert!(text.contains("Note: the liner was short"), "{text}");
+    assert!(!text.contains("delivery fee above the quote"), "{text}");
+    let html = sent[0].html.clone().unwrap_or_default();
+    assert!(html.contains("the liner was short"), "{html}");
+    assert!(!html.contains("delivery fee above the quote"), "{html}");
     s.db.drop().await;
 }
 

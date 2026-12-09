@@ -18,6 +18,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { date, money } from '../money';
 import { PortalError, portal, type Whoami } from './api';
+import { Messages } from './Messages';
 
 export interface PublicInvoice {
   id: string;
@@ -35,6 +36,8 @@ export interface PublicInvoice {
   account_mask?: string;
   duplicate_of?: string;
   custom?: { label: string; value: string }[];
+  withheld_cents?: number;
+  vendor_note?: string;
 }
 
 function badgeVariant(status: string): 'info' | 'success' | 'warning' | 'neutral' {
@@ -170,6 +173,11 @@ function InvoiceRow({ invoice }: { invoice: PublicInvoice }) {
               Payable {money(invoice.payable_cents)}
             </Text>
           )}
+          {invoice.withheld_cents != null && (
+            <Text type="supporting" hasTabularNumbers>
+              Withheld {money(invoice.withheld_cents)}
+            </Text>
+          )}
         </VStack>
         <Badge label={invoice.label} variant={badgeVariant(invoice.status)} />
       </HStack>
@@ -182,6 +190,8 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
   const [invoice, setInvoice] = useState<PublicInvoice | null>(null);
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Bumped after a reply: answering a question changes the invoice's status.
+  const [version, setVersion] = useState(0);
 
   useEffect(() => {
     if (!id) return;
@@ -199,7 +209,7 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
     return () => {
       cancel = true;
     };
-  }, [id]);
+  }, [id, version]);
 
   const paid = invoice ? paidLine(invoice) : null;
   return (
@@ -240,6 +250,7 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
                 ))}
               </MetadataList>
             )}
+            <Messages key={invoice.id} invoiceId={invoice.id} company={me.company.name} onChanged={() => setVersion((n) => n + 1)} />
           </VStack>
         )}
       </VStack>

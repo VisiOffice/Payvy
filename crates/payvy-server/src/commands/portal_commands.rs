@@ -5,7 +5,7 @@
 //! again inside this command's transaction, and each read binds both the
 //! company and the vendor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -14,7 +14,7 @@ use payvy_domain::portal_invoice::{self, PaymentPhase, PublicFacts, PublicStatus
 use payvy_domain::portal_payment;
 use payvy_domain::workflow::{Approval, Signal};
 use payvy_store::portal::{
-    self, InvoiceSearch, OpenDispute, PortalCard, PortalPayment, PortalScope,
+    self, InvoiceSearch, PortalCard, PortalPayment, PortalScope, VendorDispute,
 };
 use payvy_store::{self as store, Bill};
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,8 @@ fn rank(at: DateTime<Utc>, id: Uuid, invoice: PublicInvoice) -> Ranked {
 struct Decor {
     payments: HashMap<Uuid, Vec<PortalPayment>>,
     cards: HashMap<Uuid, Vec<PortalCard>>,
-    disputes: HashMap<Uuid, OpenDispute>,
+    disputes: HashMap<Uuid, VendorDispute>,
+    questions: HashSet<Uuid>,
     adjustments: HashMap<Uuid, store::payables::Payable>,
     sites: HashMap<Uuid, String>,
     account: Option<String>,
@@ -198,15 +199,21 @@ async fn decorate(
         cards.entry(card.bill_id).or_default().push(card);
     }
     let disputes = scope
-        .open_disputes(&mut cx.tx, &ids)
+        .vendor_disputes(&mut cx.tx, &ids)
         .await?
         .into_iter()
         .map(|dispute| (dispute.bill_id, dispute))
+        .collect();
+    let questions = scope
+        .open_questions(&mut cx.tx, &ids)
+        .await?
+        .into_iter()
         .collect();
     Ok(Decor {
         payments,
         cards,
         disputes,
+        questions,
         adjustments: scope.adjustments(&mut cx.tx, &ids).await?,
         sites: scope.sites(&mut cx.tx, &ids).await?,
         account: scope.account(&mut cx.tx).await?,
@@ -297,6 +304,13 @@ struct PublicInvoice {
     duplicate_of: Option<Uuid>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     custom: Vec<PublicCustom>,
+    /// Cents withheld by a dispute that still counts. Absent when nothing is withheld.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    withheld_cents: Option<i64>,
+    /// The note a person wrote for the vendor. Absent when they left it blank.
+    /// The dispute's internal reason is not a field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vendor_note: Option<String>,
 }
 
 fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice, CommandError> {
@@ -314,12 +328,13 @@ fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice
     let disputed = adjustment.map(|row| row.disputed_cents).unwrap_or(0);
     let settled = bill.state == State::Paid || phase == PaymentPhase::Sent;
     let paid_short = settled && disputed > 0 && payable < bill.amount_cents;
+    let dispute = decor.disputes.get(&bill.id);
     let facts = PublicFacts {
         stage: decor.stages.get(&bill.id).copied(),
         state: Some(bill.state),
         payment: phase,
-        open_dispute: decor.disputes.contains_key(&bill.id),
-        question: false,
+        open_dispute: dispute.is_some_and(|row| row.open),
+        question: decor.questions.contains(&bill.id),
         paid_short,
         duplicate: false,
     };
@@ -346,6 +361,8 @@ fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice
         account_mask: show_money.then(|| mask_of(payments, cards)).flatten(),
         duplicate_of: None,
         custom: custom_of(&decor.fields, &bill.custom),
+        withheld_cents: dispute.map(|row| row.disputed_cents),
+        vendor_note: dispute.and_then(|row| row.vendor_note.clone()),
     })
 }
 
@@ -388,6 +405,8 @@ fn unread_invoice(
             None
         },
         custom: Vec::new(),
+        withheld_cents: None,
+        vendor_note: None,
     })
 }
 

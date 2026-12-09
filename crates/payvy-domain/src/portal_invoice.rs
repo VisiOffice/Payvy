@@ -11,8 +11,9 @@
 //! 1. No bill yet: Duplicate when it matches an earlier non-void bill of
 //!    this vendor, otherwise Received.
 //! 2. Rejected or void: Not payable. Neither reason is shown: what a
-//!    person writes on `bill.reject`, `bill.void` or a dispute is
-//!    internal. Vendor-facing dispute notes come with #186.
+//!    person writes on `bill.reject`, `bill.void` or a dispute's `reason`
+//!    is internal. The vendor sees a dispute's amount and, when a person
+//!    wrote one, its `vendor_note`.
 //! 3. Paid, or a payment the bank has sent, and a dispute left it short:
 //!    Partly paid.
 //! 4. Paid, or a payment the bank has sent (a posted card charge counts as
@@ -27,9 +28,10 @@
 //!    date: In review. That includes purchase-order matching and holds.
 //!    The step and its reason are not part of the result.
 //!
-//! A question the company asked has no record yet. Callers pass `question:
-//! false` until one exists; the flag is here so that case has one place to
-//! land.
+//! A question is an open message to the vendor: the latest `bill_messages`
+//! row on the bill has direction `to_vendor`. Callers set `question` from
+//! that. A vendor's reply makes the latest row `from_vendor` and clears it.
+//! An open dispute still reads as "Needs your attention" on its own.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -159,7 +161,7 @@ pub struct PublicFacts {
     /// A dispute with status open. A written-off or credited dispute
     /// reduces what is payable and does not by itself change the status.
     pub open_dispute: bool,
-    /// The company asked the vendor something. No such record exists yet.
+    /// The latest message on the bill was written to the vendor.
     pub question: bool,
     /// Paid (or a sent payment) for less than the invoiced amount because a
     /// counting dispute withheld the rest. A credit alone is not this.
