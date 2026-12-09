@@ -21,6 +21,11 @@ axum.workspace = true
 sha2.workspace = true
 hex.workspace = true
 subtle = "2"
+tower-http = { version = "0.6", features = ["timeout"] }
+hyper = { version = "1", features = ["http1", "server"] }
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 reqwest = { workspace = true, features = ["json"] }
 url.workspace = true
 libc.workspace = true

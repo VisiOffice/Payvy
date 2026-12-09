@@ -4,7 +4,8 @@
 //! never file contents, never LibreOffice's or ClamAV's output. Signed
 //! links and the token never reach a log, result or error.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -20,12 +21,23 @@ use crate::convert::{ConvertError, Limiter, PdfConverter};
 use crate::fetch::{self, FetchError};
 use crate::scan::{Scanner, Verdict};
 
+/// The longest one request may run, download to upload. It is
+/// shorter than the caller's own limit, so the caller's deadline
+/// never fires first; a caller may ask for less (clamped to this).
+pub const MAX_DEADLINE: Duration = Duration::from_secs(75);
+const MIN_DEADLINE: Duration = Duration::from_secs(5);
+/// The request body is three short fields and two links.
+const MAX_BODY_BYTES: usize = 8 * 1024;
+/// How long a `/health` scanner result is reused.
+const HEALTH_CACHE: Duration = Duration::from_secs(30);
+
 /// Settings, all from the environment (see `docs/converter.md`).
 #[derive(Clone)]
 pub struct Settings {
     pub token: String,
     pub storage_host: String,
     pub concurrency: usize,
+    pub allow_private_storage: bool,
 }
 
 pub struct Service {
@@ -34,6 +46,8 @@ pub struct Service {
     converter: Arc<dyn PdfConverter>,
     scanner: Option<Arc<Scanner>>,
     limiter: Arc<Limiter>,
+    allow_private_storage: bool,
+    scanner_health: Mutex<Option<(Instant, Option<bool>)>>,
 }
 
 impl Service {
@@ -41,8 +55,16 @@ impl Service {
         settings: Settings,
         converter: Arc<dyn PdfConverter>,
         scanner: Option<Scanner>,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !settings.token.trim().is_empty(),
+            "the converter token must not be empty"
+        );
+        anyhow::ensure!(
+            !settings.storage_host.trim().is_empty(),
+            "the converter storage host must not be empty"
+        );
+        Ok(Self {
             token: Arc::new(settings.token),
             storage_host: settings.storage_host,
             converter,
@@ -51,7 +73,9 @@ impl Service {
                 settings.concurrency,
                 std::time::Duration::from_millis(0),
             )),
-        }
+            allow_private_storage: settings.allow_private_storage,
+            scanner_health: Mutex::new(None),
+        })
     }
 
     /// Whether LibreOffice looks reachable, for `/health`.
@@ -59,10 +83,25 @@ impl Service {
         self.converter.healthy()
     }
 
+    /// The scanner's reachability, cached for about 30 seconds so
+    /// `/health` does not open a clamd connection on every call.
     pub async fn scanner_healthy(&self) -> Option<bool> {
-        match &self.scanner {
-            Some(scanner) => Some(scanner.reachable().await),
-            None => None,
+        if let Some(scanner) = &self.scanner {
+            let cached = {
+                let guard = self.scanner_health.lock().unwrap();
+                guard
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < HEALTH_CACHE)
+                    .map(|(_, value)| *value)
+            };
+            if let Some(value) = cached {
+                return value;
+            }
+            let value = Some(scanner.reachable().await);
+            *self.scanner_health.lock().unwrap() = Some((Instant::now(), value));
+            value
+        } else {
+            None
         }
     }
 }
@@ -72,6 +111,13 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/health", get(health))
         .route("/convert", post(convert))
         .with_state(service)
+        // A whole-request ceiling a little above the longest
+        // conversion deadline, so a stalled caller cannot hold a
+        // connection open indefinitely.
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            MAX_DEADLINE + Duration::from_secs(10),
+        ))
 }
 
 #[derive(Deserialize)]
@@ -84,6 +130,11 @@ pub struct ConvertRequest {
     pub max_bytes: Option<usize>,
     #[serde(default)]
     pub max_pages: Option<u32>,
+    /// How long the caller will wait, in milliseconds. The service
+    /// clamps it to at most `MAX_DEADLINE` and abandons the request
+    /// when it passes.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
 /// Only a verdict. `sha256` is the PDF's hash, safe to log and compare.
@@ -146,21 +197,42 @@ async fn health(State(service): State<Arc<Service>>) -> impl IntoResponse {
 async fn convert(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
-    Json(request): Json<ConvertRequest>,
+    request: axum::extract::Request,
 ) -> impl IntoResponse {
+    // The token is checked before the body is read or parsed, so an
+    // unauthenticated caller always gets 401, whatever the body is.
     if !token_ok(&headers, &service.token) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ConvertVerdict::plain("unauthorized")),
         );
     }
-    // Both links are checked before any request is made.
+    let body = match axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ConvertVerdict::plain("failed")),
+            );
+        }
+    };
+    let request: ConvertRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ConvertVerdict::plain("failed")),
+            );
+        }
+    };
+    // Both links are checked before any request is made. A refused
+    // link is an infrastructure fault, never a bad file.
     let input = match fetch::check_link(&request.input_url, &service.storage_host) {
         Ok(u) => u,
         Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ConvertVerdict::plain("failed")),
+                Json(ConvertVerdict::plain("unavailable")),
             );
         }
     };
@@ -169,7 +241,7 @@ async fn convert(
         Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(ConvertVerdict::plain("failed")),
+                Json(ConvertVerdict::plain("unavailable")),
             );
         }
     };
@@ -179,11 +251,21 @@ async fn convert(
             Json(ConvertVerdict::plain("busy")),
         );
     };
-    let verdict = run(&service, request.kind, &input, &output, request).await;
-    let code = if verdict.status == "busy" {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::OK
+    let deadline = request
+        .deadline_ms
+        .map(Duration::from_millis)
+        .unwrap_or(MAX_DEADLINE)
+        .clamp(MIN_DEADLINE, MAX_DEADLINE);
+    let kind = request.kind;
+    let verdict =
+        match tokio::time::timeout(deadline, run(&service, kind, &input, &output, request)).await {
+            Ok(verdict) => verdict,
+            // Abandoned at the deadline the caller was promised.
+            Err(_) => ConvertVerdict::plain("unavailable"),
+        };
+    let code = match verdict.status {
+        "busy" | "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::OK,
     };
     (code, Json(verdict))
 }
@@ -204,19 +286,18 @@ async fn run(
         .unwrap_or(crate::convert::MAX_PAGES)
         .min(crate::convert::MAX_PAGES);
 
-    let addr = match fetch::resolve_checked(input).await {
+    let addr = match fetch::resolve_checked(input, service.allow_private_storage).await {
         Ok(a) => a,
-        Err(FetchError::Refused) => return ConvertVerdict::plain("failed"),
-        Err(_) => return ConvertVerdict::plain("failed"),
+        Err(_) => return ConvertVerdict::plain("unavailable"),
     };
     let client = match fetch::client_for(input, addr) {
         Ok(c) => c,
-        Err(_) => return ConvertVerdict::plain("failed"),
+        Err(_) => return ConvertVerdict::plain("unavailable"),
     };
     let bytes = match fetch::download_capped(&client, input, max_bytes).await {
         Ok(b) => b,
         Err(FetchError::TooLarge) => return ConvertVerdict::plain("failed"),
-        Err(_) => return ConvertVerdict::plain("failed"),
+        Err(_) => return ConvertVerdict::plain("unavailable"),
     };
     if payvy_domain::documents::archive_is_hostile(&bytes) {
         return ConvertVerdict::plain("failed");
@@ -226,7 +307,8 @@ async fn run(
             Ok(Verdict::Clean) => {}
             // The signature name is tool output: it never leaves here.
             Ok(Verdict::Infected(_)) => return ConvertVerdict::plain("infected"),
-            Err(_) => return ConvertVerdict::plain("failed"),
+            // A scanner that cannot answer says nothing about the file.
+            Err(_) => return ConvertVerdict::plain("unavailable"),
         }
     }
     let pdf = match service.converter.convert(&bytes, kind, max_pages).await {
@@ -235,6 +317,7 @@ async fn run(
         Err(ConvertError::TooManyPages(_)) => return ConvertVerdict::plain("too_many_pages"),
         Err(ConvertError::Busy) => return ConvertVerdict::plain("busy"),
         Err(ConvertError::Infected) => return ConvertVerdict::plain("infected"),
+        Err(ConvertError::Unavailable) => return ConvertVerdict::plain("unavailable"),
         Err(_) => return ConvertVerdict::plain("failed"),
     };
     if pdf.len() > max_bytes {
@@ -253,16 +336,16 @@ async fn run(
     let sha256 = hex::encode(Sha256::digest(&pdf));
     let size_bytes = pdf.len() as u64;
 
-    let out_addr = match fetch::resolve_checked(output).await {
+    let out_addr = match fetch::resolve_checked(output, service.allow_private_storage).await {
         Ok(a) => a,
-        Err(_) => return ConvertVerdict::plain("failed"),
+        Err(_) => return ConvertVerdict::plain("unavailable"),
     };
     let out_client = match fetch::client_for(output, out_addr) {
         Ok(c) => c,
-        Err(_) => return ConvertVerdict::plain("failed"),
+        Err(_) => return ConvertVerdict::plain("unavailable"),
     };
     if fetch::upload_pdf(&out_client, output, pdf).await.is_err() {
-        return ConvertVerdict::plain("failed");
+        return ConvertVerdict::plain("unavailable");
     }
     tracing::info!(
         kind = kind.as_str(),
@@ -295,6 +378,7 @@ pub fn settings_from_env() -> anyhow::Result<Settings> {
         token,
         storage_host,
         concurrency: crate::convert::concurrency_from_env(),
+        allow_private_storage: crate::fetch::allow_private_from_env(),
     })
 }
 

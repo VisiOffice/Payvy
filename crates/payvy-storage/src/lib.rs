@@ -97,6 +97,38 @@ impl Storage {
         Ok(res.bytes().await?.to_vec())
     }
 
+    /// Like [`Storage::get`], but refuses an object over `cap`:
+    /// a larger declared length is refused before reading, and a
+    /// streamed body is cut off as soon as it passes the cap.
+    pub async fn get_capped(&self, key: &str, cap: usize) -> anyhow::Result<Vec<u8>> {
+        let url = self
+            .bucket
+            .get_object(Some(&self.credentials), key)
+            .sign(SIGN_FOR);
+        let mut res = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .context("storage unreachable")?;
+        if !res.status().is_success() {
+            bail!("storage download failed: {}", res.status());
+        }
+        if res.content_length().is_some_and(|n| n as usize > cap) {
+            bail!("storage object is over the size limit");
+        }
+        let mut out = Vec::new();
+        loop {
+            let chunk = res.chunk().await.context("storage unreachable")?;
+            let Some(chunk) = chunk else { break };
+            if out.len() + chunk.len() > cap {
+                bail!("storage object is over the size limit");
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     /// A link that downloads the object for the next 15 minutes, for the web
     /// app's viewer. It carries no other permission.
     pub fn download_url(&self, key: &str) -> String {

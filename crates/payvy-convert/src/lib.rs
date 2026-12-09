@@ -12,7 +12,7 @@ pub mod service;
 
 pub use convert::{
     ConvertError, Isolation, LibreOffice, Limiter, MAX_PAGES, build_command, check_pdf,
-    concurrency_from_env, decide_isolation, security_profile_xcu,
+    concurrency_from_env, decide_isolation, decide_isolation_service, security_profile_xcu,
 };
 pub use scan::{Scanner, Verdict};
 

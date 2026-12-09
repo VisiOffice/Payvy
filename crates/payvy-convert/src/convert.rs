@@ -111,8 +111,22 @@ impl Isolation {
 }
 
 /// Probes the platform tools once and picks the most isolated command
-/// prefix that works. There is no per-run fallback.
+/// prefix that works. There is no per-run fallback. The local backend
+/// keeps the order `main` has always used (plain `unshare -n` before
+/// the user-namespace form); the converter service uses
+/// [`decide_isolation_service`], which tries the user-namespace form
+/// first because the service runs as a non-root user.
 pub fn decide_isolation() -> Isolation {
+    decide(false)
+}
+
+/// The service's order: a user namespace first, so the non-root
+/// service user can create the network namespace, then the plain form.
+pub fn decide_isolation_service() -> Isolation {
+    decide(true)
+}
+
+fn decide(user_first: bool) -> Isolation {
     let prlimit = vec![
         "/usr/bin/prlimit".to_owned(),
         format!("--as={MEMORY_BYTES}"),
@@ -122,6 +136,16 @@ pub fn decide_isolation() -> Isolation {
     let unshare = vec![
         "/usr/bin/unshare".to_owned(),
         "-n".to_owned(),
+        "--".to_owned(),
+    ];
+    // With its own PID and mount namespaces and a fresh `/proc`, one
+    // conversion cannot see another's processes or `/proc/<pid>/environ`.
+    let unshare_pid = vec![
+        "/usr/bin/unshare".to_owned(),
+        "-n".to_owned(),
+        "--pid".to_owned(),
+        "--fork".to_owned(),
+        "--mount-proc".to_owned(),
         "--".to_owned(),
     ];
     // A user namespace first: an unprivileged converter (the service
@@ -134,21 +158,46 @@ pub fn decide_isolation() -> Isolation {
         "-n".to_owned(),
         "--".to_owned(),
     ];
+    let unshare_user_pid = vec![
+        "/usr/bin/unshare".to_owned(),
+        "--user".to_owned(),
+        "--map-root-user".to_owned(),
+        "-n".to_owned(),
+        "--pid".to_owned(),
+        "--fork".to_owned(),
+        "--mount-proc".to_owned(),
+        "--".to_owned(),
+    ];
+    let plain = if user_first {
+        vec![
+            unshare_user_pid.clone(),
+            unshare_user.clone(),
+            unshare_pid.clone(),
+            unshare.clone(),
+        ]
+    } else {
+        vec![
+            unshare_pid.clone(),
+            unshare.clone(),
+            unshare_user_pid.clone(),
+            unshare_user.clone(),
+        ]
+    };
     let mut candidates: Vec<(Vec<String>, bool, bool)> = Vec::new();
     if Path::new("/usr/bin/unshare").exists() && Path::new("/usr/bin/prlimit").exists() {
-        let mut both_user = unshare_user.clone();
-        both_user.extend(prlimit.clone());
-        candidates.push((both_user, true, true));
-        let mut both = unshare.clone();
-        both.extend(prlimit.clone());
-        candidates.push((both, true, true));
+        for form in &plain {
+            let mut both = form.clone();
+            both.extend(prlimit.clone());
+            candidates.push((both, true, true));
+        }
     }
     if Path::new("/usr/bin/prlimit").exists() {
         candidates.push((prlimit, false, true));
     }
     if Path::new("/usr/bin/unshare").exists() {
-        candidates.push((unshare_user, true, false));
-        candidates.push((unshare, true, false));
+        for form in plain {
+            candidates.push((form, true, false));
+        }
     }
     candidates.push((Vec::new(), false, false));
     for (prefix, network, limits) in candidates {
@@ -246,7 +295,7 @@ impl LibreOffice {
         concurrency: usize,
         allow_without_network: bool,
     ) -> anyhow::Result<Self> {
-        let this = Self::with_decided_isolation(program.into(), concurrency);
+        let this = Self::with_isolation(program.into(), concurrency, decide_isolation_service());
         anyhow::ensure!(
             this.isolation.network || allow_without_network,
             "the LibreOffice child has no network isolation on this host; \
@@ -257,11 +306,15 @@ impl LibreOffice {
     }
 
     fn with_decided_isolation(program: String, concurrency: usize) -> Self {
+        Self::with_isolation(program, concurrency, decide_isolation())
+    }
+
+    fn with_isolation(program: String, concurrency: usize, isolation: Isolation) -> Self {
         Self {
             program,
             timeout: TIMEOUT,
             limiter: Arc::new(Limiter::new(concurrency, ACQUIRE_TIMEOUT)),
-            isolation: decide_isolation(),
+            isolation,
         }
     }
 

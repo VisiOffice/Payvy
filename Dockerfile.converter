@@ -16,7 +16,7 @@ RUN --mount=type=cache,id=payvy-cargo-registry,target=/usr/local/cargo/registry,
 FROM debian:trixie-slim AS app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl \
+        ca-certificates \
         libreoffice-writer-nogui libreoffice-calc-nogui \
         fonts-liberation fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
@@ -26,14 +26,19 @@ USER converter
 ENV PAYVY_CONVERTER_BIND=0.0.0.0:7432
 EXPOSE 7432
 HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
-    CMD curl --fail --silent http://127.0.0.1:7432/health || exit 1
+    CMD ["payvy-converter", "health"]
 CMD ["payvy-converter"]
 
 # Running it (see docs/converter.md for the full text). The LibreOffice
-# child needs network isolation (`unshare -n`), so the container needs
-# the sys_admin capability and no seccomp confinement of unshare:
+# child is wrapped in `unshare` (user, network, PID and mount
+# namespaces where the start-up probe finds they work). No extra
+# capability is added: the user namespace is what lets the non-root
+# service user create the other namespaces. Docker's default seccomp
+# profile blocks creating a user namespace, so the documented run
+# uses `converter-seccomp.json`, next to this file: the default
+# profile plus only the namespace syscalls `unshare` needs.
 #
-#   docker run --security-opt seccomp=unconfined \
+#   docker run --security-opt seccomp=converter-seccomp.json \
 #     -e PAYVY_CONVERTER_TOKEN=... \
 #     -e PAYVY_CONVERTER_STORAGE_HOST=storage.example.com \
 #     payvy-converter
