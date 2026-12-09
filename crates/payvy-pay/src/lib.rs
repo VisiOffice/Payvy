@@ -15,7 +15,8 @@
 //!
 //! Ramp's read and OAuth client is in [`ramp`]. Payment submission is not
 //! enabled until its beta contract and durable submission path are verified.
-//! Brex, Wise and Airwallex are planned.
+//! The Airwallex client exists in [`airwallex`] and is not wired into
+//! the server yet. Brex and Wise are planned.
 //!
 //! Rho is the exception that proves the capability split: its API only
 //! reads accounts and transactions, so its client below has no pay method
@@ -26,6 +27,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod airwallex;
 pub mod mercury_cards;
 pub mod ramp;
 
