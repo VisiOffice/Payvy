@@ -24,7 +24,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
-import { run } from '../api/client';
+import { ApiError, run } from '../api/client';
 import { ReasonDialog } from '../inbox/ReasonDialog';
 import { cents, date, dollars, money } from '../money';
 import { DocumentViewer } from '../viewer/DocumentViewer';
@@ -186,6 +186,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   const [form, setForm] = useState<Form>(EMPTY);
   const [reviewDetail, setReviewDetail] = useState<ReviewDetail | null>(null);
   const [reviewPayload, setReviewPayload] = useState<ReviewPayload | null>(null);
+  const [declinedAccount, setDeclinedAccount] = useState<string | null>(null);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewExtraction, setReviewExtraction] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
@@ -270,7 +271,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
       const form = suggested(d.result.extractions[0]);
       setReviewDetail(review.result);
       setReviewPayload(review.result.review?.payload ?? review.result.initial);
-      setReviewExtraction(review.result.review?.extraction_id ?? review.result.extraction_id);
+      setReviewExtraction(review.result.review ? review.result.review.extraction_id : review.result.extraction_id);
       setForm(review.result.required && review.result.review ? formOfReview(review.result.review.payload) : first ? withInvoice(form, first) : form);
       const creditPages = d.result.extractions[0]?.page_kinds?.filter(p => p.kind === 'credit_memo').map(p => p.page) ?? [];
       setSelected(new Set(first ? first.pages : visiblePages(d.result).filter(p => !creditPages.includes(p))));
@@ -377,6 +378,10 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
 
   const doc = detail.document;
   const x = latest?.extraction;
+  const billReading = activeReview ? detail.extractions.find(r => r.extraction.id === reviewExtraction) : latest;
+  const printedAccount = billReading?.extraction.draft?.account_number;
+  const owners = billReading?.account_owners;
+  const otherOwners = owners?.filter(v => v.id !== form.vendor_id) ?? [];
   const visible = visiblePages(detail);
   const invoiceReading = x?.answer?.kind === 'invoice';
   const hasInvoicePages = visible.length === 0 ? invoiceReading : visible.some(page => {
@@ -405,6 +410,13 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   // Some pages, not all: they become their own document, filed with the bill.
   const partial = visible.length > 1 && picked.length > 0 && picked.length < visible.length;
   const groups = doc.status === 'inbox' ? invoicesHere(detail) : [];
+  const wholeInvoice = !partial && groups.length <= 1 && !billReading?.out_of_date
+    && billReading?.extraction.draft?.kind === 'invoice' && billReading.invoices.length <= 1
+    && !billReading.failed_checks.includes('one_invoice');
+  const accountVendor = wholeInvoice && printedAccount && owners?.length === 0 && billReading?.failed_checks.includes('vendor')
+    ? vendors.find(v => v.id === form.vendor_id) : undefined;
+  const accountChoice = `${billReading?.extraction.id}/${form.vendor_id}`;
+  const rememberAccount = !!accountVendor && declinedAccount !== accountChoice;
   multi.current = groups.length > 1;
   // The suggested lines only add up while the amount is the one they were read with.
   const lines: BillLine[] | undefined =
@@ -499,7 +511,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   }
 
   async function addVendor() {
-    const nv = latest?.new_vendor;
+    const nv = billReading?.new_vendor;
     if (!nv) return;
     try {
       const r = await run<Vendor>('vendor.create', { name: nv.name, ...(nv.email ? { email: nv.email } : {}) });
@@ -515,7 +527,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     if (!canCreate || !amountCents) return;
     try {
       const customPayload = draftsToPayload(billCustomDefs, customDrafts, false);
-      const r = await run<{ bill: { id: string }; arrival?: { kind: string; received_count: number } }>('bill.create', {
+      const input = {
         vendor_id: form.vendor_id,
         invoice_number: form.invoice_number.trim(),
         invoice_date: form.invoice_date,
@@ -525,9 +537,19 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         ...(form.memo.trim() ? { memo: form.memo.trim() } : {}),
         ...(Object.keys(customPayload).length > 0 ? { custom: customPayload } : {}),
         ...(activeReview ? { review_id: reviewDetail!.review!.id } : lines ? { lines } : {}),
-        ...(x?.status === 'read' ? { extraction_id: x.id } : {}),
+        ...(billReading?.extraction.status === 'read' ? { extraction_id: billReading.extraction.id } : {}),
         ...(allowDuplicate ? { allow_duplicate: true } : {}),
         ...(partial ? { pages: picked, expected_version: detail!.pages.version } : {}),
+      };
+      type Created = { bill: { id: string }; account_remembered?: string; arrival?: { kind: string; received_count: number } };
+      let accountUnsupported = false;
+      const r = await run<Created>('bill.create', {
+        ...input, ...(rememberAccount ? { remember_account: true } : {}),
+      }).catch((err: unknown) => {
+        if (!rememberAccount || !(err instanceof ApiError) || err.code !== 'invalid_input'
+          || !/unknown field [`'"]remember_account[`'"]/.test(err.message)) throw err;
+        accountUnsupported = true;
+        return run<Created>('bill.create', input);
       });
       if (r.result.arrival) {
         toast({
@@ -539,6 +561,10 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
       } else {
         toast({ body: partial ? 'Bill created. The other pages stay in To review.' : 'Bill created' });
       }
+      if (r.result.account_remembered && accountVendor) {
+        toast({ body: `Account ${r.result.account_remembered} saved for ${accountVendor.name}` });
+      }
+      if (accountUnsupported) toast({ body: 'The account was not remembered. This server does not support remembering accounts during bill creation.' });
       let offers: PageRuleOfferItem[] = [];
       if (can('vendor.page_rule_add') && detail) {
         const ruleHiddenSet = new Set((detail.pages.rule_hidden ?? []).map((h) => h.page));
@@ -808,6 +834,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   value={form.vendor_id || undefined}
                   onChange={(v) => {
                     if (v !== form.vendor_id) copying.chose('vendor_name');
+                    setDeclinedAccount(null);
                     set({ vendor_id: v });
                   }}
                   placeholder="Choose a vendor"
@@ -815,14 +842,30 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   options={vendors.map((v) => ({ value: v.id, label: v.name }))}
                 />
               </Field>
-              {latest?.new_vendor && !form.vendor_id && (
+              {accountVendor && <CheckboxInput
+                label={`Remember account ${printedAccount} for ${accountVendor.name}`}
+                description="Invoices printing this account will match this vendor."
+                value={rememberAccount}
+                onChange={checked => setDeclinedAccount(checked ? null : accountChoice)}
+              />}
+              {form.vendor_id && otherOwners.length > 0 && <Banner status="warning"
+                title={`Account ${printedAccount} is already on file for ${otherOwners.map(v => v.name).join(', ')}.`}
+              />}
+              {billReading?.new_vendor && !form.vendor_id && (<>
+                {billReading.suggested_vendors?.map((v, i) => <Button key={v.id}
+                  label={`Use ${v.name}`} size="sm" variant={i === 0 ? 'primary' : 'secondary'}
+                  clickAction={() => {
+                    setDeclinedAccount(`${billReading.extraction.id}/${v.id}`);
+                    set({ vendor_id: v.id });
+                  }}
+                />)}
                 <Button
-                  label={`Add ${latest.new_vendor.name} as a vendor`}
+                  label={`Add ${billReading.new_vendor.name} as a ${billReading.suggested_vendors?.length ? 'new ' : ''}vendor`}
                   size="sm"
                   variant="secondary"
                   clickAction={addVendor}
                 />
-              )}
+              </>)}
               <Field focusKey="invoice_number" onFocus={setFocus} copying={copying}>
                 <TextInput
                   label="Invoice number"

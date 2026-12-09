@@ -222,9 +222,54 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
     let version = versions.first().map_or(0, |a| a.version);
     let locked = lock(cx, &doc).await?;
     let extraction_rows = store::document_extractions(&mut cx.tx, doc.id).await?;
+    // Ownership and suggestions are current at review time, including for a
+    // saved review pinned to an older reading. Fetch the company directory once.
+    let mut candidates = None;
     let mut extractions = Vec::with_capacity(extraction_rows.len());
     for row in &extraction_rows {
         let mut summary = super::extract::summary(row);
+        let account = row
+            .draft
+            .as_ref()
+            .and_then(|d| d["account_number"].as_str());
+        let new_name = summary["new_vendor"]["name"].as_str();
+        if doc.status == "inbox" && (account.is_some() || new_name.is_some()) {
+            let vendors = match &candidates {
+                Some(vendors) => vendors,
+                None => candidates.insert(store::vendor_candidates(&mut cx.tx).await?),
+            };
+            if let Some(name) = new_name {
+                let mut suggestions: Vec<_> = vendors
+                    .iter()
+                    .filter(|v| payvy_domain::extraction::suggests_existing_vendor(name, &v.name))
+                    .collect();
+                suggestions.sort_by_key(|v| {
+                    (
+                        std::cmp::Reverse(payvy_domain::extraction::name_key(&v.name).len()),
+                        &v.name,
+                        v.id,
+                    )
+                });
+                summary["suggested_vendors"] = json!(
+                    suggestions
+                        .iter()
+                        .map(|v| json!({"id": v.id, "name": v.name}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(number) = account {
+                let key = payvy_domain::bills::invoice_key(number);
+                if !key.is_empty() {
+                    summary["account_owners"] = json!(
+                        vendors
+                            .iter()
+                            .filter(|v| v.has_account_key(&key))
+                            .map(|v| json!({"id": v.id, "name": v.name}))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
         summary["out_of_date"] = json!(row.arrangement_version < version);
         summary["carried_balance"] =
             json!(super::extract::extraction_carried_balance(cx, row, doc.bill_id).await?);
@@ -624,15 +669,23 @@ pub(super) async fn for_bill(
     document_id: Uuid,
     pages: Option<&[u32]>,
     expected_version: Option<i32>,
+    account_reading_version: Option<i32>,
 ) -> Result<(Uuid, Option<Uuid>), CommandError> {
     let doc = store::get_document(&mut cx.tx, document_id)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
-    if let Some(expected) = expected_version {
+    if expected_version.is_some() || account_reading_version.is_some() {
         let version = current_arrangement(cx, doc.id)
             .await?
             .map_or(0, |a| a.version);
-        if version != expected {
+        if account_reading_version.is_some_and(|v| v != version) {
+            return Err(CommandError::Invalid(
+                "Read the current pages before remembering the account".into(),
+            ));
+        }
+        if let Some(expected) = expected_version
+            && version != expected
+        {
             return Err(CommandError::Conflict(format!(
                 "the pages changed since version {expected}: they are at version {version}. \
                  Get the document again."
@@ -659,6 +712,11 @@ pub(super) async fn for_bill(
         && pages.len() == visible.len()
     {
         return Ok((doc.id, None));
+    }
+    if account_reading_version.is_some() {
+        return Err(CommandError::Invalid(
+            "A bill must include every visible page to remember the account".into(),
+        ));
     }
     let parts = split_pages(cx, &doc, expected_version, &[pages.to_vec()]).await?;
     let part = parts

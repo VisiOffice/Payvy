@@ -528,6 +528,7 @@ pub async fn for_bill(
     cx: &mut Cx<'_>,
     doc: Uuid,
     review_id: Option<Uuid>,
+    remember_account: bool,
 ) -> Result<Option<InvoiceReview>, CommandError> {
     let document = store::get_document(&mut cx.tx, doc)
         .await?
@@ -552,22 +553,18 @@ pub async fn for_bill(
         .map_or(0, |a| a.version)
         != r.arrangement_version
     {
+        if remember_account {
+            return Err(CommandError::Invalid(
+                "Review the current pages before remembering the account".into(),
+            ));
+        }
         return Err(CommandError::Conflict("Review is of older pages".into()));
     }
     if let Some(id) = r.extraction_id {
         let ex = store::get_extraction(&mut cx.tx, id)
             .await?
             .ok_or(CommandError::NotFound("extraction"))?;
-        if ex
-            .checks
-            .as_ref()
-            .and_then(|c| c.as_array())
-            .is_some_and(|checks| {
-                checks
-                    .iter()
-                    .any(|c| c["check"] == "one_invoice" && c["ok"] == false)
-            })
-        {
+        if super::extract::multiple_invoices(&ex) {
             return Err(CommandError::Invalid(
                 "Split the invoices into separate documents before creating a reviewed bill".into(),
             ));

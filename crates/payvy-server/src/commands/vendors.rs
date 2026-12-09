@@ -306,6 +306,46 @@ pub async fn add_account(cx: &mut Cx<'_>, input: AddAccount) -> Result<Value, Co
     Ok(json!(account))
 }
 
+/// Remember the reading's account only when this company has no owner for
+/// its matching key. A manual vendor.add_account retains its own duplicate rules.
+pub(super) async fn remember_account(
+    cx: &mut Cx<'_>,
+    vendor_id: Uuid,
+    number: &str,
+) -> Result<bool, CommandError> {
+    let key = payvy_domain::bills::invoice_key(number);
+    if key.is_empty() {
+        return Err(CommandError::Invalid(
+            "the reading has no usable account number".into(),
+        ));
+    }
+    store::lock_vendor_account(&mut cx.tx, cx.org, number).await?;
+    let candidates = store::vendor_candidates(&mut cx.tx).await?;
+    let mut already_on_file = false;
+    for vendor in candidates.iter().filter(|v| v.has_account_key(&key)) {
+        if vendor.id != vendor_id {
+            return Err(CommandError::Conflict(format!(
+                "Account {number} is already on file for {}",
+                vendor.name
+            )));
+        }
+        already_on_file = true;
+    }
+    if already_on_file {
+        return Ok(false);
+    }
+    add_account(
+        cx,
+        AddAccount {
+            vendor_id,
+            account_number: number.into(),
+            location: None,
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Tells a field left out (keep it) from one sent as null (clear it).
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,

@@ -16,7 +16,8 @@ enforced it. When `bill.create` finds a live bill with that key and
 - Its document, if it was entered from one, is filed with the existing bill.
 - A `bill.invoice_received` event records the invoice number, how many times
   it has now been received (`received_count`), the amount this copy carries
-  and whether it is pending a decision.
+  and whether it is pending a decision. When a person saves a new printed account number while
+  filing this copy, the event and command result both include the number in `account_remembered`.
 - Same amount with the same lines: a **resend**. Recorded, no
   state change, never payable twice — including a copy that arrives after
   the bill was paid.

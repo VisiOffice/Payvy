@@ -115,7 +115,9 @@ Conventions follow Visirent (`~/Code/visirent`).
   model produces drafts that fail checks, never wrong bills. The same schema goes to both backends
   (Claude Messages API, OpenAI-compatible chat completions); don't add a provider-specific schema.
   An extraction never creates a bill: `bill.create` with `extraction_id` does, and records what was
-  corrected. When the prompt or schema changes, run `payvy extract-eval fixtures/invoices`.
+  corrected. A person's vendor correction can record the printed account number in the same step.
+  Agents record account numbers only through `vendor.add_account`.
+  When the prompt or schema changes, run `payvy extract-eval fixtures/invoices`.
 - **Vendor page rules hide non-invoice pages only with a person's say-so** (`vendor_page_rules`,
   `vendor.page_rule_add`/`vendor.page_rule_retire`, person-only `Prepare`). Each reading classifies
   pages in `page_kinds` (`invoice`, `credit_memo`, `statement`, `remittance`, `terms`, `cover`, `other`); rules

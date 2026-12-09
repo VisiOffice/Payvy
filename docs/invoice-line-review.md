@@ -23,7 +23,9 @@ line. A matching sum is not evidence that the model read the invoice correctly.
 Save review keeps incomplete data and all prior revisions. Check the invoice details,
 currency and pages against the original. Saving complete data enables Create bill. A
 re-read preserves the review; choosing the newer reading starts an explicit new revision
-lineage. The old revisions and model output stay available. Clicking Source line
+lineage. A review saved before any reading keeps its null extraction ID. To use the printed
+account from a later reading, choose that reading and save the review.
+The old revisions and model output stay available. Clicking Source line
 searches the PDF text; this is a viewing aid, not verified field-level grounding.
 
 If a breakdown cannot be established, an authorized person with the Prepare permission

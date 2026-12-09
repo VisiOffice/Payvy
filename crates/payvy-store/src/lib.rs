@@ -669,6 +669,16 @@ pub struct VendorAccount {
     pub location: Option<String>,
 }
 
+/// Serialize ownership checks and inserts for equivalent printed numbers in one company.
+pub async fn lock_vendor_account(tx: &mut Tx, org: Uuid, number: &str) -> anyhow::Result<()> {
+    let key = payvy_domain::bills::invoice_key(number);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("payvy.vendor_account.{org}.{key}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// None when the vendor already has this account number.
 pub async fn insert_vendor_account(
     tx: &mut Tx,
@@ -677,6 +687,7 @@ pub async fn insert_vendor_account(
     account_number: &str,
     location: Option<&str>,
 ) -> anyhow::Result<Option<VendorAccount>> {
+    lock_vendor_account(tx, org_id, account_number).await?;
     let row = sqlx::query(
         "INSERT INTO vendor_accounts (id, org_id, vendor_id, account_number, location) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (org_id, vendor_id, account_number) DO NOTHING
