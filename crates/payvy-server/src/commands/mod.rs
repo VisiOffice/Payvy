@@ -465,6 +465,8 @@ where
         "vendor_portal.settings" => Box::pin(vendor_contacts::settings(cx, parse(input)?)),
         "vendor_portal.configure" => Box::pin(vendor_contacts::configure(cx, parse(input)?)),
         "portal.whoami" => Box::pin(portal_commands::whoami(cx, parse(input)?)),
+        "portal.invoices" => Box::pin(portal_commands::invoices(cx, parse(input)?)),
+        "portal.invoice" => Box::pin(portal_commands::invoice(cx, parse(input)?)),
         "vendor.create" => Box::pin(vendors::create(cx, parse(input)?)),
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),

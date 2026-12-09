@@ -422,7 +422,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   top of `commands::run` and in `permissions::allowed`. The portal cookie authenticates only
   `/portal/api` and `/portal/auth`; company credentials never authenticate those. Every portal
   read goes through `payvy_store::portal::scope(tx, org, vendor, contact)` and is a method on the
-  scope it returns, binding org and vendor; portal commands take no ids. Asking for a link
+  scope it returns, binding org and vendor. `portal.invoice` takes an id, and a foreign id is
+  not found, the same answer as a missing one. The public status
+  (`payvy_domain::portal_invoice`, migration 0075) is `workflow::evaluate` mapped onto a fixed
+  vocabulary and never carries an approver, a step, a hold reason, or any other internal field.
+  Due dates appear only when `show_due_dates` is on (off by default) and are a due date, not a
+  promised payment date. A portal read includes a custom field only when that field is marked
+  vendor-visible; custom fields still never drive behaviour. Asking for a link
   answers the same for any address and is rate-limited per address and client. Company-side
   settings are `vendor_portal.*` (off by default; off ends every session and link). Agents
   never email a vendor. See `docs/vendor-portal.md`.

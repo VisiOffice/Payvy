@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use chrono::{Duration, NaiveDate};
 use payvy_domain::bills::{self as rules, Line, State};
 use payvy_domain::duties::{self, Refusal, Rules, Turn};
+use payvy_domain::portal_invoice::{self, PaymentPhase, PublicFacts, WorkflowStage};
 use payvy_domain::workflow::{
     self, Approval, AutoPayLimit, Facts, Progress, Signal, Status, Workflow,
 };
@@ -382,6 +383,24 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         &bill.custom,
         false,
     );
+    // The same public status the vendor portal shows. Only the variant:
+    // progress, approvals and the dispute stay on this company response.
+    let mut pay_statuses: Vec<&str> = payments.iter().map(|p| p.status.as_str()).collect();
+    if card_charge.as_ref().is_some_and(|c| c.status == "posted") {
+        pay_statuses.push("sent");
+    }
+    let phase = portal_invoice::payment_phase(pay_statuses);
+    let settled = bill.state == State::Paid || phase == PaymentPhase::Sent;
+    let visible = portal_invoice::public_status(&PublicFacts {
+        stage: progress.as_ref().map(|p| WorkflowStage::from(&p.status)),
+        state: Some(bill.state),
+        payment: phase,
+        open_dispute: dispute.as_ref().is_some_and(|d| d.status == "open"),
+        question: false,
+        paid_short: settled && disputed_cents > 0 && payable_cents < bill.amount_cents,
+        duplicate: false,
+    });
+    let visible_to_vendor = json!({ "status": visible, "label": visible.label() });
     let mut out = json!({
         "dispute": dispute, "invoiced_cents": bill.amount_cents,
         "disputed_cents": disputed_cents, "credited_cents": credited_cents, "payable_cents": payable_cents,
@@ -415,6 +434,7 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "documents": documents,
         "arrangement": arrangement,
         "history": history,
+        "visible_to_vendor": visible_to_vendor,
     });
     if bill.state == State::Open && bill.released_at.is_none() {
         let available = store::credits::available(&mut cx.tx, bill.vendor_id).await?;

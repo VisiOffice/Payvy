@@ -24,6 +24,17 @@ mod request_notifications;
 pub use remittances::*;
 pub use request_notifications::*;
 mod operator;
+#[macro_use]
+mod columns {
+    macro_rules! bill_cols {
+        () => {
+            "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_key, b.invoice_date,
+    b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
+    b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
+    b.po_reference, b.service_address, b.custom"
+        };
+    }
+}
 pub mod portal;
 mod reader_keys;
 pub mod requests;
@@ -927,15 +938,6 @@ pub struct Bill {
     pub service_address: Option<String>,
     /// Company-defined custom field values (JSON object keyed by field key).
     pub custom: serde_json::Value,
-}
-
-macro_rules! bill_cols {
-    () => {
-        "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_key, b.invoice_date,
-    b.due_date, b.amount_cents, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
-    b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
-    b.po_reference, b.service_address, b.custom"
-    };
 }
 
 fn bill(r: &PgRow) -> anyhow::Result<Bill> {

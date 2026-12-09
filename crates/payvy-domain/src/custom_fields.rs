@@ -138,6 +138,10 @@ pub struct FieldDef {
     pub choices: Vec<ChoiceOption>,
     pub required: RequiredByEntity,
     pub position: i32,
+    /// Vendors see this field's value on their invoices. Off unless a person
+    /// turns it on. Display only: it never changes a workflow, a match, or a payment.
+    #[serde(default)]
+    pub vendor_visible: bool,
     pub retired_at: Option<DateTime<Utc>>,
 }
 
@@ -793,6 +797,7 @@ mod tests {
             },
             required: RequiredByEntity::default(),
             position: 0,
+            vendor_visible: false,
             retired_at: None,
         }
     }

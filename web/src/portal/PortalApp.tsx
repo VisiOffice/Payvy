@@ -12,6 +12,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
+import { InvoiceList, InvoicePage } from './Invoices';
 import { PortalError, portal, type Whoami } from './api';
 
 type State = { kind: 'loading' } | { kind: 'signed_out' } | { kind: 'signed_in'; me: Whoami };
@@ -46,12 +47,11 @@ export function PortalApp() {
       </Routes>
     );
   }
+  const signedOut = () => setState({ kind: 'signed_out' });
   return (
     <Routes>
-      <Route
-        path="/portal"
-        element={<PortalHome me={state.me} onSignedOut={() => setState({ kind: 'signed_out' })} />}
-      />
+      <Route path="/portal/invoices/:id" element={<InvoicePage me={state.me} onSignedOut={signedOut} />} />
+      <Route path="/portal" element={<InvoiceList me={state.me} onSignedOut={signedOut} />} />
       <Route path="*" element={<Navigate to="/portal" replace />} />
     </Routes>
   );
@@ -143,33 +143,4 @@ function PortalSignIn({ onSignedIn }: { onSignedIn: (me: Whoami) => void }) {
   );
 }
 
-function PortalHome({ me, onSignedOut }: { me: Whoami; onSignedOut: () => void }) {
-  const [busy, setBusy] = useState(false);
-  async function signOut() {
-    setBusy(true);
-    try {
-      await portal.signOut();
-    } finally {
-      onSignedOut();
-    }
-  }
-  return (
-    <Center height="100%">
-      <div>
-        <Brand />
-        <Card width={480} maxWidth="calc(100vw - 32px)" padding={6}>
-          <VStack gap={4}>
-            <Heading level={1}>{me.company.name}</Heading>
-            <Text>
-              Signed in as {me.contact.name} ({me.contact.email}) for {me.vendor.name}.
-            </Text>
-            <Text type="supporting">
-              Invoices, payments and remittances will appear here as {me.company.name} turns them on.
-            </Text>
-            <Button label="Sign out" variant="secondary" isDisabled={busy} onClick={() => void signOut()} />
-          </VStack>
-        </Card>
-      </div>
-    </Center>
-  );
-}
+

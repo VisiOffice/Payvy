@@ -83,6 +83,7 @@ interface Detail extends ReleaseContext, BillCredits {
   bill: BillT & { released_at: string | null; created_by: string; created_at: string };
   lines: { description: string; amount_cents: number }[];
   progress: ({ status: string; waiting_on?: string[]; steps?: Step[] } & Record<string, unknown>) | string | null;
+  visible_to_vendor?: { status: string; label: string };
   approvals: { step_id: string; actor: string; at: string }[];
   /** While it waits for approval: whether you can give it, and who else can. */
   approval?: ApprovalTurn | null;
@@ -395,6 +396,9 @@ export function BillPage() {
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Heading level={1}>{b.vendor_name}</Heading>
           <Badge label={badge.label} variant={badge.variant} />
+          {detail.visible_to_vendor && (
+            <Text type="supporting">Visible to vendor as: {detail.visible_to_vendor.label}</Text>
+          )}
           {detail.outside_payment && (
             <Badge
               label="Paid outside Payvy"

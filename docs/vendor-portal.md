@@ -1,11 +1,8 @@
 # Vendor portal: contacts, sign-in links and sessions
 
-A company's vendors will be able to check on their invoices and payments in a
-portal (issue #191). This page covers the groundwork every portal feature
-builds on: who at a vendor may sign in, how they sign in, and the wall
-between the portal and the company app. What a vendor sees after signing in
-arrives with later issues; today a signed-in contact sees who they are, for
-which vendor, at which company.
+A company's vendors check on their invoices in a portal (issue #191). This
+page covers who at a vendor may sign in, how they sign in, the wall between
+the portal and the company app, and the invoices a signed-in contact sees.
 
 The portal is **off by default** for every company, and the same code runs
 self-hosted and hosted.
@@ -93,25 +90,79 @@ vendor page see them.
   `payvy_store::portal::scope(tx, org, vendor, contact)`, which checks the
   contact again inside the command's transaction. Every portal read is a
   method on the scope it returns and binds both the company and the vendor
-  in its SQL, so no portal query can leave the vendor filter out. Portal
-  commands take no ids, and unknown input is refused.
+  in its SQL, so no portal query can leave the vendor filter out. Unknown
+  input is refused. `portal.invoice` takes an id, and that id is still looked
+  up inside the scope: another vendor's invoice, another company's invoice,
+  and an id that does not exist are the same not-found answer.
 
-First command: `portal.whoami` (the company, the vendor and the contact).
+`portal.whoami` returns the company, the vendor and the contact.
 
 ## Settings → Vendor portal
 
 Admins (`vendor_portal.configure`, person-only) turn the portal on or off,
 set the name portal emails come from (default: the company name; the address
-is always the server's sender) and the reply-to address, which is the same
-one remittance emails use. Turning the portal off ends every portal session
-and revokes every unused link at once; turning it back on revives none of
-them. Anyone with company access can read the settings
-(`vendor_portal.settings`).
+is always the server's sender), the reply-to address (the same one remittance
+emails use), and whether vendors see invoice due dates. Turning the portal
+off ends every portal session and revokes every unused link at once; turning
+it back on revives none of them. Anyone with company access can read the
+settings (`vendor_portal.settings`).
+
+Due dates are off by default (`portal_settings.show_due_dates`, migration
+0075). When the setting is on, an invoice may include `due`, the invoice's
+due date, labeled "due". It is never a date the company promises to pay.
+When the setting is off, the field is omitted.
 
 A logo is not supported yet.
 
 The company-side commands are named `vendor_portal.*`, not `portal.*`, so
 that `portal.*` is exactly what a vendor contact runs.
+
+## Invoices
+
+`portal.invoices` lists this vendor's invoices, newest first (received time,
+then id), at most 200. `portal.invoice` is one of them. Both return a
+dedicated public object, never a bill: invoice number, invoice date, amount
+invoiced, amount payable when a dispute or a credit withholds part of it,
+the site when every live purchase-order allocation names one site, the
+account number when the vendor has exactly one, and the public status.
+Search `q` matches the invoice number (a case-insensitive substring, or the
+duplicate key, so `INV-00042` finds `inv 42`) or the invoiced amount in
+dollars (`459` and `459.00` are $459.00).
+
+The public status is not stored. It is `workflow::evaluate` mapped by
+`payvy_domain::portal_invoice`, and the mapping drops every payload: no
+approver, step id, hold reason, memo, external reference, or other internal
+field. The first match wins:
+
+| Public status | When |
+| --- | --- |
+| Received | Not a bill yet. Only an inbox document whose latest reading is one invoice, matched to this vendor at high confidence, with a number, a date, and a positive total. A medium or ambiguous match is not shown. |
+| Duplicate | That same unread invoice matches an earlier non-void bill of this vendor (the duplicate key). `duplicate_of` is that bill. |
+| Not payable | The bill was rejected or voided. No reason is shown: what a person writes when rejecting, voiding or disputing is internal (vendor-facing dispute notes are #186). |
+| Partly paid | The bill is paid, or a payment the bank has sent, and a dispute (open, written off, credited, or split onto a remainder bill) left it short of the invoiced amount. A credit alone is not this status; the payable amount is still shown when it is lower. |
+| Paid | The bill is paid, or a payment the bank has sent. A posted card charge counts as sent. |
+| Needs your attention | An open dispute, or a question the company asked. This beats in review, approved, and a payment that has only been submitted. A sent or paid invoice stays paid. Questions have no record yet; the mapper's flag stays false until one exists. |
+| Scheduled | A payment is submitted and not yet sent. |
+| Approved | Waiting for release, ready to pay, or released with nothing submitted. |
+| In review | Waiting for approval, held, waiting for something, or waiting until a date. Purchase-order matching and holds are this status. The step is not shown. |
+
+A paid or partly paid invoice may also include the date it was paid, the
+method (`ACH`, `Check`, `Wire`, `Real-time payment`, `Card`, `Other`; an
+unknown method is omitted), and an account mask. The mask is shown only when
+the destination is exactly four digits, or those four digits with mask
+characters around them (`••4821`). A check address and a longer run of digits
+are not a mask. Failure text, bank ids, and the reference recorded on
+`bill.mark_paid` are not included.
+
+The company bill page shows the same words: `visible_to_vendor` is
+`{ status, label }` from this mapping. The rest of that page is unchanged
+and still shows the workflow.
+
+A custom field is included only when its definition is marked vendor-visible
+(off by default, `custom_field_defs.vendor_visible`) and it applies to bills.
+The portal shows the label and the value (text, a number as text, or yes/no).
+The key is not shown. Nested values are skipped. The field still never
+drives approval, matching, or payment.
 
 ## Self-hosting
 
