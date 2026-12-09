@@ -164,6 +164,8 @@ async fn matching_open(
         )
         .await?,
     );
+    let vendor_ids: Vec<Uuid> = candidates.iter().map(|r| r.bill.vendor_id).collect();
+    cx.auto_pay_holds = Some(super::auto_pay_holds(cx, &vendor_ids).await?);
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
     let duties = if input.mine && !input.include_blocked {
         Some(duties(cx, &ids).await?)
@@ -331,6 +333,7 @@ async fn sql_filter(
 pub(in crate::commands) async fn inbox_rows(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
     let result = inbox_rows_inner(cx).await;
     cx.bill_inputs = None;
+    cx.auto_pay_holds = None;
     result
 }
 
@@ -383,6 +386,7 @@ async fn inbox_rows_inner(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
 pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
     let result = list_inner(cx, input).await;
     cx.bill_inputs = None;
+    cx.auto_pay_holds = None;
     result
 }
 

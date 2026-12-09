@@ -3241,6 +3241,37 @@ pub async fn active_payees(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Vec<P
     Ok(rows.iter().map(payee).collect())
 }
 
+/// For these vendors, set-based: name and preferred bank.
+pub async fn vendors_preferred_connections(
+    tx: &mut Tx,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<Vec<(Uuid, String, Option<Uuid>)>> {
+    Ok(
+        sqlx::query_as("SELECT id, name, preferred_connection_id FROM vendors WHERE id = ANY($1)")
+            .bind(vendor_ids)
+            .fetch_all(&mut **tx)
+            .await?,
+    )
+}
+
+/// For these vendors, set-based: (vendor, connection) of every accepted
+/// payee at a live paying connection.
+pub async fn active_payee_connections(
+    tx: &mut Tx,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(
+        "SELECT p.vendor_id, p.connection_id
+           FROM vendor_payees p
+           JOIN bank_connections c ON c.id = p.connection_id
+                AND c.retired_at IS NULL AND c.mode <> 'read_only'
+          WHERE p.vendor_id = ANY($1) AND p.status = 'active'",
+    )
+    .bind(vendor_ids)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
 /// The bank this vendor prefers to be paid through, if set.
 pub async fn vendor_preferred_connection(
     tx: &mut Tx,

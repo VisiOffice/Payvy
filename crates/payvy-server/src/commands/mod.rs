@@ -327,6 +327,7 @@ pub async fn run(
         mail_after_commit: Vec::new(),
         extraction_claim: None,
         bill_inputs: None,
+        auto_pay_holds: None,
         preview,
         storage: state.storage.as_deref(),
         inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
@@ -829,6 +830,9 @@ pub(crate) struct Cx<'a> {
     extraction_claim: Option<(Uuid, Uuid)>,
     // Raw rows prefetched only during a bill list read. Writes read the transaction directly.
     bill_inputs: Option<store::purchase_orders::bill_inputs::BillInputs>,
+    /// Lists preload, set-based, why each vendor's automatic pay step
+    /// waits for a person over which bank pays (bills::auto_pay_holds).
+    auto_pay_holds: Option<std::collections::HashMap<Uuid, Option<String>>>,
     pub tx: Tx,
     pub roles: Vec<payvy_domain::permissions::Role>,
     pub store: &'a store::Store,

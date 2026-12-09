@@ -1,15 +1,22 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { agent, bill, vendor } from './api';
 
 // Ramp is added beside Mercury, never replacing it (#242). Lanes share one
-// database, so leave no paying bank behind: later specs connect Mercury
-// and expect it not to be live already.
-test.afterEach(async ({ page }) => {
+// database and later specs connect Mercury expecting no paying bank, so
+// disconnect every paying connection this test added, by id.
+async function payingIds(page: Page): Promise<string[]> {
   const res = await page.request.post('/api/commands/bank.get', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: {} } });
-  if (!res.ok()) return;
-  const paying = ((await res.json()).result?.paying ?? []) as { id: string; provider: string; account_name: string }[];
-  for (const c of paying.filter((c) => c.provider === 'ramp' || c.account_name === 'Mercury Payroll')) {
-    await page.request.post('/api/commands/bank.disconnect', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: { connection_id: c.id } } });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  return (((await res.json()).result?.paying ?? []) as { id: string }[]).map((c) => c.id);
+}
+let before: string[] = [];
+test.beforeEach(async ({ page }) => {
+  before = await payingIds(page);
+});
+test.afterEach(async ({ page }) => {
+  for (const id of (await payingIds(page)).filter((id) => !before.includes(id))) {
+    const res = await page.request.post('/api/commands/bank.disconnect', { headers: { 'x-payvy-client': 'web' }, data: { mode: 'commit', input: { connection_id: id } } });
+    expect(res.ok(), await res.text()).toBeTruthy();
   }
 });
 

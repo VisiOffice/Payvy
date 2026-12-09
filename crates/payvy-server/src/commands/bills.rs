@@ -1002,6 +1002,8 @@ async fn list_rows(
         .collect();
     cx.bill_inputs =
         Some(store::purchase_orders::bill_inputs::BillInputs::load(&mut cx.tx, &bills, &[]).await?);
+    let vendor_ids: Vec<Uuid> = bills.iter().map(|b| b.vendor_id).collect();
+    cx.auto_pay_holds = Some(auto_pay_holds(cx, &vendor_ids).await?);
     let (approvals, signals) = store::facts(&mut cx.tx, &open_ids).await?;
     let approvals = list::group_by_bill(approvals);
     let signals = list::group_by_bill(signals);
@@ -2052,19 +2054,64 @@ pub(super) async fn auto_pay_route(
 
 /// The reason an automatic pay step waits for a person because the only
 /// accepted payee is at a bank auto-pay may not use; None otherwise (also
-/// with a single paying bank, where it can't happen).
+/// with a single paying bank, where it can't happen). Lists preload it for
+/// every vendor at once (`cx.auto_pay_holds`).
 async fn auto_pay_hold(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<Option<String>, CommandError> {
-    if store::live_paying_connections(&mut cx.tx).await?.len() < 2 {
-        return Ok(None);
+    if let Some(reason) = cx.auto_pay_holds.as_ref().and_then(|h| h.get(&vendor_id)) {
+        return Ok(reason.clone());
     }
-    let name = store::get_vendor(&mut cx.tx, vendor_id)
+    Ok(auto_pay_holds(cx, &[vendor_id])
         .await?
-        .map(|v| v.name)
-        .unwrap_or_default();
-    Ok(match auto_pay_route(cx, vendor_id, &name).await? {
-        AutoRoute::Hold(reason) => Some(reason),
-        AutoRoute::Go(_) | AutoRoute::Nowhere(_) => None,
-    })
+        .remove(&vendor_id)
+        .flatten())
+}
+
+/// auto_pay_hold for many vendors in a fixed number of statements: the
+/// paying banks, then (only with two or more) the vendors' preferred banks
+/// and accepted payees. The same rule as auto_pay_route: the preferred bank,
+/// then the default, when it can pay and holds the vendor's payee, else a
+/// hold naming the first other bank that does.
+pub(super) async fn auto_pay_holds(
+    cx: &mut Cx<'_>,
+    vendor_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Option<String>>, CommandError> {
+    use super::provider::{Capability, Provider};
+    let mut out: HashMap<Uuid, Option<String>> = vendor_ids.iter().map(|id| (*id, None)).collect();
+    let banks = store::live_paying_connections(&mut cx.tx).await?;
+    if banks.len() < 2 || vendor_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut can_pay = std::collections::HashSet::new();
+    for c in &banks {
+        if Provider::of(c)?.can(Capability::Pay) {
+            can_pay.insert(c.id);
+        }
+    }
+    let mut payees: HashMap<Uuid, std::collections::HashSet<Uuid>> = HashMap::new();
+    for (vendor, connection) in store::active_payee_connections(&mut cx.tx, vendor_ids).await? {
+        payees.entry(vendor).or_default().insert(connection);
+    }
+    let default = banks.iter().find(|c| c.is_default).map(|c| c.id);
+    for (vendor, name, preferred) in
+        store::vendors_preferred_connections(&mut cx.tx, vendor_ids).await?
+    {
+        let here = payees.get(&vendor);
+        let usable = |id: Uuid| can_pay.contains(&id) && here.is_some_and(|p| p.contains(&id));
+        let preferred = preferred.filter(|id| banks.iter().any(|c| c.id == *id));
+        if preferred.into_iter().chain(default).any(usable) {
+            continue;
+        }
+        if let Some(other) = banks.iter().find(|c| usable(c.id)) {
+            out.insert(
+                vendor,
+                Some(format!(
+                    "{name}'s accepted payee is at {}, not at its preferred or the default bank; auto-pay never switches banks, so a person releases it",
+                    other.account_name
+                )),
+            );
+        }
+    }
+    Ok(out)
 }
 
 pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandError> {

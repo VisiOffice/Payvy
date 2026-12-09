@@ -1648,6 +1648,7 @@ pub async fn execute_job(
         events: Vec::new(),
         extraction_claim: None,
         bill_inputs: None,
+        auto_pay_holds: None,
         preview: false,
         storage: state.storage.as_deref(),
         inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
