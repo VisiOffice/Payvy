@@ -25,6 +25,8 @@ test('an uploaded invoice is read and opened for review', async ({ page }) => {
     buffer: pdf(['Sonoran Pest Control', 'Invoice SR-7781', 'Date 11/03/2026', 'Total 185.00']),
   });
 
+  // The review opens at once, with the document on screen, and the
+  // details fill in when the reading finishes.
   await expect(page).toHaveURL(/\/inbox\/[0-9a-f-]{36}$/);
   await expect(page.getByLabel('Invoice number')).toHaveValue('SR-7781');
   await expect(page.getByLabel('Amount')).toHaveValue('185.00');
