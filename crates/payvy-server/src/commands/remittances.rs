@@ -38,54 +38,6 @@ pub struct Deliver {
 /// The strictest address check the code already uses (a sign-in
 /// address must reach a real domain): one @, a non-empty local part,
 /// and a dot in the domain.
-/// What a typed payment reference may show a vendor: a short run (a
-/// check number, a last four) passes; a number typed there never
-/// leaves. Numbers are counted across digit groups joined by single
-/// spaces or hyphens ("4111 1111 1111 1111", "0001 2345 6789"): a
-/// sequence of two or more groups with eight or more digits in total
-/// is redacted whole, as is a single group of five or more digits.
-fn redact_reference(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if !chars[i].is_ascii_digit() {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        // One sequence: digit groups joined by a single space or hyphen.
-        let start = i;
-        let mut groups = 0usize;
-        let mut digits = 0usize;
-        let mut end = i;
-        loop {
-            let group_start = end;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            groups += 1;
-            digits += end - group_start;
-            // A single space or hyphen followed by a digit continues it.
-            if end + 1 < chars.len()
-                && (chars[end] == ' ' || chars[end] == '-')
-                && chars[end + 1].is_ascii_digit()
-            {
-                end += 1;
-                continue;
-            }
-            break;
-        }
-        if (groups >= 2 && digits >= 8) || (groups == 1 && digits >= 5) {
-            out.push_str("[number]");
-        } else {
-            out.extend(&chars[start..end]);
-        }
-        i = end;
-    }
-    out
-}
-
 pub(super) fn valid_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
     if email.len() > 320
@@ -544,7 +496,9 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             bill.paid_on.unwrap_or(bill.invoice_date),
             bill.paid_method.clone().unwrap_or_else(|| "other".into()),
             None,
-            bill.paid_reference.as_deref().map(redact_reference),
+            bill.paid_reference
+                .as_deref()
+                .map(payvy_domain::portal_payment::redact_reference),
             super::bills::payable(cx, bill.id, bill.amount_cents)
                 .await?
                 .payable_cents,
@@ -567,6 +521,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
     } else {
         paid_cents
     };
+    let portal_address = portal_footer(cx).await?;
     let mail = crate::emails::remittance(&crate::emails::Remittance {
         to: &r.email,
         reply_to: settings.reply_to.as_deref(),
@@ -582,6 +537,7 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         bank_memo: r.bank_memo.as_deref(),
         card_last_four: card_last_four.as_deref(),
         reference: reference.as_deref(),
+        portal_address: portal_address.as_deref(),
     });
     if cx.preview {
         return Ok(json!({ "remittance": r, "subject": mail.subject, "would_send": true }));
@@ -654,25 +610,13 @@ async fn invoice_line(
     Ok(invoice)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::redact_reference;
-
-    #[test]
-    fn grouped_numbers_are_redacted_and_short_ones_pass() {
-        assert_eq!(redact_reference("4111 1111 1111 1111"), "[number]");
-        assert_eq!(redact_reference("4111-1111-1111-1111"), "[number]");
-        assert_eq!(
-            redact_reference("acct 0001 2345 6789 end"),
-            "acct [number] end"
-        );
-        assert_eq!(redact_reference("routing 123456789"), "routing [number]");
-        assert_eq!(redact_reference("Check 1042"), "Check 1042");
-        assert_eq!(
-            redact_reference("Check 1042 on 12/02"),
-            "Check 1042 on 12/02"
-        );
-        assert_eq!(redact_reference("Conf 88213"), "Conf [number]");
-        assert_eq!(redact_reference("paid in full"), "paid in full");
+/// The portal sign-in address, when this company prints it on remittance
+/// emails. Absent unless the company opted in and this server offers the
+/// portal. The mail writes the address as text and does not make a link.
+async fn portal_footer(cx: &mut Cx<'_>) -> Result<Option<String>, CommandError> {
+    let settings = payvy_store::portal::settings(&mut cx.tx, cx.org).await?;
+    if !settings.show_address_on_remittances {
+        return Ok(None);
     }
+    Ok(cx.portal.map(crate::portal::Portal::sign_in_page))
 }

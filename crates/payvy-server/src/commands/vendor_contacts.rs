@@ -71,6 +71,10 @@ pub struct Configure {
     /// Omit to keep the current setting. Off by default.
     #[serde(default)]
     show_due_dates: Option<bool>,
+    /// Omit to keep the current setting. Off by default. When on, remittance
+    /// emails print the portal address as text, not as a link.
+    #[serde(default)]
+    show_address_on_remittances: Option<bool>,
 }
 
 fn not_offered() -> CommandError {
@@ -274,6 +278,7 @@ pub async fn settings(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> 
     Ok(json!({
         "settings": { "enabled": s.enabled, "sender_name": s.sender_name, "reply_to": reply_to,
                       "show_due_dates": s.show_due_dates,
+                      "show_address_on_remittances": s.show_address_on_remittances,
                       "updated_at": s.updated_at, "updated_by": s.updated_by },
         "uploads": store::portal_uploads::settings(&mut cx.tx, cx.org).await?,
         "available": cx.portal.is_some() && cx.auth.is_some(),
@@ -317,10 +322,14 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     let new_sender = sender_name.unwrap_or_else(|| old.sender_name.clone());
     let new_reply_to = reply_to.unwrap_or_else(|| remit.reply_to.clone());
     let show_due_dates = input.show_due_dates.unwrap_or(old.show_due_dates);
+    let show_address_on_remittances = input
+        .show_address_on_remittances
+        .unwrap_or(old.show_address_on_remittances);
     if old.enabled == input.enabled
         && old.sender_name == new_sender
         && remit.reply_to == new_reply_to
         && old.show_due_dates == show_due_dates
+        && old.show_address_on_remittances == show_address_on_remittances
     {
         return Err(CommandError::Conflict(
             "vendor portal settings are already the same".into(),
@@ -329,9 +338,12 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     store_portal::set_settings(
         &mut cx.tx,
         cx.org,
-        input.enabled,
-        new_sender.as_deref(),
-        show_due_dates,
+        &store_portal::PortalSettingsWrite {
+            enabled: input.enabled,
+            sender_name: new_sender.as_deref(),
+            show_due_dates,
+            show_address_on_remittances,
+        },
         cx.now,
         &cx.actor.name,
     )
@@ -359,9 +371,11 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         cx.org,
         json!({
             "from": { "enabled": old.enabled, "sender_name": old.sender_name, "reply_to": remit.reply_to,
-                      "show_due_dates": old.show_due_dates },
+                      "show_due_dates": old.show_due_dates,
+                      "show_address_on_remittances": old.show_address_on_remittances },
             "to": { "enabled": input.enabled, "sender_name": new_sender, "reply_to": new_reply_to,
-                    "show_due_dates": show_due_dates },
+                    "show_due_dates": show_due_dates,
+                    "show_address_on_remittances": show_address_on_remittances },
             "sessions_ended": sessions_ended, "links_revoked": links_revoked,
         }),
     )

@@ -530,6 +530,9 @@ pub struct Remittance<'a> {
     pub card_last_four: Option<&'a str>,
     /// What a person typed as the payment reference (outside kind only).
     pub reference: Option<&'a str>,
+    /// The vendor portal's sign-in address, written out and not linked.
+    /// None leaves the mail as it was: no address and no link.
+    pub portal_address: Option<&'a str>,
 }
 
 pub struct Invoice {
@@ -649,6 +652,11 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
             "This is {}'s record of a payment made another way.",
             r.company
         ));
+    }
+    // Written out, so the line splits into a label and a value like the
+    // others. The HTML builder escapes both and adds no anchor.
+    if let Some(address) = r.portal_address.filter(|address| !address.is_empty()) {
+        lines.push(format!("Your vendor portal: {address}"));
     }
     let text = format!("{intro}\n\n{}\n", lines.join("\n"));
 
@@ -954,6 +962,7 @@ mod tests {
                     bank_memo: Some("Invoice INV-1042"),
                     card_last_four: None,
                     reference: None,
+                    portal_address: None,
                 }),
             ),
         ] {
@@ -990,6 +999,7 @@ mod remittance_tests {
             bank_memo: Some("Invoice INV-1042"),
             card_last_four: None,
             reference: None,
+            portal_address: None,
         })
     }
 
@@ -1040,6 +1050,7 @@ mod remittance_tests {
             bank_memo: None,
             card_last_four: Some("4242"),
             reference: None,
+            portal_address: None,
         });
         assert!(card.text.contains("charged the card on file"));
         assert!(card.text.contains("ending 4242"));
@@ -1066,6 +1077,7 @@ mod remittance_tests {
             bank_memo: None,
             card_last_four: None,
             reference: Some("CHK-77"),
+            portal_address: None,
         });
         assert!(outside.subject.contains("recorded as paid"));
         assert!(outside.text.contains("recorded this invoice as paid"));
@@ -1097,10 +1109,49 @@ mod remittance_tests {
             bank_memo: Some("Invoice INV-1"),
             card_last_four: None,
             reference: None,
+            portal_address: None,
         });
         let html = escaped.html.unwrap();
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(escaped.text.contains("<script>x</script>"));
+    }
+
+    #[test]
+    fn the_portal_address_is_written_out_and_not_linked() {
+        let off = bank_remittance();
+        assert!(!off.text.contains("http"));
+        assert!(!off.text.contains("vendor portal"));
+
+        let on = remittance(&Remittance {
+            to: "ar@acme.example",
+            reply_to: Some("ap@quarry.example"),
+            kind: "bank",
+            company: "Quarry Rentals",
+            vendor: "Acme Supply",
+            amount_cents: 142_000,
+            method: "ach",
+            on: chrono::NaiveDate::from_ymd_opt(2027, 1, 16).unwrap(),
+            invoice: Invoice {
+                number: "INV-1042".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2027, 1, 10).unwrap(),
+                paid_cents: 142_000,
+                invoiced_cents: 142_000,
+                credits: Vec::new(),
+                dispute: None,
+            },
+            other_invoices: Vec::new(),
+            bill_memo: Some("Monthly hauling"),
+            bank_memo: Some("Invoice INV-1042"),
+            card_last_four: None,
+            reference: None,
+            portal_address: Some("https://vendors.example.com/portal/sign-in"),
+        });
+        let address = "https://vendors.example.com/portal/sign-in";
+        assert!(on.text.contains(&format!("Your vendor portal: {address}")));
+        let html = on.html.unwrap();
+        assert!(html.contains(address));
+        assert!(!html.contains("href="));
+        assert!(!html.contains("<a"));
     }
 }

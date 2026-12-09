@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use chrono::Duration;
+use base64::Engine;
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use http_body_util::BodyExt;
 use payvy_domain::commands::COMMANDS;
 use payvy_domain::permissions::Permission;
@@ -699,6 +700,9 @@ async fn agents_read_contacts_but_never_add_remove_or_invite() {
         "portal.whoami",
         "portal.invoices",
         "portal.invoice",
+        "portal.payments",
+        "portal.payment",
+        "portal.payment_pdf",
     ] {
         assert!(!names.contains(&hidden), "{hidden} offered to an agent");
     }
@@ -1096,6 +1100,19 @@ const PUBLIC_KEYS: &[&str] = &[
     "value",
     "invoices",
     "invoice",
+    "payments",
+    "payment",
+    "date",
+    "bank_memo",
+    "returned",
+    "number",
+    "paid_cents",
+    "invoiced_cents",
+    "credits",
+    "withheld_cents",
+    "reference",
+    "filename",
+    "pdf_base64",
     "company",
     "vendor",
     "contact",
@@ -1238,6 +1255,10 @@ async fn a_vendor_sees_only_its_own_invoices_with_a_public_status() {
     .await
     .unwrap();
     assert_eq!(settings["result"]["settings"]["show_due_dates"], false);
+    assert_eq!(
+        settings["result"]["settings"]["show_address_on_remittances"],
+        false
+    );
 
     let (a, _, cookie) = signed_in(&db, &sent, "Quarry Supply", "pat@quarry.example").await;
     let (b, _, _) = signed_in(&db, &sent, "Granite Co", "lee@granite.example").await;
@@ -1722,5 +1743,875 @@ async fn an_unread_invoice_is_received_only_when_the_match_is_sure() {
     assert_eq!(foreign.status, StatusCode::NOT_FOUND);
     assert_eq!(foreign.body, missing.body);
     assert_eq!(foreign.body, not_found_body());
+    db.drop().await;
+}
+
+fn day(n: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2027, 1, n).unwrap()
+}
+
+fn instant(n: u32, hour: u32) -> DateTime<Utc> {
+    format!("2027-01-{n:02}T{hour:02}:00:00Z").parse().unwrap()
+}
+
+fn payment_missing() -> Value {
+    json!({ "error": { "code": "not_found", "message": "payment not found" } })
+}
+
+async fn portal_payments(db: &TestDb, cookie: &str) -> Res {
+    call(db, portal_call(cookie, "portal.payments", json!({}))).await
+}
+
+async fn portal_payment(db: &TestDb, cookie: &str, id: &str) -> Res {
+    call(
+        db,
+        portal_call(cookie, "portal.payment", json!({ "id": id })),
+    )
+    .await
+}
+
+struct Planted {
+    sent: Uuid,
+    returned: Uuid,
+    pending: Uuid,
+    failed: Uuid,
+    group: Uuid,
+    member: Uuid,
+    card: Uuid,
+    card_pending: Uuid,
+    other_vendor: Uuid,
+    other_company: Uuid,
+}
+
+struct PlantBills {
+    vendor: Uuid,
+    other_vendor: Uuid,
+    sent_bill: Uuid,
+    returned_bill: Uuid,
+    pending_bill: Uuid,
+    failed_bill: Uuid,
+    group_a: Uuid,
+    group_b: Uuid,
+    card_bill: Uuid,
+    card_pending_bill: Uuid,
+    other_bill: Uuid,
+    other_org: Uuid,
+    other_org_vendor: Uuid,
+    other_org_bill: Uuid,
+}
+
+/// Bank, card and returned rows planted directly. Remittances stay off, so
+/// nothing writes a remittance except the returned row this function inserts
+/// on purpose. Secrets sit in columns the portal must not select.
+async fn plant_payments(db: &TestDb, bills: PlantBills) -> Planted {
+    let PlantBills {
+        vendor,
+        other_vendor,
+        sent_bill,
+        returned_bill,
+        pending_bill,
+        failed_bill,
+        group_a,
+        group_b,
+        card_bill,
+        card_pending_bill,
+        other_bill,
+        other_org,
+        other_org_vendor,
+        other_org_bill,
+    } = bills;
+    let now = *db.clock.lock().unwrap();
+    let mut tx = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    let connection = Uuid::new_v4();
+    let payee = Uuid::new_v4();
+    let other_payee = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO bank_connections (id, org_id, provider, environment, mode, account_id, account_name, token_sealed, created_at, created_by)
+         VALUES ($1, $2, 'mercury', 'sandbox', 'direct', 'acct-SECRET', 'Ops SECRET', $3, $4, 'APPROVER-NAME-SECRET')",
+    )
+    .bind(connection)
+    .bind(DEFAULT_ORG)
+    .bind(b"sealed-token-SECRET".as_slice())
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vendor_payees (id, org_id, vendor_id, connection_id, recipient_id, recipient_name, method, destination, status, proposed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'rcp-SECRET', 'Acme SECRET', 'fednow', '4821', 'active', 'APPROVER-NAME-SECRET', $5)",
+    )
+    .bind(payee)
+    .bind(DEFAULT_ORG)
+    .bind(vendor)
+    .bind(connection)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vendor_payees (id, org_id, vendor_id, connection_id, recipient_id, recipient_name, method, destination, status, proposed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'rcp-OTHER-SECRET', 'Granite', 'ach', '9999', 'active', 'APPROVER-NAME-SECRET', $5)",
+    )
+    .bind(other_payee)
+    .bind(DEFAULT_ORG)
+    .bind(other_vendor)
+    .bind(connection)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let sent = Uuid::new_v4();
+    let returned = Uuid::new_v4();
+    let pending = Uuid::new_v4();
+    let failed = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let member_b = Uuid::new_v4();
+    let other_vendor_payment = Uuid::new_v4();
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: sent,
+            bill: sent_bill,
+            payee,
+            cents: 8_000,
+            method: "fednow",
+            status: "sent",
+            group_id: None,
+            failure: Some("BANK-FAILURE-SECRET"),
+        },
+    )
+    .await;
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: returned,
+            bill: returned_bill,
+            payee,
+            cents: 6_000,
+            method: "ach",
+            status: "returned",
+            group_id: None,
+            failure: Some("R01-SECRET-RETURN"),
+        },
+    )
+    .await;
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: pending,
+            bill: pending_bill,
+            payee,
+            cents: 2_100,
+            method: "ach",
+            status: "pending",
+            group_id: None,
+            failure: Some("BANK-FAILURE-SECRET"),
+        },
+    )
+    .await;
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: failed,
+            bill: failed_bill,
+            payee,
+            cents: 2_200,
+            method: "ach",
+            status: "failed",
+            group_id: None,
+            failure: Some("FAILED-AFTER-SEND-SECRET"),
+        },
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO payment_groups (id, org_id, connection_id, payee_id, vendor_id, amount_cents, method, idempotency_key, status, request_id, transaction_id, failure, link, created_at, created_by, updated_at, checked_at)
+         VALUES ($1, $2, $3, $4, $5, 7000, 'ach', $6, 'sent', 'req-SECRET-GROUP', 'TXN-SECRET-GROUP', 'BANK-FAILURE-SECRET', 'https://bank.example/group', $7, 'APPROVER-NAME-SECRET', $7, $7)",
+    )
+    .bind(group)
+    .bind(DEFAULT_ORG)
+    .bind(connection)
+    .bind(payee)
+    .bind(vendor)
+    .bind(format!("idem-SECRET-{group}"))
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: member,
+            bill: group_a,
+            payee,
+            cents: 4_000,
+            method: "ach",
+            status: "sent",
+            group_id: Some(group),
+            failure: None,
+        },
+    )
+    .await;
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: member_b,
+            bill: group_b,
+            payee,
+            cents: 3_000,
+            method: "ach",
+            status: "sent",
+            group_id: Some(group),
+            failure: None,
+        },
+    )
+    .await;
+    insert_payment(
+        &mut tx,
+        connection,
+        now,
+        BankPayment {
+            id: other_vendor_payment,
+            bill: other_bill,
+            payee: other_payee,
+            cents: 9_000,
+            method: "ach",
+            status: "sent",
+            group_id: None,
+            failure: Some("BANK-FAILURE-SECRET"),
+        },
+    )
+    .await;
+    sqlx::query("UPDATE bills SET paid_on = $2, memo = 'MEMO-SECRET' WHERE id = $1")
+        .bind(sent_bill)
+        .bind(day(16))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE bills SET paid_on = $2 WHERE id = ANY($1)")
+        .bind(vec![group_a, group_b])
+        .bind(day(18))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO remittances (id, org_id, kind, source_id, payment_id, bill_id, vendor_id, email, bank_memo, status, created_at, next_attempt_at, reason, payment_later)
+         VALUES ($1, $2, 'bank', $3, $3, $4, $5, 'ap-secret@example.com', 'PAID RET-1', 'sent', $6, $6, 'R01-SECRET-RETURN', 'returned')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(DEFAULT_ORG)
+    .bind(returned)
+    .bind(returned_bill)
+    .bind(vendor)
+    .bind(instant(19, 15))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let card_row = Uuid::new_v4();
+    let charge = Uuid::new_v4();
+    let charge_pending = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, kind, charges_from, status, linked_by, linked_at)
+         VALUES ($1, $2, $3, $4, 'card-SECRET', '4242', 'credit', $5, 'active', 'APPROVER-NAME-SECRET', $6)",
+    )
+    .bind(card_row)
+    .bind(DEFAULT_ORG)
+    .bind(vendor)
+    .bind(connection)
+    .bind(day(1))
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id, amount_cents, status, counterparty, charged_at, posted_at, link, bill_id, rule, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'TXN-CARD-SECRET', 5000, 'posted', 'COUNTERPARTY-SECRET', $6, $7, 'https://bank.example/card', $8, 'person', $6, $6)",
+    )
+    .bind(charge)
+    .bind(DEFAULT_ORG)
+    .bind(connection)
+    .bind(card_row)
+    .bind(vendor)
+    .bind(now)
+    .bind(instant(17, 12))
+    .bind(card_bill)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id, amount_cents, status, charged_at, link, bill_id, rule, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'TXN-CARD-PENDING-SECRET', 1500, 'pending', $6, 'https://bank.example/pending', $7, 'person', $6, $6)",
+    )
+    .bind(charge_pending)
+    .bind(DEFAULT_ORG)
+    .bind(connection)
+    .bind(card_row)
+    .bind(vendor)
+    .bind(now)
+    .bind(card_pending_bill)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = db.state.store.begin(other_org).await.unwrap();
+    let other_connection = Uuid::new_v4();
+    let other_company_payee = Uuid::new_v4();
+    let other_company_payment = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO bank_connections (id, org_id, provider, environment, mode, account_id, account_name, token_sealed, created_at, created_by)
+         VALUES ($1, $2, 'mercury', 'sandbox', 'direct', 'acct-OTHER', 'Other', $3, $4, 'other')",
+    )
+    .bind(other_connection)
+    .bind(other_org)
+    .bind(b"other-token".as_slice())
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vendor_payees (id, org_id, vendor_id, connection_id, recipient_id, recipient_name, method, destination, status, proposed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'rcp-other', 'Elsewhere', 'ach', '7777', 'active', 'other', $5)",
+    )
+    .bind(other_company_payee)
+    .bind(other_org)
+    .bind(other_org_vendor)
+    .bind(other_connection)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO payments (id, org_id, bill_id, connection_id, payee_id, amount_cents, method, idempotency_key, status, created_at, created_by, updated_at, checked_at)
+         VALUES ($1, $2, $3, $4, $5, 6600, 'ach', 'idem-other', 'sent', $6, 'other', $6, $6)",
+    )
+    .bind(other_company_payment)
+    .bind(other_org)
+    .bind(other_org_bill)
+    .bind(other_connection)
+    .bind(other_company_payee)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE bills SET paid_on = $2 WHERE id = $1")
+        .bind(other_org_bill)
+        .bind(day(16))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    Planted {
+        sent,
+        returned,
+        pending,
+        failed,
+        group,
+        member,
+        card: charge,
+        card_pending: charge_pending,
+        other_vendor: other_vendor_payment,
+        other_company: other_company_payment,
+    }
+}
+
+struct BankPayment<'a> {
+    id: Uuid,
+    bill: Uuid,
+    payee: Uuid,
+    cents: i64,
+    method: &'a str,
+    status: &'a str,
+    group_id: Option<Uuid>,
+    failure: Option<&'a str>,
+}
+
+async fn insert_payment(
+    tx: &mut payvy_store::Tx,
+    connection: Uuid,
+    now: DateTime<Utc>,
+    payment: BankPayment<'_>,
+) {
+    let BankPayment {
+        id,
+        bill,
+        payee,
+        cents,
+        method,
+        status,
+        group_id,
+        failure,
+    } = payment;
+    sqlx::query(
+        "INSERT INTO payments (id, org_id, bill_id, connection_id, payee_id, amount_cents, method, idempotency_key, status, request_id, transaction_id, failure, link, created_at, created_by, updated_at, checked_at, group_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'https://bank.example/txn', $13, 'APPROVER-NAME-SECRET', $14, $14, $15)",
+    )
+    .bind(id)
+    .bind(DEFAULT_ORG)
+    .bind(bill)
+    .bind(connection)
+    .bind(payee)
+    .bind(cents)
+    .bind(method)
+    .bind(format!("idem-SECRET-{id}"))
+    .bind(status)
+    .bind(format!("req-SECRET-{id}"))
+    .bind(format!("TXN-SECRET-{id}"))
+    .bind(failure)
+    .bind(now)
+    .bind(now)
+    .bind(group_id)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+}
+
+fn forbid_secrets(text: &str) {
+    for secret in [
+        "DISPUTE-REASON-SECRET",
+        "APPROVER-NAME-SECRET",
+        "BANK-FAILURE-SECRET",
+        "R01-SECRET-RETURN",
+        "FAILED-AFTER-SEND-SECRET",
+        "TXN-SECRET",
+        "TXN-CARD",
+        "req-SECRET",
+        "idem-SECRET",
+        "rcp-SECRET",
+        "ap-secret@",
+        "bank.example",
+        "MEMO-SECRET",
+        "COUNTERPARTY-SECRET",
+        "sealed-token",
+        "4111",
+        "GRANITE-PAY-SECRET",
+        "acct-SECRET",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_vendor_sees_payments_a_remittance_would_and_nothing_else() {
+    let Some((db, sent_mail)) = db().await else {
+        return;
+    };
+    portal_on(&db).await;
+    let (vendor_id, _, cookie) =
+        signed_in(&db, &sent_mail, "Quarry Supply", "pat@quarry.example").await;
+    let (granite, _, _) = signed_in(&db, &sent_mail, "Granite Co", "lee@granite.example").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "person.add",
+        json!({ "email": "ada@acme.example", "name": "Ada", "actor": "ada", "roles": ["admin"] }),
+    )
+    .await
+    .unwrap();
+    let ada = Actor::person(DEFAULT_ORG, "ada");
+
+    let outside = bill(&db.state, &person("robert"), &vendor_id, "OUT-1", 10_000).await;
+    let credit = commit(
+        &db.state,
+        &person("robert"),
+        "credit.create",
+        json!({
+            "vendor_id": vendor_id,
+            "credit_number": "CM-PORTAL",
+            "credit_date": "2027-01-15",
+            "amount_cents": 500
+        }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &person("robert"),
+        "credit.apply",
+        json!({
+            "credit_id": credit["result"]["credit"]["id"],
+            "bill_id": outside,
+            "amount_cents": 500
+        }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute",
+        json!({
+            "bill_id": outside,
+            "disputed_cents": 2000,
+            "reason": "DISPUTE-REASON-SECRET"
+        }),
+    )
+    .await
+    .unwrap();
+    confirm(
+        &db.state,
+        &ada,
+        "bill.release",
+        json!({ "bill_id": outside, "pay_elsewhere": true, "send_remittance": false }),
+    )
+    .await
+    .unwrap();
+    confirm(
+        &db.state,
+        &ada,
+        "bill.mark_paid",
+        json!({
+            "bill_id": outside,
+            "paid_on": "2027-01-20",
+            "method": "check",
+            "reference": "Check 1042 acct 4111 1111 1111 1111",
+            "send_remittance": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let sent_bill = uuid(&bill(&db.state, &person("robert"), &vendor_id, "SENT-1", 8_000).await);
+    let returned_bill = uuid(&bill(&db.state, &person("robert"), &vendor_id, "RET-1", 6_000).await);
+    let pending_bill = bill(&db.state, &person("robert"), &vendor_id, "PEND-1", 2_100).await;
+    let failed_bill = uuid(&bill(&db.state, &person("robert"), &vendor_id, "FAIL-1", 2_200).await);
+    let group_a = uuid(&bill(&db.state, &person("robert"), &vendor_id, "G-1", 4_000).await);
+    let group_b = uuid(&bill(&db.state, &person("robert"), &vendor_id, "G-2", 3_000).await);
+    let card_bill = uuid(&bill(&db.state, &person("robert"), &vendor_id, "CARD-1", 5_000).await);
+    let card_pending_bill =
+        uuid(&bill(&db.state, &person("robert"), &vendor_id, "CARD-PEND", 1_500).await);
+    let granite_bill = uuid(
+        &bill(
+            &db.state,
+            &person("robert"),
+            &granite,
+            "GRANITE-PAY-SECRET",
+            9_000,
+        )
+        .await,
+    );
+    let other = db.add_org().await;
+    let them = Actor::administrator(other, "admin");
+    let other_vendor = uuid(&vendor(&db.state, &them, "Elsewhere Supply").await);
+    let other_bill = uuid(
+        &bill(
+            &db.state,
+            &them,
+            &other_vendor.to_string(),
+            "OTHER-CO-PAY",
+            6_600,
+        )
+        .await,
+    );
+    let planted = plant_payments(
+        &db,
+        PlantBills {
+            vendor: uuid(&vendor_id),
+            other_vendor: uuid(&granite),
+            sent_bill,
+            returned_bill,
+            pending_bill: uuid(&pending_bill),
+            failed_bill,
+            group_a,
+            group_b,
+            card_bill,
+            card_pending_bill,
+            other_bill: granite_bill,
+            other_org: other,
+            other_org_vendor: other_vendor,
+            other_org_bill: other_bill,
+        },
+    )
+    .await;
+
+    let mut check = db.state.store.begin(DEFAULT_ORG).await.unwrap();
+    let remitted: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM remittances WHERE source_id = $1")
+            .bind(planted.sent)
+            .fetch_one(&mut *check)
+            .await
+            .unwrap();
+    assert_eq!(remitted, 0, "emails off still leaves no remittance row");
+    check.commit().await.unwrap();
+
+    let listed = portal_payments(&db, &cookie).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rows = listed.body["result"]["payments"].as_array().unwrap();
+    let dates: Vec<&str> = rows
+        .iter()
+        .map(|row| row["date"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dates,
+        [
+            "2027-01-20",
+            "2027-01-19",
+            "2027-01-18",
+            "2027-01-17",
+            "2027-01-16",
+        ]
+    );
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ids.contains(&outside));
+    assert!(ids.contains(&planted.sent.to_string()));
+    assert!(ids.contains(&planted.group.to_string()));
+    assert!(!ids.contains(&planted.member.to_string()));
+    assert!(!ids.contains(&planted.pending.to_string()));
+    assert!(!ids.contains(&planted.failed.to_string()));
+    assert!(!ids.contains(&planted.card_pending.to_string()));
+    assert!(!ids.contains(&sent_bill.to_string()));
+    forbid_secrets(&listed.body.to_string());
+    assert_public_keys(&listed.body["result"]);
+
+    let find = |number: &str| {
+        rows.iter()
+            .find(|row| {
+                row["invoices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|invoice| invoice["number"] == number)
+            })
+            .unwrap_or_else(|| panic!("{number} missing"))
+    };
+    let sent_row = find("SENT-1");
+    assert_eq!(sent_row["id"], planted.sent.to_string());
+    assert_eq!(sent_row["method"], "FedNow instant payment");
+    assert_eq!(sent_row["account_mask"], "••4821");
+    assert_eq!(sent_row["bank_memo"], "Invoice SENT-1");
+    assert_eq!(sent_row["returned"], false);
+    assert_eq!(sent_row["amount_cents"], 8_000);
+    assert!(sent_row.get("reference").is_none());
+
+    let returned_row = find("RET-1");
+    assert_eq!(returned_row["id"], planted.returned.to_string());
+    assert_eq!(returned_row["returned"], true);
+    assert_eq!(returned_row["bank_memo"], "PAID RET-1");
+    assert_eq!(returned_row["date"], "2027-01-19");
+    assert_eq!(returned_row["method"], "ACH");
+
+    let group_row = find("G-1");
+    assert_eq!(group_row["id"], planted.group.to_string());
+    assert_eq!(group_row["amount_cents"], 7_000);
+    assert_eq!(group_row["bank_memo"], "Invoices G-1, G-2");
+    assert_eq!(group_row["invoices"].as_array().unwrap().len(), 2);
+
+    let card_row = find("CARD-1");
+    assert_eq!(card_row["id"], planted.card.to_string());
+    assert_eq!(card_row["method"], "Card");
+    assert_eq!(card_row["account_mask"], "••4242");
+    assert_eq!(card_row["date"], "2027-01-17");
+    assert!(card_row.get("bank_memo").is_none());
+
+    let outside_row = find("OUT-1");
+    assert_eq!(outside_row["id"].as_str(), Some(outside.as_str()));
+    assert_eq!(outside_row["amount_cents"], 7_500);
+    assert_eq!(outside_row["method"], "Check");
+    assert_eq!(outside_row["reference"], "Check 1042 acct [number]");
+    assert!(outside_row.get("account_mask").is_none());
+    assert!(outside_row.get("bank_memo").is_none());
+    let line = &outside_row["invoices"][0];
+    assert_eq!(line["paid_cents"], 7_500);
+    assert_eq!(line["invoiced_cents"], 10_000);
+    assert_eq!(line["withheld_cents"], 2_000);
+    assert_eq!(line["credits"][0]["number"], "CM-PORTAL");
+    assert_eq!(line["credits"][0]["amount_cents"], 500);
+    assert!(line.get("reason").is_none());
+
+    let scheduled = portal_invoice(&db, &cookie, &pending_bill).await;
+    assert_eq!(scheduled.body["result"]["invoice"]["status"], "scheduled");
+    assert_eq!(scheduled.body["result"]["invoice"]["label"], "Scheduled");
+
+    let shown = portal_payment(&db, &cookie, &planted.sent.to_string()).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(
+        shown.body["result"]["payment"]["bank_memo"],
+        "Invoice SENT-1"
+    );
+    forbid_secrets(&shown.body.to_string());
+    assert_public_keys(&shown.body["result"]);
+
+    let pdf = call(
+        &db,
+        portal_call(&cookie, "portal.payment_pdf", json!({ "id": outside })),
+    )
+    .await;
+    assert_eq!(pdf.status, StatusCode::OK, "{}", pdf.body);
+    assert_eq!(pdf.body["result"]["filename"], "remittance-2027-01-20.pdf");
+    assert_public_keys(&pdf.body["result"]);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pdf.body["result"]["pdf_base64"].as_str().unwrap())
+        .unwrap();
+    assert!(bytes.starts_with(b"%PDF-1.4"));
+    lopdf::Document::load_mem(&bytes).expect("the remittance pdf loads");
+    let pdf_text = String::from_utf8_lossy(&bytes);
+    assert!(pdf_text.contains("Amount: $75.00"));
+    assert!(pdf_text.contains("Withheld as disputed: $20.00"));
+    assert!(pdf_text.contains("Credit CM-PORTAL: $5.00"));
+    assert!(pdf_text.contains("Check 1042"));
+    assert!(pdf_text.contains("[number]"));
+    assert!(!pdf_text.contains("/URI"));
+    assert!(!pdf_text.contains("href"));
+    assert!(!pdf_text.contains("http"));
+    forbid_secrets(&pdf_text);
+
+    let missing = portal_payment(&db, &cookie, &Uuid::new_v4().to_string()).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.body, payment_missing());
+    for hidden in [
+        planted.pending,
+        planted.failed,
+        planted.member,
+        planted.card_pending,
+        planted.other_vendor,
+        planted.other_company,
+        sent_bill,
+        uuid(&outside),
+    ] {
+        // The outside payment's id is the bill id, so skip that one below.
+        if hidden == uuid(&outside) {
+            continue;
+        }
+        let res = portal_payment(&db, &cookie, &hidden.to_string()).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{hidden}");
+        assert_eq!(res.body, missing.body, "{hidden}");
+    }
+    let outside_detail = portal_payment(&db, &cookie, &outside).await;
+    assert_eq!(
+        outside_detail.status,
+        StatusCode::OK,
+        "{}",
+        outside_detail.body
+    );
+
+    for who in [person("robert"), agent("bot")] {
+        for (name, input) in [
+            ("portal.payments", json!({})),
+            ("portal.payment", json!({ "id": planted.sent })),
+            ("portal.payment_pdf", json!({ "id": planted.sent })),
+        ] {
+            assert!(
+                matches!(
+                    commit(&db.state, &who, name, input).await,
+                    Err(CommandError::Forbidden(_))
+                ),
+                "{name} allowed for {}",
+                who.name
+            );
+        }
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_remittance_prints_the_portal_address_only_when_the_company_opts_in() {
+    let Some((db, sent)) = db().await else { return };
+    portal_on(&db).await;
+    let (vendor_id, _, _) = signed_in(&db, &sent, "Quarry Supply", "pat@quarry.example").await;
+    commit(
+        &db.state,
+        &person("robert"),
+        "remittance.configure",
+        json!({ "enabled": true, "reply_to": "ap@acme.example" }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor.set_remittance_email",
+        json!({ "vendor_id": vendor_id, "email": "ar@quarry.example" }),
+    )
+    .await
+    .unwrap();
+
+    async fn record(db: &TestDb, vendor_id: &str, number: &str) {
+        let id = bill(&db.state, &person("robert"), vendor_id, number, 4_000).await;
+        confirm(
+            &db.state,
+            &person("robert"),
+            "bill.release",
+            json!({ "bill_id": id, "pay_elsewhere": true }),
+        )
+        .await
+        .unwrap();
+        confirm(
+            &db.state,
+            &person("robert"),
+            "bill.mark_paid",
+            json!({ "bill_id": id, "paid_on": "2027-01-20", "method": "check", "reference": "1042" }),
+        )
+        .await
+        .unwrap();
+    }
+    record(&db, &vendor_id, "MAIL-OFF").await;
+    let before = sent.lock().unwrap().len();
+    payvy_server::notification_worker::tick(&db.state)
+        .await
+        .unwrap();
+    let off = mails(&sent, before + 1).await;
+    let off_mail = off
+        .iter()
+        .find(|mail| mail.subject.contains("MAIL-OFF"))
+        .unwrap();
+    assert!(!off_mail.text.contains("http"), "{}", off_mail.text);
+    assert!(
+        !off_mail.text.contains("vendor portal"),
+        "{}",
+        off_mail.text
+    );
+    let off_html = off_mail.html.as_deref().unwrap();
+    assert!(!off_html.contains("href="));
+    assert!(!off_html.contains("<a"));
+
+    commit(
+        &db.state,
+        &person("robert"),
+        "vendor_portal.configure",
+        json!({ "enabled": true, "show_address_on_remittances": true }),
+    )
+    .await
+    .unwrap();
+    record(&db, &vendor_id, "MAIL-ON").await;
+    let before = sent.lock().unwrap().len();
+    payvy_server::notification_worker::tick(&db.state)
+        .await
+        .unwrap();
+    let on = mails(&sent, before + 1).await;
+    let on_mail = on
+        .iter()
+        .find(|mail| mail.subject.contains("MAIL-ON"))
+        .unwrap();
+    let address = format!("{PORTAL}/portal/sign-in");
+    assert!(
+        on_mail
+            .text
+            .contains(&format!("Your vendor portal: {address}")),
+        "{}",
+        on_mail.text
+    );
+    let html = on_mail.html.as_deref().unwrap();
+    assert!(html.contains(&address), "{html}");
+    assert!(!html.contains("href="), "{html}");
+    assert!(!html.contains("<a"), "{html}");
+    assert!(!on_mail.text.contains("4821"));
     db.drop().await;
 }
