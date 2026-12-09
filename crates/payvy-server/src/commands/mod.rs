@@ -42,6 +42,7 @@ mod payments;
 mod people;
 mod portal_commands;
 mod portal_messages;
+pub mod portal_payee;
 mod portal_uploads;
 pub(crate) mod provider;
 mod purchase_orders;
@@ -486,6 +487,11 @@ where
         "portal.payments" => Box::pin(portal_commands::payments(cx, parse(input)?)),
         "portal.payment" => Box::pin(portal_commands::payment(cx, parse(input)?)),
         "portal.payment_pdf" => Box::pin(portal_commands::payment_pdf(cx, parse(input)?)),
+        "portal.payment_details" => Box::pin(portal_payee::list(cx, parse(input)?)),
+        "portal.payment_details_form" => Box::pin(portal_payee::form(cx, parse(input)?)),
+        "portal.payment_details_invite" => Box::pin(portal_payee::invite(cx, parse(input)?)),
+        "portal.payment_details_submit" => Box::pin(portal_payee::submit(cx, parse(input)?)),
+        "vendor.decline_portal_details" => Box::pin(portal_payee::decline(cx, parse(input)?)),
         "vendor.create" => Box::pin(vendors::create(cx, parse(input)?)),
         "vendor.update" => Box::pin(vendors::update(cx, parse(input)?)),
         "vendor.page_rule_add" => Box::pin(vendors::page_rule_add(cx, parse(input)?)),

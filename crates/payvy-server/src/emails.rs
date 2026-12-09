@@ -530,6 +530,62 @@ pub fn portal_sign_in(p: &PortalLink<'_>) -> Mail {
     }
 }
 
+/// Who hears that a vendor's payment details changed at a company.
+pub struct DetailsChanged<'a> {
+    pub to: &'a str,
+    pub company: &'a str,
+    pub vendor: &'a str,
+    pub from_name: &'a str,
+    pub reply_to: Option<&'a str>,
+}
+
+/// Tells a vendor's other contacts and its remittance address that the
+/// company now pays it somewhere else (#184). No link, no account, no
+/// amount: someone who took over a vendor's mailbox learns nothing from it,
+/// and the real vendor knows to call.
+pub fn payment_details_changed(d: &DetailsChanged<'_>) -> Mail {
+    let subject = format!("Your payment details at {} were changed", d.company);
+    let lines = [
+        format!(
+            "The bank details {} uses to pay {} were just changed.",
+            d.company, d.vendor
+        ),
+        format!(
+            "If you or someone at {} asked for this, there is nothing to do.",
+            d.vendor
+        ),
+        format!(
+            "If not, call {} at a number you already have for them, not one from an email, and ask them to stop paying the new account.",
+            d.company
+        ),
+    ];
+    let text = format!("{}\n\n{}\n\n{}\n", lines[0], lines[1], lines[2]);
+    let body = format!(
+        concat!(
+            "<h1 style=\"margin:0 0 12px;font-size:24px;font-weight:650;letter-spacing:-0.5px;line-height:1.25;\">{subject}</h1>\n",
+            "<p style=\"margin:0 0 16px;\">{a}</p>\n",
+            "<p style=\"margin:0 0 16px;\">{b}</p>\n",
+            "<p style=\"margin:0;\"><strong>{c}</strong></p>\n",
+        ),
+        subject = escape(&subject),
+        a = escape(&lines[0]),
+        b = escape(&lines[1]),
+        c = escape(&lines[2]),
+    );
+    Mail {
+        to: d.to.to_owned(),
+        reply_to: d.reply_to.map(str::to_owned),
+        from_name: Some(d.from_name.to_owned()),
+        html: Some(plain_frame(
+            &escape(&subject),
+            &escape(&format!("If this wasn't {}, call {}.", d.vendor, d.company)),
+            &body,
+        )),
+        subject,
+        text,
+    }
+}
+
 /// A payment's method in words, as a vendor reads it.
 pub fn method_word(method: &str) -> &'static str {
     match method {

@@ -281,6 +281,46 @@
       "tier": "read"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "portal.payment_details",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: the payment details this vendor gave the company, newest first, each with a public status (check your email to finish on the bank's page, pending review by the company, accepted, declined, expired, not sent, or replaced) and the masked account once accepted; and how details can be given now: bank_invite (the company's bank emails you its own page), form (fill in the fields of portal.payment_details_form), or unavailable (contact the company). Nothing a vendor gives changes where it is paid until a person at the company accepts it.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"entity_type\":{\"type\":\"string\",\"enum\":[\"company\",\"personal\"],\"description\":\"Whether the account belongs to a business or a person. Default company.\"}}}",
+      "name": "portal.payment_details_form",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: the fields to fill in to give US bank details for ACH, when portal.payment_details says form. Each field has a path, label, whether it is required, a validation pattern and any options.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "portal.payment_details_invite",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: when portal.payment_details says bank_invite, the company's bank emails the signed-in contact its own page to enter bank details for ACH. The details never pass through Payvy. When they are entered, a person at the company reviews them before anything is paid there. Limited per vendor per day.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"fields\"],\"properties\":{\"entity_type\":{\"type\":\"string\",\"enum\":[\"company\",\"personal\"],\"description\":\"Default company\"},\"fields\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\",\"maxLength\":500},\"description\":\"Values keyed by the path portal.payment_details_form gives\"}}}",
+      "name": "portal.payment_details_submit",
+      "permission": "portal",
+      "person_only": false,
+      "summary": "Vendor portal: when portal.payment_details says form, send US bank details for ACH as the fields of portal.payment_details_form, keyed by path. They are checked with the company's bank, sealed, never shown back, and held for a person at the company to review; nothing is paid there until a person accepts them. A newer submission replaces an open one. Limited per vendor per day.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"details_id\"],\"properties\":{\"details_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\",\"maxLength\":500,\"description\":\"For the company's record. Never shown to the vendor.\"}}}",
+      "name": "vendor.decline_portal_details",
+      "permission": "pay",
+      "person_only": true,
+      "summary": "Decline bank details a vendor contact gave in the vendor portal and Payvy holds for review. The sealed details are deleted at once; the vendor sees declined, never the reason. Details that arrived through the bank's own page are a payee proposal instead: decline that with vendor.decline_payee.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"bill_id\"],\"properties\":{\"bill_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
       "name": "notification.queue",
       "permission": "admin",

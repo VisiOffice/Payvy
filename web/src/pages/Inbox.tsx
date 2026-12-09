@@ -226,6 +226,40 @@ export function Inbox() {
         </VStack>
       )}
 
+      {data && (view === 'all' || view === 'changes') && !!data.portal_payment_details?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Bank details from the vendor portal</Heading>
+          {data.portal_payment_details.map((d) => (
+            <Card key={d.id}>
+              <VStack gap={3}>
+                <Text weight="semibold">{d.vendor_name}</Text>
+                <MetadataList>
+                  <MetadataListItem label="Details">{d.destination ?? 'Bank details'}</MetadataListItem>
+                  <MetadataListItem label="Sent">{date(d.submitted_at)}</MetadataListItem>
+                  {d.expires_at && <MetadataListItem label="Held until">{date(d.expires_at)}</MetadataListItem>}
+                </MetadataList>
+                <Banner status="warning" title="Nothing changes until a person accepts" description={`${d.next} Then enter them on the vendor's page (Enter bank details…); once a second person accepts a payee with the same account, these close as accepted.`} />
+                <HStack gap={2} hAlign="end">
+                  <Button label="Open vendor" variant="ghost" href={`/vendors/${d.vendor_id}`} />
+                  {d.can_decline && (
+                    <Button
+                      label="Decline"
+                      variant="secondary"
+                      clickAction={() =>
+                        act(
+                          () => run('vendor.decline_portal_details', { details_id: d.id }),
+                          `Declined ${d.vendor_name}'s details. They were deleted.`,
+                        )
+                      }
+                    />
+                  )}
+                </HStack>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
+
       {data && (view === 'all' || view === 'changes') && data.workflow_proposals.length > 0 && (
         <VStack gap={3}>
           <Heading level={2}>Workflow changes</Heading>
@@ -484,10 +518,11 @@ function PayeeCard({
             {cur ? `${cur.recipient_name} · ${METHOD[cur.method] ?? cur.method} · ${cur.destination}${change.current_is_current_connection ? '' : ' (previous connection)'}` : 'Not set'}
           </MetadataListItem>
           <MetadataListItem label="Proposed by">
-            {names(p.origin)} on {date(p.created_at)}
+            {p.from_vendor_portal ? 'The vendor, in the vendor portal' : names(p.origin)} on {date(p.created_at)}
           </MetadataListItem>
           {p.reason && <MetadataListItem label="Why">{p.reason}</MetadataListItem>}
         </MetadataList>
+        {p.from_vendor_portal && p.confirm_by_phone && <Banner status="warning" title="From the vendor portal" description={p.confirm_by_phone} />}
         {!change.is_current_connection && <Banner status="warning" title="This proposal is for a previous bank connection" description="Decline it and propose a payee on the vendor page for the current connection." />}
         {canAccept && p.sole_approver && (
           <Banner
@@ -605,6 +640,7 @@ function changes(d: InboxData) {
     d.workflow_proposals.length +
     (d.request_workflow_proposals?.length ?? 0) +
     (d.site_notices?.length ?? 0) +
+    (d.portal_payment_details?.length ?? 0) +
     (d.funding_withdrawn?.length ?? 0) +
     (d.requests?.length ?? 0) +
     (d.requests_sent_back?.length ?? 0)

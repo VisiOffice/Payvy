@@ -31,10 +31,42 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
     }
     let method = Method::parse(&input.method)
         .ok_or_else(|| CommandError::Invalid("choose a supported payment method".into()))?;
-    if !store::lock_invite_vendor(&mut cx.tx, input.vendor_id).await? {
+    let Some(started) = start(cx, input.vendor_id, email, method).await? else {
+        let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
+            .await?
+            .ok_or(CommandError::NotFound("vendor"))?;
+        return Ok(
+            json!({ "vendor_name": vendor.name, "email": email, "method": method,
+            "next": "Mercury emails the vendor; a person accepts the payee after the vendor completes the invitation" }),
+        );
+    };
+    let (invite, note) = send(cx, started).await?;
+    Ok(json!({ "invite": invite, "note": note }))
+}
+
+/// An invitation recorded and ready to send: [`start`] made it, [`send`]
+/// sends it.
+pub(super) struct Started {
+    pub invite: PayeeInvite,
+    vendor_name: String,
+    client: payvy_pay::Mercury,
+}
+
+/// Checks an invitation can go to `email` for this vendor on the live
+/// connection (Mercury, no other open invitation) and, outside a preview,
+/// records it as an `unknown` attempt by the caller with its event. None in
+/// a preview. The caller may write more in the same transaction (the vendor
+/// portal records its submission) before [`send`] commits it.
+pub(super) async fn start(
+    cx: &mut Cx<'_>,
+    vendor_id: Uuid,
+    email: &str,
+    method: Method,
+) -> Result<Option<Started>, CommandError> {
+    if !store::lock_invite_vendor(&mut cx.tx, vendor_id).await? {
         return Err(CommandError::NotFound("vendor"));
     }
-    let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
+    let vendor = store::get_vendor(&mut cx.tx, vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
     let c = bank::live(cx).await?;
@@ -57,12 +89,9 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
     }
     let client = bank::mercury(cx, &c, Capability::InvitePayees)?;
     if cx.preview {
-        return Ok(
-            json!({ "vendor_name": vendor.name, "email": email, "method": method,
-            "next": "Mercury emails the vendor; a person accepts the payee after the vendor completes the invitation" }),
-        );
+        return Ok(None);
     }
-    let mut invite = PayeeInvite {
+    let invite = PayeeInvite {
         id: Uuid::new_v4(),
         vendor_id: vendor.id,
         connection_id: c.id,
@@ -81,6 +110,24 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
         json!({ "invite_id": invite.id, "email": email, "method": method }),
     )
     .await?;
+    Ok(Some(Started {
+        invite,
+        vendor_name: vendor.name,
+        client,
+    }))
+}
+
+/// Commits what [`start`] recorded (with whatever the caller added), then
+/// asks Mercury to send the invitation, once, and records its answer.
+pub(super) async fn send(
+    cx: &mut Cx<'_>,
+    started: Started,
+) -> Result<(PayeeInvite, &'static str), CommandError> {
+    let Started {
+        mut invite,
+        vendor_name,
+        client,
+    } = started;
     // Consume the confirmation and durably record an uncertain attempt BEFORE
     // the non-idempotent POST. A crash after this point must never resend it.
     // The replacement transaction remains organization-scoped, like every write.
@@ -89,7 +136,12 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
     previous.commit().await.map_err(anyhow::Error::from)?;
     // Hold this row through the response so a simultaneous refresh waits.
     store::get_payee_invite(&mut cx.tx, invite.id).await?;
-    let note = match client.invite_recipient(&vendor.name, email, method).await {
+    let method = Method::parse(&invite.method)
+        .ok_or_else(|| anyhow::anyhow!("invalid stored invite method"))?;
+    let note = match client
+        .invite_recipient(&vendor_name, &invite.contact_email, method)
+        .await
+    {
         Ok(remote) => {
             invite.status = remote.status;
             invite.mercury_invite_id = Some(remote.id);
@@ -106,11 +158,11 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
     store::update_payee_invite(&mut cx.tx, &invite).await?;
     cx.emit(
         "vendor.payee_invite_recorded",
-        vendor.id,
+        invite.vendor_id,
         json!({ "invite_id": invite.id, "status": invite.status }),
     )
     .await?;
-    Ok(json!({ "invite": invite, "note": note }))
+    Ok((invite, note))
 }
 
 #[derive(Deserialize)]

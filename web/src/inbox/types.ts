@@ -42,7 +42,25 @@ export interface Payee {
   can_accept?: boolean;
   sole_approver?: boolean;
   accept_refusal?: string;
+  /** The vendor gave these details in the vendor portal (#184). */
+  from_vendor_portal?: boolean;
+  /** What to do before accepting details from the portal. */
+  confirm_by_phone?: string;
   created_at: string;
+}
+
+/** Bank details a vendor gave in the vendor portal, sealed and held for a
+ *  person (#184). Only the masked destination is ever shown. */
+export interface PortalPaymentDetails {
+  id: string;
+  vendor_id: string;
+  vendor_name: string;
+  destination: string | null;
+  last_four: string | null;
+  submitted_at: string;
+  expires_at: string | null;
+  can_decline: boolean;
+  next: string;
 }
 
 export interface PayeeChange {
@@ -92,6 +110,8 @@ export interface Inbox {
   stale_nacha_batches?: import('../pages/NachaBatches').NachaBatchSummary[];
   /** Airwallex payments to look at in Airwallex: no clear answer for a day, or a wallet that can't fund one. */
   bank_notices?: BankNotice[];
+  /** Bank details from the vendor portal, held for a person to decide on. */
+  portal_payment_details?: PortalPaymentDetails[];
   /** Requests on a step you review, or approved and waiting for you to complete. */
   requests?: import('../requests/model').RequestSummary[];
   /** Your own requests, sent back to you for changes. */
