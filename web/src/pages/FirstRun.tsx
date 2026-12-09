@@ -144,11 +144,10 @@ export function FirstRun() {
         added.push(r.result.id);
       }
       if (added.length === 1) {
-        if (!readerLocked) {
-          setUploading({ title: 'Invoice uploaded. Reading the details…', detail: 'We’ll open it for review when the reading finishes.' });
-          await run('document.extract', { document_id: added[0]! }).catch(() => undefined);
-        }
-        navigate(`/inbox/${added[0]}`);
+        // Open it at once: the review shows the document while it is read,
+        // and fills in the details when the reading finishes. Without
+        // Payvy's reader on the plan there is no reading to start.
+        navigate(`/inbox/${added[0]}`, { state: readerLocked ? undefined : { readOnArrival: true } });
         return;
       }
       toast({ body: `Added ${added.length} documents. They're in the Inbox.` });

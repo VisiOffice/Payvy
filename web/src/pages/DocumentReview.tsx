@@ -3,7 +3,7 @@ import { LineReview, type ReviewDetail, type ReviewPayload, type ReviewRevision,
 import { CHECK } from '../documents/checks';
 import { Allowed, useCan } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
-import { useNavigate, useParams } from 'react-router';
+import { useLocation, useNavigate, useParams } from 'react-router';
 import { usePageTitle } from '../title';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -390,6 +390,26 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     }
   };
   const copying = useClickToCopy(editable, fill);
+
+  // Straight from an upload: the document shows at once and its first
+  // reading starts here, so nobody waits on a blank screen for the model.
+  // The request is taken off the history entry first, so coming back to
+  // this page or reloading it never reads a second time.
+  const arrivedToRead = (useLocation().state as { readOnArrival?: boolean } | null)?.readOnArrival === true;
+  const firstReadFor = useRef<string | null>(null);
+  const docId = detail?.document.id;
+  const unread = !!detail && detail.extractions.length === 0 && detail.document.status === 'inbox';
+  useEffect(() => {
+    if (!arrivedToRead || !docId || docId !== id || firstReadFor.current === docId) return;
+    firstReadFor.current = docId;
+    navigate('.', { replace: true, state: null });
+    if (!unread || readerLocked) return;
+    setReading(true);
+    run('document.extract', { document_id: docId })
+      .catch((e) => toast({ body: e instanceof Error ? e.message : String(e), type: 'error' }))
+      .then(() => load())
+      .finally(() => setReading(false));
+  }, [arrivedToRead, docId, id, unread, readerLocked, navigate, load, toast]);
 
   if (error) return <div className="payvy-review-error"><Link href="/inbox">← Inbox</Link><h1>Review document</h1><Banner status="error" title="Couldn't load this document" description={error} /><Button label="Try again" variant="secondary" onClick={() => void load()} /></div>;
   if (!detail) return <DocumentLoading />;
@@ -791,6 +811,12 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
           )}
 
           {reading && <div role="status" className="payvy-reading-notice">Reading the invoice… Your original stays available while we check the details.</div>}
+          {reading && !x && (
+            <div aria-hidden="true" className="payvy-review-placeholder payvy-review-reading">
+              <span className="payvy-skeleton payvy-skeleton-total" />
+              {[0, 1, 2, 3, 4].map(n => <div key={n}><span className="payvy-skeleton payvy-skeleton-label" /><span className="payvy-skeleton payvy-skeleton-input" /></div>)}
+            </div>
+          )}
           {!x && !reading && doc.status === 'inbox' && (
             <Banner
               status="info"
@@ -860,7 +886,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             />
           )}
 
-          {!creditOnly && doc.status === 'inbox' && (
+          {!creditOnly && doc.status === 'inbox' && !(reading && !x) && (
             <fieldset disabled={!can('bill.create') || reviewBusy || reading} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}><VStack gap={4}>
               <Field focusKey="vendor_name" onFocus={setFocus} copying={copying}>
                 <Selector
