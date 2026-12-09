@@ -117,6 +117,63 @@ function fundingExplanation(review: FundingReview, vendor: string) {
   return `${vendor} will be able to charge ${money(review.released_waiting_cents)}: ${released} that they haven't charged yet. ${follows}`;
 }
 
+/** The released bills behind the figure, when the vendor's bills on screen
+ *  add up to exactly what the server counted for this card. Otherwise none:
+ *  a vendor with several cards could show another card's bills here. */
+type BillRow = { id: string; invoice: string; dated: string; amount: number };
+function releasedBills(review: FundingReview, bills: Listed[] | null): BillRow[] {
+  if (!bills || !review.released_bill_count || review.released_waiting_cents == null) return [];
+  const waiting = bills.filter((b) => b.released_to_card && (b.progress as { status?: string } | null)?.status === 'released');
+  const total = waiting.reduce((sum, b) => sum + b.payable_cents, 0);
+  if (waiting.length !== review.released_bill_count || total !== review.released_waiting_cents) return [];
+  return waiting.map((b) => ({
+    id: b.bill.id,
+    invoice: b.bill.invoice_number ?? 'No number',
+    dated: b.bill.invoice_date ? date(b.bill.invoice_date) : '',
+    amount: b.payable_cents,
+  }));
+}
+
+const billColumns: TableColumn<BillRow>[] = [
+  { key: 'invoice', header: 'Invoice', width: proportional(2, { minWidth: 0 }), renderCell: (b) => <Link href={`/bills/${b.id}`}>{b.invoice}</Link> },
+  { key: 'dated', header: 'Dated', width: proportional(2, { minWidth: 0 }), renderCell: (b) => b.dated },
+  { key: 'amount', header: 'Amount', width: pixel(110), align: 'end', renderCell: (b) => money(b.amount) },
+];
+
+/** What the change does, as figures a person can scan: what the vendor can
+ *  charge, which bills that is, and the bank limit before and after. */
+function FundingSummary({ review, vendor, bills }: { review: FundingReview; vendor: string; bills: Listed[] | null }) {
+  const count = review.released_bill_count;
+  const charging = review.mode === 'per_bill' && review.after.amountCents > 0 && count != null && review.released_waiting_cents != null;
+  const rows = charging ? releasedBills(review, bills) : [];
+  return (
+    <VStack gap={3}>
+      {charging ? (
+        <VStack gap={1}>
+          <Text type="supporting">{vendor} will be able to charge</Text>
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Text size="xl" weight="semibold">{money(review.released_waiting_cents!)}</Text>
+            <Badge label={count === 1 ? '1 released bill' : `${count} released bills`} variant="info" />
+            <Badge label="Not charged yet" variant="neutral" />
+          </HStack>
+        </VStack>
+      ) : (
+        <Text>{fundingExplanation(review, vendor)}</Text>
+      )}
+      {rows.length > 0 && <Table density="compact" columns={billColumns} data={rows} idKey="id" />}
+      <MetadataList>
+        <MetadataListItem label="Bank limit now">{money(review.before.amountCents)} {review.before.interval}</MetadataListItem>
+        <MetadataListItem label="After this change">{money(review.after.amountCents)} {review.after.interval}</MetadataListItem>
+      </MetadataList>
+      {review.mode === 'per_bill' && (
+        <Text type="supporting">
+          The limit drops as each charge pays its bill and rises when you release another. Daily is not a daily allowance: it only stops older charges counting against the limit.
+        </Text>
+      )}
+    </VStack>
+  );
+}
+
 export function VendorCardOnFile({
   vendorId,
   vendorName,
@@ -390,11 +447,7 @@ export function VendorCardOnFile({
         <DialogHeader title={cardFunding[fundingReview.mode].title(fundingReview.card.last_four)} />
         <VStack gap={2} padding={3}>
           {fundingReview.newlyLinked && <Text weight="semibold">How should this card's limit work?</Text>}
-          <Text>{fundingExplanation(fundingReview, vendorName)}</Text>
-          <Text type="supporting">
-            At the bank: {money(fundingReview.before.amountCents)} {fundingReview.before.interval} now, {money(fundingReview.after.amountCents)} {fundingReview.after.interval} after.
-            {fundingReview.mode === 'per_bill' && ' The limit is daily so that older charges stop counting against it; it is not a daily allowance.'}
-          </Text>
+          <FundingSummary review={fundingReview} vendor={vendorName} bills={bills} />
           {error && <Banner status="error" title={error} />}
           <HStack gap={2} wrap="wrap">
             <Button label={fundingReview.newlyLinked ? 'Leave the limit at the bank' : 'Cancel'} variant="secondary"
