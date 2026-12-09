@@ -233,13 +233,17 @@ impl RemoteConverter {
         // of the same file can't delete each other's object, and
         // cleaning up is always safe. The caller files the original
         // under its own hash only after the conversion succeeded.
+        // Temporary keys share one top-level prefix, apart from every
+        // company's documents under `orgs/`, so a single storage
+        // lifecycle rule can expire leftovers without being able to
+        // touch a document. The company id stays in the key.
         let call_id = Uuid::new_v4().simple().to_string();
         let original_key = format!(
-            "orgs/{}/converter-temp/{call_id}.{}",
+            "converter-temp/{}/{call_id}.{}",
             ctx.org_id,
             kind.extension()
         );
-        let temp_key = format!("orgs/{}/converter-temp/{call_id}.pdf", ctx.org_id);
+        let temp_key = format!("converter-temp/{}/{call_id}.pdf", ctx.org_id);
         // The whole exchange (store, POST, read back) is bounded; the
         // temporary objects are removed on every outcome, and that
         // too is bounded, because the caller's transaction is open.
