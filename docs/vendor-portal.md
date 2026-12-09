@@ -138,7 +138,7 @@ field. The first match wins:
 | --- | --- |
 | Received | Not a bill yet. Only an inbox document whose latest reading is one invoice, matched to this vendor at high confidence, with a number, a date, and a positive total. A medium or ambiguous match is not shown. |
 | Duplicate | That same unread invoice matches an earlier non-void bill of this vendor (the duplicate key). `duplicate_of` is that bill. |
-| Not payable | The bill was rejected or voided. A rejection includes the reason the person wrote. A void stays visible without its reason. |
+| Not payable | The bill was rejected or voided. No reason is shown: what a person writes when rejecting, voiding or disputing is internal (vendor-facing dispute notes are #186). |
 | Partly paid | The bill is paid, or a payment the bank has sent, and a dispute (open, written off, credited, or split onto a remainder bill) left it short of the invoiced amount. A credit alone is not this status; the payable amount is still shown when it is lower. |
 | Paid | The bill is paid, or a payment the bank has sent. A posted card charge counts as sent. |
 | Needs your attention | An open dispute, or a question the company asked. This beats in review, approved, and a payment that has only been submitted. A sent or paid invoice stays paid. Questions have no record yet; the mapper's flag stays false until one exists. |

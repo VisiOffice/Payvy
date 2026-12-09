@@ -291,8 +291,6 @@ struct PublicInvoice {
     #[serde(skip_serializing_if = "Option::is_none")]
     account_mask: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     duplicate_of: Option<Uuid>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     custom: Vec<PublicCustom>,
@@ -323,11 +321,6 @@ fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice
         duplicate: false,
     };
     let status = portal_invoice::public_status(&facts);
-    let dispute_reason = decor
-        .disputes
-        .get(&bill.id)
-        .map(|dispute| dispute.reason.clone())
-        .or_else(|| adjustment.and_then(|row| row.dispute_reason.clone()));
     let show_money = matches!(status, PublicStatus::Paid | PublicStatus::PartlyPaid);
     Ok(PublicInvoice {
         id: bill.id,
@@ -347,12 +340,6 @@ fn bill_invoice(cx: &Cx<'_>, bill: &Bill, decor: &Decor) -> Result<PublicInvoice
             .then(|| method_of(Some(bill), payments, cards))
             .flatten(),
         account_mask: show_money.then(|| mask_of(payments, cards)).flatten(),
-        reason: public_reason(
-            status,
-            Some(bill.state),
-            bill.closed_reason.as_deref(),
-            dispute_reason.as_deref(),
-        ),
         duplicate_of: None,
         custom: custom_of(&decor.fields, &bill.custom),
     })
@@ -390,7 +377,6 @@ fn unread_invoice(
         paid_on: None,
         method: None,
         account_mask: None,
-        reason: None,
         duplicate_of: if status == PublicStatus::Duplicate {
             duplicate_of
         } else {
@@ -466,25 +452,6 @@ fn paid_on(
         .find(|card| card.status == "posted")
         .and_then(|card| card.posted_at)
         .map(|at| cx.date_of(at))
-}
-
-fn public_reason(
-    status: PublicStatus,
-    state: Option<State>,
-    closed_reason: Option<&str>,
-    dispute_reason: Option<&str>,
-) -> Option<String> {
-    let raw = match status {
-        PublicStatus::NotPayable if state == Some(State::Rejected) => closed_reason,
-        PublicStatus::NeedsAttention | PublicStatus::PartlyPaid => dispute_reason,
-        _ => None,
-    }?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
 }
 
 fn custom_of(fields: &[portal::VisibleField], custom: &Value) -> Vec<PublicCustom> {

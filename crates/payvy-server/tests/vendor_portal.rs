@@ -1414,9 +1414,17 @@ async fn a_vendor_sees_only_its_own_invoices_with_a_public_status() {
         rejected_row.body["result"]["invoice"]["label"],
         "Not payable"
     );
-    assert_eq!(
-        rejected_row.body["result"]["invoice"]["reason"],
-        "This invoice is not ours"
+    // What a person wrote when rejecting is internal: never shown.
+    assert!(
+        rejected_row.body["result"]["invoice"]
+            .get("reason")
+            .is_none()
+    );
+    assert!(
+        !rejected_row
+            .body
+            .to_string()
+            .contains("This invoice is not ours")
     );
     let void_row = portal_invoice(&db, &cookie, &voided).await;
     assert_eq!(void_row.body["result"]["invoice"]["status"], "not_payable");
@@ -1569,7 +1577,9 @@ async fn a_short_payment_under_a_dispute_is_partly_paid() {
     assert_eq!(invoice["label"], "Partly paid");
     assert_eq!(invoice["amount_cents"], 10_000);
     assert_eq!(invoice["payable_cents"], 7_500);
-    assert_eq!(invoice["reason"], "Short the liner by a roll");
+    // A dispute's reason is internal; vendor-facing notes are #186.
+    assert!(invoice.get("reason").is_none());
+    assert!(!invoice.to_string().contains("Short the liner"));
     assert_eq!(invoice["method"], "Check");
     assert_eq!(invoice["paid_on"], "2027-01-20");
     assert!(invoice.get("account_mask").is_none());

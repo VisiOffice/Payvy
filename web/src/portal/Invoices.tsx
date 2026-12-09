@@ -33,7 +33,6 @@ export interface PublicInvoice {
   paid_on?: string;
   method?: string;
   account_mask?: string;
-  reason?: string;
   duplicate_of?: string;
   custom?: { label: string; value: string }[];
 }
@@ -219,7 +218,6 @@ export function InvoicePage({ me, onSignedOut }: { me: Whoami; onSignedOut: () =
               {invoice.account && <MetadataListItem label="Account">{invoice.account}</MetadataListItem>}
               {paid && <MetadataListItem label="Paid">{paid}</MetadataListItem>}
             </MetadataList>
-            {invoice.reason && <Text>{invoice.reason}</Text>}
             {invoice.duplicate_of && (
               <Link href={`/portal/invoices/${invoice.duplicate_of}`}>This matches an earlier invoice</Link>
             )}

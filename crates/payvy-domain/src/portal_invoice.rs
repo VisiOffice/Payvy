@@ -10,9 +10,9 @@
 //!
 //! 1. No bill yet: Duplicate when it matches an earlier non-void bill of
 //!    this vendor, otherwise Received.
-//! 2. Rejected or void: Not payable. A rejection's reason is the one a
-//!    person wrote on `bill.reject` and is vendor-facing. A void's reason
-//!    stays internal, so the invoice remains visible without it.
+//! 2. Rejected or void: Not payable. Neither reason is shown: what a
+//!    person writes on `bill.reject`, `bill.void` or a dispute is
+//!    internal. Vendor-facing dispute notes come with #186.
 //! 3. Paid, or a payment the bank has sent, and a dispute left it short:
 //!    Partly paid.
 //! 4. Paid, or a payment the bank has sent (a posted card charge counts as
