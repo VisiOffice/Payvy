@@ -267,7 +267,7 @@ pub async fn apply(cx: &mut Cx<'_>, input: db::Apply) -> Result<Value, CommandEr
     let target = bills::payable(cx, bill.id, bill.amount_cents)
         .await?
         .payable_cents;
-    purchase_orders::resize_allocations(cx, &bill, target, "vendor credit applied").await?;
+    purchase_orders::resize_allocations(cx, &bill, target, 0, "vendor credit applied").await?;
     let payload = json!({ "credit_id": credit.id, "credit_number": credit.credit_number,
         "bill_id": bill.id, "application_id": application.id,
         "amount_cents": input.amount_cents, "payable_cents": target });
@@ -315,7 +315,8 @@ async fn remove_application(
         let target = bills::payable(cx, bill.id, bill.amount_cents)
             .await?
             .payable_cents;
-        purchase_orders::resize_allocations(cx, &bill, target, "vendor credit unapplied").await?;
+        purchase_orders::resize_allocations(cx, &bill, target, amount, "vendor credit unapplied")
+            .await?;
         target
     };
     let mut payload = json!({ "credit_id": credit_id, "credit_number": number,
