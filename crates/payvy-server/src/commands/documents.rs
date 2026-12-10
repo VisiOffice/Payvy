@@ -369,17 +369,19 @@ pub(super) fn where_is(existing: &store::Document) -> String {
         existing.status.as_str(),
         existing.bill_id,
         existing.credit_id,
+        existing.receipt_charge_id,
     ) {
-        ("filed", Some(bill), _) => format!("filed with bill {bill}"),
-        ("filed", _, Some(credit)) => format!("filed with credit {credit}"),
-        ("split", _, _) => "split into other documents".to_owned(),
-        ("supporting", _, _) => "filed as a supporting document".to_owned(),
-        ("vendor_document", _, _) => "filed as a vendor document".to_owned(),
-        ("merged", _, _) => format!(
+        ("filed", Some(bill), _, _) => format!("filed with bill {bill}"),
+        ("filed", _, Some(credit), _) => format!("filed with credit {credit}"),
+        ("filed", _, _, Some(charge)) => format!("filed as receipt for charge {charge}"),
+        ("split", _, _, _) => "split into other documents".to_owned(),
+        ("supporting", _, _, _) => "filed as a supporting document".to_owned(),
+        ("vendor_document", _, _, _) => "filed as a vendor document".to_owned(),
+        ("merged", _, _, _) => format!(
             "merged into document {}",
             existing.merged_into.expect("merged document has a target")
         ),
-        (status, _, _) => format!("in {status}"),
+        (status, _, _, _) => format!("in {status}"),
     };
     format!("document {} ({}), {place}", existing.id, existing.filename)
 }
@@ -587,7 +589,7 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
             json!(format!("/api/documents/{}/file?original=1", doc.id));
     }
     Ok(
-        json!({ "document": document, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "download_url": url, "download_url_expires_in_seconds": 900,
+        json!({ "document": document, "supports_bill_id": store::supporting_documents::bill_for(&mut cx.tx,doc.id).await?, "receipt_for_charge_id": doc.receipt_charge_id, "download_url": url, "download_url_expires_in_seconds": 900,
                "pages": pages, "extractions": extractions, "history": history,
                "split_from": split_from(&doc, &names), "split_into": split_into,
                "can_unmerge":can_unmerge,"bill_batch": bill_batch }),
@@ -756,6 +758,11 @@ pub(super) async fn lock(
 ) -> Result<Option<String>, CommandError> {
     if let Some(credit) = doc.credit_id {
         return Ok(Some(format!("This document is filed with credit {credit}")));
+    }
+    if let Some(charge) = doc.receipt_charge_id {
+        return Ok(Some(format!(
+            "This document is filed as a receipt for charge {charge}"
+        )));
     }
     if let Some(target) = doc.merged_into {
         return Ok(Some(format!(
@@ -1235,6 +1242,11 @@ pub async fn unsplit(cx: &mut Cx<'_>, input: Unsplit) -> Result<Value, CommandEr
     if let Some(credit) = doc.credit_id {
         return Err(CommandError::Conflict(format!(
             "this document is filed with credit {credit}, so its pages stay with it"
+        )));
+    }
+    if let Some(charge) = doc.receipt_charge_id {
+        return Err(CommandError::Conflict(format!(
+            "this document is filed as a receipt for charge {charge}; detach it first"
         )));
     }
     match (doc.status.as_str(), doc.bill_id) {

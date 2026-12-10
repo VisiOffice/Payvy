@@ -5,6 +5,7 @@ import { Allowed, useCan } from '../permissions';
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { usePageTitle } from '../title';
+import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
@@ -434,6 +435,8 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     names_invoice_number: null, pages: [],
   }] : [];
   const creditOnly = standaloneCredit || (creditDrafts.length > 0 && !hasInvoicePages);
+  const receiptOnly = !creditOnly && !hasInvoicePages && (x?.draft?.kind === 'receipt' || x?.answer?.kind === 'receipt');
+  const receiptChargeId = detail.receipt_for_charge_id ?? doc.receipt_charge_id ?? null;
   const creditInFooter = creditOnly && doc.status === 'inbox' && can('bill.create');
   const creditSection = (doc.recorded_credits.length > 0 || creditDrafts.length > 0 || detail.extractions.some(e => e.extraction.draft?.credit_drafts?.length)) && (
     <DocumentCredits key={x?.id} documentId={doc.id} drafts={creditDrafts} vendors={vendors}
@@ -463,7 +466,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     .filter((d) => !d.retired_at && d.required?.bill && !(customDrafts[d.key] ?? '').trim())
     .map((d) => d.label);
   const canCreate =
-    !creditOnly && can('bill.create') &&
+    !creditOnly && !receiptOnly && can('bill.create') &&
     doc.status === 'inbox' &&
     !!form.vendor_id &&
     !!form.invoice_number.trim() &&
@@ -473,7 +476,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     (visible.length <= 1 || picked.length > 0) && (!activeReview || (reviewReady && !partial && groups.length <= 1));
   const createLabel = partial ? `Create bill from ${picked.length} ${picked.length === 1 ? 'page' : 'pages'}` : 'Create bill';
   const set = (patch: Partial<Form>) => setForm((f) => ({ ...f, ...patch }));
-  const picking = !creditOnly && doc.status === 'inbox' && !detail.pages.locked;
+  const picking = !creditOnly && !receiptOnly && doc.status === 'inbox' && !detail.pages.locked;
   const invoiceCount = splitCount ?? groups.length;
   // In the invoice cards, "Create N bills" is the one way to make them all;
   // one invoice is reviewed from its card.
@@ -689,8 +692,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     <div className="payvy-document-review" data-mobile-view={mobileView} data-embedded={embedded || undefined}>
       <header className="payvy-review-header">
         {embedded ? <Link href={`/inbox/${doc.id}`}>Open full page</Link> : <Link href="/inbox">← Inbox</Link>}
-        <h1>{creditOnly ? 'Review credit memo' : 'Review invoice'}</h1>
+        <h1>{creditOnly ? 'Review credit memo' : receiptOnly ? 'Review receipt' : 'Review invoice'}</h1>
         <p className="payvy-review-filename" title={doc.filename}>{doc.filename}</p>
+        {receiptOnly && doc.status === 'inbox' && <Badge label="Receipt" variant="info" />}
         <span className="payvy-document-status">
           {doc.status === 'filed'
             ? 'Filed'
@@ -704,16 +708,16 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         </span>
       </header>
       <div className="payvy-review-tabs"><SegmentedControl label="Document view" value={mobileView} onChange={setMobileView}>
-        <SegmentedControlItem value="details" label={creditOnly ? 'Credit details' : 'Invoice details'} /><SegmentedControlItem value="original" label="Original document" />
+        <SegmentedControlItem value="details" label={creditOnly ? 'Credit details' : receiptOnly ? 'Receipt details' : 'Invoice details'} /><SegmentedControlItem value="original" label="Original document" />
       </SegmentedControl></div>
       <div className="payvy-review-workspace">
-      <section className="payvy-review-side" aria-label={creditOnly ? 'Credit details' : 'Invoice details'} onFocusCapture={copying.onFormFocus}>
+      <section className="payvy-review-side" aria-label={creditOnly ? 'Credit details' : receiptOnly ? 'Receipt details' : 'Invoice details'} onFocusCapture={copying.onFormFocus}>
         <div className="payvy-review-body"><VStack gap={5}>
           <div className="payvy-invoice-summary">
-            <span className="payvy-eyebrow">{creditOnly ? 'Credit details' : 'Invoice details'}</span>
-            <Heading level={2}>{x?.draft?.vendor_name ?? (creditOnly ? 'Credit memo' : 'Your invoice')}</Heading>
+            <span className="payvy-eyebrow">{creditOnly ? 'Credit details' : receiptOnly ? 'Receipt' : 'Invoice details'}</span>
+            <Heading level={2}>{x?.draft?.vendor_name ?? (creditOnly ? 'Credit memo' : receiptOnly ? 'Card receipt' : 'Your invoice')}</Heading>
             {!creditOnly && amountCents !== null && amountCents > 0 && <strong className="payvy-invoice-amount">{money(amountCents)}</strong>}
-            <p>{creditOnly ? 'Check the credit against the original memo.' : 'Compare these details with the original before creating a bill.'}</p>
+            <p>{creditOnly ? 'Check the credit against the original memo.' : receiptOnly ? 'File this receipt on the card charge it proves.' : 'Compare these details with the original before creating a bill.'}</p>
           </div>
 
           {doc.merged_into && <Banner status="info" title="Pages merged into another document" description={<Link href={`/inbox/${doc.merged_into}`}>Open merged document</Link>} />}
@@ -753,6 +757,31 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
           )}
           {doc.status === 'filed' && doc.bill_id && can('site.create') && (
             <FiledInvoiceSite key={doc.bill_id} billId={doc.bill_id} />
+          )}
+          {doc.status === 'filed' && receiptChargeId && (
+            <Banner
+              status="success"
+              title="Filed as card receipt"
+              description="This receipt is attached to a card charge and shows on every bill that charge paid."
+              endContent={
+                <Allowed command="card.detach_receipt">
+                  <Button
+                    label="Detach receipt"
+                    size="sm"
+                    variant="secondary"
+                    clickAction={async () => {
+                      try {
+                        await run('card.detach_receipt', { charge_id: receiptChargeId, document_id: doc.id });
+                        toast({ body: 'Receipt returned to the inbox' });
+                        await load();
+                      } catch (e) {
+                        toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+                      }
+                    }}
+                  />
+                </Allowed>
+              }
+            />
           )}
           {doc.status === 'trashed' && (
             <Banner status="info" title="Set aside: not a bill" description={doc.trashed_reason ?? undefined} />
@@ -841,7 +870,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               endContent={readerLocked ? <ReaderLocked /> : <Allowed command="document.extract"><Button label="Read again" size="sm" clickAction={readAgain} /></Allowed>}
             />
           )}
-          {!creditOnly && doc.status === 'inbox' && open.length > 0 && (
+          {!creditOnly && !receiptOnly && doc.status === 'inbox' && open.length > 0 && (
             <Banner
               status="warning"
               title={open.length === 1 ? "One thing to check" : `${open.length} things to check`}
@@ -886,7 +915,23 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             />
           )}
 
-          {!creditOnly && doc.status === 'inbox' && !(reading && !x) && (
+          {receiptOnly && doc.status === 'inbox' && (
+            <ReceiptFiling
+              key={x?.id ?? doc.id}
+              documentId={doc.id}
+              vendors={vendors}
+              matchedVendorId={x?.vendor_match?.result === 'matched' ? x.vendor_match.vendor_id : undefined}
+              readDate={x?.draft?.invoice_date ?? null}
+              readTotalCents={x?.draft?.total_cents ?? null}
+              onFiled={async () => {
+                toast({ body: 'Receipt filed on the card charge' });
+                if (embedded) onDone?.();
+                else await load();
+              }}
+            />
+          )}
+
+          {!creditOnly && !receiptOnly && doc.status === 'inbox' && !(reading && !x) && (
             <fieldset disabled={!can('bill.create') || reviewBusy || reading} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}><VStack gap={4}>
               <Field focusKey="vendor_name" onFocus={setFocus} copying={copying}>
                 <Selector
@@ -1069,9 +1114,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
           )}
           <details className="payvy-document-provenance"><summary>Document information</summary><p>{doc.source === 'email' ? 'Emailed' : 'Uploaded'} {date(doc.received_at)}</p>{x && <p>{x.provider === 'agent' ? `Read by your agent ${x.created_by}${x.model === 'unspecified' ? '' : ` (${x.model})`}` : `Read by ${x.model}`}</p>}</details>
         </VStack></div>
-        {doc.status === 'inbox' && can('bill.create') && <footer className="payvy-review-actions">
+        {doc.status === 'inbox' && (can('bill.create') || (receiptOnly && can('card.attach_receipt'))) && <footer className="payvy-review-actions">
           {/* Beside Create bill, so it is read before the button is pressed. */}
-          {!creditOnly && !cards && existingBill && amountCents !== null && (
+          {!creditOnly && !receiptOnly && !cards && existingBill && amountCents !== null && (
             <div className="payvy-stack-notice"><Banner
               status="warning"
               title="Create bill will stack this copy on an existing bill"
@@ -1088,7 +1133,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
               }
             /></div>
           )}
-          {creditOnly ? creditSection : cards ? <div className="payvy-review-primary"><div><strong>Create the bills from the invoice {splitMode === 'table' ? 'table' : 'cards'}</strong><p>Use Create {invoiceCount} bills there, or Review this one on a {splitMode === 'table' ? 'row' : 'card'} to make one bill at a time.</p></div></div> : <div className="payvy-review-primary"><div><strong>{!canCreate ? activeReview ? 'Save and resolve the invoice review' : 'Complete the details' : open.length ? 'Review the checks above' : 'Ready for your review'}</strong><p>{missing.length
+          {creditOnly ? creditSection : receiptOnly ? null : cards ? <div className="payvy-review-primary"><div><strong>Create the bills from the invoice {splitMode === 'table' ? 'table' : 'cards'}</strong><p>Use Create {invoiceCount} bills there, or Review this one on a {splitMode === 'table' ? 'row' : 'card'} to make one bill at a time.</p></div></div> : <div className="payvy-review-primary"><div><strong>{!canCreate ? activeReview ? 'Save and resolve the invoice review' : 'Complete the details' : open.length ? 'Review the checks above' : 'Ready for your review'}</strong><p>{missing.length
                   ? `To create the bill, ${missing.join(' and ')}.`
                   : visible.length > 1 && picked.length === 0
                     ? 'Tick the pages for this bill.'
@@ -1246,6 +1291,130 @@ function Field({
 interface SiteOfferDetail {
   bill: { vendor_id: string };
   purchase_orders: { site_offer?: SiteOffer };
+}
+
+interface ReceiptChargeOption {
+  id: string;
+  last_four: string;
+  amount_cents: number;
+  status: 'pending' | 'posted' | 'reversed';
+  charged_at: string;
+  receipt_document_id?: string | null;
+  bills?: { invoice_number: string }[];
+}
+
+function ReceiptFiling({
+  documentId,
+  vendors,
+  matchedVendorId,
+  readDate,
+  readTotalCents,
+  onFiled,
+}: {
+  documentId: string;
+  vendors: Vendor[];
+  matchedVendorId?: string;
+  readDate: string | null;
+  readTotalCents: number | null;
+  onFiled: () => Promise<void>;
+}) {
+  const [vendorId, setVendorId] = useState(matchedVendorId ?? '');
+  const [charges, setCharges] = useState<ReceiptChargeOption[] | null>(null);
+  const [chargeId, setChargeId] = useState<string | undefined>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [filing, setFiling] = useState(false);
+
+  useEffect(() => {
+    if (!vendorId) {
+      setCharges(null);
+      setChargeId(undefined);
+      return;
+    }
+    let live = true;
+    setLoading(true);
+    setError(null);
+    setChargeId(undefined);
+    run<{ charges: ReceiptChargeOption[] }>('card.charges', { vendor_id: vendorId })
+      .then((r) => {
+        if (!live) return;
+        const available = r.result.charges.filter(
+          (c) => !c.receipt_document_id && c.status !== 'reversed' && c.amount_cents > 0,
+        );
+        setCharges(available);
+      })
+      .catch((e: unknown) => {
+        if (live) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (live) setLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [vendorId]);
+
+  const options = (charges ?? []).map((c) => {
+    const invs = c.bills?.map((b) => b.invoice_number).filter(Boolean).join(', ');
+    const parts = [date(c.charged_at), money(c.amount_cents), `••${c.last_four}`, invs].filter(Boolean);
+    return { value: c.id, label: parts.join(' · ') };
+  });
+
+  return (
+    <VStack gap={3}>
+      {(readDate || readTotalCents != null) && (
+        <MetadataList>
+          {readDate && <MetadataListItem label="Receipt date">{date(readDate)}</MetadataListItem>}
+          {readTotalCents != null && <MetadataListItem label="Total">{money(readTotalCents)}</MetadataListItem>}
+        </MetadataList>
+      )}
+      <Selector
+        label="Vendor"
+        hasSearch
+        searchPlaceholder="Search vendors"
+        placeholder="Choose a vendor"
+        value={vendorId || undefined}
+        onChange={setVendorId}
+        options={vendors.map((v) => ({ value: v.id, label: v.name }))}
+      />
+      {error && <Banner status="error" title={error} />}
+      {vendorId && loading && <Text type="supporting">Loading card charges…</Text>}
+      {vendorId && !loading && charges && charges.length === 0 && (
+        <Text type="supporting">No card charges without a receipt for this vendor.</Text>
+      )}
+      {vendorId && !loading && options.length > 0 && (
+        <Selector
+          label="Card charge"
+          placeholder="Choose a charge"
+          value={chargeId}
+          onChange={setChargeId}
+          options={options}
+        />
+      )}
+      <Allowed command="card.attach_receipt">
+        <HStack gap={2}>
+          <Button
+            label="File on a charge"
+            variant="primary"
+            isDisabled={!chargeId || filing}
+            clickAction={async () => {
+              if (!chargeId) return;
+              setFiling(true);
+              setError(null);
+              try {
+                await run('card.attach_receipt', { charge_id: chargeId, document_id: documentId });
+                await onFiled();
+              } catch (e) {
+                setError(e instanceof Error ? e.message : String(e));
+              } finally {
+                setFiling(false);
+              }
+            }}
+          />
+        </HStack>
+      </Allowed>
+    </VStack>
+  );
 }
 
 function FiledInvoiceSite({ billId }: { billId: string }) {

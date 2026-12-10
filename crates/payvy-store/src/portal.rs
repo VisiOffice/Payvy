@@ -698,6 +698,7 @@ impl PortalScope {
                   AND d.supporting_upload = false
                   AND d.bill_id IS NULL
                   AND d.credit_id IS NULL
+                  AND d.receipt_charge_id IS NULL
                   AND e.status = 'read'
                   AND e.vendor_match->>'result' = 'matched'
                   AND e.vendor_match->>'vendor_id' = $2::text
@@ -789,12 +790,13 @@ impl PortalScope {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT c.bill_id, c.status, k.last_four, c.posted_at
-               FROM card_charges c
-               JOIN bills b ON b.id = c.bill_id AND b.org_id = c.org_id
+            "SELECT l.bill_id, c.status, k.last_four, c.posted_at
+               FROM card_charge_bills l
+               JOIN card_charges c ON c.id = l.charge_id AND c.org_id = l.org_id
+               JOIN bills b ON b.id = l.bill_id AND b.org_id = l.org_id
                JOIN vendor_cards k ON k.id = c.vendor_card_id AND k.org_id = c.org_id
               WHERE c.org_id = $1 AND b.vendor_id = $2 AND c.dismissed_at IS NULL
-                AND c.bill_id = ANY($3)
+                AND l.bill_id = ANY($3)
               ORDER BY c.posted_at DESC NULLS LAST, c.charged_at DESC",
         )
         .bind(self.org_id)
@@ -804,13 +806,11 @@ impl PortalScope {
         .await?;
         Ok(rows
             .iter()
-            .filter_map(|r| {
-                Some(PortalCard {
-                    bill_id: r.get::<Option<Uuid>, _>("bill_id")?,
-                    status: r.get("status"),
-                    last_four: r.get("last_four"),
-                    posted_at: r.get("posted_at"),
-                })
+            .map(|r| PortalCard {
+                bill_id: r.get("bill_id"),
+                status: r.get("status"),
+                last_four: r.get("last_four"),
+                posted_at: r.get("posted_at"),
             })
             .collect())
     }
@@ -1295,17 +1295,21 @@ impl PortalScope {
             "SELECT c.id, 'card' AS kind, 'card' AS method, c.amount_cents, false AS returned,
                     k.last_four AS destination, NULL::text AS bank_memo, NULL::text AS reference,
                     NULL::date AS paid_on, c.posted_at AS advised_at, c.updated_at,
-                    jsonb_build_array(jsonb_build_object(
+                    jsonb_agg(jsonb_build_object(
                       'id', b.id, 'number', b.invoice_number, 'date', b.invoice_date,
-                      'invoiced_cents', b.amount_cents, 'paid_cents', c.amount_cents
-                    )) AS invoices
+                      'invoiced_cents', b.amount_cents, 'paid_cents', l.amount_cents
+                    ) ORDER BY b.invoice_number, b.id) AS invoices
                FROM card_charges c
                JOIN vendor_cards k
                  ON k.id = c.vendor_card_id AND k.org_id = c.org_id AND k.vendor_id = c.vendor_id
-               JOIN bills b ON b.id = c.bill_id AND b.org_id = c.org_id AND b.vendor_id = c.vendor_id
+               JOIN card_charge_bills l
+                 ON l.charge_id = c.id AND l.org_id = c.org_id
+               JOIN bills b
+                 ON b.id = l.bill_id AND b.org_id = c.org_id AND b.vendor_id = c.vendor_id
               WHERE c.org_id = $1 AND c.vendor_id = $2
-                AND c.status = 'posted' AND c.dismissed_at IS NULL AND c.bill_id IS NOT NULL
+                AND c.status = 'posted' AND c.dismissed_at IS NULL
                 AND ($3::uuid IS NULL OR c.id = $3)
+              GROUP BY c.id, k.last_four
               ORDER BY COALESCE((c.posted_at AT TIME ZONE 'UTC')::date,
                                 (c.updated_at AT TIME ZONE 'UTC')::date) DESC, c.id DESC
               LIMIT $4",
@@ -1341,8 +1345,9 @@ impl PortalScope {
                       SELECT 1 FROM payments p
                        WHERE p.org_id = b.org_id AND p.bill_id = b.id AND p.status = 'sent')
                 AND NOT EXISTS (
-                      SELECT 1 FROM card_charges c
-                       WHERE c.org_id = b.org_id AND c.bill_id = b.id
+                      SELECT 1 FROM card_charge_bills l
+                      JOIN card_charges c ON c.id = l.charge_id AND c.org_id = l.org_id
+                       WHERE l.org_id = b.org_id AND l.bill_id = b.id
                          AND c.status = 'posted' AND c.dismissed_at IS NULL)
                 AND ($3::uuid IS NULL OR b.id = $3)
               ORDER BY b.paid_on DESC, b.id DESC

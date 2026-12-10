@@ -13,11 +13,12 @@ async function personCommand(page: Page, command: string, input: object, check =
   check(res.ok(), await res.text()).toBeTruthy();
 }
 
-async function charge(id: string, dollars: number) {
-  await fetch(`${state().mercuryUrl}/test/charge`, {
+async function charge(id: string, dollars: number, cardId = 'card-bins') {
+  const res = await fetch(`${state().mercuryUrl}/test/charge`, {
     method: 'POST',
-    body: JSON.stringify({ id, cardId: 'card-bins', amount: -dollars, at: new Date().toISOString() }),
+    body: JSON.stringify({ id, cardId, amount: -dollars, at: new Date().toISOString() }),
   });
+  expect(res.ok, await res.text()).toBeTruthy();
 }
 
 test('a person links the card a vendor keeps, then matches and dismisses its charges', async ({ page }) => {
@@ -233,5 +234,48 @@ test('releasing on a card with its limit set at the bank explains what the vendo
     await expect(page.getByText('Limit set at the bank', {exact: true})).toBeVisible();
   } finally {
     await personCommand(page, 'bank.disconnect', {provider: 'mercury'});
+  }
+});
+
+test('a person matches one card charge to several bills in the browser', async ({ page }) => {
+  const id = await vendor('North Haulers');
+  await personCommand(page, 'bank.connect', { provider: 'mercury', environment: 'sandbox', token: 'fake-mercury-token', replace: true });
+  try {
+    await personCommand(page, 'vendor.link_card', { vendor_id: id, card_id: 'card-fuel' });
+    const today = new Date().toISOString().slice(0, 10);
+    // Unreleased bills so Payvy leaves the $689.85 charge for a person.
+    const b1 = await bill({ vendor_id: id, invoice_number: 'MULTI-1', invoice_date: today, amount_cents: 22_995 });
+    const b2 = await bill({ vendor_id: id, invoice_number: 'MULTI-2', invoice_date: today, amount_cents: 22_995 });
+    const b3 = await bill({ vendor_id: id, invoice_number: 'MULTI-3', invoice_date: today, amount_cents: 22_995 });
+    await charge('card-txn-multi', 689.85, 'card-fuel');
+    await agent('card.sync', {});
+
+    await page.goto(`/vendors/${id}?tab=payment`);
+    await expect(page.getByText('$689.85')).toBeVisible();
+    await page.getByRole('button', { name: 'Match to a bill…' }).click();
+    await page.getByRole('combobox', { name: 'Bill this charge paid' }).click();
+    await page.getByRole('option', { name: /MULTI-1/ }).click();
+    await page.getByRole('option', { name: /MULTI-2/ }).click();
+    await page.getByRole('option', { name: /MULTI-3/ }).click();
+    await expect(page.getByText(/Selected 3 bills · \$689\.85/)).toBeVisible();
+    await page.getByRole('button', { name: 'Match', exact: true }).click();
+
+    await expect(page.getByRole('link', { name: 'MULTI-1' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'MULTI-2' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'MULTI-3' })).toBeVisible();
+
+    for (const billId of [b1, b2, b3]) {
+      const got = await agent<{ card_charge: { transaction_id: string; rule: string; bills: { bill_id: string }[] } }>('bill.get', { bill_id: billId });
+      expect(got.card_charge.transaction_id).toBe('card-txn-multi');
+      expect(got.card_charge.rule).toBe('person');
+      expect(got.card_charge.bills).toHaveLength(3);
+    }
+
+    await page.goto(`/bills/${b1}`);
+    await expect(page.getByText('Paid together with')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'MULTI-2' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'MULTI-3' })).toBeVisible();
+  } finally {
+    await personCommand(page, 'bank.disconnect', { provider: 'mercury' });
   }
 });

@@ -43,6 +43,15 @@ impl ChargeStatus {
 pub const DAYS_BEFORE_INVOICE: i64 = 14;
 pub const DAYS_AFTER_INVOICE: i64 = 60;
 
+/// Maximum number of bills combined into one automatic set match.
+pub const MAX_SET_BILLS: usize = 12;
+/// Maximum number of in-window candidate bills searched for one charge.
+/// Past this bound, automatic set search stops and leaves the charge for a person.
+pub const MAX_SET_CANDIDATES: usize = 20;
+/// Maximum calendar days between a receipt's printed date and a card charge's date
+/// for automatic receipt filing.
+pub const RECEIPT_DATE_WINDOW_DAYS: i64 = 3;
+
 /// A posted charge on the vendor's card that pays no bill yet.
 #[derive(Debug, Clone)]
 pub struct OpenCharge {
@@ -57,9 +66,13 @@ pub struct OpenBill {
     pub invoice_date: NaiveDate,
 }
 
-fn fits(c: &OpenCharge, b: &OpenBill) -> bool {
+pub fn in_charge_window(c: &OpenCharge, b: &OpenBill) -> bool {
     let days = (c.charged_on - b.invoice_date).num_days();
-    c.amount_cents == b.amount_cents && (-DAYS_BEFORE_INVOICE..=DAYS_AFTER_INVOICE).contains(&days)
+    (-DAYS_BEFORE_INVOICE..=DAYS_AFTER_INVOICE).contains(&days)
+}
+
+fn fits(c: &OpenCharge, b: &OpenBill) -> bool {
+    c.amount_cents == b.amount_cents && in_charge_window(c, b)
 }
 
 /// A card on file, for resolution: whether it is the vendor's general
@@ -148,6 +161,207 @@ pub fn plain_matches(charges: &[OpenCharge], bills: &[OpenBill]) -> Vec<(usize, 
     out
 }
 
+fn set_candidates(charge: &OpenCharge, bills: &[OpenBill]) -> Vec<(usize, Cents)> {
+    let mut cands: Vec<(usize, Cents)> = bills
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            b.amount_cents > 0
+                && b.amount_cents < charge.amount_cents
+                && in_charge_window(charge, b)
+        })
+        .map(|(bi, b)| (bi, b.amount_cents))
+        .collect();
+    // Largest amounts first for fast pruning; bill index breaks ties deterministically.
+    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands
+}
+
+/// True when the charge has more in-window candidate bills than automatic set
+/// search will explore. Callers surface this in the charge's `needs` text.
+pub fn set_candidates_exceed_bound(charge: &OpenCharge, bills: &[OpenBill]) -> bool {
+    bills
+        .iter()
+        .filter(|b| {
+            b.amount_cents > 0
+                && b.amount_cents < charge.amount_cents
+                && in_charge_window(charge, b)
+        })
+        .count()
+        > MAX_SET_CANDIDATES
+}
+
+fn suffix_sums(cands: &[(usize, Cents)]) -> Vec<Cents> {
+    let mut suffix: Vec<Cents> = vec![0; cands.len() + 1];
+    for i in (0..cands.len()).rev() {
+        suffix[i] = suffix[i + 1].saturating_add(cands[i].1);
+    }
+    suffix
+}
+
+struct SubsetSearch<'a> {
+    cands: &'a [(usize, Cents)],
+    suffix: Vec<Cents>,
+    min_len: usize,
+    max_len: usize,
+    limit: usize,
+    chosen: Vec<usize>,
+    found: Vec<Vec<usize>>,
+}
+
+impl<'a> SubsetSearch<'a> {
+    fn new(cands: &'a [(usize, Cents)], min_len: usize, max_len: usize, limit: usize) -> Self {
+        Self {
+            suffix: suffix_sums(cands),
+            cands,
+            min_len,
+            max_len,
+            limit,
+            chosen: Vec::with_capacity(max_len),
+            found: Vec::with_capacity(limit),
+        }
+    }
+
+    /// Finds up to `self.limit` subsets of `self.cands` with size in
+    /// `min_len..=max_len` summing to `remaining`. Stops immediately once
+    /// `limit` solutions are found.
+    fn run(&mut self, idx: usize, remaining: Cents) {
+        if self.found.len() >= self.limit {
+            return;
+        }
+        if remaining == 0 {
+            if self.chosen.len() >= self.min_len {
+                let mut sol = self.chosen.clone();
+                sol.sort_unstable();
+                self.found.push(sol);
+            }
+            return;
+        }
+        if idx >= self.cands.len()
+            || self.chosen.len() >= self.max_len
+            || remaining < 0
+            || remaining > self.suffix[idx]
+        {
+            return;
+        }
+        if self.cands[idx].1 <= remaining {
+            self.chosen.push(self.cands[idx].0);
+            self.run(idx + 1, remaining - self.cands[idx].1);
+            self.chosen.pop();
+        }
+        self.run(idx + 1, remaining);
+    }
+}
+
+fn unique_set_for_charge(charge: &OpenCharge, bills: &[OpenBill]) -> Option<Vec<usize>> {
+    if charge.amount_cents <= 0 {
+        return None;
+    }
+    let cands = set_candidates(charge, bills);
+    if cands.len() < 2 || cands.len() > MAX_SET_CANDIDATES {
+        return None;
+    }
+    let mut search = SubsetSearch::new(&cands, 2, MAX_SET_BILLS, 2);
+    if search.suffix[0] < charge.amount_cents {
+        return None;
+    }
+    search.run(0, charge.amount_cents);
+    if search.found.len() == 1 {
+        search.found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// True when `charge` could claim `forced_bi` either as a single-bill fit, as
+/// part of any 2..=MAX_SET_BILLS subset, or because its candidate pool exceeds
+/// `MAX_SET_CANDIDATES` (unsearched, so not known to be free of conflict).
+fn charge_can_claim_bill(charge: &OpenCharge, bills: &[OpenBill], forced_bi: usize) -> bool {
+    if charge.amount_cents <= 0 {
+        return false;
+    }
+    let forced = &bills[forced_bi];
+    if fits(charge, forced) {
+        return true;
+    }
+    if !(forced.amount_cents > 0
+        && forced.amount_cents < charge.amount_cents
+        && in_charge_window(charge, forced))
+    {
+        return false;
+    }
+    let cands = set_candidates(charge, bills);
+    if cands.len() > MAX_SET_CANDIDATES {
+        return true;
+    }
+    let rest: Vec<(usize, Cents)> = cands
+        .into_iter()
+        .filter(|(bi, _)| *bi != forced_bi)
+        .collect();
+    if rest.is_empty() {
+        return false;
+    }
+    let remaining = charge.amount_cents - forced.amount_cents;
+    let mut search = SubsetSearch::new(&rest, 1, MAX_SET_BILLS - 1, 1);
+    if search.suffix[0] < remaining {
+        return false;
+    }
+    search.run(0, remaining);
+    !search.found.is_empty()
+}
+
+/// Multi-bill pairings that are plain, as `(charge index, Vec<bill index>)`.
+/// Run after `plain_matches`, on the remaining unmatched posted charges and
+/// remaining unpaired **released** open bills on the same card.
+///
+/// A set of `2..=MAX_SET_BILLS` bills is plain only when it is the **sole**
+/// subset summing to the charge to the cent within the invoice-date window,
+/// the candidate pool does not exceed `MAX_SET_CANDIDATES`, and no bill in
+/// the set can be claimed by any other unmatched charge.
+pub fn plain_set_matches(charges: &[OpenCharge], bills: &[OpenBill]) -> Vec<(usize, Vec<usize>)> {
+    let unique: Vec<Option<Vec<usize>>> = charges
+        .iter()
+        .map(|c| unique_set_for_charge(c, bills))
+        .collect();
+    let mut out = Vec::new();
+    for (ci, maybe_set) in unique.iter().enumerate() {
+        let Some(set) = maybe_set else {
+            continue;
+        };
+        let contested = set.iter().any(|&bi| {
+            charges
+                .iter()
+                .enumerate()
+                .any(|(cj, other)| cj != ci && charge_can_claim_bill(other, bills, bi))
+        });
+        if !contested {
+            out.push((ci, set.clone()));
+        }
+    }
+    out
+}
+
+/// The one unreceipted card charge of the same vendor that plainly fits a
+/// receipt reading: exact amount to the cent, charged within
+/// `RECEIPT_DATE_WINDOW_DAYS` of the receipt's printed date, and unique.
+pub fn plain_receipt_charge(
+    receipt_cents: Cents,
+    receipt_date: NaiveDate,
+    charges: &[OpenCharge],
+) -> Option<usize> {
+    if receipt_cents <= 0 {
+        return None;
+    }
+    let mut hits = charges.iter().enumerate().filter(|(_, c)| {
+        c.amount_cents == receipt_cents
+            && (c.charged_on - receipt_date).num_days().abs() <= RECEIPT_DATE_WINDOW_DAYS
+    });
+    match (hits.next(), hits.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +423,120 @@ mod tests {
         assert!(plain_matches(&[charge(75_000, "2026-11-05")], &b).is_empty());
         assert_eq!(plain_matches(&[charge(75_000, "2027-01-19")], &b).len(), 1);
         assert!(plain_matches(&[charge(75_000, "2027-01-20")], &b).is_empty());
+    }
+
+    #[test]
+    fn three_identical_released_bills_pair_to_one_combined_charge() {
+        let charges = [charge(68_985, "2026-11-15")];
+        let bills = [
+            bill(22_995, "2026-11-10"),
+            bill(22_995, "2026-11-11"),
+            bill(22_995, "2026-11-12"),
+        ];
+        assert_eq!(
+            plain_set_matches(&charges, &bills),
+            vec![(0, vec![0, 1, 2])]
+        );
+        // A cent off in either direction never pairs.
+        assert!(plain_set_matches(&[charge(68_984, "2026-11-15")], &bills).is_empty());
+        assert!(plain_set_matches(&[charge(68_986, "2026-11-15")], &bills).is_empty());
+    }
+
+    #[test]
+    fn ambiguous_subsets_are_left_for_a_person() {
+        // Both {0, 1, 2} (100+200+300) and {2, 3} (300+300) sum to 600.
+        let charges = [charge(60_000, "2026-11-15")];
+        let bills = [
+            bill(10_000, "2026-11-10"),
+            bill(20_000, "2026-11-11"),
+            bill(30_000, "2026-11-12"),
+            bill(30_000, "2026-11-13"),
+        ];
+        assert!(plain_set_matches(&charges, &bills).is_empty());
+    }
+
+    #[test]
+    fn competing_charges_claiming_one_bill_pair_neither() {
+        // Charge 0 ($500) wants {0 ($200), 1 ($300)}; Charge 1 ($700) wants {1 ($300), 2 ($400)}.
+        let charges = [charge(50_000, "2026-11-15"), charge(70_000, "2026-11-16")];
+        let bills = [
+            bill(20_000, "2026-11-10"),
+            bill(30_000, "2026-11-11"),
+            bill(40_000, "2026-11-12"),
+        ];
+        assert!(plain_set_matches(&charges, &bills).is_empty());
+
+        // Also contested when another charge fits one of the bills one-to-one.
+        let charges_1to1 = [charge(50_000, "2026-11-15"), charge(20_000, "2026-11-16")];
+        assert!(plain_set_matches(&charges_1to1, &bills[..2]).is_empty());
+    }
+
+    #[test]
+    fn one_to_one_rule_runs_first_and_wins_when_it_applies() {
+        let charges = [charge(60_000, "2026-11-15")];
+        let bills = [
+            bill(60_000, "2026-11-10"),
+            bill(20_000, "2026-11-11"),
+            bill(40_000, "2026-11-12"),
+        ];
+        assert_eq!(plain_matches(&charges, &bills), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn set_matching_respects_candidate_and_size_bounds_and_date_window() {
+        // Exceeding MAX_SET_CANDIDATES skips search and reports the bound.
+        let many: Vec<OpenBill> = (0..=MAX_SET_CANDIDATES)
+            .map(|i| bill(1_000 + i as i64 * 100, "2026-11-10"))
+            .collect();
+        let target = many[many.len() - 1].amount_cents + many[many.len() - 2].amount_cents;
+        let big = charge(target, "2026-11-15");
+        assert!(set_candidates_exceed_bound(&big, &many));
+        assert!(plain_set_matches(&[big], &many).is_empty());
+
+        // Exceeding MAX_SET_BILLS (13 identical bills) does not pair.
+        let thirteen: Vec<OpenBill> = (0..=MAX_SET_BILLS)
+            .map(|_| bill(1_000, "2026-11-10"))
+            .collect();
+        assert!(
+            plain_set_matches(
+                &[charge((MAX_SET_BILLS as i64 + 1) * 1_000, "2026-11-15")],
+                &thirteen
+            )
+            .is_empty()
+        );
+
+        // Out-of-window bill is excluded.
+        let dated = [bill(20_000, "2026-11-10"), bill(30_000, "2026-08-01")];
+        assert!(plain_set_matches(&[charge(50_000, "2026-11-15")], &dated).is_empty());
+    }
+
+    #[test]
+    fn receipt_matches_only_one_charge_within_three_days() {
+        let charges = [charge(68_985, "2026-11-15"), charge(12_000, "2026-11-15")];
+        assert_eq!(
+            plain_receipt_charge(68_985, d("2026-11-12"), &charges),
+            Some(0)
+        );
+        assert_eq!(
+            plain_receipt_charge(68_985, d("2026-11-18"), &charges),
+            Some(0)
+        );
+        assert_eq!(
+            plain_receipt_charge(68_985, d("2026-11-11"), &charges),
+            None
+        );
+        assert_eq!(
+            plain_receipt_charge(68_985, d("2026-11-19"), &charges),
+            None
+        );
+        assert_eq!(
+            plain_receipt_charge(68_984, d("2026-11-15"), &charges),
+            None
+        );
+
+        // Two charges of the same amount within 3 days: left in inbox.
+        let twins = [charge(68_985, "2026-11-15"), charge(68_985, "2026-11-16")];
+        assert_eq!(plain_receipt_charge(68_985, d("2026-11-15"), &twins), None);
     }
 }
 

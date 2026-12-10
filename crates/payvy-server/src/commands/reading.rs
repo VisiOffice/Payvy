@@ -159,5 +159,10 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
         out["page_rules"] = applied;
     }
     auto_split(cx, &doc, effective_version, &invoices, false, &mut out).await?;
+    if let Some(charge_id) =
+        super::cards::auto_file_receipt_from_extraction(cx, doc.id, &row, false).await?
+    {
+        out["receipt_for_charge_id"] = json!(charge_id);
+    }
     Ok(out)
 }

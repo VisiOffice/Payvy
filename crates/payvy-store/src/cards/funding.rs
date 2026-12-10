@@ -53,7 +53,7 @@ pub async fn waiting(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<i64>> {
         "SELECT b.id,b.amount_cents FROM bills b WHERE b.released_vendor_card_id=$1
         AND b.state='open' AND b.released_at IS NOT NULL
         AND NOT EXISTS (SELECT FROM bill_arrivals a WHERE a.bill_id=b.id AND a.decision='pending')
-        AND NOT EXISTS (SELECT FROM card_charges c WHERE c.bill_id=b.id AND c.status <> 'reversed')
+        AND NOT EXISTS (SELECT FROM card_charge_bills l JOIN card_charges c ON c.id=l.charge_id WHERE l.bill_id=b.id AND c.status <> 'reversed')
         ORDER BY b.id",
     )
     .bind(card)
@@ -78,10 +78,11 @@ pub async fn charges(
     card: Uuid,
 ) -> anyhow::Result<(Vec<WindowCharge>, Vec<WindowRefund>)> {
     let rows = sqlx::query("SELECT c.amount_cents,c.charged_at,c.status,
-        b.released_at IS NOT NULL AS paired,
-        c.dismissed_at IS NOT NULL OR (c.bill_id IS NOT NULL AND c.rule='person') AS decided
+        EXISTS (SELECT 1 FROM card_charge_bills l WHERE l.charge_id=c.id)
+          AND NOT EXISTS (SELECT 1 FROM card_charge_bills l JOIN bills b ON b.id=l.bill_id WHERE l.charge_id=c.id AND b.released_at IS NULL) AS paired,
+        c.dismissed_at IS NOT NULL OR EXISTS (SELECT 1 FROM card_charge_bills l WHERE l.charge_id=c.id AND l.rule='person') AS decided
         FROM vendor_cards k JOIN vendor_cards history ON history.connection_id=k.connection_id AND history.card_id=k.card_id
-        JOIN card_charges c ON c.vendor_card_id=history.id LEFT JOIN bills b ON b.id=c.bill_id
+        JOIN card_charges c ON c.vendor_card_id=history.id
         WHERE k.id=$1 AND c.status <> 'reversed'")
         .bind(card).fetch_all(&mut **tx).await?;
     let mut charges = Vec::new();
@@ -223,7 +224,7 @@ pub async fn overdue(
         JOIN LATERAL (SELECT state,created_at FROM card_fundings
             WHERE vendor_card_id=k.id AND (bill_id=b.id OR purpose='mode_change') AND created_at>=b.released_at ORDER BY seq DESC LIMIT 1) f ON f.state='applied'
         WHERE b.org_id=$1 AND b.state='open' AND k.funding='per_bill' AND b.released_at IS NOT NULL
-        AND NOT EXISTS(SELECT FROM card_charges c WHERE c.bill_id=b.id AND c.status<>'reversed')
+        AND NOT EXISTS(SELECT FROM card_charge_bills l JOIN card_charges c ON c.id=l.charge_id WHERE l.bill_id=b.id AND c.status<>'reversed')
         AND extract(epoch FROM $2::timestamptz-f.created_at) >= o.card_wait_days::bigint*86400 ORDER BY f.created_at,b.id")
         .bind(org).bind(now).fetch_all(&mut **tx).await?)
 }

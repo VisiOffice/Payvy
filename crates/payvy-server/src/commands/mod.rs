@@ -656,6 +656,8 @@ where
         "card.charges" => Box::pin(cards::list_charges(cx, parse(input)?)),
         "card.match_charge" => Box::pin(cards::match_charge(cx, parse(input)?)),
         "card.dismiss_charge" => Box::pin(cards::dismiss(cx, parse(input)?)),
+        "card.attach_receipt" => Box::pin(cards::attach_receipt(cx, parse(input)?)),
+        "card.detach_receipt" => Box::pin(cards::detach_receipt(cx, parse(input)?)),
         "workflow.get" => Box::pin(workflows::get(cx, parse(input)?)),
         "workflow.propose" => Box::pin(workflows::propose(cx, parse(input)?)),
         "workflow.accept" => Box::pin(workflows::decide(cx, parse(input)?, true)),

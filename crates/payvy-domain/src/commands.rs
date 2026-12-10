@@ -1885,7 +1885,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "card.sync",
-        summary: "Read the charges on every card on file from the bank, record them, pair each with a bill when exactly one open bill of that vendor has the same amount near the charge date, and mark cleared bills paid. Payvy does this on its own every few minutes.",
+        summary: "Read the charges on every card on file from the bank, record them, pair each with a bill (or unique set of released bills) when the answer is plain, auto-file plain receipts, and mark cleared bills paid. Payvy does this on its own every few minutes.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Pay,
@@ -1893,7 +1893,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "card.charges",
-        summary: "Charges seen on cards on file, newest first, with the bill each pays. open: only those a person still has to look at (paying no bill, or paying one charged before it was released).",
+        summary: "Charges seen on cards on file, newest first, with every bill each pays and any attached receipt. open: only those a person still has to look at (paying no bill, or paying one charged before it was released).",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
@@ -1901,11 +1901,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "card.match_charge",
-        summary: "Say which bill a card charge paid, when Payvy couldn't tell (two bills for the same amount, say). Same vendor and exact amount. The bill is marked paid once it is released and the charge has posted.",
+        summary: "Say which bill or bills a card charge paid, when Payvy couldn't tell. Pass either bill_id or bill_ids (same vendor, exact payable sum). Each bill is marked paid once it is released and the charge has posted.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["charge_id","bill_id"],"properties":{"charge_id":{"type":"string","format":"uuid"},"bill_id":{"type":"string","format":"uuid"},"send_remittance":{"type":"boolean","description":"Set false to not email a remittance for this payment"}}}"#,
+        input_schema: r#"{"type":"object","required":["charge_id"],"properties":{"charge_id":{"type":"string","format":"uuid"},"bill_id":{"type":"string","format":"uuid","description":"One bill this charge paid (use either bill_id or bill_ids)"},"bill_ids":{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"},"description":"Several bills this charge paid together (use either bill_id or bill_ids)"},"send_remittance":{"type":"boolean","description":"Set false to not email a remittance for this payment"}}}"#,
     },
     CommandSpec {
         name: "card.dismiss_charge",
@@ -1914,6 +1914,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: true,
         permission: Permission::Pay,
         input_schema: r#"{"type":"object","required":["charge_id","reason"],"properties":{"charge_id":{"type":"string","format":"uuid"},"reason":{"type":"string"}}}"#,
+    },
+    CommandSpec {
+        name: "card.attach_receipt",
+        summary: "File an inbox receipt document on the card charge it proves. It leaves the inbox as filed (never enters an invoice stack, payable amount, approvals or duties) and shows on every bill the charge paid.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","required":["charge_id","document_id"],"properties":{"charge_id":{"type":"string","format":"uuid"},"document_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "card.detach_receipt",
+        summary: "Return a card charge's receipt document to the inbox. Person-only.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","required":["charge_id","document_id"],"properties":{"charge_id":{"type":"string","format":"uuid"},"document_id":{"type":"string","format":"uuid"}}}"#,
     },
     // ── Documents ───────────────────────────────────────────────────────────
     CommandSpec {
@@ -1934,7 +1950,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "document.get",
-        summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, for a file a vendor uploaded through the vendor portal who sent it and the PO number they typed (document.portal), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each.",
+        summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, its card receipt filing (receipt_for_charge_id), for a file a vendor uploaded through the vendor portal who sent it and the PO number they typed (document.portal), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,

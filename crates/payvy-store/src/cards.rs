@@ -310,6 +310,14 @@ pub async fn remove_vendor_card(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct CardChargeBill {
+    pub bill_id: Uuid,
+    pub invoice_number: String,
+    pub bill_state: String,
+    pub amount_cents: Cents,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CardCharge {
     pub id: Uuid,
@@ -325,35 +333,69 @@ pub struct CardCharge {
     pub charged_at: DateTime<Utc>,
     pub posted_at: Option<DateTime<Utc>>,
     pub link: Option<String>,
+    /// Single-bill convenience fields (Some when paired to exactly one bill).
+    /// `bills` is the authoritative list of every bill this charge pays.
     pub bill_id: Option<Uuid>,
     pub invoice_number: Option<String>,
-    /// The paid bill's state: open (not yet cleared or not yet marked), paid, …
+    /// The paid bill's state when paired to one bill: open, paid, …
     pub bill_state: Option<String>,
+    pub bills: Vec<CardChargeBill>,
     pub rule: Option<String>,
     pub matched_by: Option<String>,
     pub matched_at: Option<DateTime<Utc>>,
     pub dismissed_by: Option<String>,
     pub dismissed_at: Option<DateTime<Utc>>,
     pub dismissed_reason: Option<String>,
+    pub receipt_document_id: Option<Uuid>,
+    pub receipt_filename: Option<String>,
     /// Recorded only for the yearly limit's offset; never shown.
     #[serde(skip_serializing)]
     pub history_only: bool,
+}
+
+impl CardCharge {
+    pub fn is_matched(&self) -> bool {
+        !self.bills.is_empty()
+    }
+
+    pub fn has_open_bills(&self) -> bool {
+        self.bills.iter().any(|b| b.bill_state == "open")
+    }
 }
 
 macro_rules! charge_select {
     () => {
         "SELECT c.id, c.connection_id, c.vendor_card_id, c.vendor_id, v.name AS vendor_name, k.last_four,
                 c.transaction_id, c.amount_cents, c.status, c.counterparty, c.charged_at, c.posted_at,
-                c.link, c.bill_id, b.invoice_number, b.state AS bill_state, c.rule, c.matched_by, c.matched_at,
-                c.dismissed_by, c.dismissed_at, c.dismissed_reason, c.history_only
+                c.link, c.dismissed_by, c.dismissed_at, c.dismissed_reason, c.history_only,
+                rd.id AS receipt_document_id, rd.filename AS receipt_filename,
+                COALESCE(cb.bills, '[]'::jsonb) AS bills,
+                cb.rule, cb.matched_by, cb.matched_at
          FROM card_charges c
          JOIN vendors v ON v.id = c.vendor_id
          JOIN vendor_cards k ON k.id = c.vendor_card_id
-         LEFT JOIN bills b ON b.id = c.bill_id "
+         LEFT JOIN documents rd ON rd.receipt_charge_id = c.id
+         LEFT JOIN LATERAL (
+             SELECT jsonb_agg(jsonb_build_object(
+                        'bill_id', b.id,
+                        'invoice_number', b.invoice_number,
+                        'bill_state', b.state,
+                        'amount_cents', l.amount_cents
+                    ) ORDER BY b.invoice_number, b.id) AS bills,
+                    min(l.rule) AS rule,
+                    min(l.matched_by) AS matched_by,
+                    min(l.matched_at) AS matched_at
+               FROM card_charge_bills l
+               JOIN bills b ON b.id = l.bill_id
+              WHERE l.charge_id = c.id
+         ) cb ON true "
     };
 }
 
 fn charge(r: &PgRow) -> CardCharge {
+    let bills_json: serde_json::Value = r.get("bills");
+    let bills: Vec<CardChargeBill> = serde_json::from_value(bills_json).unwrap_or_default();
+    let single = (bills.len() == 1).then(|| &bills[0]);
     CardCharge {
         id: r.get("id"),
         connection_id: r.get("connection_id"),
@@ -368,15 +410,18 @@ fn charge(r: &PgRow) -> CardCharge {
         charged_at: r.get("charged_at"),
         posted_at: r.get("posted_at"),
         link: r.get("link"),
-        bill_id: r.get("bill_id"),
-        invoice_number: r.get("invoice_number"),
-        bill_state: r.get("bill_state"),
+        bill_id: single.map(|b| b.bill_id),
+        invoice_number: single.map(|b| b.invoice_number.clone()),
+        bill_state: single.map(|b| b.bill_state.clone()),
+        bills,
         rule: r.get("rule"),
         matched_by: r.get("matched_by"),
         matched_at: r.get("matched_at"),
         dismissed_by: r.get("dismissed_by"),
         dismissed_at: r.get("dismissed_at"),
         dismissed_reason: r.get("dismissed_reason"),
+        receipt_document_id: r.get("receipt_document_id"),
+        receipt_filename: r.get("receipt_filename"),
         history_only: r.get("history_only"),
     }
 }
@@ -501,15 +546,19 @@ pub async fn get_charge(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<CardChar
 
 /// The charge that paid this bill, if one did.
 pub async fn charge_for_bill(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<Option<CardCharge>> {
-    let row = sqlx::query(concat!(charge_select!(), "WHERE c.bill_id = $1"))
-        .bind(bill_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let row = sqlx::query(concat!(
+        charge_select!(),
+        "WHERE EXISTS (SELECT 1 FROM card_charge_bills l WHERE l.charge_id = c.id AND l.bill_id = $1)"
+    ))
+    .bind(bill_id)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(row.as_ref().map(charge))
 }
 
 /// Charges newest first. `open` keeps only the ones a person still has to
-/// look at: not reversed, and paying no bill, or paying one not yet paid.
+/// look at: not reversed, not dismissed, and paying no bill, or paying at
+/// least one bill not yet paid.
 pub async fn list_charges(
     tx: &mut Tx,
     vendor_id: Option<Uuid>,
@@ -520,12 +569,33 @@ pub async fn list_charges(
         charge_select!(),
         "WHERE ($1::uuid IS NULL OR c.vendor_id = $1) AND NOT c.history_only
            AND (NOT $2 OR (c.status <> 'reversed' AND c.dismissed_at IS NULL
-                           AND (c.bill_id IS NULL OR b.state = 'open')))
+                           AND (NOT EXISTS (SELECT 1 FROM card_charge_bills l WHERE l.charge_id = c.id)
+                                OR EXISTS (SELECT 1 FROM card_charge_bills l
+                                           JOIN bills b ON b.id = l.bill_id
+                                           WHERE l.charge_id = c.id AND b.state = 'open'))))
          ORDER BY c.charged_at DESC, c.id LIMIT $3"
     ))
     .bind(vendor_id)
     .bind(open)
     .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(charge).collect())
+}
+
+/// Non-reversed, non-history positive charges of this vendor that have no receipt yet.
+pub async fn unreceipted_charges_for_vendor(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+) -> anyhow::Result<Vec<CardCharge>> {
+    let rows = sqlx::query(concat!(
+        charge_select!(),
+        "WHERE c.vendor_id = $1 AND NOT c.history_only
+           AND c.amount_cents > 0 AND c.status <> 'reversed'
+           AND rd.id IS NULL
+         ORDER BY c.charged_at DESC, c.id"
+    ))
+    .bind(vendor_id)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(charge).collect())
@@ -539,7 +609,8 @@ pub async fn unmatched_posted_charges(
 ) -> anyhow::Result<Vec<CardCharge>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM card_charges
-         WHERE vendor_id = $1 AND status = 'posted' AND bill_id IS NULL AND dismissed_at IS NULL AND NOT history_only
+         WHERE vendor_id = $1 AND status = 'posted' AND dismissed_at IS NULL AND NOT history_only
+           AND NOT EXISTS (SELECT 1 FROM card_charge_bills l WHERE l.charge_id = card_charges.id)
          ORDER BY charged_at, id FOR UPDATE SKIP LOCKED",
     )
     .bind(vendor_id)
@@ -555,15 +626,16 @@ pub async fn unmatched_posted_charges(
     Ok(rows.iter().map(charge).collect())
 }
 
-/// Open bills of this vendor that no charge pays: (id, amount, invoice date).
+/// Open bills of this vendor that no charge pays: (id, amount, invoice date, released).
 pub async fn bills_awaiting_a_charge(
     tx: &mut Tx,
     vendor_id: Uuid,
-) -> anyhow::Result<Vec<(Uuid, Cents, NaiveDate)>> {
+) -> anyhow::Result<Vec<(Uuid, Cents, NaiveDate, bool)>> {
     Ok(sqlx::query_as(
-        "SELECT b.id, b.amount_cents, b.invoice_date FROM bills b
+        "SELECT b.id, b.amount_cents, b.invoice_date, (b.released_at IS NOT NULL) AS released
+         FROM bills b
          WHERE b.vendor_id = $1 AND b.state = 'open' AND b.currency = 'USD'
-           AND NOT EXISTS (SELECT 1 FROM card_charges c WHERE c.bill_id = b.id)
+           AND NOT EXISTS (SELECT 1 FROM card_charge_bills l WHERE l.bill_id = b.id)
          ORDER BY b.invoice_date, b.id",
     )
     .bind(vendor_id)
@@ -571,14 +643,17 @@ pub async fn bills_awaiting_a_charge(
     .await?)
 }
 
-/// Charges that pay an open bill: settled once the bill is cleared.
+/// Charges that pay at least one open bill: settled once each bill is cleared.
 pub async fn charges_paying_open_bills(
     tx: &mut Tx,
     vendor_id: Uuid,
 ) -> anyhow::Result<Vec<CardCharge>> {
     let rows = sqlx::query(concat!(
         charge_select!(),
-        "WHERE c.vendor_id = $1 AND c.bill_id IS NOT NULL AND c.status = 'posted' AND b.state = 'open'
+        "WHERE c.vendor_id = $1 AND c.status = 'posted'
+           AND EXISTS (SELECT 1 FROM card_charge_bills l
+                       JOIN bills b ON b.id = l.bill_id
+                       WHERE l.charge_id = c.id AND b.state = 'open')
          ORDER BY c.charged_at, c.id"
     ))
     .bind(vendor_id)
@@ -615,25 +690,134 @@ pub async fn charge_remittance_suppression(
     )
 }
 
-pub async fn set_charge_bill(
+/// Records the bills this charge pays in `card_charge_bills`.
+/// Callers enforce that the bill payable amounts sum to the charge amount.
+pub async fn set_charge_bills(
     tx: &mut Tx,
-    id: Uuid,
-    bill_id: Option<Uuid>,
-    rule: Option<&str>,
-    by: Option<&str>,
-    at: Option<DateTime<Utc>>,
+    org_id: Uuid,
+    charge_id: Uuid,
+    bills: &[(Uuid, Cents)],
+    rule: &str,
+    by: &str,
+    at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE card_charges SET bill_id = $2, rule = $3, matched_by = $4, matched_at = $5 WHERE id = $1",
-    )
-    .bind(id)
-    .bind(bill_id)
-    .bind(rule)
-    .bind(by)
-    .bind(at)
-    .execute(&mut **tx)
-    .await?;
+    for &(bill_id, amount_cents) in bills {
+        sqlx::query(
+            "INSERT INTO card_charge_bills (org_id, charge_id, bill_id, amount_cents, rule, matched_by, matched_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(org_id)
+        .bind(charge_id)
+        .bind(bill_id)
+        .bind(amount_cents)
+        .bind(rule)
+        .bind(by)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
+}
+
+/// Clears every bill pairing for this charge (reversal or bank amount correction).
+pub async fn clear_charge_bills(tx: &mut Tx, charge_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM card_charge_bills WHERE charge_id = $1")
+        .bind(charge_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Files an inbox document as the receipt for this charge, skipping automatic
+/// reading from then on (`supporting_upload = true`). Returns false if the
+/// document is no longer in the inbox or the charge already has a receipt.
+pub async fn attach_receipt(
+    tx: &mut Tx,
+    charge_id: Uuid,
+    document_id: Uuid,
+) -> anyhow::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE documents
+            SET status = 'filed', receipt_charge_id = $1, supporting_upload = true
+          WHERE id = $2 AND status = 'inbox'
+            AND NOT EXISTS (SELECT 1 FROM documents other WHERE other.receipt_charge_id = $1)",
+    )
+    .bind(charge_id)
+    .bind(document_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Returns a charge's receipt document to the inbox (`supporting_upload` stays
+/// true so the automatic reader keeps skipping it).
+pub async fn detach_receipt(
+    tx: &mut Tx,
+    charge_id: Uuid,
+    document_id: Uuid,
+) -> anyhow::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE documents
+            SET status = 'inbox', receipt_charge_id = NULL
+          WHERE id = $2 AND receipt_charge_id = $1",
+    )
+    .bind(charge_id)
+    .bind(document_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Inbox documents whose current (latest, non-stale) reading is a receipt
+/// matched to `vendor_id` at high or medium confidence with a positive total
+/// and a date: `(document_id, total_cents, receipt_date)`.
+pub async fn unfiled_receipts_for_vendor(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+) -> anyhow::Result<Vec<(Uuid, Cents, NaiveDate)>> {
+    let rows = sqlx::query(
+        "SELECT d.id,
+                (reading.draft->>'total_cents')::bigint AS total_cents,
+                (reading.draft->>'invoice_date')::date AS receipt_date
+           FROM documents d
+           CROSS JOIN LATERAL (
+               SELECT status, answer, draft, vendor_match, arrangement_version
+                 FROM extractions e
+                WHERE e.document_id = d.id
+                ORDER BY e.created_at DESC, e.id DESC
+                LIMIT 1
+           ) AS reading
+           LEFT JOIN LATERAL (
+               SELECT version
+                 FROM document_arrangements a
+                WHERE a.document_id = d.id
+                ORDER BY a.version DESC
+                LIMIT 1
+           ) AS arrangement ON true
+          WHERE d.status = 'inbox'
+            AND reading.status = 'read'
+            AND reading.arrangement_version = COALESCE(arrangement.version, 0)
+            AND reading.answer->>'kind' = 'receipt'
+            AND reading.vendor_match->>'result' = 'matched'
+            AND reading.vendor_match->>'confidence' IN ('high', 'medium')
+            AND reading.vendor_match->>'vendor_id' = $1::text
+            AND (reading.draft->>'total_cents') IS NOT NULL
+            AND (reading.draft->>'invoice_date') IS NOT NULL
+          ORDER BY d.received_at, d.id",
+    )
+    .bind(vendor_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let total: Cents = r.try_get("total_cents").ok()?;
+            let date: NaiveDate = r.try_get("receipt_date").ok()?;
+            (total > 0).then(|| (r.get("id"), total, date))
+        })
+        .collect())
 }
 
 pub async fn dismiss_charge(

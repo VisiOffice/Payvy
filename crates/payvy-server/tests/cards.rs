@@ -1736,3 +1736,758 @@ async fn one_card_without_a_recorded_start_does_not_break_sync_or_the_vendor_pag
     );
     db.drop().await;
 }
+
+async fn insert_inbox_pdf(db: &TestDb, filename: &str) -> String {
+    let now = *db.clock.lock().unwrap();
+    let org = payvy_store::DEFAULT_ORG;
+    let mut tx = db.state.store.begin(org).await.unwrap();
+    let sha = uuid::Uuid::new_v4().simple().to_string();
+    let doc = payvy_store::insert_document(
+        &mut tx,
+        org,
+        &payvy_store::NewDocument {
+            sha256: &sha,
+            content_type: "application/pdf",
+            size_bytes: 64,
+            filename,
+            storage_key: &format!("{org}/{sha}.pdf"),
+            source: "upload",
+            email_id: None,
+            received_at: now,
+            created_by: "robert",
+            page_count: Some(1),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tx.commit().await.unwrap();
+    doc.id.to_string()
+}
+
+fn receipt_reading(vendor_name: &str, date: &str, total: &str) -> Value {
+    json!({
+        "kind": "receipt",
+        "vendor_name": vendor_name,
+        "vendor_email": null,
+        "vendor_address": null,
+        "account_number": null,
+        "invoice_number": null,
+        "invoice_date": date,
+        "due_date": null,
+        "terms": null,
+        "currency": "USD",
+        "po_number": null,
+        "service_address": null,
+        "subtotal": total,
+        "tax": null,
+        "total": total,
+        "lines": [],
+        "notes": null,
+        "invoices": []
+    })
+}
+
+#[tokio::test]
+async fn one_charge_automatically_pairs_a_unique_set_of_released_bills_with_one_remittance_and_portal_payment()
+ {
+    let Some((mut db, bank)) = db().await else {
+        return;
+    };
+    let sent = Arc::new(Mutex::new(vec![]));
+    db.state = db
+        .state
+        .clone()
+        .with_auth(payvy_server::auth::Auth::new(
+            "https://payvy.example",
+            payvy_server::mailer::Mailer::Memory(sent.clone()),
+        ))
+        .with_portal(payvy_server::portal::Portal::new("https://vendors.example").unwrap());
+    let robert = person("robert");
+    let v = local_bin(&db).await;
+    link(&db, &v).await;
+
+    // Enable remittances and vendor portal so we verify both on a set-paired charge.
+    commit(
+        &db.state,
+        &robert,
+        "remittance.configure",
+        json!({ "enabled": true, "reply_to": "ap@example.com" }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &robert,
+        "vendor.set_remittance_email",
+        json!({ "vendor_id": v, "email": "ar@localbin.example" }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &robert,
+        "vendor_portal.configure",
+        json!({ "enabled": true }),
+    )
+    .await
+    .unwrap();
+    let contact_id = commit(
+        &db.state,
+        &robert,
+        "vendor.contact_add",
+        json!({ "vendor_id": v, "email": "ar@localbin.example", "name": "Sam" }),
+    )
+    .await
+    .unwrap()["result"]["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let contact = payvy_server::Actor::vendor_contact(
+        payvy_store::DEFAULT_ORG,
+        v.parse().unwrap(),
+        contact_id.parse().unwrap(),
+    );
+
+    // Three $229.95 released bills -> one $689.85 posted charge.
+    let b1 = bill(&db, &v, "SET-1", 22995, "2027-01-18").await;
+    let b2 = bill(&db, &v, "SET-2", 22995, "2027-01-19").await;
+    let b3 = bill(&db, &v, "SET-3", 22995, "2027-01-20").await;
+    for id in [&b1, &b2, &b3] {
+        release(&db, id).await;
+    }
+    bank.charge("txn-set-3", CARD, -689.85, "sent", "2027-01-21");
+    let synced = sync(&db).await;
+    assert_eq!(synced["matched"], 1);
+    assert_eq!(synced["paid"], 3);
+
+    // Every bill is paid and points to the same charge listing all 3 bills.
+    for id in [&b1, &b2, &b3] {
+        let got = get_bill(&db, id).await;
+        assert_eq!(got["bill"]["state"], "paid");
+        assert_eq!(got["card_charge"]["rule"], "set");
+        assert_eq!(got["card_charge"]["amount_cents"], 68985);
+        assert_eq!(got["card_charge"]["bills"].as_array().unwrap().len(), 3);
+    }
+
+    // card.charges { open: true } must no longer list the set-paired charge.
+    let open = commit(
+        &db.state,
+        &robert,
+        "card.charges",
+        json!({ "vendor_id": v, "open": true }),
+    )
+    .await
+    .unwrap();
+    assert!(open["result"]["charges"].as_array().unwrap().is_empty());
+
+    // One remittance email listing all three invoices.
+    payvy_server::notification_worker::tick(&db.state)
+        .await
+        .unwrap();
+    let mails = sent.lock().unwrap().clone();
+    assert_eq!(
+        mails.len(),
+        1,
+        "expected exactly one remittance email: {mails:?}"
+    );
+    let body = &mails[0].text;
+    assert!(body.contains("SET-1"), "{body}");
+    assert!(body.contains("SET-2"), "{body}");
+    assert!(body.contains("SET-3"), "{body}");
+    assert!(body.contains("$689.85"), "{body}");
+
+    // Vendor portal shows ONE payment covering all 3 invoices.
+    let portal_list = commit(&db.state, &contact, "portal.payments", json!({}))
+        .await
+        .unwrap();
+    let payments = portal_list["result"]["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 1, "{portal_list}");
+    assert_eq!(payments[0]["amount_cents"], 68985);
+    let invs: Vec<&str> = payments[0]["invoices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["number"].as_str().unwrap())
+        .collect();
+    assert_eq!(invs, vec!["SET-1", "SET-2", "SET-3"]);
+
+    // Reversal reopens EVERY bill the charge paid.
+    bank.charge("txn-set-3", CARD, -689.85, "cancelled", "2027-01-21");
+    let rev = sync(&db).await;
+    assert_eq!(rev["recorded"], 1);
+    for id in [&b1, &b2, &b3] {
+        let got = get_bill(&db, id).await;
+        assert_eq!(got["bill"]["state"], "open");
+        assert!(got["card_charge"].is_null());
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn ambiguous_set_and_candidate_bound_are_left_for_a_person() {
+    let Some((db, bank)) = db().await else { return };
+    let robert = person("robert");
+    let v = local_bin(&db).await;
+    link(&db, &v).await;
+
+    // Two different subsets sum to $600 ({100,200,300a}, {100,200,300b}, {300a,300b}).
+    let b1 = bill(&db, &v, "AMB-100", 10_000, "2027-01-18").await;
+    let b2 = bill(&db, &v, "AMB-200", 20_000, "2027-01-18").await;
+    let b3 = bill(&db, &v, "AMB-300A", 30_000, "2027-01-18").await;
+    let b4 = bill(&db, &v, "AMB-300B", 30_000, "2027-01-18").await;
+    for id in [&b1, &b2, &b3, &b4] {
+        release(&db, id).await;
+    }
+    bank.charge("txn-amb", CARD, -600.0, "sent", "2027-01-20");
+    let synced = sync(&db).await;
+    assert_eq!(synced["matched"], 0);
+    for id in [&b1, &b2, &b3, &b4] {
+        assert_eq!(get_bill(&db, id).await["bill"]["state"], "open");
+    }
+    let open = commit(
+        &db.state,
+        &robert,
+        "card.charges",
+        json!({ "vendor_id": v, "open": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(open["result"]["charges"].as_array().unwrap().len(), 1);
+
+    // >20 candidate bills: skip set search and say so in `needs`.
+    let v2 = vendor(&db.state, &robert, "Many Bills Hauling").await;
+    set_workflow(
+        &db.state,
+        &robert,
+        Some(&v2),
+        json!([{ "id": "pay", "type": "pay", "release": "manual" }]),
+    )
+    .await;
+    commit(
+        &db.state,
+        &robert,
+        "vendor.link_card",
+        json!({ "vendor_id": v2, "card_id": "card-other", "charges_from": "2027-01-01" }),
+    )
+    .await
+    .unwrap();
+    for i in 0..21 {
+        let amt = if i < 20 { 1000 } else { 1500 };
+        let b = bill(&db, &v2, &format!("MANY-{i}"), amt, "2027-01-18").await;
+        release(&db, &b).await;
+    }
+    bank.charge("txn-many", "card-other", -25.0, "sent", "2027-01-20");
+    let synced2 = sync(&db).await;
+    assert_eq!(synced2["matched"], 0);
+    let open2 = commit(
+        &db.state,
+        &robert,
+        "card.charges",
+        json!({ "vendor_id": v2, "open": true }),
+    )
+    .await
+    .unwrap();
+    let needs = open2["result"]["charges"][0]["needs"].as_str().unwrap();
+    assert!(
+        needs.contains("too many open released bills"),
+        "expected candidate-bound message in needs, got: {needs}"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn manual_match_charge_with_bill_ids_and_refusals() {
+    let Some((mut db, bank)) = db().await else {
+        return;
+    };
+    let sent = Arc::new(Mutex::new(vec![]));
+    db.state = db
+        .state
+        .clone()
+        .with_auth(payvy_server::auth::Auth::new(
+            "https://payvy.example",
+            payvy_server::mailer::Mailer::Memory(sent.clone()),
+        ))
+        .with_portal(payvy_server::portal::Portal::new("https://vendors.example").unwrap());
+    let robert = person("robert");
+    let v = local_bin(&db).await;
+    link(&db, &v).await;
+    commit(
+        &db.state,
+        &robert,
+        "remittance.configure",
+        json!({ "enabled": true, "reply_to": "ap@example.com" }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &robert,
+        "vendor.set_remittance_email",
+        json!({ "vendor_id": v, "email": "ar@localbin.example" }),
+    )
+    .await
+    .unwrap();
+
+    let other_v = vendor(&db.state, &robert, "Other Hauler").await;
+    let other_bill = bill(&db, &other_v, "OTH-1", 68985, "2027-01-19").await;
+
+    // Two unreleased bills adding up to $689.85.
+    let b1 = bill(&db, &v, "MAN-1", 22995, "2027-01-19").await;
+    let b2 = bill(&db, &v, "MAN-2", 45990, "2027-01-19").await;
+    let b3 = bill(&db, &v, "MAN-3", 22995, "2027-01-19").await;
+
+    bank.charge("txn-man-1", CARD, -689.85, "sent", "2027-01-21");
+    bank.charge("txn-man-2", CARD, -229.95, "sent", "2027-01-21");
+    sync(&db).await;
+    let charges = commit(
+        &db.state,
+        &robert,
+        "card.charges",
+        json!({ "vendor_id": v, "open": true }),
+    )
+    .await
+    .unwrap()["result"]["charges"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let big = charges
+        .iter()
+        .find(|c| c["transaction_id"] == "txn-man-1")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let small = charges
+        .iter()
+        .find(|c| c["transaction_id"] == "txn-man-2")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Agent is refused.
+    assert!(
+        commit(
+            &db.state,
+            &agent("claude-ap"),
+            "card.match_charge",
+            json!({ "charge_id": big, "bill_ids": [b1, b2] }),
+        )
+        .await
+        .is_err()
+    );
+    // Both bill_id and bill_ids refused.
+    assert!(
+        commit(
+            &db.state,
+            &robert,
+            "card.match_charge",
+            json!({ "charge_id": big, "bill_id": b1, "bill_ids": [b1, b2] }),
+        )
+        .await
+        .is_err()
+    );
+    // Duplicate bill_ids refused.
+    assert!(
+        commit(
+            &db.state,
+            &robert,
+            "card.match_charge",
+            json!({ "charge_id": big, "bill_ids": [b1, b1] }),
+        )
+        .await
+        .is_err()
+    );
+    // Wrong sum names both totals.
+    let err = commit(
+        &db.state,
+        &robert,
+        "card.match_charge",
+        json!({ "charge_id": big, "bill_ids": [b1, b3] }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("$459.90") && err.contains("$689.85"),
+        "expected both sums in refusal, got: {err}"
+    );
+    // Wrong vendor refused.
+    assert!(
+        commit(
+            &db.state,
+            &robert,
+            "card.match_charge",
+            json!({ "charge_id": big, "bill_ids": [other_bill] }),
+        )
+        .await
+        .is_err()
+    );
+
+    // Valid manual match with send_remittance: false; unreleased bills wait on release.
+    let matched = commit(
+        &db.state,
+        &robert,
+        "card.match_charge",
+        json!({ "charge_id": big, "bill_ids": [b1, b2], "send_remittance": false }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(matched["result"]["charge"]["rule"], "person");
+    assert_eq!(
+        matched["result"]["charge"]["bills"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(get_bill(&db, &b1).await["bill"]["state"], "open");
+    assert_eq!(get_bill(&db, &b2).await["bill"]["state"], "open");
+
+    // Bill already paired cannot be paired to another charge.
+    assert!(
+        commit(
+            &db.state,
+            &robert,
+            "card.match_charge",
+            json!({ "charge_id": small, "bill_id": b1 }),
+        )
+        .await
+        .is_err()
+    );
+
+    // Releasing settles each bill; send_remittance: false suppresses the charge's remittance.
+    release(&db, &b1).await;
+    assert_eq!(get_bill(&db, &b1).await["bill"]["state"], "paid");
+    assert_eq!(get_bill(&db, &b2).await["bill"]["state"], "open");
+    release(&db, &b2).await;
+    assert_eq!(get_bill(&db, &b2).await["bill"]["state"], "paid");
+    payvy_server::notification_worker::tick(&db.state)
+        .await
+        .unwrap();
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "send_remittance: false must suppress remittance for the whole charge"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn per_bill_yearly_limit_with_set_paired_charge_matches_single_bill_math() {
+    let Some((db, bank)) = db().await else { return };
+    let robert = person("robert");
+    let (v_set, _) = managed_vendor(&db, "manual").await;
+    let card_set = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (v_one, _) = managed_vendor(&db, "manual").await;
+    let card_one = bank.0.lock().unwrap().issued[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Three $229.95 bills vs one $689.85 bill.
+    let s1 = bill(&db, &v_set, "LIM-1", 22995, "2027-01-19").await;
+    let s2 = bill(&db, &v_set, "LIM-2", 22995, "2027-01-19").await;
+    let s3 = bill(&db, &v_set, "LIM-3", 22995, "2027-01-19").await;
+    for id in [&s1, &s2, &s3] {
+        release(&db, id).await;
+    }
+    let single = bill(&db, &v_one, "LIM-ONE", 68985, "2027-01-19").await;
+    release(&db, &single).await;
+
+    let now = *db.clock.lock().unwrap();
+    assert!(bank.authorize("chg-set", &card_set, 68985, now));
+    assert!(bank.authorize("chg-one", &card_one, 68985, now));
+    sync(&db).await;
+
+    // Both settle completely and rest at $0 yearly limit.
+    for id in [&s1, &s2, &s3, &single] {
+        assert_eq!(get_bill(&db, id).await["bill"]["state"], "paid");
+    }
+    let t_set = commit(
+        &db.state,
+        &robert,
+        "vendor.get",
+        json!({ "vendor_id": v_set }),
+    )
+    .await
+    .unwrap()["result"]["cards"][0]["target"]
+        .clone();
+    let t_one = commit(
+        &db.state,
+        &robert,
+        "vendor.get",
+        json!({ "vendor_id": v_one }),
+    )
+    .await
+    .unwrap()["result"]["cards"][0]["target"]
+        .clone();
+    assert_eq!(t_set, t_one);
+    assert_eq!(t_set["limit_cents"], 0);
+    assert_eq!(t_set["chargeable_cents"], 0);
+
+    // Release an identical $100 bill on each: yearly limit & chargeable_cents must match.
+    let next_set = bill(&db, &v_set, "LIM-NEXT-S", 10000, "2027-01-20").await;
+    let next_one = bill(&db, &v_one, "LIM-NEXT-O", 10000, "2027-01-20").await;
+    release(&db, &next_set).await;
+    release(&db, &next_one).await;
+
+    let t_set_after = commit(
+        &db.state,
+        &robert,
+        "vendor.get",
+        json!({ "vendor_id": v_set }),
+    )
+    .await
+    .unwrap()["result"]["cards"][0]["target"]
+        .clone();
+    let t_one_after = commit(
+        &db.state,
+        &robert,
+        "vendor.get",
+        json!({ "vendor_id": v_one }),
+    )
+    .await
+    .unwrap()["result"]["cards"][0]["target"]
+        .clone();
+    assert_eq!(t_set_after, t_one_after);
+    assert_eq!(t_set_after["limit_cents"], 78985);
+    assert_eq!(t_set_after["chargeable_cents"], 10000);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn receipts_auto_file_on_plain_answer_and_manual_attach_detach() {
+    let Some((mut db, bank)) = db().await else {
+        return;
+    };
+    let storage = payvy_storage::Storage::new(&payvy_storage::Config {
+        endpoint: "http://127.0.0.1:8336".into(),
+        bucket: "payvy-test-cards".into(),
+        region: "us-east-1".into(),
+        access_key: "test".into(),
+        secret_key: "test".into(),
+        path_style: true,
+    })
+    .unwrap();
+    db.state = db.state.clone().with_storage(storage);
+    let robert = person("robert");
+    let ap = agent("claude-ap");
+    let v = local_bin(&db).await;
+    link(&db, &v).await;
+
+    // 1. Receipt arrives BEFORE the charge: stays in inbox until card.sync sees the charge.
+    let r1 = insert_inbox_pdf(&db, "receipt-689.pdf").await;
+    commit(
+        &db.state,
+        &ap,
+        "document.submit_reading",
+        json!({
+            "document_id": r1,
+            "reading": receipt_reading("Local Bin Rentals", "2027-01-21", "$689.85"),
+            "model": "test"
+        }),
+    )
+    .await
+    .unwrap();
+    let before = commit(
+        &db.state,
+        &robert,
+        "document.get",
+        json!({ "document_id": r1 }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(before["document"]["status"], "inbox");
+    assert!(before["receipt_for_charge_id"].is_null());
+
+    // Three released bills + matching charge: sync pairs the bills AND auto-files the receipt.
+    let b1 = bill(&db, &v, "RCPT-1", 22995, "2027-01-19").await;
+    let b2 = bill(&db, &v, "RCPT-2", 22995, "2027-01-19").await;
+    let b3 = bill(&db, &v, "RCPT-3", 22995, "2027-01-19").await;
+    for id in [&b1, &b2, &b3] {
+        release(&db, id).await;
+    }
+    bank.charge("txn-rcpt-1", CARD, -689.85, "sent", "2027-01-21");
+    let synced = sync(&db).await;
+    assert_eq!(synced["matched"], 1);
+
+    // Document is filed with the charge, and every bill in the set shows the receipt under card_charge.
+    let after = commit(
+        &db.state,
+        &robert,
+        "document.get",
+        json!({ "document_id": r1 }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(after["document"]["status"], "filed");
+    let charge_id = after["receipt_for_charge_id"].as_str().unwrap().to_owned();
+    for id in [&b1, &b2, &b3] {
+        let got = get_bill(&db, id).await;
+        assert_eq!(got["card_charge"]["id"], charge_id);
+        assert_eq!(got["card_charge"]["receipt_document_id"], r1);
+        assert_eq!(got["card_charge"]["receipt_filename"], "receipt-689.pdf");
+    }
+
+    // 2. Detach is person-only; returns receipt to inbox; repeating detach fails.
+    assert!(
+        commit(
+            &db.state,
+            &ap,
+            "card.detach_receipt",
+            json!({ "charge_id": charge_id, "document_id": r1 }),
+        )
+        .await
+        .is_err()
+    );
+    commit(
+        &db.state,
+        &robert,
+        "card.detach_receipt",
+        json!({ "charge_id": charge_id, "document_id": r1 }),
+    )
+    .await
+    .unwrap();
+    let detached = commit(
+        &db.state,
+        &robert,
+        "document.get",
+        json!({ "document_id": r1 }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(detached["document"]["status"], "inbox");
+    assert!(detached["receipt_for_charge_id"].is_null());
+    assert!(
+        commit(
+            &db.state,
+            &robert,
+            "card.detach_receipt",
+            json!({ "charge_id": charge_id, "document_id": r1 }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Receipt arrives AFTER the charge (within 3 days): first set aside r1
+    // so r2 is the sole inbox receipt fitting this charge, then submit r2's
+    // reading and verify it auto-files immediately as workflow.
+    commit(
+        &db.state,
+        &robert,
+        "document.trash",
+        json!({ "document_id": r1, "reason": "duplicate scan" }),
+    )
+    .await
+    .unwrap();
+    let r2 = insert_inbox_pdf(&db, "receipt-after.pdf").await;
+    commit(
+        &db.state,
+        &ap,
+        "document.submit_reading",
+        json!({
+            "document_id": r2,
+            "reading": receipt_reading("Local Bin Rentals", "2027-01-23", "$689.85"),
+            "model": "test"
+        }),
+    )
+    .await
+    .unwrap();
+    let r2_got = commit(
+        &db.state,
+        &robert,
+        "document.get",
+        json!({ "document_id": r2 }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(r2_got["document"]["status"], "filed");
+    assert_eq!(r2_got["receipt_for_charge_id"], charge_id);
+
+    // 4. Two charges fit within 3 days -> new receipt stays in inbox.
+    commit(
+        &db.state,
+        &robert,
+        "card.detach_receipt",
+        json!({ "charge_id": charge_id, "document_id": r2 }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &db.state,
+        &robert,
+        "document.trash",
+        json!({ "document_id": r2, "reason": "replaced" }),
+    )
+    .await
+    .unwrap();
+    bank.charge("txn-rcpt-2", CARD, -689.85, "sent", "2027-01-22");
+    sync(&db).await;
+    let r3 = insert_inbox_pdf(&db, "receipt-ambig.pdf").await;
+    commit(
+        &db.state,
+        &ap,
+        "document.submit_reading",
+        json!({
+            "document_id": r3,
+            "reading": receipt_reading("Local Bin Rentals", "2027-01-21", "$689.85"),
+            "model": "test"
+        }),
+    )
+    .await
+    .unwrap();
+    let r3_got = commit(
+        &db.state,
+        &robert,
+        "document.get",
+        json!({ "document_id": r3 }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(r3_got["document"]["status"], "inbox");
+    assert!(r3_got["receipt_for_charge_id"].is_null());
+
+    // 5. Manual card.attach_receipt (agents allowed, Routine): attaches once, refuses duplicate.
+    commit(
+        &db.state,
+        &ap,
+        "card.attach_receipt",
+        json!({ "charge_id": charge_id, "document_id": r3 }),
+    )
+    .await
+    .unwrap();
+    let r3_filed = commit(
+        &db.state,
+        &robert,
+        "document.get",
+        json!({ "document_id": r3 }),
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    assert_eq!(r3_filed["document"]["status"], "filed");
+    assert_eq!(r3_filed["receipt_for_charge_id"], charge_id);
+    // Attaching a second inbox receipt to the same charge is refused.
+    let r4 = insert_inbox_pdf(&db, "receipt-extra.pdf").await;
+    assert!(
+        commit(
+            &db.state,
+            &robert,
+            "card.attach_receipt",
+            json!({ "charge_id": charge_id, "document_id": r4 }),
+        )
+        .await
+        .is_err()
+    );
+    db.drop().await;
+}

@@ -416,6 +416,11 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         ),
         None => None,
     };
+    let card_charge = if r.kind == "card" {
+        store::cards::get_charge(&mut cx.tx, r.source_id).await?
+    } else {
+        None
+    };
     let still_paid = match r.kind.as_str() {
         "bank" if group.is_some() => group.as_ref().is_some_and(|g| g.status == "sent"),
         "bank" => match r.payment_id {
@@ -426,9 +431,9 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
         },
         "card" => {
             bill.state == payvy_domain::bills::State::Paid
-                && store::cards::get_charge(&mut cx.tx, r.source_id)
-                    .await?
-                    .is_some_and(|c| c.status == "posted")
+                && card_charge
+                    .as_ref()
+                    .is_some_and(|c| c.status == "posted" && c.is_matched() && !c.has_open_bills())
         }
         _ => bill.state == payvy_domain::bills::State::Paid,
     };
@@ -479,15 +484,15 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             )
         }
         "card" => {
-            let c = store::cards::get_charge(&mut cx.tx, r.source_id)
-                .await?
+            let c = card_charge
+                .as_ref()
                 .ok_or(CommandError::NotFound("card charge"))?;
             (
                 c.posted_at
                     .map(|t| cx.date_of(t))
                     .unwrap_or(bill.paid_on.unwrap_or(bill.invoice_date)),
                 "card".to_string(),
-                Some(c.last_four),
+                Some(c.last_four.clone()),
                 None,
                 c.amount_cents,
             )
@@ -512,6 +517,19 @@ pub async fn deliver(cx: &mut Cx<'_>, input: Deliver) -> Result<Value, CommandEr
             .find(|m| m.bill_id == bill.id)
             .ok_or(CommandError::NotFound("payment group member"))?;
         for member in members.iter().filter(|m| m.bill_id != bill.id) {
+            let b = store::get_bill_read(&mut cx.tx, member.bill_id)
+                .await?
+                .ok_or(CommandError::NotFound("bill"))?;
+            other_invoices.push(invoice_line(cx, &b, member.amount_cents).await?);
+        }
+        anchor.amount_cents
+    } else if let Some(c) = &card_charge {
+        let anchor = c
+            .bills
+            .iter()
+            .find(|b| b.bill_id == bill.id)
+            .ok_or(CommandError::NotFound("card charge bill"))?;
+        for member in c.bills.iter().filter(|b| b.bill_id != bill.id) {
             let b = store::get_bill_read(&mut cx.tx, member.bill_id)
                 .await?
                 .ok_or(CommandError::NotFound("bill"))?;

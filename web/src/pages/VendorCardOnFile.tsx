@@ -2,7 +2,7 @@
 // and the charges Payvy has seen on it. Linking, matching and dismissing are
 // a person's (vendor.link_card, card.match_charge, card.dismiss_charge).
 import type { ComponentProps } from 'react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -13,7 +13,7 @@ import { DateInput } from '@astryxdesign/core/DateInput';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
-import { MultiSelector } from '@astryxdesign/core/MultiSelector';
+import { MultiSelector, type MultiSelectorHandle } from '@astryxdesign/core/MultiSelector';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -56,6 +56,13 @@ export interface CardOnFile extends Record<string, unknown> {
 
 interface VendorPo { id: string; street_key: string | null; po_number: string; service_address: string | null; status: string }
 
+export interface CardChargeBill {
+  bill_id: string;
+  invoice_number: string;
+  bill_state: string;
+  amount_cents: number;
+}
+
 export interface CardCharge {
   id: string;
   transaction_id: string;
@@ -66,9 +73,12 @@ export interface CardCharge {
   bill_id: string | null;
   invoice_number: string | null;
   bill_state: string | null;
+  bills?: CardChargeBill[];
   rule: string | null;
   dismissed_reason: string | null;
   link: string | null;
+  receipt_document_id?: string | null;
+  receipt_filename?: string | null;
   needs?: string | null;
 }
 
@@ -505,14 +515,28 @@ export function VendorCardOnFile({
 
       {error && !choosing && !removing && !editingCard && !fundingReview && <Banner status="error" title={error} />}
 
-      {charges.length > 0 && (
-        <VStack gap={2}>
-          <Text weight="semibold">Charges</Text>
-          {charges.map((c) => (
-            <Charge key={c.id} charge={c} bills={bills} busy={busy} act={act} vendorId={vendorId} vendorName={vendorName} />
-          ))}
-        </VStack>
-      )}
+      {charges.length > 0 && (() => {
+        const matchedBillIds = new Set(
+          charges.flatMap((c) => (c.bills?.length ? c.bills.map((b) => b.bill_id) : c.bill_id ? [c.bill_id] : [])),
+        );
+        return (
+          <VStack gap={2}>
+            <Text weight="semibold">Charges</Text>
+            {charges.map((c) => (
+              <Charge
+                key={c.id}
+                charge={c}
+                bills={bills}
+                matchedBillIds={matchedBillIds}
+                busy={busy}
+                act={act}
+                vendorId={vendorId}
+                vendorName={vendorName}
+              />
+            ))}
+          </VStack>
+        );
+      })()}
     </VStack>
   );
 }
@@ -520,6 +544,7 @@ export function VendorCardOnFile({
 function Charge({
   charge: c,
   bills,
+  matchedBillIds,
   busy,
   act,
   vendorId,
@@ -527,6 +552,7 @@ function Charge({
 }: {
   charge: CardCharge;
   bills: Listed[] | null;
+  matchedBillIds: Set<string>;
   busy: boolean;
   act: (f: () => Promise<unknown>) => Promise<boolean>;
   vendorId: string;
@@ -534,10 +560,23 @@ function Charge({
 }) {
   const [mode, setMode] = useState<'match' | 'dismiss' | null>(null);
   const [sendRemittance, setSendRemittance] = useState(true);
-  const [bill, setBill] = useState<string | undefined>();
+  const [selectedBills, setSelectedBills] = useState<string[]>([]);
   const [reason, setReason] = useState('');
-  const candidates = (bills ?? []).filter((b) => b.bill.state === 'open' && b.payable_cents === c.amount_cents);
-  const open = !c.bill_id && !c.dismissed_reason && c.status === 'posted';
+  const selectorRef = useRef<MultiSelectorHandle>(null);
+
+  const paired: CardChargeBill[] = c.bills?.length
+    ? c.bills
+    : c.bill_id
+      ? [{ bill_id: c.bill_id, invoice_number: c.invoice_number ?? 'a bill', bill_state: c.bill_state ?? 'open', amount_cents: c.amount_cents }]
+      : [];
+  const candidates = (bills ?? []).filter(
+    (b) => b.bill.state === 'open' && !matchedBillIds.has(b.bill.id) && b.payable_cents > 0 && b.payable_cents <= c.amount_cents,
+  );
+  const selectedTotal = candidates
+    .filter((b) => selectedBills.includes(b.bill.id))
+    .reduce((sum, b) => sum + b.payable_cents, 0);
+  const matchesTotal = selectedBills.length > 0 && selectedTotal === c.amount_cents;
+  const open = paired.length === 0 && !c.dismissed_reason && c.status === 'posted' && c.amount_cents > 0;
 
   return (
     <VStack gap={1}>
@@ -548,20 +587,54 @@ function Charge({
         {c.status === 'pending' && <Badge variant="neutral" label="Pending" />}
         {c.status === 'reversed' && <Badge variant="neutral" label="Reversed" />}
         {c.dismissed_reason && <Badge variant="neutral" label={`Dismissed: ${c.dismissed_reason}`} />}
-        {c.bill_id && (
+        {paired.length > 0 && (
           <Text>
-            pays <Link href={`/bills/${c.bill_id}`}>{c.invoice_number ?? 'a bill'}</Link>
-            {c.rule === 'amount' ? ' (matched by amount)' : ''}
+            pays{' '}
+            {paired.map((b, i) => (
+              <span key={b.bill_id}>
+                {i > 0 ? ', ' : ''}
+                <Link href={`/bills/${b.bill_id}`}>{b.invoice_number || 'a bill'}</Link>
+              </span>
+            ))}
+            {c.rule === 'amount' ? ' (matched by amount)' : c.rule === 'set' ? ' (matched as a set)' : ''}
           </Text>
         )}
         {c.needs && <Badge variant="warning" label="Needs a person" />}
         {c.link && <Link href={c.link}>In Mercury</Link>}
       </HStack>
+      {c.receipt_document_id && (
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Text type="supporting">
+            Receipt:{' '}
+            <Link href={`/inbox/${c.receipt_document_id}`}>{c.receipt_filename ?? 'View receipt'}</Link>
+          </Text>
+          <Allowed command="card.detach_receipt">
+            <Button
+              label="Detach receipt"
+              variant="ghost"
+              size="sm"
+              isDisabled={busy}
+              clickAction={async () => {
+                await act(() => run('card.detach_receipt', { charge_id: c.id, document_id: c.receipt_document_id! }));
+              }}
+            />
+          </Allowed>
+        </HStack>
+      )}
       {c.needs && <Text type="supporting">{c.needs}</Text>}
       {open && !mode && (
         <HStack gap={2}>
           <Allowed command="card.match_charge">
-            <Button label="Match to a bill…" variant="secondary" size="sm" isDisabled={busy} onClick={() => setMode('match')} />
+            <Button
+              label="Match to a bill…"
+              variant="secondary"
+              size="sm"
+              isDisabled={busy}
+              onClick={() => {
+                setSelectedBills([]);
+                setMode('match');
+              }}
+            />
           </Allowed>
           <Allowed command="card.dismiss_charge">
             <Button label="Dismiss…" variant="ghost" size="sm" isDisabled={busy} onClick={() => setMode('dismiss')} />
@@ -571,26 +644,68 @@ function Charge({
       {mode === 'match' && (
         <VStack gap={2}>
           {candidates.length === 0 ? (
-            <Text>No open bill of {money(c.amount_cents)}. A charge pays one whole bill; correct the bill's amount first if the vendor charged differently.</Text>
+            <Text>
+              No open bill of {money(c.amount_cents)} or less. A charge pays one or several whole bills whose payable amounts add up to the charge.
+            </Text>
           ) : (
-            <Selector
-              label="Bill this charge paid"
-              placeholder="Choose a bill"
-              value={bill}
-              onChange={setBill}
-              options={candidates.map((b) => ({ value: b.bill.id, label: `${b.bill.invoice_number} · ${money(b.bill.amount_cents)}` }))}
-            />
+            <>
+              <MultiSelector
+                handleRef={selectorRef}
+                label="Bill this charge paid"
+                description="Choose one bill, or several whose payable amounts add up to the charge."
+                placeholder="Choose one or more bills"
+                triggerDisplay="labels"
+                hasClear
+                value={selectedBills}
+                onChange={(next) => {
+                  setSelectedBills(next);
+                  const total = candidates
+                    .filter((b) => next.includes(b.bill.id))
+                    .reduce((s, b) => s + b.payable_cents, 0);
+                  if (next.length > 0 && total === c.amount_cents) selectorRef.current?.close();
+                }}
+                options={candidates.map((b) => ({
+                  value: b.bill.id,
+                  label: `${b.bill.invoice_number} · ${money(b.payable_cents)}`,
+                }))}
+              />
+              {selectedBills.length > 0 && (
+                <Text type="supporting">
+                  {matchesTotal
+                    ? `Selected ${selectedBills.length === 1 ? '1 bill' : `${selectedBills.length} bills`} · ${money(selectedTotal)} (matches the charge)`
+                    : `Selected ${money(selectedTotal)} of ${money(c.amount_cents)} (${
+                        selectedTotal < c.amount_cents
+                          ? `${money(c.amount_cents - selectedTotal)} short`
+                          : `${money(selectedTotal - c.amount_cents)} over`
+                      })`}
+                </Text>
+              )}
+            </>
           )}
           <RemittanceChoice vendorId={vendorId} vendorName={vendorName} value={sendRemittance} onChange={setSendRemittance} />
           <HStack gap={2}>
             <Button
               label="Match"
-              isDisabled={busy || !bill}
+              isDisabled={busy || !matchesTotal}
               clickAction={async () => {
-                if (await act(() => run('card.match_charge', { charge_id: c.id, bill_id: bill!, send_remittance: sendRemittance }))) setMode(null);
+                const input =
+                  selectedBills.length === 1
+                    ? { charge_id: c.id, bill_id: selectedBills[0]!, send_remittance: sendRemittance }
+                    : { charge_id: c.id, bill_ids: selectedBills as [string, ...string[]], send_remittance: sendRemittance };
+                if (await act(() => run('card.match_charge', input))) {
+                  setSelectedBills([]);
+                  setMode(null);
+                }
               }}
             />
-            <Button label="Cancel" variant="ghost" onClick={() => setMode(null)} />
+            <Button
+              label="Cancel"
+              variant="ghost"
+              onClick={() => {
+                setSelectedBills([]);
+                setMode(null);
+              }}
+            />
           </HStack>
         </VStack>
       )}
