@@ -17,6 +17,7 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
@@ -78,11 +79,21 @@ interface PoSuggestion {
   model: string | null;
 }
 
+/** A bill line as stored: description and quantities exactly as printed or entered. */
+interface BillLine {
+  description: string;
+  amount_cents: number;
+  account?: string | null;
+  quantity?: string | number | null;
+  unit?: string | null;
+  unit_price_cents?: number | null;
+}
+
 interface Detail extends ReleaseContext, BillCredits {
   invoice_review_pages_changed: boolean;
   invoice_review?: { id:string; version:number; document_id:string; created_by:string; summary_reason:string | null; payload:ReviewPayload } | null;
   bill: BillT & { released_at: string | null; created_by: string; created_at: string };
-  lines: { description: string; amount_cents: number }[];
+  lines: BillLine[];
   progress: ({ status: string; waiting_on?: string[]; steps?: Step[] } & Record<string, unknown>) | string | null;
   visible_to_vendor?: { status: string; label: string };
   approvals: { step_id: string; actor: string; at: string }[];
@@ -636,12 +647,7 @@ export function BillPage() {
             {detail.lines.length > 0 && (
               <VStack gap={2}>
                 <Heading level={2}>Lines</Heading>
-                {detail.lines.map((l, i) => (
-                  <HStack key={i} hAlign="between" gap={3}>
-                    <Text>{l.description}</Text>
-                    <Text hasTabularNumbers>{moneyIn(l.amount_cents, b.currency)}</Text>
-                  </HStack>
-                ))}
+                <BillLines lines={detail.lines} currency={b.currency} />
               </VStack>
             )}
 
@@ -826,6 +832,60 @@ export function BillPage() {
 }
 
 /** A PO's period as printed dates: both ends (omitting a repeated year), one end, or nothing. */
+interface LineRow extends BillLine, Record<string, unknown> {
+  n: number;
+}
+
+/** The bill's lines as a table: the description wraps as printed, the numbers stay on one line. */
+function BillLines({ lines, currency }: { lines: BillLine[]; currency: string | null | undefined }) {
+  const rows: LineRow[] = lines.map((l, i) => ({ ...l, n: i + 1 }));
+  const hasQty = lines.some((l) => l.quantity != null && l.quantity !== '');
+  const hasRate = lines.some((l) => l.unit_price_cents != null);
+  const total = lines.reduce((sum, l) => sum + l.amount_cents, 0);
+  const columns: TableColumn<LineRow>[] = [
+    { key: 'n', header: '#', width: pixel(36), renderCell: (l) => <span className="payvy-nums">{l.n}</span> },
+    {
+      key: 'description',
+      header: 'Description',
+      width: proportional(1, { minWidth: 100 }),
+      renderCell: (l) => (
+        <div className="payvy-bill-lines-desc">
+          <Text>{l.description}</Text>
+          {l.account && <Text type="supporting" display="block">Account: {l.account}</Text>}
+        </div>
+      ),
+    },
+    ...(hasQty
+      ? [{
+          key: 'quantity',
+          header: 'Qty',
+          width: pixel(68),
+          align: 'end',
+          renderCell: (l) => <span className="payvy-nums">{l.quantity == null || l.quantity === '' ? '' : `${l.quantity}${l.unit ? ` ${l.unit}` : ''}`}</span>,
+        } satisfies TableColumn<LineRow>]
+      : []),
+    ...(hasRate
+      ? [{
+          key: 'unit_price',
+          header: 'Unit price',
+          width: pixel(96),
+          align: 'end',
+          renderCell: (l) => <span className="payvy-nums">{l.unit_price_cents == null ? '' : moneyIn(l.unit_price_cents, currency)}</span>,
+        } satisfies TableColumn<LineRow>]
+      : []),
+    { key: 'amount', header: 'Amount', width: pixel(104), align: 'end', renderCell: (l) => <span className="payvy-nums">{moneyIn(l.amount_cents, currency)}</span> },
+  ];
+  return (
+    <div className="payvy-bill-lines">
+      <Table density="compact" verticalAlign="top" columns={columns} data={rows} idKey="n" />
+      <div className="payvy-bill-lines-total">
+        <Text type="supporting">{lines.length === 1 ? '1 line' : `${lines.length} lines`} · Total</Text>
+        <Text weight="semibold" hasTabularNumbers>{moneyIn(total, currency)}</Text>
+      </div>
+    </div>
+  );
+}
+
 function periodText(start?: string | null, end?: string | null): string | null {
   if (start && end) {
     if (start === end) return date(start);
