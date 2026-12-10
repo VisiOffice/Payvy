@@ -1439,6 +1439,7 @@ pub struct Document {
     pub status: String,
     pub bill_id: Option<Uuid>,
     pub credit_id: Option<Uuid>,
+    pub receipt_charge_id: Option<Uuid>,
     pub email_id: Option<Uuid>,
     pub trashed_reason: Option<String>,
     pub received_at: DateTime<Utc>,
@@ -1464,7 +1465,7 @@ pub struct Document {
 
 macro_rules! document_cols {
     () => {
-        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into, portal_vendor_id, submitted_by_contact, original_kind, original_sha256, original_filename, original_size_bytes"
+        "id, sha256, content_type, size_bytes, filename, storage_key, source, status, bill_id, credit_id, receipt_charge_id, email_id, trashed_reason, received_at, created_by, page_count, derived_from, merged_into, portal_vendor_id, submitted_by_contact, original_kind, original_sha256, original_filename, original_size_bytes"
     };
 }
 
@@ -1480,6 +1481,7 @@ fn document(r: &PgRow) -> Document {
         status: r.get("status"),
         bill_id: r.get("bill_id"),
         credit_id: r.get("credit_id"),
+        receipt_charge_id: r.get("receipt_charge_id"),
         email_id: r.get("email_id"),
         trashed_reason: r.get("trashed_reason"),
         received_at: r.get("received_at"),
@@ -3860,10 +3862,16 @@ pub async fn vendor_payments(
            UNION ALL
            SELECT 'card', c.id, c.charged_at, c.amount_cents, 'card',
                   CASE WHEN c.dismissed_at IS NOT NULL THEN 'dismissed' ELSE c.status END,
-                  c.bill_id, b.invoice_number, vc.last_four, c.link
+                  cb.bill_id, cb.invoice_number, vc.last_four, c.link
              FROM card_charges c
              JOIN vendor_cards vc ON vc.id = c.vendor_card_id
-             LEFT JOIN bills b ON b.id = c.bill_id
+             LEFT JOIN LATERAL (
+                 SELECT CASE WHEN count(l.bill_id) = 1 THEN min(l.bill_id::text)::uuid ELSE NULL END AS bill_id,
+                        string_agg(b.invoice_number, ', ' ORDER BY b.invoice_number, b.id) AS invoice_number
+                   FROM card_charge_bills l
+                   JOIN bills b ON b.id = l.bill_id
+                  WHERE l.charge_id = c.id
+             ) cb ON true
             WHERE c.vendor_id = $1 AND NOT c.history_only
            UNION ALL
            SELECT 'outside', b.id, b.paid_on::timestamp AT TIME ZONE 'UTC', b.amount_cents, b.paid_method,
@@ -3871,7 +3879,7 @@ pub async fn vendor_payments(
              FROM bills b
             WHERE b.vendor_id = $1 AND b.state = 'paid' AND b.paid_on IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.bill_id = b.id AND p.status = 'sent')
-              AND NOT EXISTS (SELECT 1 FROM card_charges c WHERE c.bill_id = b.id AND c.status = 'posted')
+              AND NOT EXISTS (SELECT 1 FROM card_charge_bills l JOIN card_charges c ON c.id = l.charge_id WHERE l.bill_id = b.id AND c.status = 'posted')
          ) t ORDER BY at DESC, id LIMIT $2",
     )
     .bind(vendor_id)

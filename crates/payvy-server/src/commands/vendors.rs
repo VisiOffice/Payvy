@@ -248,11 +248,8 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     for k in store::cards::active_vendor_cards(&mut cx.tx, v.id).await? {
         cards_list.push(super::cards::described_card(cx, &k).await?);
     }
-    let card_charges: Vec<Value> = store::cards::list_charges(&mut cx.tx, Some(v.id), false, 20)
-        .await?
-        .into_iter()
-        .map(super::cards::described)
-        .collect();
+    let raw_charges = store::cards::list_charges(&mut cx.tx, Some(v.id), false, 20).await?;
+    let card_charges: Vec<Value> = super::cards::described_charges(cx, raw_charges).await?;
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
     let auto_pay_limit = json!({
         "own_cents": limits.vendors.get(&v.id),

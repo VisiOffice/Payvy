@@ -709,7 +709,15 @@ pub fn remittance(r: &Remittance<'_>) -> Mail {
     let method = method_word(r.method);
     let mut lines: Vec<String> = Vec::new();
     let intro = match r.kind {
-        "card" => format!("{} charged the card on file for this invoice.", r.vendor),
+        "card" => format!(
+            "{} charged the card on file for {}.",
+            r.vendor,
+            if grouped {
+                "these invoices"
+            } else {
+                "this invoice"
+            }
+        ),
         "outside" => format!("{} recorded this invoice as paid.", r.company),
         _ => format!("{} sent a payment to {}.", r.company, r.vendor),
     };

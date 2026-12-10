@@ -15,6 +15,7 @@ export interface Doc {
   merged_into: string | null;
   bill_id: string | null;
   credit_id: string | null;
+  receipt_charge_id?: string | null;
   recorded_credits: Pick<import('../credits/types').Credit, 'id' | 'vendor_id' | 'credit_number' | 'voided_at'>[];
   trashed_reason: string | null;
   received_at: string;
@@ -164,6 +165,7 @@ export interface DocumentDetail {
   document: Doc;
   can_unmerge: boolean;
   supports_bill_id: string | null;
+  receipt_for_charge_id?: string | null;
   pages: Pages;
   /** Newest first. */
   extractions: ExtractionSummary[];

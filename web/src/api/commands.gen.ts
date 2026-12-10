@@ -2322,7 +2322,16 @@ export interface CardChargesInput {
 
 export interface CardMatchChargeInput {
   charge_id: string;
-  bill_id: string;
+  /**
+   * One bill this charge paid (use either bill_id or bill_ids)
+   */
+  bill_id?: string;
+  /**
+   * Several bills this charge paid together (use either bill_id or bill_ids)
+   *
+   * @minItems 1
+   */
+  bill_ids?: [string, ...string[]];
   /**
    * Set false to not email a remittance for this payment
    */
@@ -2332,6 +2341,16 @@ export interface CardMatchChargeInput {
 export interface CardDismissChargeInput {
   charge_id: string;
   reason: string;
+}
+
+export interface CardAttachReceiptInput {
+  charge_id: string;
+  document_id: string;
+}
+
+export interface CardDetachReceiptInput {
+  charge_id: string;
+  document_id: string;
 }
 
 export interface DocumentUploadInput {
@@ -3935,6 +3954,8 @@ export interface CommandInputs {
   "card.charges": CardChargesInput;
   "card.match_charge": CardMatchChargeInput;
   "card.dismiss_charge": CardDismissChargeInput;
+  "card.attach_receipt": CardAttachReceiptInput;
+  "card.detach_receipt": CardDetachReceiptInput;
   "document.upload": DocumentUploadInput;
   "document.list": DocumentListInput;
   "document.get": DocumentGetInput;
@@ -4241,13 +4262,15 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.set_site": { tier: "routine", personOnly: false, summary: "Assign or clear a purchase order’s service site with a reason." },
   "vendor.card_set_sites": { tier: "routine", personOnly: true, summary: "Scope a card to the vendor’s sites. An empty list makes it general." },
   "vendor.card_set_pos": { tier: "routine", personOnly: true, summary: "Change which purchase orders a card on file is scoped to. An empty list makes it the vendor's general card (refused when another general card is active); a non-empty list scopes it to those of the vendor's purchase orders (one active card per purchase order). Refused while an open bill that resolves to this card is released and unpaid." },
-  "card.sync": { tier: "routine", personOnly: false, summary: "Read the charges on every card on file from the bank, record them, pair each with a bill when exactly one open bill of that vendor has the same amount near the charge date, and mark cleared bills paid. Payvy does this on its own every few minutes." },
-  "card.charges": { tier: "read", personOnly: false, summary: "Charges seen on cards on file, newest first, with the bill each pays. open: only those a person still has to look at (paying no bill, or paying one charged before it was released)." },
-  "card.match_charge": { tier: "routine", personOnly: true, summary: "Say which bill a card charge paid, when Payvy couldn't tell (two bills for the same amount, say). Same vendor and exact amount. The bill is marked paid once it is released and the charge has posted." },
+  "card.sync": { tier: "routine", personOnly: false, summary: "Read the charges on every card on file from the bank, record them, pair each with a bill (or unique set of released bills) when the answer is plain, auto-file plain receipts, and mark cleared bills paid. Payvy does this on its own every few minutes." },
+  "card.charges": { tier: "read", personOnly: false, summary: "Charges seen on cards on file, newest first, with every bill each pays and any attached receipt. open: only those a person still has to look at (paying no bill, or paying one charged before it was released)." },
+  "card.match_charge": { tier: "routine", personOnly: true, summary: "Say which bill or bills a card charge paid, when Payvy couldn't tell. Pass either bill_id or bill_ids (same vendor, exact payable sum). Each bill is marked paid once it is released and the charge has posted." },
   "card.dismiss_charge": { tier: "routine", personOnly: true, summary: "Set aside a card charge that pays no bill (a fee, a mistake the vendor refunded), with the reason." },
+  "card.attach_receipt": { tier: "routine", personOnly: false, summary: "File an inbox receipt document on the card charge it proves. It leaves the inbox as filed (never enters an invoice stack, payable amount, approvals or duties) and shows on every bill the charge paid." },
+  "card.detach_receipt": { tier: "routine", personOnly: true, summary: "Return a card charge's receipt document to the inbox. Person-only." },
   "document.upload": { tier: "routine", personOnly: false, summary: "Add a file to the inbox: a PDF or image (PNG, JPEG, GIF, WebP, TIFF) of a bill, up to 25 MB, as base64. Its type is read from the file itself. Refused if the same file is already here, naming the existing document." },
   "document.list": { tier: "read", personOnly: false, summary: "Documents in the inbox (default), oldest first; filed (including supporting), supporting, trashed, split or merged. source narrows to how they arrived: upload, email, or portal (uploaded by a vendor contact through the vendor portal). A filing with a credit has credit_id. Each document lists its recorded_credits. A document split from another has split_from: its id and filename. Each says what its latest reading found (reading: vendor and how it matched, invoice_count, invoice_numbers, total_cents, dates, failed_checks, ready; null until read) and its cover: the first page shown, for a thumbnail." },
-  "document.get": { tier: "read", personOnly: false, summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, for a file a vendor uploaded through the vendor portal who sent it and the PO number they typed (document.portal), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each." },
+  "document.get": { tier: "read", personOnly: false, summary: "A document's details, every time a model read it (newest first, with checks, the suggested bill_input, and out_of_date when its pages were rearranged since), its pages (page count of the original file, the current arrangement and version, every earlier version, and whether they are locked and why), split_from (the document it was split from) and split_into (documents split from it, with their pages), its credit filing (credit_id), recorded_credits, its card receipt filing (receipt_for_charge_id), for a file a vendor uploaded through the vendor portal who sent it and the PO number they typed (document.portal), its supporting bill (supports_bill_id), merge lineage, its history, and a download link to the original file valid for 15 minutes. A reading of a file with several invoices has invoices: the pages, invoice number and total of each." },
   "document.extract": { tier: "routine", personOnly: false, summary: "Read an inbox document with the configured model: vendor, invoice number, dates, lines and total, checked against each other and matched to a vendor on file. Returns the checks, whether it is ready, and bill_input: the bill.create input it suggests, to enter as is or corrected. Nothing becomes a bill until bill.create. New documents are read automatically when the server's reader is on. Refused if the document was already read, unless again is true. A multi-file arrangement sends its visible source files in one request with an ordered physical-to-arrangement page map. For a single-file arrangement the model gets the original file and, when the document is only some of its pages (split from it, or with pages hidden), is told which pages to read. When it finds several invoices in the file, the reading lists them (invoices) and fails the one_invoice check; an agent's reading then splits the file straight away into one document per invoice (split.to_read: read each next), which document.unsplit undoes. A person's reading only suggests. A document already split from another is never split again this way." },
   "document.submit_reading": { tier: "routine", personOnly: false, summary: "Submit your own agent's reading of an inbox document, for companies that read invoices with their own agent and model (Payvy makes no model call, so no reader plan is needed). Read the file yourself (document.get has a download link) and report only what is printed, in the same schema Payvy's reader fills: every field, null when not printed, amounts and dates exactly as printed, as strings. Payvy converts and checks it exactly like its own reading (arithmetic, dates, vendor on file, duplicates, several invoices in one file) and keeps it as an extraction with provider agent: same answer as document.extract, with the checks, whether it is ready, and bill_input for bill.create. A file with several invoices is split as with document.extract. Refused if the document was already read, unless again is true. Nothing becomes a bill until bill.create." },
   "document.arrange": { tier: "routine", personOnly: false, summary: "Set a document's page order, rotation and hidden pages in one change, as a new version of its arrangement; the original file never changes. List every page of this document once, by its stable arrangement page number, in the order to show them; at least one must stay visible. expected_version is the version from document.get: if someone changed the pages since, it is refused and you get the document again. Refused for a document set aside as not a bill, and once its bill has an approval or is no longer open (pages lock after approval). A bill still waiting for its first approval moves to the new version, and its history says so." },

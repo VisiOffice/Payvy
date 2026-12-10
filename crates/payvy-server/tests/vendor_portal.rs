@@ -2045,8 +2045,8 @@ async fn plant_payments(db: &TestDb, bills: PlantBills) -> Planted {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id, amount_cents, status, counterparty, charged_at, posted_at, link, bill_id, rule, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'TXN-CARD-SECRET', 5000, 'posted', 'COUNTERPARTY-SECRET', $6, $7, 'https://bank.example/card', $8, 'person', $6, $6)",
+        "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id, amount_cents, status, counterparty, charged_at, posted_at, link, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'TXN-CARD-SECRET', 5000, 'posted', 'COUNTERPARTY-SECRET', $6, $7, 'https://bank.example/card', $6, $6)",
     )
     .bind(charge)
     .bind(DEFAULT_ORG)
@@ -2055,13 +2055,23 @@ async fn plant_payments(db: &TestDb, bills: PlantBills) -> Planted {
     .bind(vendor)
     .bind(now)
     .bind(instant(17, 12))
-    .bind(card_bill)
     .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id, amount_cents, status, charged_at, link, bill_id, rule, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'TXN-CARD-PENDING-SECRET', 1500, 'pending', $6, 'https://bank.example/pending', $7, 'person', $6, $6)",
+        "INSERT INTO card_charge_bills (org_id, charge_id, bill_id, amount_cents, rule, matched_by, matched_at)
+         VALUES ($1, $2, $3, 5000, 'person', 'seed', $4)",
+    )
+    .bind(DEFAULT_ORG)
+    .bind(charge)
+    .bind(card_bill)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id, amount_cents, status, charged_at, link, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'TXN-CARD-PENDING-SECRET', 1500, 'pending', $6, 'https://bank.example/pending', $6, $6)",
     )
     .bind(charge_pending)
     .bind(DEFAULT_ORG)
@@ -2069,7 +2079,17 @@ async fn plant_payments(db: &TestDb, bills: PlantBills) -> Planted {
     .bind(card_row)
     .bind(vendor)
     .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO card_charge_bills (org_id, charge_id, bill_id, amount_cents, rule, matched_by, matched_at)
+         VALUES ($1, $2, $3, 1500, 'person', 'seed', $4)",
+    )
+    .bind(DEFAULT_ORG)
+    .bind(charge_pending)
     .bind(card_pending_bill)
+    .bind(now)
     .execute(&mut *tx)
     .await
     .unwrap();

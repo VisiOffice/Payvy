@@ -539,7 +539,7 @@ pub async fn for_bill(
     let document = store::get_document(&mut cx.tx, doc)
         .await?
         .ok_or(CommandError::NotFound("document"))?;
-    if document.credit_id.is_some() {
+    if document.credit_id.is_some() || document.receipt_charge_id.is_some() {
         return Err(CommandError::Conflict(documents::where_is(&document)));
     }
     let history = store::invoice_review_history(&mut cx.tx, doc).await?;

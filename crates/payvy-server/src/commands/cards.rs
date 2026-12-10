@@ -10,12 +10,15 @@
 pub(super) mod funded;
 pub(super) mod limits;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use payvy_domain::Cents;
 use payvy_domain::cards::{
-    ChargeStatus, OpenBill, OpenCharge, Resolution, ScopedCard, plain_matches, resolve,
+    ChargeStatus, OpenBill, OpenCharge, Resolution, ScopedCard, plain_matches,
+    plain_receipt_charge, plain_set_matches, resolve, set_candidates_exceed_bound,
 };
+use payvy_domain::extraction::{Confidence, Draft, Kind, VendorMatch};
 use payvy_pay::{BankError, Card};
 use payvy_store::cards::{self as cards, NewVendorCard, SeenCharge, VendorCard};
 use payvy_store::{self as store, BankConnection};
@@ -311,21 +314,86 @@ pub struct ListCharges {
 pub async fn list_charges(cx: &mut Cx<'_>, input: ListCharges) -> Result<Value, CommandError> {
     let limit = input.limit.unwrap_or(100).clamp(1, 500);
     let charges = cards::list_charges(&mut cx.tx, input.vendor_id, input.open, limit).await?;
-    Ok(json!({ "charges": charges.into_iter().map(described).collect::<Vec<_>>() }))
+    Ok(json!({ "charges": described_charges(cx, charges).await? }))
+}
+
+/// Describes a list of charges, noting when an unmatched posted charge was
+/// left for a person because its card had too many open released bills to
+/// search subsets automatically.
+pub(super) async fn described_charges(
+    cx: &mut Cx<'_>,
+    list: Vec<cards::CardCharge>,
+) -> Result<Vec<Value>, CommandError> {
+    // Cache per-vendor released candidate bills resolved by card only when needed.
+    let mut per_vendor_card: HashMap<(Uuid, Uuid), Vec<OpenBill>> = HashMap::new();
+    let mut loaded_vendors: HashSet<Uuid> = HashSet::new();
+    let mut out = Vec::with_capacity(list.len());
+    for c in list {
+        let too_many = if c.status == "posted" && c.dismissed_at.is_none() && !c.is_matched() {
+            if loaded_vendors.insert(c.vendor_id) {
+                let open = cards::bills_awaiting_a_charge(&mut cx.tx, c.vendor_id).await?;
+                for (bill_id, amount_cents, invoice_date, released) in open {
+                    if !released {
+                        continue;
+                    }
+                    let Some(bill) = store::get_bill(&mut cx.tx, bill_id).await? else {
+                        continue;
+                    };
+                    if let Resolved::One(k) = resolve_bill(cx, &bill).await? {
+                        let payable = super::bills::payable(cx, bill_id, amount_cents)
+                            .await?
+                            .payable_cents;
+                        per_vendor_card
+                            .entry((c.vendor_id, k.id))
+                            .or_default()
+                            .push(OpenBill {
+                                amount_cents: payable,
+                                invoice_date,
+                            });
+                    }
+                }
+            }
+            per_vendor_card
+                .get(&(c.vendor_id, c.vendor_card_id))
+                .is_some_and(|bills| {
+                    set_candidates_exceed_bound(
+                        &OpenCharge {
+                            amount_cents: c.amount_cents,
+                            charged_on: cx.date_of(c.charged_at),
+                        },
+                        bills,
+                    )
+                })
+        } else {
+            false
+        };
+        out.push(described_with_hint(c, too_many));
+    }
+    Ok(out)
 }
 
 /// A charge, with what is left for a person to do about it.
 pub(super) fn described(c: cards::CardCharge) -> Value {
+    described_with_hint(c, false)
+}
+
+fn described_with_hint(c: cards::CardCharge, too_many_candidates: bool) -> Value {
     let needs = if c.status == "reversed" || c.dismissed_at.is_some() {
         None
-    } else if c.bill_id.is_none() {
+    } else if !c.is_matched() {
         Some(if c.status == "pending" {
             "pending at the bank; matched once it posts"
+        } else if too_many_candidates {
+            "too many open released bills on this card to match automatically: match it to its bills, or dismiss it"
         } else {
             "pays no bill Payvy can tell: match it to a bill, or dismiss it"
         })
-    } else if c.bill_state.as_deref() == Some("open") {
-        Some("charged before the bill was released: the bill is marked paid once it is released")
+    } else if c.has_open_bills() {
+        Some(if c.bills.len() == 1 {
+            "charged before the bill was released: the bill is marked paid once it is released"
+        } else {
+            "charged before all of its bills were released: each bill is marked paid once it is released"
+        })
     } else {
         None
     };
@@ -1091,12 +1159,14 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
         let charge = cards::get_charge(&mut cx.tx, id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("charge {id} vanished"))?;
+        let bill_ids: Vec<Uuid> = charge.bills.iter().map(|b| b.bill_id).collect();
         cx.emit(
             &format!("card.charge_{}", status.as_str()),
             k.vendor_id,
             json!({ "charge_id": id, "vendor_id": k.vendor_id, "card": format!("••{}", k.last_four),
                     "amount_cents": charge.amount_cents, "transaction_id": t.id,
-                    "from": previous_status, "to": status.as_str(), "bill_id": charge.bill_id }),
+                    "from": previous_status, "to": status.as_str(),
+                    "bill_id": charge.bill_id, "bill_ids": bill_ids }),
         )
         .await?;
         if status == ChargeStatus::Reversed {
@@ -1107,19 +1177,27 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
             )
             .await?;
         } else if amount_changed {
-            if let Some(id) = charge.bill_id
-                && let Some(bill) = store::get_bill(&mut cx.tx, id).await?
-                && super::bills::payable(cx, bill.id, bill.amount_cents)
-                    .await?
-                    .payable_cents
-                    != charge.amount_cents
-            {
-                unpair(
-                    cx,
-                    &charge,
-                    "the bank corrected the charge to a different amount",
-                )
-                .await?;
+            if charge.is_matched() {
+                let mut total_payable: Cents = 0;
+                let mut valid = true;
+                for cb in &charge.bills {
+                    if let Some(bill) = store::get_bill(&mut cx.tx, cb.bill_id).await? {
+                        total_payable += super::bills::payable(cx, bill.id, bill.amount_cents)
+                            .await?
+                            .payable_cents;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || total_payable != charge.amount_cents {
+                    unpair(
+                        cx,
+                        &charge,
+                        "the bank corrected the charge to a different amount",
+                    )
+                    .await?;
+                }
             }
             if charge.dismissed_at.is_some() {
                 cards::funding::reopen_dismissal(&mut cx.tx, charge.id).await?;
@@ -1132,6 +1210,7 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
     for vendor_id in vendors {
         matched += match_vendor(cx, vendor_id).await?;
         paid += settle_vendor(cx, vendor_id).await?;
+        auto_file_receipts_for_vendor(cx, vendor_id).await?;
     }
     Ok(
         json!({ "cards": links.len(), "charges_seen": seen.len(), "recorded": recorded,
@@ -1139,55 +1218,60 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
     )
 }
 
-/// A charge that paid a bill and then didn't go (cancelled, reversed):
-/// the bill is open again and waits for a person, like a returned ACH.
+/// A charge that paid one or several bills and then didn't go (cancelled,
+/// reversed): every bill it paid is open again and waits for a person, like
+/// a returned ACH.
 async fn unpair(
     cx: &mut Cx<'_>,
     charge: &cards::CardCharge,
     reason: &str,
 ) -> Result<(), CommandError> {
-    let Some(bill_id) = charge.bill_id else {
+    if !charge.is_matched() {
         return Ok(());
-    };
-    cards::set_charge_bill(&mut cx.tx, charge.id, None, None, None, None).await?;
-    let bill = store::get_bill(&mut cx.tx, bill_id)
-        .await?
-        .ok_or(CommandError::NotFound("bill"))?;
-    if bill.state == payvy_domain::bills::State::Paid
-        && bill.paid_reference.as_deref() == Some(charge.transaction_id.as_str())
-    {
-        if cards::funding::card_for_release(&mut cx.tx, bill.id).await?
-            == Some(charge.vendor_card_id)
+    }
+    cards::clear_charge_bills(&mut cx.tx, charge.id).await?;
+    for cb in &charge.bills {
+        let bill = store::get_bill(&mut cx.tx, cb.bill_id)
+            .await?
+            .ok_or(CommandError::NotFound("bill"))?;
+        if bill.state == payvy_domain::bills::State::Paid
+            && bill.paid_reference.as_deref() == Some(charge.transaction_id.as_str())
         {
-            cards::funding::reopen_funded(&mut cx.tx, bill.id).await?;
-        } else {
-            store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+            if cards::funding::card_for_release(&mut cx.tx, bill.id).await?
+                == Some(charge.vendor_card_id)
+            {
+                cards::funding::reopen_funded(&mut cx.tx, bill.id).await?;
+            } else {
+                store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+            }
+            super::ledger::on_payment_returned(cx, bill.id).await?;
+            cx.emit(
+                "bill.payment_returned",
+                bill.id,
+                json!({ "bill_id": bill.id, "charge_id": charge.id, "via": "card",
+                        "failure": reason }),
+            )
+            .await?;
         }
-        super::ledger::on_payment_returned(cx, bill.id).await?;
-        cx.emit(
-            "bill.payment_returned",
-            bill.id,
-            json!({ "bill_id": bill.id, "charge_id": charge.id, "via": "card",
-                    "failure": reason }),
-        )
-        .await?;
     }
     Ok(())
 }
 
 /// Pairs this vendor's unmatched posted charges with its open bills, where
-/// plain. The rule runs per card: a charge's candidate bills are the open
-/// bills that resolve to the charge's card (bills that resolve to no card,
-/// or are ambiguous, are candidates for no automatic pairing).
+/// plain. Runs per card: one-to-one `plain_matches` runs first over all open
+/// bills resolved to the card, then `plain_set_matches` runs over the
+/// remaining unmatched charges and remaining unpaired **released** bills on
+/// that card.
 async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, CommandError> {
     let charges = cards::unmatched_posted_charges(&mut cx.tx, vendor_id).await?;
     if charges.is_empty() {
         return Ok(0);
     }
     let open = cards::bills_awaiting_a_charge(&mut cx.tx, vendor_id).await?;
-    // Which card each open bill belongs to, resolved once.
+    // Resolve card and payable amount once per open bill.
     let mut resolves: HashMap<Uuid, Option<Uuid>> = HashMap::new();
-    for (bill_id, _, _) in &open {
+    let mut payables: Vec<Cents> = Vec::with_capacity(open.len());
+    for (bill_id, amount_cents, _, _) in &open {
         let bill = store::get_bill(&mut cx.tx, *bill_id)
             .await?
             .ok_or(CommandError::NotFound("bill"))?;
@@ -1198,11 +1282,15 @@ async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Command
                 _ => None,
             },
         );
+        payables.push(
+            super::bills::payable(cx, *bill_id, *amount_cents)
+                .await?
+                .payable_cents,
+        );
     }
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut one_to_one: Vec<(usize, usize)> = Vec::new();
+    let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
     {
-        // Index charges and bills per card, run the plain rule per card,
-        // then map back to positions in the full lists.
         let mut by_card: HashMap<Uuid, Vec<usize>> = HashMap::new();
         for (ci, c) in charges.iter().enumerate() {
             by_card.entry(c.vendor_card_id).or_default().push(ci);
@@ -1211,66 +1299,127 @@ async fn match_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Command
             let bis: Vec<usize> = open
                 .iter()
                 .enumerate()
-                .filter(|(_, (bill_id, _, _))| resolves.get(bill_id) == Some(&Some(card_id)))
+                .filter(|(_, (bill_id, _, _, _))| resolves.get(bill_id) == Some(&Some(card_id)))
                 .map(|(bi, _)| bi)
                 .collect();
-            let mut open_bills = Vec::with_capacity(bis.len());
-            for &bi in &bis {
-                // A charge pairs on what the bill will pay, not the
-                // invoiced amount.
-                open_bills.push(OpenBill {
-                    amount_cents: super::bills::payable(cx, open[bi].0, open[bi].1)
-                        .await?
-                        .payable_cents,
+            let card_charges: Vec<OpenCharge> = cis
+                .iter()
+                .map(|&ci| OpenCharge {
+                    amount_cents: charges[ci].amount_cents,
+                    charged_on: cx.date_of(charges[ci].charged_at),
+                })
+                .collect();
+            let card_bills: Vec<OpenBill> = bis
+                .iter()
+                .map(|&bi| OpenBill {
+                    amount_cents: payables[bi],
                     invoice_date: open[bi].2,
-                });
+                })
+                .collect();
+            let sub = plain_matches(&card_charges, &card_bills);
+            let mut matched_cis: HashSet<usize> = HashSet::new();
+            let mut matched_bis: HashSet<usize> = HashSet::new();
+            for (sci, sbi) in sub {
+                matched_cis.insert(sci);
+                matched_bis.insert(sbi);
+                one_to_one.push((cis[sci], bis[sbi]));
             }
-            let sub = plain_matches(
-                &cis.iter()
+            // Second pass: exact, unique sets of released bills for charges still unmatched.
+            let rem_cis: Vec<usize> = cis
+                .iter()
+                .enumerate()
+                .filter(|(sci, _)| !matched_cis.contains(sci))
+                .map(|(_, &ci)| ci)
+                .collect();
+            let rem_bis: Vec<usize> = bis
+                .iter()
+                .enumerate()
+                .filter(|(sbi, bi)| !matched_bis.contains(sbi) && open[**bi].3)
+                .map(|(_, &bi)| bi)
+                .collect();
+            if !rem_cis.is_empty() && rem_bis.len() >= 2 {
+                let rem_charges: Vec<OpenCharge> = rem_cis
+                    .iter()
                     .map(|&ci| OpenCharge {
                         amount_cents: charges[ci].amount_cents,
                         charged_on: cx.date_of(charges[ci].charged_at),
                     })
-                    .collect::<Vec<_>>(),
-                &open_bills,
-            );
-            for (sci, sbi) in sub {
-                pairs.push((cis[sci], bis[sbi]));
+                    .collect();
+                let rem_bills: Vec<OpenBill> = rem_bis
+                    .iter()
+                    .map(|&bi| OpenBill {
+                        amount_cents: payables[bi],
+                        invoice_date: open[bi].2,
+                    })
+                    .collect();
+                for (rci, rbis) in plain_set_matches(&rem_charges, &rem_bills) {
+                    sets.push((rem_cis[rci], rbis.into_iter().map(|i| rem_bis[i]).collect()));
+                }
             }
         }
     }
-    for (ci, bi) in &pairs {
-        let charge = &charges[*ci];
-        let bill_id = open[*bi].0;
-        cards::set_charge_bill(
+    for &(ci, bi) in &one_to_one {
+        let charge = &charges[ci];
+        let bill_id = open[bi].0;
+        let amount_cents = payables[bi];
+        cards::set_charge_bills(
             &mut cx.tx,
+            cx.org,
             charge.id,
-            Some(bill_id),
-            Some("amount"),
-            Some(MATCHER),
-            Some(cx.now),
+            &[(bill_id, amount_cents)],
+            "amount",
+            MATCHER,
+            cx.now,
         )
         .await?;
         cx.emit_as(
             MATCHER,
             "card.charge_matched",
             bill_id,
-            json!({ "charge_id": charge.id, "bill_id": bill_id, "rule": "amount",
-                    "amount_cents": charge.amount_cents, "card": format!("••{}", charge.last_four),
+            json!({ "charge_id": charge.id, "bill_id": bill_id, "bill_ids": [bill_id],
+                    "bills": [{ "bill_id": bill_id, "amount_cents": amount_cents }],
+                    "rule": "amount", "amount_cents": charge.amount_cents,
+                    "card": format!("••{}", charge.last_four),
                     "transaction_id": charge.transaction_id, "triggered_by": cx.actor.name }),
         )
         .await?;
     }
-    Ok(pairs.len())
+    for (ci, bis) in &sets {
+        let charge = &charges[*ci];
+        let pairs: Vec<(Uuid, Cents)> = bis.iter().map(|&bi| (open[bi].0, payables[bi])).collect();
+        let sum: Cents = pairs.iter().map(|(_, amt)| *amt).sum();
+        debug_assert_eq!(sum, charge.amount_cents);
+        if sum != charge.amount_cents {
+            continue;
+        }
+        cards::set_charge_bills(
+            &mut cx.tx, cx.org, charge.id, &pairs, "set", MATCHER, cx.now,
+        )
+        .await?;
+        let bill_ids: Vec<Uuid> = pairs.iter().map(|(id, _)| *id).collect();
+        let bill_entries: Vec<Value> = pairs
+            .iter()
+            .map(|(id, amt)| json!({ "bill_id": id, "amount_cents": amt }))
+            .collect();
+        cx.emit_as(
+            MATCHER,
+            "card.charge_matched",
+            charge.vendor_id,
+            json!({ "charge_id": charge.id, "bill_ids": bill_ids, "bills": bill_entries,
+                    "rule": "set", "amount_cents": charge.amount_cents,
+                    "card": format!("••{}", charge.last_four),
+                    "transaction_id": charge.transaction_id, "triggered_by": cx.actor.name }),
+        )
+        .await?;
+    }
+    Ok(one_to_one.len() + sets.len())
 }
 
 /// Marks paid every cleared bill of this vendor that a posted charge pays.
 async fn settle_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, CommandError> {
     let mut paid = 0;
     for charge in cards::charges_paying_open_bills(&mut cx.tx, vendor_id).await? {
-        if super::bills::settle_by_card(cx, &charge).await? {
-            paid += 1;
-        }
+        paid += super::bills::settle_by_card(cx, &charge).await?;
     }
     Ok(paid)
 }
@@ -1279,7 +1428,12 @@ async fn settle_vendor(cx: &mut Cx<'_>, vendor_id: Uuid) -> Result<usize, Comman
 /// it, it is paid now.
 pub(super) async fn settle_bill(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<bool, CommandError> {
     match cards::charge_for_bill(&mut cx.tx, bill_id).await? {
-        Some(c) if c.status == "posted" => super::bills::settle_by_card(cx, &c).await,
+        Some(c) if c.status == "posted" => {
+            super::bills::settle_by_card(cx, &c).await?;
+            Ok(store::get_bill(&mut cx.tx, bill_id)
+                .await?
+                .is_some_and(|b| b.state == payvy_domain::bills::State::Paid))
+        }
         _ => Ok(false),
     }
 }
@@ -1290,13 +1444,36 @@ pub(super) async fn settle_bill(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<bool, 
 #[serde(deny_unknown_fields)]
 pub struct MatchCharge {
     charge_id: Uuid,
-    bill_id: Uuid,
+    bill_id: Option<Uuid>,
+    bill_ids: Option<Vec<Uuid>>,
     /// The person's choice not to email a remittance when this charge
-    /// pays the bill (absent or true sends one).
+    /// pays the bill(s) (absent or true sends one).
     send_remittance: Option<bool>,
 }
 
 pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, CommandError> {
+    let mut requested_ids = match (input.bill_id, input.bill_ids) {
+        (Some(id), None) => vec![id],
+        (None, Some(ids)) if !ids.is_empty() => ids,
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "pass either bill_id or bill_ids, not both".into(),
+            ));
+        }
+        _ => {
+            return Err(CommandError::Invalid(
+                "name at least one bill with bill_id or bill_ids".into(),
+            ));
+        }
+    };
+    let unique_count = requested_ids.iter().copied().collect::<HashSet<_>>().len();
+    if unique_count != requested_ids.len() {
+        return Err(CommandError::Invalid(
+            "bill_ids cannot list the same bill twice".into(),
+        ));
+    }
+    requested_ids.sort();
+
     funded::lock(cx).await?;
     let charge = cards::get_charge(&mut cx.tx, input.charge_id)
         .await?
@@ -1309,51 +1486,78 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
     if charge.dismissed_at.is_some() {
         return Err(CommandError::Conflict("this charge was dismissed".into()));
     }
-    if let Some(b) = charge.bill_id {
-        return Err(CommandError::Conflict(format!(
-            "this charge already pays bill {b}"
-        )));
+    if charge.is_matched() {
+        let existing: Vec<String> = charge.bills.iter().map(|b| b.bill_id.to_string()).collect();
+        return Err(CommandError::Conflict(if existing.len() == 1 {
+            format!("this charge already pays bill {}", existing[0])
+        } else {
+            format!("this charge already pays bills {}", existing.join(", "))
+        }));
     }
-    let bill = store::get_bill(&mut cx.tx, input.bill_id)
-        .await?
-        .ok_or(CommandError::NotFound("bill"))?;
-    if bill.vendor_id != charge.vendor_id {
+
+    let mut bills_to_match: Vec<(store::Bill, Cents)> = Vec::with_capacity(requested_ids.len());
+    let mut total_payable: Cents = 0;
+    for id in &requested_ids {
+        let bill = store::get_bill(&mut cx.tx, *id)
+            .await?
+            .ok_or(CommandError::NotFound("bill"))?;
+        if bill.vendor_id != charge.vendor_id {
+            return Err(CommandError::Invalid(format!(
+                "this charge is on {}'s card; the bill is {}'s",
+                charge.vendor_name, bill.vendor_name
+            )));
+        }
+        if bill.state != payvy_domain::bills::State::Open {
+            return Err(CommandError::Conflict(format!(
+                "this bill is {}",
+                bill.state.as_str()
+            )));
+        }
+        if bill.currency != "USD" {
+            return Err(CommandError::Invalid(format!(
+                "bill {} is in {}; card charges pay USD bills",
+                bill.invoice_number, bill.currency
+            )));
+        }
+        if let Some(other) = cards::charge_for_bill(&mut cx.tx, bill.id).await? {
+            return Err(CommandError::Conflict(format!(
+                "this bill is already paid by the {} charge of {}",
+                payvy_domain::workflow::dollars(other.amount_cents),
+                cx.date_of(other.charged_at)
+            )));
+        }
+        let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
+            .await?
+            .payable_cents;
+        total_payable += payable;
+        bills_to_match.push((bill, payable));
+    }
+
+    if total_payable != charge.amount_cents {
+        if bills_to_match.len() == 1 {
+            return Err(CommandError::Invalid(format!(
+                "the charge is {} and the bill is {}: one charge pays one whole bill. If the vendor charged \
+                 a different amount, correct the bill first",
+                payvy_domain::workflow::dollars(charge.amount_cents),
+                payvy_domain::workflow::dollars(total_payable)
+            )));
+        }
         return Err(CommandError::Invalid(format!(
-            "this charge is on {}'s card; the bill is {}'s",
-            charge.vendor_name, bill.vendor_name
+            "these bills add up to {}; the charge is {}",
+            payvy_domain::workflow::dollars(total_payable),
+            payvy_domain::workflow::dollars(charge.amount_cents)
         )));
     }
-    if bill.state != payvy_domain::bills::State::Open {
-        return Err(CommandError::Conflict(format!(
-            "this bill is {}",
-            bill.state.as_str()
-        )));
-    }
-    let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
-        .await?
-        .payable_cents;
-    if payable != charge.amount_cents {
-        return Err(CommandError::Invalid(format!(
-            "the charge is {} and the bill is {}: one charge pays one whole bill. If the vendor charged \
-             a different amount, correct the bill first",
-            payvy_domain::workflow::dollars(charge.amount_cents),
-            payvy_domain::workflow::dollars(payable)
-        )));
-    }
-    if let Some(other) = cards::charge_for_bill(&mut cx.tx, bill.id).await? {
-        return Err(CommandError::Conflict(format!(
-            "this bill is already paid by the {} charge of {}",
-            payvy_domain::workflow::dollars(other.amount_cents),
-            cx.date_of(other.charged_at)
-        )));
-    }
-    cards::set_charge_bill(
+
+    let pairs: Vec<(Uuid, Cents)> = bills_to_match.iter().map(|(b, amt)| (b.id, *amt)).collect();
+    cards::set_charge_bills(
         &mut cx.tx,
+        cx.org,
         charge.id,
-        Some(bill.id),
-        Some("person"),
-        Some(&cx.actor.name),
-        Some(cx.now),
+        &pairs,
+        "person",
+        &cx.actor.name,
+        cx.now,
     )
     .await?;
     if input.send_remittance == Some(false) {
@@ -1361,19 +1565,43 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
             .await?;
     }
     // A person may pair across cards; the event records that it did.
-    let crossed = match resolve_bill(cx, &bill).await? {
-        Resolved::One(k) => k.id != charge.vendor_card_id,
-        _ => true,
+    let mut crossed = false;
+    for (bill, _) in &bills_to_match {
+        if !matches!(resolve_bill(cx, bill).await?, Resolved::One(k) if k.id == charge.vendor_card_id)
+        {
+            crossed = true;
+            break;
+        }
+    }
+    let bill_ids: Vec<Uuid> = pairs.iter().map(|(id, _)| *id).collect();
+    let bill_entries: Vec<Value> = pairs
+        .iter()
+        .map(|(id, amt)| json!({ "bill_id": id, "amount_cents": amt }))
+        .collect();
+    let entity = if bill_ids.len() == 1 {
+        bill_ids[0]
+    } else {
+        charge.vendor_id
     };
-    cx.emit(
-        "card.charge_matched",
-        bill.id,
-        json!({ "charge_id": charge.id, "bill_id": bill.id, "rule": "person",
-                "amount_cents": charge.amount_cents, "card": format!("••{}", charge.last_four),
-                "transaction_id": charge.transaction_id, "crossed_cards": crossed }),
-    )
-    .await?;
-    let paid = settle_bill(cx, bill.id).await?;
+    let mut payload = json!({
+        "charge_id": charge.id,
+        "bill_ids": bill_ids,
+        "bills": bill_entries,
+        "rule": "person",
+        "amount_cents": charge.amount_cents,
+        "card": format!("••{}", charge.last_four),
+        "transaction_id": charge.transaction_id,
+        "crossed_cards": crossed,
+    });
+    if bill_ids.len() == 1 {
+        payload["bill_id"] = json!(bill_ids[0]);
+    }
+    cx.emit("card.charge_matched", entity, payload).await?;
+
+    let matched_charge = cards::get_charge(&mut cx.tx, charge.id)
+        .await?
+        .ok_or(CommandError::NotFound("charge"))?;
+    let bills_paid = super::bills::settle_by_card(cx, &matched_charge).await?;
     if let Some(k) = cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
         && k.funding == "per_bill"
         && k.status == "active"
@@ -1383,8 +1611,19 @@ pub async fn match_charge(cx: &mut Cx<'_>, input: MatchCharge) -> Result<Value, 
     let now = cards::get_charge(&mut cx.tx, charge.id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
-    Ok(json!({ "charge": described(now), "bill_paid": paid,
-               "next": if paid { None } else { Some("the bill is marked paid once it is released and the charge has posted") } }))
+    let all_paid = now.is_matched() && !now.has_open_bills();
+    Ok(json!({
+        "charge": described(now),
+        "bill_paid": all_paid,
+        "bills_paid": bills_paid,
+        "next": if all_paid {
+            None
+        } else if bill_ids.len() == 1 {
+            Some("the bill is marked paid once it is released and the charge has posted")
+        } else {
+            Some("each bill is marked paid once it is released and the charge has posted")
+        }
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1401,10 +1640,16 @@ pub async fn dismiss(cx: &mut Cx<'_>, input: Dismiss) -> Result<Value, CommandEr
     let charge = cards::get_charge(&mut cx.tx, input.charge_id)
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
-    if let Some(b) = charge.bill_id {
-        return Err(CommandError::Conflict(format!(
-            "this charge pays bill {b}; it can't be dismissed"
-        )));
+    if charge.is_matched() {
+        let ids: Vec<String> = charge.bills.iter().map(|b| b.bill_id.to_string()).collect();
+        return Err(CommandError::Conflict(if ids.len() == 1 {
+            format!("this charge pays bill {}; it can't be dismissed", ids[0])
+        } else {
+            format!(
+                "this charge pays bills {}; it can't be dismissed",
+                ids.join(", ")
+            )
+        }));
     }
     if charge.dismissed_at.is_some() {
         return Err(CommandError::Conflict(
@@ -1429,4 +1674,252 @@ pub async fn dismiss(cx: &mut Cx<'_>, input: Dismiss) -> Result<Value, CommandEr
         .await?
         .ok_or(CommandError::NotFound("charge"))?;
     Ok(json!({ "charge": described(now) }))
+}
+
+// ── Receipts ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptLink {
+    charge_id: Uuid,
+    document_id: Uuid,
+}
+
+pub async fn attach_receipt(cx: &mut Cx<'_>, input: ReceiptLink) -> Result<Value, CommandError> {
+    let charge = cards::get_charge(&mut cx.tx, input.charge_id)
+        .await?
+        .ok_or(CommandError::NotFound("charge"))?;
+    let doc = store::get_document(&mut cx.tx, input.document_id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+    if doc.status == "vendor_document" {
+        return Err(CommandError::Conflict(
+            "This file is a vendor document and cannot be attached to a card charge".into(),
+        ));
+    }
+    if doc.status != "inbox" {
+        return Err(CommandError::Conflict(format!(
+            "This document is {}, so it cannot be attached from the inbox",
+            doc.status
+        )));
+    }
+    if let Some(existing) = charge.receipt_document_id {
+        return Err(CommandError::Conflict(format!(
+            "This charge already has receipt document {existing}"
+        )));
+    }
+    if !cards::attach_receipt(&mut cx.tx, charge.id, doc.id).await? {
+        return Err(CommandError::Conflict(
+            "Could not attach this document as a receipt for this charge".into(),
+        ));
+    }
+    if doc.page_count.is_none() {
+        super::documents::page_count(cx, &doc).await?;
+    }
+    emit_receipt_attached(cx, &cx.actor.name.clone(), &charge, &doc, false).await?;
+    let now = cards::get_charge(&mut cx.tx, charge.id)
+        .await?
+        .ok_or(CommandError::NotFound("charge"))?;
+    Ok(json!({ "charge": described(now), "document_id": doc.id }))
+}
+
+pub async fn detach_receipt(cx: &mut Cx<'_>, input: ReceiptLink) -> Result<Value, CommandError> {
+    let charge = cards::get_charge(&mut cx.tx, input.charge_id)
+        .await?
+        .ok_or(CommandError::NotFound("charge"))?;
+    let doc = store::get_document(&mut cx.tx, input.document_id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+    if !cards::detach_receipt(&mut cx.tx, charge.id, doc.id).await? {
+        return Err(CommandError::Conflict(
+            "This document is not attached as a receipt for this charge".into(),
+        ));
+    }
+    let payload = json!({
+        "charge_id": charge.id,
+        "vendor_id": charge.vendor_id,
+        "document_id": doc.id,
+        "filename": doc.filename,
+    });
+    cx.emit("card.receipt_detached", charge.vendor_id, payload.clone())
+        .await?;
+    cx.emit("document.unfiled", doc.id, payload).await?;
+    let now = cards::get_charge(&mut cx.tx, charge.id)
+        .await?
+        .ok_or(CommandError::NotFound("charge"))?;
+    Ok(json!({ "charge": described(now), "document_id": doc.id }))
+}
+
+async fn emit_receipt_attached(
+    cx: &mut Cx<'_>,
+    actor: &str,
+    charge: &cards::CardCharge,
+    doc: &store::Document,
+    automatic: bool,
+) -> Result<(), CommandError> {
+    let payload = json!({
+        "charge_id": charge.id,
+        "vendor_id": charge.vendor_id,
+        "document_id": doc.id,
+        "filename": doc.filename,
+        "automatic": automatic,
+    });
+    cx.emit_as(
+        actor,
+        "card.receipt_attached",
+        charge.vendor_id,
+        payload.clone(),
+    )
+    .await?;
+    cx.emit_as(actor, "document.filed", doc.id, payload).await?;
+    Ok(())
+}
+
+/// Automatically files a freshly-read inbox receipt document onto the vendor's
+/// sole matching card charge (exact amount, within 3 days, no receipt yet),
+/// recorded as agent `workflow`. Anything ambiguous stays in the inbox.
+pub(super) async fn auto_file_receipt_from_extraction(
+    cx: &mut Cx<'_>,
+    doc_id: Uuid,
+    extraction: &store::Extraction,
+    stale: bool,
+) -> Result<Option<Uuid>, CommandError> {
+    if stale || extraction.status != "read" {
+        return Ok(None);
+    }
+    let Some(draft_val) = &extraction.draft else {
+        return Ok(None);
+    };
+    let Ok(draft) = serde_json::from_value::<Draft>(draft_val.clone()) else {
+        return Ok(None);
+    };
+    if draft.kind != Kind::Receipt {
+        return Ok(None);
+    }
+    let (Some(total_cents), Some(receipt_date)) = (draft.total_cents, draft.invoice_date) else {
+        return Ok(None);
+    };
+    if total_cents <= 0 {
+        return Ok(None);
+    }
+    let Some(vm_val) = &extraction.vendor_match else {
+        return Ok(None);
+    };
+    let Ok(VendorMatch::Matched {
+        vendor_id,
+        confidence: Confidence::High | Confidence::Medium,
+        ..
+    }) = serde_json::from_value::<VendorMatch<Uuid>>(vm_val.clone())
+    else {
+        return Ok(None);
+    };
+    let Some(doc) = store::get_document(&mut cx.tx, doc_id).await? else {
+        return Ok(None);
+    };
+    if doc.status != "inbox" {
+        return Ok(None);
+    }
+    let charges = cards::unreceipted_charges_for_vendor(&mut cx.tx, vendor_id).await?;
+    let open: Vec<OpenCharge> = charges
+        .iter()
+        .map(|c| OpenCharge {
+            amount_cents: c.amount_cents,
+            charged_on: cx.date_of(c.charged_at),
+        })
+        .collect();
+    let Some(ci) = plain_receipt_charge(total_cents, receipt_date, &open) else {
+        return Ok(None);
+    };
+    // Also ensure no other unfiled receipt of this vendor competes for the same charge.
+    let other_receipts = cards::unfiled_receipts_for_vendor(&mut cx.tx, vendor_id).await?;
+    let target = &open[ci];
+    let competing = other_receipts
+        .iter()
+        .any(|&(other_id, other_cents, other_date)| {
+            other_id != doc.id
+                && other_cents == target.amount_cents
+                && (target.charged_on - other_date).num_days().abs()
+                    <= payvy_domain::cards::RECEIPT_DATE_WINDOW_DAYS
+        });
+    if competing {
+        return Ok(None);
+    }
+    let charge = &charges[ci];
+    // Lock charge row before attaching.
+    let Some(locked) = cards::get_charge(&mut cx.tx, charge.id).await? else {
+        return Ok(None);
+    };
+    if locked.receipt_document_id.is_some() {
+        return Ok(None);
+    }
+    if cards::attach_receipt(&mut cx.tx, locked.id, doc.id).await? {
+        emit_receipt_attached(cx, "workflow", &locked, &doc, true).await?;
+        return Ok(Some(locked.id));
+    }
+    Ok(None)
+}
+
+/// After `card.sync` records charges for a vendor, files any waiting inbox
+/// receipt that now has a plain, unique matching charge.
+async fn auto_file_receipts_for_vendor(
+    cx: &mut Cx<'_>,
+    vendor_id: Uuid,
+) -> Result<usize, CommandError> {
+    let receipts = cards::unfiled_receipts_for_vendor(&mut cx.tx, vendor_id).await?;
+    if receipts.is_empty() {
+        return Ok(0);
+    }
+    let charges = cards::unreceipted_charges_for_vendor(&mut cx.tx, vendor_id).await?;
+    if charges.is_empty() {
+        return Ok(0);
+    }
+    let open: Vec<OpenCharge> = charges
+        .iter()
+        .map(|c| OpenCharge {
+            amount_cents: c.amount_cents,
+            charged_on: cx.date_of(c.charged_at),
+        })
+        .collect();
+    let mut hits: Vec<(Uuid, usize)> = Vec::new();
+    let mut claim_count: HashMap<usize, usize> = HashMap::new();
+    for &(doc_id, total_cents, receipt_date) in &receipts {
+        // Count every charge this receipt could fit; only attach if 1-to-1 both ways.
+        if let Some(ci) = plain_receipt_charge(total_cents, receipt_date, &open) {
+            hits.push((doc_id, ci));
+            *claim_count.entry(ci).or_default() += 1;
+        } else {
+            // Even an ambiguous receipt contests any charge it fits.
+            for (ci, oc) in open.iter().enumerate() {
+                if oc.amount_cents == total_cents
+                    && (oc.charged_on - receipt_date).num_days().abs()
+                        <= payvy_domain::cards::RECEIPT_DATE_WINDOW_DAYS
+                {
+                    *claim_count.entry(ci).or_default() += 1;
+                }
+            }
+        }
+    }
+    let mut filed = 0;
+    for (doc_id, ci) in hits {
+        if claim_count.get(&ci).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(doc) = store::get_document(&mut cx.tx, doc_id).await? else {
+            continue;
+        };
+        if doc.status != "inbox" {
+            continue;
+        }
+        let Some(locked) = cards::get_charge(&mut cx.tx, charges[ci].id).await? else {
+            continue;
+        };
+        if locked.receipt_document_id.is_some() {
+            continue;
+        }
+        if cards::attach_receipt(&mut cx.tx, locked.id, doc.id).await? {
+            emit_receipt_attached(cx, "workflow", &locked, &doc, true).await?;
+            filed += 1;
+        }
+    }
+    Ok(filed)
 }

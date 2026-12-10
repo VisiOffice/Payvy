@@ -309,10 +309,14 @@ Conventions follow Visirent (`~/Code/visirent`).
   `vendor.card_set_pos`; the bank's card id and last four only; several cards per vendor,
   one vendor per card, each general or scoped to its POs). A bill resolves to one card by
   its POs (`cards::resolve`); ambiguous bills wait for a person and never transfer. Releasing
-  a resolved bill sends no transfer. `card.sync` pairs per card, the plain rule unchanged;
-  Issuing a virtual card (`vendor.issue_card`) is person-only and confirmed: record an unknown
-  attempt and consume the token before the Mercury POST. Recovery selects the existing card.
-  A reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
+  a resolved bill sends no transfer. `card.sync` pairs per card; one charge may pay several
+  bills only by an exact, unique set of released bills (`plain_set_matches`, 2–12 bills,
+  ≤20 candidates) or a person's choice (`card.match_charge` with `bill_ids`), and a receipt
+  files with its charge (`card.attach_receipt`, `documents.receipt_charge_id`) only on a
+  plain answer (`plain_receipt_charge`, within 3 days). Issuing a virtual card
+  (`vendor.issue_card`) is person-only and confirmed: record an unknown attempt and consume
+  the token before the Mercury POST. Recovery selects the existing card. A reversed charge
+  reopens every bill it paid. A person decides the rest. See `docs/cards.md`.
 - **Per-bill card room belongs to released bills.** Use `cards::funding_target` with payable amounts.
   Per-bill limits are yearly (`Interval::Yearly`, a 365-day rolling window): a paid amount stays counted
   for a year at Mercury, and an offset leaving the window is lowered by Payvy's boundary sync; if that

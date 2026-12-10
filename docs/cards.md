@@ -6,9 +6,11 @@ the vendor charges the card itself. Payvy can change its limit when a bill
 is released. Payvy also needs to know which card each vendor keeps, read that card's charges from the
 bank, say which bill each charge paid when the answer is plain, and show a
 person the rest. Commands are `bank.cards`, `vendor.link_card`,
-`vendor.unlink_card`, `card.sync`, `card.charges`, `card.match_charge` and
-`card.dismiss_charge` (`crates/payvy-server/src/commands/cards.rs`); the
-matching rule is `payvy_domain::cards::plain_matches`.
+`vendor.unlink_card`, `card.sync`, `card.charges`, `card.match_charge`,
+`card.dismiss_charge`, `card.attach_receipt` and `card.detach_receipt`
+(`crates/payvy-server/src/commands/cards.rs`); the matching rules are
+`payvy_domain::cards::plain_matches`, `payvy_domain::cards::plain_set_matches`,
+and `payvy_domain::cards::plain_receipt_charge`.
 
 Mercury is the first bank. Its API lists the company's cards and reports each
 card charge with the card's id ([cards](https://docs.mercury.com/reference/listcards),
@@ -91,25 +93,69 @@ allocations re-resolves its card; nothing else follows from that in itself.
   marked paid the moment a person releases it. The approval workflow still
   runs — but the money already left, so this is where a person looks.
 - **Reversed.** A charge that is later cancelled or reversed at the bank
-  reopens the bill it paid, waiting for a person to release it, like a
+  reopens every bill it paid, waiting for a person to release them, like a
   returned ACH.
 
 ## When Payvy pairs a charge with a bill
 
-Only when the answer is plain:
+Only when the answer is plain. One-to-one pairing (`plain_matches`) runs first:
 
 - the charge has **posted** (pending charges are shown, not matched),
 - it is a charge, not a refund,
 - exactly one open bill of that vendor, not already paid by a charge, has
-  **the same amount to the cent** and an invoice date from 14 days after the
-  charge to 60 days before it, and
+  **the same payable amount to the cent** and an invoice date from 14 days
+  after the charge to 60 days before it, and
 - no other unmatched charge of that vendor fits that bill.
 
-Two $750 bills, two $750 charges, or a charge a cent off are left for a
-person: `card.match_charge` (same vendor, same amount; one charge pays one
-whole bill) or `card.dismiss_charge` with a reason (a fee, a refunded
-mistake). Never widen the rule to the nearest date or a partial amount.
-`card.charges { "open": true }` lists what needs a person.
+When a posted charge is still unmatched, Payvy checks whether it paid a
+**set of several released bills** (`plain_set_matches`):
+
+- only **posted** non-refund charges, per resolved card,
+- only **released**, unpaid, unpaired USD bills resolved to that card whose
+  invoice date falls inside the same window,
+- a set of 2 to 12 (`MAX_SET_BILLS`) such bills whose payable amounts add up
+  to the charge **to the cent**,
+- plain only when there is **exactly one** such set for that charge and no
+  bill in it fits another unmatched charge's unique set (both-sides
+  uniqueness),
+- bounded: if more than 20 (`MAX_SET_CANDIDATES`) candidate bills are open
+  for that charge, Payvy does not search and leaves it for a person, naming
+  the reason in `needs`.
+
+A set pairing is recorded with `rule = "set"` and marks every bill in the set
+paid, sends one remittance listing all of them, shows as one payment with all
+invoices in the vendor portal, and offsets the yearly card limit by the whole
+charge.
+
+Two $750 bills, two $750 charges, two subsets that both sum to the charge, a
+bill claimed by two charges' sets, or a charge a cent off are left for a
+person: `card.match_charge` (pass `bill_id` for one bill or `bill_ids` for
+several; same vendor, exact payable sum; unreleased bills are allowed and
+settle on release) or `card.dismiss_charge` with a reason (a fee, a refunded
+mistake). Never widen the rule to the nearest date, oldest bills first, a
+partial amount, or a tolerance. `card.charges { "open": true }` lists what
+needs a person.
+
+## Card receipts
+
+Vendors often email card receipts. A receipt files with the card charge it
+proves — never as a bill — and shows under that charge on every bill the
+charge paid.
+
+- **Automatic filing** (`plain_receipt_charge`, recorded as agent `workflow`):
+  only on a plain answer. When a document's reading has `kind: "receipt"`,
+  its vendor matched at high or medium confidence, the reading has a date and
+  total, exactly one non-reversed charge of that vendor without a receipt has
+  the exact total to the cent within 3 days of the receipt date, and no other
+  unfiled receipt competes for that charge, Payvy files it on the charge. This
+  runs when a reading finishes and when `card.sync` records charges (so a
+  receipt that arrives before the charge still files automatically once the
+  charge appears). Anything else stays in the inbox with a **Receipt** badge.
+- **Manual filing**: `card.attach_receipt { charge_id, document_id }`
+  (`Permission::Prepare`, Routine, people and agents) files an inbox document
+  on a charge (`status = 'filed'`, `supporting_upload = true`, skipped by the
+  automatic reader thereafter). `card.detach_receipt { charge_id, document_id }`
+  is person-only and returns the receipt to the inbox.
 
 ## When it runs
 
@@ -118,8 +164,8 @@ for companies with a card on file. Anyone may run it to check now. Each run
 asks Mercury for the cards' transactions since the earliest "charges from"
 day, records new and changed charges (`card.charge_pending`,
 `card.charge_posted`, `card.charge_reversed`), pairs the plain ones
-(`card.charge_matched`, rule `amount`) and marks cleared bills paid
-(`bill.paid`, `via: card`). A charge is recorded once per bank transaction,
+(`card.charge_matched`, rule `amount` or `set`), files plain receipts on their
+charges, and marks cleared bills paid (`bill.paid`, `via: card`). A charge is recorded once per bank transaction,
 so running it again changes nothing.
 
 ## Not yet

@@ -2602,108 +2602,152 @@ pub(super) async fn settle_by_declaration(
     Ok(true)
 }
 
-/// Marks a bill paid by the posted card charge that pays it, once the bill
-/// is cleared for payment (released, or at an automatic pay step). Returns
-/// whether it did. A bill not yet cleared waits: the vendor charged before
-/// anyone approved it, which a person sees on the charge.
+/// Marks paid every cleared bill that this posted card charge pays (one bill
+/// or several), returning how many bills were marked paid in this call. Any
+/// bill not yet cleared waits: the vendor charged before anyone approved it,
+/// which a person sees on the charge. Once every bill on the charge is paid,
+/// one remittance is queued for the whole charge.
 pub(super) async fn settle_by_card(
     cx: &mut Cx<'_>,
     charge: &store::cards::CardCharge,
-) -> Result<bool, CommandError> {
-    let Some(bill_id) = charge.bill_id else {
-        return Ok(false);
-    };
-    if charge.status != "posted" {
-        return Ok(false);
+) -> Result<usize, CommandError> {
+    if !charge.is_matched() || charge.status != "posted" {
+        return Ok(0);
     }
-    let bill = store::get_bill(&mut cx.tx, bill_id)
+    let card_is_per_bill = store::cards::vendor_card(&mut cx.tx, charge.vendor_card_id)
         .await?
-        .ok_or(CommandError::NotFound("bill"))?;
-    if bill.currency != "USD" {
-        return Ok(false);
-    }
-    // Matched while pending and posted for a different amount: a person looks.
-    // The charge pays what the bill will pay (the payable amount).
-    let payable_now = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
-    if bill.state != State::Open || payable_now != charge.amount_cents {
-        return Ok(false);
-    }
-    let (bill, _, progress) = open_bill(cx, bill_id).await?;
-    if !matches!(
-        progress.status,
-        Status::Released { .. } | Status::ReadyToPay
-    ) {
-        return Ok(false);
-    }
-    if bill.released_at.is_none()
-        && let Some(k) = store::cards::vendor_card(&mut cx.tx, charge.vendor_card_id).await?
-        && k.funding == "per_bill"
-    {
-        // Even an automatic workflow must authorize the release before a charge
-        // can pay it or be added back to the card's rolling limit.
-        return Ok(false);
-    }
-    let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
-    if payments.iter().any(|p| payments::is_live(&p.status)) {
-        // A transfer is going or went too: a person sorts out which paid it.
-        return Ok(false);
-    }
-    let paid_on = cx
-        .date_of(charge.posted_at.unwrap_or(charge.charged_at))
-        .max(bill.invoice_date);
-    store::mark_paid(
-        &mut cx.tx,
-        bill.id,
-        paid_on,
-        "card",
-        Some(&charge.transaction_id),
-    )
-    .await?;
-    let store::payables::Payable {
-        disputed_cents,
-        credited_cents,
-        payable_cents,
-        ..
-    } = payable(cx, bill.id, bill.amount_cents).await?;
-    let mut paid = json!({ "bill_id": bill.id, "amount_cents": payable_cents, "invoiced_cents": bill.amount_cents,
-            "disputed_cents": disputed_cents, "credited_cents": credited_cents, "paid_on": paid_on,
-            "method": "card", "reference": charge.transaction_id, "via": "card",
-            "charge_id": charge.id, "card": format!("••{}", charge.last_four) });
-    // A corrected charge can settle this bill again, even on the same date.
-    let ledger_payment_id = if credited_cents > 0 {
-        let id = Uuid::new_v4();
-        paid["ledger_payment_id"] = json!(id);
-        id
-    } else {
-        bill.id
-    };
-    cx.emit_as(super::cards::MATCHER, "bill.paid", bill.id, paid)
+        .is_some_and(|k| k.funding == "per_bill");
+    let mut paid_count = 0;
+    let mut all_paid = true;
+    let mut anchor: Option<store::Bill> = None;
+    for cb in &charge.bills {
+        let bill = store::get_bill(&mut cx.tx, cb.bill_id)
+            .await?
+            .ok_or(CommandError::NotFound("bill"))?;
+        if bill.state == State::Paid {
+            if anchor.is_none() {
+                anchor = Some(bill);
+            }
+            continue;
+        }
+        if bill.currency != "USD" || bill.state != State::Open {
+            all_paid = false;
+            continue;
+        }
+        // Matched while pending or before release and payable changed: a person looks.
+        let payable_now = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
+        if payable_now != cb.amount_cents {
+            all_paid = false;
+            continue;
+        }
+        let (bill, _, progress) = open_bill(cx, cb.bill_id).await?;
+        if !matches!(
+            progress.status,
+            Status::Released { .. } | Status::ReadyToPay
+        ) {
+            all_paid = false;
+            continue;
+        }
+        if bill.released_at.is_none() && card_is_per_bill {
+            // Even an automatic workflow must authorize the release before a charge
+            // can pay it or be added back to the card's rolling limit.
+            all_paid = false;
+            continue;
+        }
+        let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
+        if payments.iter().any(|p| payments::is_live(&p.status)) {
+            // A transfer is going or went too: a person sorts out which paid it.
+            all_paid = false;
+            continue;
+        }
+        let paid_on = cx
+            .date_of(charge.posted_at.unwrap_or(charge.charged_at))
+            .max(bill.invoice_date);
+        store::mark_paid(
+            &mut cx.tx,
+            bill.id,
+            paid_on,
+            "card",
+            Some(&charge.transaction_id),
+        )
         .await?;
-    super::ledger::on_outside_payment(
-        cx,
-        &bill,
-        ledger_payment_id,
-        "card",
-        paid_on,
-        Some(&charge.transaction_id),
-    )
-    .await?;
-    let suppressed =
-        match store::cards::charge_remittance_suppression(&mut cx.tx, charge.id).await? {
-            Some(by) => Some(by),
-            None => store::bill_remittance_suppression(&mut cx.tx, bill.id).await?,
+        let store::payables::Payable {
+            disputed_cents,
+            credited_cents,
+            payable_cents,
+            ..
+        } = payable(cx, bill.id, bill.amount_cents).await?;
+        let mut paid = json!({ "bill_id": bill.id, "amount_cents": payable_cents, "invoiced_cents": bill.amount_cents,
+                "disputed_cents": disputed_cents, "credited_cents": credited_cents, "paid_on": paid_on,
+                "method": "card", "reference": charge.transaction_id, "via": "card",
+                "charge_id": charge.id, "card": format!("••{}", charge.last_four) });
+        // A corrected charge can settle this bill again, even on the same date.
+        let ledger_payment_id = if credited_cents > 0 {
+            let id = Uuid::new_v4();
+            paid["ledger_payment_id"] = json!(id);
+            id
+        } else {
+            bill.id
         };
-    super::remittances::enqueue(
-        cx,
-        &bill,
-        "card",
-        charge.id,
-        None,
-        None,
-        suppressed.as_deref(),
-    )
-    .await?;
-    Ok(true)
+        cx.emit_as(super::cards::MATCHER, "bill.paid", bill.id, paid)
+            .await?;
+        super::ledger::on_outside_payment(
+            cx,
+            &bill,
+            ledger_payment_id,
+            "card",
+            paid_on,
+            Some(&charge.transaction_id),
+        )
+        .await?;
+        if anchor.is_none() {
+            anchor = Some(bill);
+        }
+        paid_count += 1;
+    }
+    if paid_count > 0
+        && all_paid
+        && let Some(anchor_bill) = anchor
+    {
+        let suppressed =
+            match store::cards::charge_remittance_suppression(&mut cx.tx, charge.id).await? {
+                Some(by) => Some(by),
+                None if charge.bills.len() == 1 => {
+                    store::bill_remittance_suppression(&mut cx.tx, anchor_bill.id).await?
+                }
+                None => {
+                    // For a multi-bill charge, suppress via bill-level choice only if
+                    // every bill in the charge had remittances suppressed at release.
+                    let mut first: Option<String> = None;
+                    let mut all_suppressed = true;
+                    for cb in &charge.bills {
+                        match store::bill_remittance_suppression(&mut cx.tx, cb.bill_id).await? {
+                            Some(by) => {
+                                if first.is_none() {
+                                    first = Some(by);
+                                }
+                            }
+                            None => {
+                                all_suppressed = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_suppressed { first } else { None }
+                }
+            };
+        super::remittances::enqueue(
+            cx,
+            &anchor_bill,
+            "card",
+            charge.id,
+            None,
+            None,
+            suppressed.as_deref(),
+        )
+        .await?;
+    }
+    Ok(paid_count)
 }
 
 #[derive(Deserialize)]

@@ -96,11 +96,14 @@ const EVENT: Record<string, string> = {
   'bill.message_received': 'Vendor replied',
   'bill.message_sending': 'Message email sending',
   'bill.message_delivery': 'Message email updated',
+  'card.receipt_attached': 'Receipt attached',
+  'card.receipt_detached': 'Receipt detached',
 };
 
 /** An event kind like `bill.created` as words. */
-export function eventLabel(kind: string, payload?: { credit_id?: string; credit_number?: string }): string {
+export function eventLabel(kind: string, payload?: { credit_id?: string; credit_number?: string; charge_id?: string }): string {
   if (kind === 'document.filed' && payload?.credit_id) return `Filed with credit ${payload.credit_number ?? payload.credit_id}`;
+  if (kind === 'document.filed' && payload?.charge_id) return 'Filed as card receipt';
   return EVENT[kind] ?? sentence(kind.split('.').pop() ?? kind);
 }
 

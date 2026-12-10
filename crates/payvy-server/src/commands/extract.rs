@@ -393,6 +393,11 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
     // each read again at a model call apiece. Past MAX_AUTO_SPLIT it stays
     // a suggestion for a person.
     auto_split(cx, &current, effective_version, &found, stale, &mut out).await?;
+    if let Some(charge_id) =
+        super::cards::auto_file_receipt_from_extraction(cx, current.id, &row, stale).await?
+    {
+        out["receipt_for_charge_id"] = json!(charge_id);
+    }
     Ok(out)
 }
 

@@ -49,7 +49,7 @@ export function needs(d: Row): string[] {
   if (!r) return [];
   if (r.status === 'failed') return ["Couldn't be read"];
   const out: string[] = [];
-  if (r.kind && r.kind !== 'invoice') out.push(r.kind === 'statement' ? 'Looks like a statement' : `Looks like a ${r.kind.replace('_', ' ')}`);
+  if (r.kind && r.kind !== 'invoice' && r.kind !== 'receipt') out.push(r.kind === 'statement' ? 'Looks like a statement' : `Looks like a ${r.kind.replace('_', ' ')}`);
   if (r.invoice_count > 1) out.push(`Split into ${r.invoice_count} bills`);
   if (r.vendor.match?.result === 'new') out.push('New vendor');
   if (r.vendor.match?.result === 'ambiguous') out.push('Choose the vendor');
@@ -131,6 +131,7 @@ function VendorCell({ r }: { r: Glance | null }) {
 function Needs({ d }: { d: Row }) {
   if (d.status !== 'inbox') return null;
   if (!d.reading) return <span className="payvy-chip">Reading</span>;
+  if (d.reading.kind === 'receipt') return <span className="payvy-chips"><span className="payvy-chip">Receipt</span></span>;
   const n = needs(d);
   if (!n.length) return <span className="payvy-chip payvy-chip-ok">Ready</span>;
   return <span className="payvy-chips">{n.map(t => <span key={t} className="payvy-chip payvy-chip-warn">{t}</span>)}</span>;
@@ -149,6 +150,7 @@ function FileCell({ d, undoSplit, linked = true }: { d: Row; undoSplit: (d: Row)
     <span className="payvy-inbox-file" title={d.filename}>
       {linked ? <Link href={`/inbox/${d.id}`}>{name}</Link> : name}
       {filingCredit && <small>Recorded as credit {filingCredit.credit_number}</small>}
+      {d.receipt_charge_id && <small>Filed as card receipt</small>}
       {d.status === 'supporting' && <small>Supporting document</small>}
       {d.split_from && (
         <span className="payvy-split-from">
@@ -312,7 +314,11 @@ export function InboxSide({ docs, onDone }: { docs: Row[]; onDone: (offers?: Pag
                   <span className="payvy-num">{r?.total_cents != null ? money(r.total_cents) : '—'}</span>
                 </span>
                 <span className="payvy-inbox-side-sub">
-                  <span className="payvy-muted payvy-mono">{r && r.invoice_count > 1 ? `${r.invoice_count} invoices` : r ? numbers(r) : ''}</span>
+                  {d.status === 'inbox' && r?.kind === 'receipt' ? (
+                    <span className="payvy-chip">Receipt</span>
+                  ) : (
+                    <span className="payvy-muted payvy-mono">{r && r.invoice_count > 1 ? `${r.invoice_count} invoices` : r ? numbers(r) : ''}</span>
+                  )}
                   <span className="payvy-muted">{date(d.received_at)}</span>
                 </span>
                 <span className="payvy-inbox-side-file payvy-muted">{d.filename}</span>
@@ -373,7 +379,7 @@ export function InboxBoard({ docs, filed, undoSplit }: { docs: Row[]; filed: Row
       <Lane title="Reading" hint="Being read; they move on by themselves." docs={by.reading}>{cards(by.reading)}</Lane>
       <Lane title="Needs you" hint="A new vendor, a split, or a check to look at." docs={by.needs}>{cards(by.needs)}</Lane>
       <Lane title="Ready to create" hint="Every check passed." docs={by.ready}>{cards(by.ready)}</Lane>
-      <Lane title="Filed" hint="Filed with a bill or credit, latest first." docs={filed ?? []}>{filed ? cards(filed) : <p className="payvy-inbox-lane-empty">Loading…</p>}</Lane>
+      <Lane title="Filed" hint="Filed with a bill, credit, or card charge, latest first." docs={filed ?? []}>{filed ? cards(filed) : <p className="payvy-inbox-lane-empty">Loading…</p>}</Lane>
     </div>
   );
 }

@@ -104,6 +104,18 @@ interface Detail extends ReleaseContext, BillCredits {
   invoiced_cents?: number;
   disputed_cents?: number;
   payable_cents?: number;
+  card_charge?: {
+    id: string;
+    last_four: string;
+    amount_cents: number;
+    status: 'pending' | 'posted' | 'reversed';
+    charged_at: string;
+    rule: string | null;
+    link: string | null;
+    bills: { bill_id: string; invoice_number: string; bill_state: string; amount_cents: number }[];
+    receipt_document_id: string | null;
+    receipt_filename: string | null;
+  } | null;
   card_funding?: { state:string; created_at:string } | null;
   card_on_file?: {
     card: { last_four: string; nickname: string | null; funding?: FundingMode } | null;
@@ -569,6 +581,46 @@ export function BillPage() {
                 <MetadataListItem label="Card on file">
                   Several cards could pay this bill (
                   {detail.card_on_file.ambiguous_cards.map((c) => `••${c.last_four}`).join(', ')}); a person decides
+                </MetadataListItem>
+              )}
+              {detail.card_charge && (
+                <MetadataListItem label="Card charge">
+                  <VStack gap={1}>
+                    <Text>
+                      ••{detail.card_charge.last_four} · {money(detail.card_charge.amount_cents)} on {date(detail.card_charge.charged_at)}
+                      {detail.card_charge.rule === 'set'
+                        ? ' (matched as a set)'
+                        : detail.card_charge.rule === 'amount'
+                          ? ' (matched by amount)'
+                          : ''}
+                      {detail.card_charge.link && (
+                        <>
+                          {' '}· <Link href={detail.card_charge.link}>In Mercury</Link>
+                        </>
+                      )}
+                    </Text>
+                    {detail.card_charge.bills.length > 1 && (
+                      <Text type="supporting">
+                        Paid together with{' '}
+                        {detail.card_charge.bills
+                          .filter((cb) => cb.bill_id !== b.id)
+                          .map((cb, i, arr) => (
+                            <span key={cb.bill_id}>
+                              <Link href={`/bills/${cb.bill_id}`}>{cb.invoice_number}</Link>
+                              {i < arr.length - 1 ? ', ' : ''}
+                            </span>
+                          ))}
+                      </Text>
+                    )}
+                    {detail.card_charge.receipt_document_id && (
+                      <Text type="supporting">
+                        Receipt:{' '}
+                        <Link href={`/inbox/${detail.card_charge.receipt_document_id}`}>
+                          {detail.card_charge.receipt_filename ?? 'View receipt'}
+                        </Link>
+                      </Text>
+                    )}
+                  </VStack>
                 </MetadataListItem>
               )}
               <MetadataListItem label="Entered by">{b.created_by}</MetadataListItem>
