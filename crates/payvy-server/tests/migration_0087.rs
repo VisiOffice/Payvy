@@ -90,6 +90,37 @@ async fn per_bill_since_is_backfilled_as_the_app_role_without_an_org_selected() 
             "card {card} must carry its backfilled per_bill_since"
         );
     }
+    // The CHECK added after the backfill holds: a per-bill card
+    // without a recorded start is refused, while an open card
+    // without one and a per-bill card with one are accepted.
+    let bad = format!(
+        "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, kind, charges_from, status, linked_by, linked_at, funding) VALUES ('{}', '{org}', '{vendor_a}', '{connection}', 'card-bad', '0000', 'credit', '2026-01-01', 'removed', 'seed', '2026-06-01T00:00:00Z', 'per_bill')",
+        Uuid::new_v4()
+    );
+    assert!(
+        conn.execute(sqlx::AssertSqlSafe(bad)).await.is_err(),
+        "a per_bill card with no per_bill_since must fail the CHECK"
+    );
+    for (card_id, funding, since) in [
+        ("card-open", "open", "NULL"),
+        ("card-good", "per_bill", "'2026-09-01T00:00:00Z'"),
+    ] {
+        let ok = format!(
+            "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, kind, charges_from, status, linked_by, linked_at, funding, per_bill_since) VALUES ('{}', '{org}', '{vendor_a}', '{connection}', '{card_id}', '0001', 'credit', '2026-01-01', 'removed', 'seed', '2026-06-01T00:00:00Z', '{funding}', {since})",
+            Uuid::new_v4()
+        );
+        conn.execute(sqlx::AssertSqlSafe(ok))
+            .await
+            .unwrap_or_else(|e| panic!("{funding} card must pass the CHECK: {e}"));
+    }
+    // Updating an open card to per_bill without a start is refused too.
+    let bad_update = format!(
+        "UPDATE vendor_cards SET funding = 'per_bill' WHERE card_id = 'card-open' AND org_id = '{org}'"
+    );
+    assert!(
+        conn.execute(sqlx::AssertSqlSafe(bad_update)).await.is_err(),
+        "updating to per_bill with no per_bill_since must fail the CHECK"
+    );
     drop(conn);
     pool.close().await;
     let sql = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");

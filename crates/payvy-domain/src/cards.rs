@@ -388,8 +388,13 @@ pub struct FundingTarget {
     /// The absolute limit to write at the bank.
     pub limit_cents: Cents,
     /// What the vendor can charge once `limit_cents` is in place: the
-    /// bank's limit minus the spend the bank counts in the window. This
-    /// can be smaller than `limit_cents`, which carries the offsets.
+    /// bank's limit minus the spend the bank counts in the window,
+    /// floored at zero. This can be smaller than `limit_cents`, which
+    /// carries the offsets, and smaller than the waiting amounts minus
+    /// unresolved charges since following bills: pending prior-history
+    /// holds and pending dismissed charges are counted by the bank but
+    /// not offset, and posted refunds reduce the offsets without
+    /// reducing the spend the bank counts.
     pub chargeable_cents: Cents,
 }
 
@@ -397,19 +402,31 @@ pub struct FundingTarget {
 /// bills, and what the vendor can charge under it.
 ///
 /// The bank's room is its limit minus every charge it still counts in
-/// the 365-day window. The target makes that room equal the waiting
-/// released payable amounts minus unresolved charges made since the
-/// card started following bills (`following_since`):
+/// the 365-day window. That room is `chargeable_cents`:
 ///
 /// ```text
 /// limit      = waiting + offset-in-window − expired-unresolved
-/// chargeable = limit − counted-in-window = waiting − unresolved-since-following
+/// chargeable = limit − spend-the-bank-counts-in-window, floored at zero
 /// ```
 ///
+/// Without a pending prior-history hold, a pending dismissed charge, or
+/// a posted refund, that room equals the waiting amounts minus the
+/// unresolved charges made since the card started following bills
+/// (`following_since`). Each of those three lowers it further, below.
+///
+/// The spend the bank counts in the window is every charge it still
+/// counts there (pending and posted, never reversed), including a
+/// pending charge from before following bills and a pending dismissed
+/// charge: both use room until they post. Payvy assumes that window
+/// spend never goes below zero; a posted refund does not reduce the
+/// spend the bank counts, it only reduces the offsets below, so a
+/// refund lowers the chargeable room as well as the limit.
+///
 /// A charge inside the window is offset (added to the limit the bank
-/// will subtract it from) when it is paired to a release, when a person
-/// resolved it, or when it was authorized before `following_since` —
-/// prior spend on a used card must not eat the room a release creates.
+/// will subtract it from) when it is paired to a release, or — once it
+/// has posted — when a person resolved it or it was authorized before
+/// `following_since`: prior spend on a used card must not eat the room
+/// a release creates.
 /// An unresolved charge made since `following_since` is never offset:
 /// inside the window the bank itself subtracts it, and after it leaves
 /// the window Payvy subtracts it from the limit instead, so it takes
@@ -443,7 +460,10 @@ pub fn funding_target(
     })?;
     let mut offset_window_cents: Cents = 0;
     let mut expired_unresolved_cents: Cents = 0;
-    let mut unresolved_cents: Cents = 0;
+    // Spend the bank counts in the window: every pending or posted
+    // charge still in the window, offset or not. Never below zero,
+    // because every counted charge is nonnegative.
+    let mut counted_window_cents: Cents = 0;
     for charge in charges {
         if charge.cents < 0 {
             return None;
@@ -452,6 +472,9 @@ pub fn funding_target(
             continue;
         }
         let in_window = now - charge.authorized_at < chrono::Duration::days(FUNDING_WINDOW_DAYS);
+        if in_window {
+            counted_window_cents = counted_window_cents.checked_add(charge.cents)?;
+        }
         if charge.authorized_at < following_since {
             // Prior history on a used card: offset what the bank counts,
             // but only once posted (a paired charge keeps its offset).
@@ -476,7 +499,6 @@ pub fn funding_target(
                 }
             }
             ChargeResolution::Unresolved => {
-                unresolved_cents = unresolved_cents.checked_add(charge.cents)?;
                 if !in_window {
                     expired_unresolved_cents =
                         expired_unresolved_cents.checked_add(charge.cents)?;
@@ -499,17 +521,22 @@ pub fn funding_target(
     let effective_offset = offset_window_cents
         .saturating_sub(refund_window_cents)
         .max(0);
-    let (limit_cents, chargeable_cents) = if waiting_cents == 0 {
-        (0, 0)
+    let limit_cents = if waiting_cents == 0 {
+        0
     } else {
-        (
-            waiting_cents
-                .checked_add(effective_offset)?
-                .saturating_sub(expired_unresolved_cents)
-                .max(0),
-            waiting_cents.saturating_sub(unresolved_cents).max(0),
-        )
+        waiting_cents
+            .checked_add(effective_offset)?
+            .saturating_sub(expired_unresolved_cents)
+            .max(0)
     };
+    // The room the bank will actually give: its limit minus the spend
+    // it counts in the window, floored at zero. This is lower than
+    // waiting minus unresolved whenever a pending prior hold or a
+    // pending dismissed charge is counted but not offset, and lower
+    // again when a posted refund has reduced the offsets.
+    let chargeable_cents = limit_cents
+        .saturating_sub(counted_window_cents.max(0))
+        .max(0);
     Some(FundingTarget {
         waiting_cents,
         offset_window_cents: effective_offset,
@@ -564,8 +591,10 @@ mod funding_tests {
             (expired.limit_cents, expired.expired_unresolved_cents),
             (7000, 3000)
         );
-        // Room never goes negative, and resolving the stray restores it
-        // at once, inside the window too.
+        // Room never goes negative. The stray below has already posted,
+        // so resolving it restores the room at once, inside the window
+        // too; a still-pending dismissed charge does not (see
+        // `chargeable_is_the_room_the_bank_will_actually_give`).
         assert_eq!(
             funding_target([2000], [stray], [], now, since)
                 .unwrap()
@@ -714,7 +743,8 @@ mod funding_tests {
             authorized_at: at,
         };
         // $100 paired, $30 refunded and posted: the limit carries only
-        // the net $70 offset, so the room stays at the waiting $100.
+        // the net $70 offset. The bank still counts the $100 charge in
+        // the window, so the room the vendor gets is $70, not $100.
         let t = funding_target(
             [10000],
             [paired],
@@ -730,7 +760,7 @@ mod funding_tests {
                 t.refund_window_cents,
                 t.offset_window_cents
             ),
-            (17000, 10000, 3000, 7000)
+            (17000, 7000, 3000, 7000)
         );
         // Refunds larger than the offsets floor the offset at zero.
         let t = funding_target(
@@ -822,5 +852,65 @@ mod funding_tests {
         };
         let t = funding_target([10000], [paired_pending], [], now, since).unwrap();
         assert_eq!((t.limit_cents, t.offset_window_cents), (13000, 3000));
+    }
+
+    #[test]
+    fn chargeable_is_the_room_the_bank_will_actually_give() {
+        let now = at("2026-12-04T12:34:00Z");
+        let since = now - Duration::days(10);
+        // A $50 pending hold from before following bills, plus $100
+        // released: the bank counts the hold but Payvy does not offset
+        // it, so the vendor can charge only $50.
+        let prior_hold = WindowCharge {
+            cents: 5000,
+            resolution: ChargeResolution::Unresolved,
+            authorized_at: since - Duration::days(1),
+            status: ChargeStatus::Pending,
+        };
+        let t = funding_target([10000], [prior_hold], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10000, 5000));
+
+        // A pending dismissed $30 charge, plus $100 released: $70
+        // until it posts, then the full $100 once it joins the offsets.
+        let dismissed = WindowCharge {
+            cents: 3000,
+            resolution: ChargeResolution::ResolvedByPerson,
+            authorized_at: now - Duration::days(1),
+            status: ChargeStatus::Pending,
+        };
+        let t = funding_target([10000], [dismissed], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10000, 7000));
+        let t = funding_target(
+            [10000],
+            [WindowCharge {
+                status: ChargeStatus::Posted,
+                ..dismissed
+            }],
+            [],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (13000, 10000));
+
+        // A $30 posted refund of a $100 paired charge, plus $100
+        // released: the refund reduces the offset to $70, and the
+        // bank still counts the $100 charge, so the room is $70.
+        let paired = WindowCharge {
+            cents: 10000,
+            resolution: ChargeResolution::PairedToRelease,
+            authorized_at: now - Duration::days(1),
+            status: ChargeStatus::Posted,
+        };
+        let refund = WindowRefund {
+            cents: 3000,
+            authorized_at: now,
+            status: ChargeStatus::Posted,
+        };
+        let t = funding_target([10000], [paired], [refund], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (17000, 7000));
+        // Room never goes below zero.
+        let t = funding_target([2000], [prior_hold], [], now, since).unwrap();
+        assert_eq!(t.chargeable_cents, 0);
     }
 }

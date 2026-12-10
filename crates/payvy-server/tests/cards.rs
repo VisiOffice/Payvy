@@ -1654,3 +1654,85 @@ async fn a_posted_refund_reduces_the_offset_in_the_yearly_limit() {
     );
     db.drop().await;
 }
+
+#[tokio::test]
+async fn one_card_without_a_recorded_start_does_not_break_sync_or_the_vendor_page() {
+    let Some((db, bank)) = db().await else { return };
+    let admin = person("robert");
+    let (good_vendor, _good_card) = managed_vendor(&db, "manual").await;
+    let (bad_vendor, bad_card) = managed_vendor(&db, "manual").await;
+    let bad_id = bad_card["id"].as_str().unwrap().to_owned();
+    // The good card releases $100, so sync has a real limit to repair.
+    let bill_id = bill(&db, &good_vendor, "GOOD-1", 10000, "2027-01-20").await;
+    release(&db, &bill_id).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000
+    );
+    // Simulate a legacy card the 0087 CHECK would now refuse: drop the
+    // constraint in this test database only, then clear its start.
+    let org = admin.org_id;
+    let mut tx = db.state.store.begin(org).await.unwrap();
+    sqlx::query("ALTER TABLE vendor_cards DROP CONSTRAINT vendor_cards_per_bill_since_check")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vendor_cards SET per_bill_since = NULL WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&bad_id).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Someone raised the good card's limit at the bank; sync must still
+    // repair it even though the bad card's limit cannot be worked out.
+    bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"] = json!(50000);
+    let synced = sync(&db).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000,
+        "the good card's limit is repaired despite the broken card"
+    );
+    let skipped = synced["card_limit_skipped"].as_array().unwrap().clone();
+    assert_eq!(skipped.len(), 1, "{synced}");
+    assert_eq!(skipped[0]["vendor_card_id"], bad_id);
+    assert!(
+        skipped[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded"),
+        "{skipped:?}"
+    );
+    // The broken vendor's page still loads, with the reason on its card.
+    let shown = commit(
+        &db.state,
+        &admin,
+        "vendor.get",
+        json!({ "vendor_id": bad_vendor }),
+    )
+    .await
+    .unwrap();
+    let cards = shown["result"]["cards"].as_array().unwrap().clone();
+    assert_eq!(cards.len(), 1, "{shown}");
+    assert!(cards[0]["target"].is_null(), "{cards:?}");
+    assert!(
+        cards[0]["limit_error"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded"),
+        "{cards:?}"
+    );
+    // And the good vendor's page still shows its target.
+    let shown = commit(
+        &db.state,
+        &admin,
+        "vendor.get",
+        json!({ "vendor_id": good_vendor }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        shown["result"]["cards"][0]["target"]["chargeable_cents"],
+        10000
+    );
+    db.drop().await;
+}

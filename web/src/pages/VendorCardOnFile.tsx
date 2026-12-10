@@ -44,7 +44,8 @@ export interface CardOnFile extends Record<string, unknown> {
   last_limit_cents?: number | null;
   limit_pending?: boolean;
   limit_state?: string;
-  target?: {waiting_cents:number; offset_window_cents:number; expired_unresolved_cents:number; limit_cents:number; chargeable_cents:number};
+  target?: {waiting_cents:number; offset_window_cents:number; expired_unresolved_cents:number; limit_cents:number; chargeable_cents:number} | null;
+  limit_error?: string;
   last_drift?: {at:string; payload:{observed:{amountCents:number}; previous_target_cents:number}};
   linked_by: string;
   linked_at: string;
@@ -300,6 +301,7 @@ export function VendorCardOnFile({
         <VStack gap={0}>
           <Text>{cardFunding[k.funding ?? 'open'].name}</Text>
           <Text type="supporting">{cardFunding[k.funding ?? 'open'].description}</Text>
+          {k.limit_error && <Text type="supporting">{k.limit_error}</Text>}
           {k.limit_pending && <Text type="supporting">Update pending</Text>}
           {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
         </VStack>

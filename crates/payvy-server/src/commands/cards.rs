@@ -70,7 +70,17 @@ pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Va
     let pos = cards::card_pos(&mut cx.tx, k.id).await?;
     let mut v = shown(k);
     if k.funding == "per_bill" {
-        v["target"] = json!(limits::target(cx, k.id).await?);
+        // One card that cannot work out its limit must not fail the
+        // whole vendor (or card) read: show the reason on this card
+        // and leave its target out, and let the other cards show.
+        match limits::target(cx, k.id).await {
+            Ok(target) => v["target"] = json!(target),
+            Err(e) if e.to_string() == limits::MISSING_PER_BILL_SINCE => {
+                v["target"] = json!(null);
+                v["limit_error"] = json!(e.to_string());
+            }
+            Err(e) => return Err(e),
+        }
         v["last_limit_cents"] = json!(cards::funding::latest_applied(&mut cx.tx, k.id).await?);
         v["limit_state"] = json!(cards::funding::latest_state(&mut cx.tx, k.id).await?);
         v["limit_pending"] = json!(!cards::funding::pending(&mut cx.tx, k.id).await?.is_empty());

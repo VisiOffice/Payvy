@@ -316,9 +316,17 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Per-bill card room belongs to released bills.** Use `cards::funding_target` with payable amounts.
   Per-bill limits are yearly (`Interval::Yearly`, a 365-day rolling window): a paid amount stays counted
   for a year at Mercury, and an offset leaving the window is lowered by Payvy's boundary sync; if that
-  sync is late, that amount can become chargeable. Charges paired to a release, resolved by a person, or authorized
-  before the card started following bills (`per_bill_since`) offset spend in the window; an unresolved
+  sync is late, that amount can become chargeable. Charges paired to a release, charges resolved by a person once
+  posted, or charges authorized before the card started following bills (`per_bill_since`) once posted offset
+  spend in the window (a charge paired to a release keeps its offset while pending); an unresolved
   charge made since then reduces room until a person resolves it, even after it leaves the window.
+  The limit is waiting + offsets in the window − expired unresolved, and `chargeable_cents` is that
+  limit minus the spend the bank counts in the window (every pending or posted charge there), floored
+  at zero. A pending charge from before following bills, or a pending dismissed charge, uses room
+  until it posts, because it is counted but not offset, so dismissing does not restore room at once
+  while pending. Posted refunds reduce the offsets (floored at zero) without reducing the counted
+  spend, so they reduce the chargeable room too. Payvy assumes Mercury's window spend never goes
+  below zero.
   Stopping and restarting bill-following resets `per_bill_since`, so unresolved strays from the earlier
   period count as prior history. Persist the unknown absolute-limit instruction before calling the bank,
   and reconcile its answer under the payment gate. Card authorizations in tests use the local fake.

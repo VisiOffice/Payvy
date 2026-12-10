@@ -25,6 +25,12 @@ pub(crate) enum Change {
         automatic: bool,
     },
 }
+/// Why a per-bill card with no recorded start cannot have its limit
+/// changed. Shared so `flush` can tell this one-card failure from a
+/// failure that must stop the whole command, and so the reason shown
+/// on the card matches the error a single-card command returns.
+pub(crate) const MISSING_PER_BILL_SINCE: &str = "This card follows released bills, but when it started is not recorded, so Payvy cannot work out its limit and will not change it. To fix it, change the card's funding to \u{201c}Limit set at the bank\u{201d}, then change it back to \u{201c}Limit follows released bills\u{201d}.";
+
 pub(crate) async fn target(cx: &mut Cx<'_>, card: Uuid) -> Result<FundingTarget, CommandError> {
     Ok(target_with_count(cx, card).await?.0)
 }
@@ -37,18 +43,14 @@ async fn target_with_count(
     let count = amounts.len();
     // A per-bill card should always carry when it started following
     // bills (migration 0087 backfilled the ones that predate the
-    // column). If it does not, Payvy cannot tell prior spend from a
-    // stray since it followed bills, so it refuses to raise the limit
-    // and a person must set the funding again rather than Payvy
-    // guessing a start.
+    // column, and its CHECK keeps new per-bill cards from lacking
+    // one). If it does not, Payvy cannot tell prior spend from a
+    // stray since it followed bills, so it will not change this
+    // card's limit rather than guessing a start.
     let following_since = store::cards::vendor_card(&mut cx.tx, card)
         .await?
         .and_then(|k| k.per_bill_since)
-        .ok_or_else(|| {
-            CommandError::Conflict(
-                "This card's start at following bills is not recorded, so Payvy will not change its limit. A person must stop following bills and start again for this card.".into(),
-            )
-        })?;
+        .ok_or_else(|| CommandError::Conflict(MISSING_PER_BILL_SINCE.into()))?;
     let (charges, refunds) = db::charges(&mut cx.tx, card).await?;
     let target = funding_target(amounts, charges, refunds, (cx.clock)(), following_since)
         .ok_or_else(|| {
@@ -406,8 +408,34 @@ pub(crate) async fn flush(cx: &mut Cx<'_>, result: &mut Value) -> Result<(), Com
     funded::lock(cx).await?;
     let mut staged = Vec::new();
     for (id, change) in std::mem::take(&mut cx.card_updates) {
-        if let Some(attempt) = prepare(cx, id, change, result).await? {
-            staged.push(attempt);
+        // A sync or reconcile touches many cards: one card whose start
+        // at following bills is not recorded must not stop the others.
+        // Skip only that card's limit change; the reason is surfaced
+        // on the card itself (see `described_card`) and listed here.
+        // A release or mode change for that one card still fails.
+        let skippable = matches!(change, Change::Sync(_) | Change::Reconcile);
+        match prepare(cx, id, change, result).await {
+            Ok(Some(attempt)) => staged.push(attempt),
+            Ok(None) => {}
+            Err(e) if skippable && e.to_string() == MISSING_PER_BILL_SINCE => {
+                let skipped = result
+                    .as_object_mut()
+                    .and_then(|o| {
+                        o.entry("card_limit_skipped")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                    })
+                    .map(|skipped| {
+                        skipped.push(json!({
+                            "vendor_card_id": id,
+                            "reason": MISSING_PER_BILL_SINCE,
+                        }));
+                    });
+                if skipped.is_none() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
     if !staged.is_empty() {

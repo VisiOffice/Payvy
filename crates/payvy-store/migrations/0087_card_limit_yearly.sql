@@ -30,6 +30,12 @@ ALTER TABLE vendor_cards FORCE ROW LEVEL SECURITY;
 ALTER TABLE events FORCE ROW LEVEL SECURITY;
 ALTER TABLE card_fundings FORCE ROW LEVEL SECURITY;
 
+-- Every per-bill card now carries when it started following bills, so
+-- the database holds that from here on: a card cannot be per-bill
+-- without a recorded start.
+ALTER TABLE vendor_cards ADD CONSTRAINT vendor_cards_per_bill_since_check
+    CHECK (funding <> 'per_bill' OR per_bill_since IS NOT NULL);
+
 -- Charges recorded only so the yearly offset can see prior spend (back
 -- to the start of the window, before the card's charges_from day).
 -- They are history Payvy leaves alone: never matched, listed or shown
