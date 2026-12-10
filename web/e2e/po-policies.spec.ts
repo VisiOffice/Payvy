@@ -45,11 +45,11 @@ test('a person suspends and reactivates a PO, and sets the over-period policy', 
   // The vendor's matching policy, on its own page.
   await page.goto(`/vendors/${v}`);
   await page.getByRole('tab', { name: 'Purchase orders', exact: true }).click();
-  const policySwitch = page.getByRole('switch', { name: "An invoice outside a PO's period can't be covered by it" });
+  const policySwitch = page.getByRole('switch', { name: "Out-of-period invoices aren't covered", exact: true });
   await policySwitch.click();
   await expect(page.getByRole('region', { name: 'Notifications' }).getByText('Matching policy saved')).toBeVisible();
   await expect(policySwitch).toBeChecked();
-  await expect(page.getByText(/Policy version 1/)).toBeVisible();
+  await expect(page.getByText('Version 1', { exact: true })).toBeVisible();
 
   // Leave the company as the suite expects to find it: purchase orders off.
   await page.goto('/settings/purchase-orders');
