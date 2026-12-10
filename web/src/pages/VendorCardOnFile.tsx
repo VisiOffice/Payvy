@@ -102,24 +102,6 @@ interface FundingReview extends FundingPreview {
   newlyLinked: boolean;
 }
 
-function fundingExplanation(review: FundingReview, vendor: string) {
-  if (review.mode === 'open') {
-    return "Payvy will stop changing this card's limit. Releasing a bill will not make room on the card; set the limit yourself at the bank.";
-  }
-  const count = review.released_bill_count;
-  const chargeable = review.chargeable_cents ?? review.released_waiting_cents;
-  if (chargeable === 0) {
-    if (count) return "Earlier charges use up what's been released for this card, so the vendor can't charge anything more right now.";
-    return "Nothing is released for this card right now, so the vendor can't charge anything until you release a bill.";
-  }
-  const follows = 'Payvy lowers the limit as each charge pays its bill, and raises it when you release another.';
-  // An older server sends neither figure; say only what the limit itself shows.
-  if (count == null || chargeable == null)
-    return `${vendor} will be able to charge what you've released and they haven't charged yet. ${follows}`;
-  const released = count === 1 ? "the bill you've released" : `the ${count} bills you've released`;
-  return `${vendor} will be able to charge ${money(chargeable)}: ${released} that they haven't charged yet. ${follows}`;
-}
-
 /** The released bills behind the figure, when the vendor's bills on screen
  *  add up to exactly what the server counted for this card. Otherwise none:
  *  a vendor with several cards could show another card's bills here. */
@@ -143,37 +125,46 @@ const billColumns: TableColumn<BillRow>[] = [
   { key: 'amount', header: 'Amount', width: pixel(110), align: 'end', renderCell: (b) => money(b.amount) },
 ];
 
-/** What the change does, as figures a person can scan: what the vendor can
- *  charge, which bills that is, and the bank limit before and after. */
+/** What the change does, in as few words as it takes: who sets the limit,
+ *  what it is right now, and what moves it. */
 function FundingSummary({ review, vendor, bills }: { review: FundingReview; vendor: string; bills: Listed[] | null }) {
+  const atBank = `${money(review.before.amountCents)} ${review.before.interval}`;
+  if (review.mode === 'open') {
+    return (
+      <VStack gap={3}>
+        <Text>Payvy will stop changing this card's limit. Releasing a bill won't make room on the card: you set the limit at the bank.</Text>
+        <MetadataList>
+          <MetadataListItem label="Limit at the bank">{atBank}, left as it is</MetadataListItem>
+        </MetadataList>
+      </VStack>
+    );
+  }
   const count = review.released_bill_count;
   const chargeable = review.chargeable_cents ?? review.released_waiting_cents;
-  const charging = review.mode === 'per_bill' && chargeable != null && chargeable > 0 && count != null;
-  const rows = charging && chargeable === review.released_waiting_cents ? releasedBills(review, bills) : [];
+  const rows = chargeable != null && chargeable > 0 && chargeable === review.released_waiting_cents ? releasedBills(review, bills) : [];
+  // An older server sends no count; the figure itself still says what it will be.
+  const chip = count == null ? null
+    : count === 0 ? 'Nothing released yet'
+    : !chargeable ? 'Already charged'
+    : count === 1 ? '1 released bill' : `${count} released bills`;
+  const bankAfter = `${money(review.after.amountCents)} ${review.after.interval}`;
   return (
     <VStack gap={3}>
-      {charging ? (
-        <VStack gap={1}>
-          <Text type="supporting">{vendor} will be able to charge</Text>
-          <HStack gap={2} vAlign="center" wrap="wrap">
-            <Text size="xl" weight="semibold">{money(chargeable)}</Text>
-            <Badge label={count === 1 ? '1 released bill' : `${count} released bills`} variant="info" />
-            <Badge label="Not charged yet" variant="neutral" />
-          </HStack>
-        </VStack>
-      ) : (
-        <Text>{fundingExplanation(review, vendor)}</Text>
-      )}
+      <Text>{vendor} will be able to charge this card only for bills you've released.</Text>
+      <VStack gap={1}>
+        <Text type="supporting">{vendor} will be able to charge</Text>
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Text size="xl" weight="semibold">{money(chargeable ?? review.after.amountCents)}</Text>
+          {chip && <Badge label={chip} variant={chargeable ? 'info' : 'neutral'} />}
+        </HStack>
+      </VStack>
       {rows.length > 0 && <Table density="compact" columns={billColumns} data={rows} idKey="id" />}
-      <MetadataList>
-        <MetadataListItem label="Bank limit now">{money(review.before.amountCents)} {review.before.interval}</MetadataListItem>
-        <MetadataListItem label="Bank limit after this change">{money(review.after.amountCents)} {review.after.interval}</MetadataListItem>
-      </MetadataList>
-      {review.mode === 'per_bill' && (
-        <Text type="supporting">
-          The limit drops as each charge pays its bill and rises when you release another. Yearly is not a yearly allowance: each charge counts against the limit for a year, so a paid amount does not come back the next day.
-        </Text>
-      )}
+      <Text type="supporting">
+        Releasing a bill adds its amount. When {vendor} charges it, that amount is used up and doesn't come back.
+      </Text>
+      <Text type="supporting">
+        At the bank today: {atBank}. Limit after this change: {bankAfter}. It can read higher than what {vendor} can charge, because the bank counts a year of charges against it.
+      </Text>
     </VStack>
   );
 }
@@ -452,11 +443,10 @@ export function VendorCardOnFile({
       {fundingReview && <Dialog isOpen onOpenChange={open => !open && !busy && setFundingReview(null)} purpose="form" width={480}>
         <DialogHeader title={cardFunding[fundingReview.mode].title(fundingReview.card.last_four)} />
         <VStack gap={2} padding={3}>
-          {fundingReview.newlyLinked && <Text weight="semibold">How should this card's limit work?</Text>}
           <FundingSummary review={fundingReview} vendor={vendorName} bills={bills} />
           {error && <Banner status="error" title={error} />}
           <HStack gap={2} wrap="wrap">
-            <Button label={fundingReview.newlyLinked ? 'Leave the limit at the bank' : 'Cancel'} variant="secondary"
+            <Button label={fundingReview.newlyLinked ? "I'll set it at the bank" : 'Cancel'} variant="secondary"
               isDisabled={busy} onClick={() => setFundingReview(null)} />
             <Button label={cardFunding[fundingReview.mode].confirm} isDisabled={busy} clickAction={async () => {
               await act(() => run('vendor.card_set_funding', {

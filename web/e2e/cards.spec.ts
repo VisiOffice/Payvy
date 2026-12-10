@@ -33,9 +33,11 @@ test('a person links the card a vendor keeps, then matches and dismisses its cha
     await page.getByRole('option', { name: /••4242 · Bins/ }).click();
     await page.getByRole('button', { name: 'Link card' }).click();
     const funding = page.getByRole('dialog');
-    await expect(funding.getByText("How should this card's limit work?")).toBeVisible();
-    await expect(funding.getByText(/Nothing is released for this card right now, so the vendor can't charge anything/)).toBeVisible();
-    await funding.getByRole('button', { name: 'Leave the limit at the bank' }).click();
+    await expect(funding.getByRole('heading', {name: "Let Payvy set card ••4242's limit?"})).toBeVisible();
+    await expect(funding.getByText('Nothing released yet')).toBeVisible();
+    if (process.env.PAYVY_E2E_SHOTS) await page.waitForTimeout(600);
+    if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/funding-dialog-new.png` });
+    await funding.getByRole('button', { name: "I'll set it at the bank" }).click();
     await expect(page.getByText('Limit set at the bank', {exact: true})).toBeVisible();
     const linked = await agent<{cards: {funding: string}[]}>('vendor.get', {vendor_id: id});
     expect(linked.cards.map(c => c.funding)).toEqual(['open']);
@@ -210,20 +212,15 @@ test('releasing on a card with its limit set at the bank explains what the vendo
     await page.goto(`/vendors/${id}?tab=payment`);
     const funding = page.getByRole('cell').filter({hasText: 'Limit set at the bank'});
     await funding.getByRole('button', {name: 'Change', exact: true}).click();
-    await expect(dialog.getByRole('heading', {name: "Let ••4242's limit follow released bills"})).toBeVisible();
-    await expect(dialog.getByText(/will be able to charge$/)).toBeVisible();
+    await expect(dialog.getByRole('heading', {name: "Let Payvy set card ••4242's limit?"})).toBeVisible();
+    await expect(dialog.getByText(/only for bills you've released/)).toBeVisible();
+    await expect(dialog.getByText('$229.95', {exact: true}).first()).toBeVisible();
     await expect(dialog.getByText('1 released bill')).toBeVisible();
-    await expect(dialog.getByText('Not charged yet')).toBeVisible();
-    // The headline is what the vendor can charge; the bank limit after
-    // the change is the secondary line and can be higher, because it
-    // carries earlier charges Payvy offsets.
-    await expect(dialog.getByText('$229.95', {exact:true}).first()).toBeVisible();
-    await expect(dialog.getByText(/Bank limit after this change/)).toBeVisible();
-    await expect(dialog.getByText(/yearly/).first()).toBeVisible();
+    await expect(dialog.getByText(/Limit after this change: .* yearly\./)).toBeVisible();
     if (process.env.PAYVY_E2E_SHOTS) await page.waitForTimeout(600);
     if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/funding-dialog.png` });
     // Following bills is routine, so the preview carries no confirmation token.
-    await dialog.getByRole('button', {name: 'Change limit'}).click();
+    await dialog.getByRole('button', {name: 'Let Payvy set it'}).click();
     await expect(dialog).toHaveCount(0);
     await expect(page.getByText('Limit follows released bills', {exact: true})).toBeVisible();
     const after = await agent<{cards: {id: string; funding: string}[]}>('vendor.get', {vendor_id: id});

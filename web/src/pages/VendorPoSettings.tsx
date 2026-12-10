@@ -10,7 +10,9 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
+import { InfoTip } from '@astryxdesign/core/InfoTip';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Switch } from '@astryxdesign/core/Switch';
 import { Text } from '@astryxdesign/core/Text';
@@ -177,34 +179,49 @@ export function VendorPoSettings({
       <VStack gap={3}>
         <Card>
           <VStack gap={3}>
+            <Heading level={2}>Requirements</Heading>
             <Switch
               label="Bills from this vendor require a PO"
               value={data.require_po}
               isDisabled={busy || !canSet}
               changeAction={(v: boolean) => void save({ require_po: v })}
-              description="Bills that aren't matched to a PO, or aren't fully covered by one, can't be paid until they're matched or a person permits the exception."
+              description="A bill without full PO cover waits for a match or a person."
+              labelTooltip="Bills that aren't matched to a PO, or aren't fully covered by one, can't be paid until they're matched or a person permits the exception."
             />
             <Switch
               label="Wait for the customer to fund the bill"
               value={data.require_funding}
               isDisabled={busy || !canSet}
               changeAction={(v: boolean) => void save({ require_funding: v })}
-              description="Payment waits until the customer has paid: recorded on the purchase orders the bill is matched to, or as a customer_funded signal on the bill. A report, not verified payment."
+              description="Payment waits until the customer has paid."
+              labelTooltip="Funding is recorded on the purchase orders the bill is matched to, or as a customer_funded signal on the bill. It is a report, not a verified payment."
             />
-            <Text weight="semibold">How far a bill may run over a PO</Text>
+            {!canSet && <Text type="supporting">Only an admin changes these settings.</Text>}
+          </VStack>
+        </Card>
+        <Card>
+          <VStack gap={3}>
+            <HStack gap={1} vAlign="center">
+              <Heading level={2}>Overage</Heading>
+              <InfoTip
+                label="About overage caps"
+                content="How far a bill may run over a PO. Caps count across every bill on the PO, not per bill: a $1,000 PO with a $25 cap and a 5% cap may run to $1,025 in total. Leave one blank to use only the other. Caps are pinned onto each PO when it is made or revised, so a change here applies to new and revised POs and never rewrites an existing one."
+              />
+            </HStack>
+            <Text type="supporting">Leave both blank for no overage. With both set, the smaller applies.</Text>
             <HStack gap={2} wrap="wrap" vAlign="end">
               <TextInput
                 label="Overage cap ($)"
                 value={capDollars}
                 onChange={setCapDollars}
-                placeholder="Blank = no cap set"
+                placeholder="Not set"
                 isDisabled={busy || !canSet}
               />
               <TextInput
                 label="Overage cap (%)"
                 value={capPercent}
                 onChange={setCapPercent}
-                placeholder="Blank = no cap set"
+                placeholder="Not set"
                 isDisabled={busy || !canSet}
               />
               <Allowed command="po.set_vendor_settings">
@@ -217,20 +234,13 @@ export function VendorPoSettings({
               </Allowed>
             </HStack>
             {!capsOk && <Banner status="warning" title="Caps are a dollar amount and a percentage from 0 to 100" />}
-            <Text type="supporting">
-              Zero is the default: no overage at all. If both caps are set, the smaller one governs — a
-              $1,000 PO with a $25 cap and a 5% cap may run to $1,025 in total, across every bill, not per
-              bill. Leave one cap blank to use only the other; leave both blank for no overage. The caps
-              are pinned onto each PO when it is made or revised, so changing them here applies to new and revised POs, never rewrites
-              one that already exists.
-            </Text>
-            {!canSet && <Text type="supporting">Only an admin changes these settings.</Text>}
           </VStack>
         </Card>
         {senders && senders.length > 0 && (
           <Card>
             <VStack gap={3}>
-              <Text weight="semibold">Systems that can send purchase orders for this vendor</Text>
+              <Heading level={2}>Who can send POs</Heading>
+              <Text type="supporting">Systems that can send purchase orders for this vendor.</Text>
               {senders.map((s) => {
                 const included = s.vendors.some((v) => v.id === vendorId);
                 return (
@@ -251,44 +261,62 @@ export function VendorPoSettings({
         {policy && (
           <Card>
             <VStack gap={3}>
-              <Text weight="semibold">Matching policies</Text>
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Heading level={2}>Matching</Heading>
+                <Badge label={policy.version === 0 ? 'Defaults' : `Version ${policy.version}`} />
+                <InfoTip
+                  label="About policy versions"
+                  content={
+                    (policy.version === 0
+                      ? 'Nobody has set a policy for this vendor yet, so the defaults apply. '
+                      : `Policy version ${policy.version}${policy.updated_by ? `, set by ${policy.updated_by}` : ''}. `) +
+                    'Every bill keeps the policy version in force when it was created.'
+                  }
+                />
+              </HStack>
+              <Text type="supporting">Changes apply to new bills. Bills already entered keep theirs.</Text>
               <Switch
-                label="An invoice outside a PO's period can't be covered by it"
+                label="Out-of-period invoices aren't covered"
                 value={policy.over_period === 'require_full_cover'}
                 isDisabled={busy || !canPolicy}
                 changeAction={(v: boolean) => void savePolicy({ over_period: v ? 'require_full_cover' : 'flag_only' })}
-                description="Off: an invoice dated outside its PO's service period is flagged beside the bill and never blocks payment. On: it doesn't count as covered, so the bill can't be paid until a person permits it."
+                description="An invoice dated outside its PO's period can't be paid without a person."
+                labelTooltip="Off: an invoice dated outside its PO's service period is flagged beside the bill and never blocks payment. On: the PO doesn't count as covering it, so the bill can't be paid until a person permits it."
               />
               <Switch
                 label="Hold extra site invoices and unexpected amounts"
                 value={policy.site_expectation === 'enforce'}
                 isDisabled={busy || !canPolicy}
                 changeAction={(v: boolean) => void savePolicy({ site_expectation: v ? 'enforce' : 'flag_only' })}
+                description="A bill that breaks its site's expectation waits for a person."
+                labelTooltip="Off: an extra invoice for a site's period, or an amount that differs from the site's expectation, is flagged only. On: it holds payment until resolved or a person permits it. Missing invoices are always just notices."
               />
               <Switch
                 label="Over-billed quantities and rates block payment"
                 value={policy.quantity_matching === 'enforce'}
                 isDisabled={busy || !canPolicy}
                 changeAction={(v: boolean) => void savePolicy({ quantity_matching: v ? 'enforce' : 'flag_only' })}
-                description="Off: billing more than the ordered quantity, or at a different rate than the PO line's, is flagged beside the bill. On: it blocks payment until the allocation is reversed or a person permits it."
+                description="Billing past the ordered quantity or PO rate stops payment."
+                labelTooltip="Off: billing more than the ordered quantity, or at a different rate than the PO line's, is flagged beside the bill. On: it blocks payment until the allocation is reversed or a person permits it."
               />
               <Switch
-                label="Accept paid-outside declarations from the PO source without confirming"
+                label="Trust paid-outside declarations from the PO system"
                 value={policy.paid_outside === 'accept_from_source'}
                 isDisabled={busy || !canPolicy}
                 changeAction={(v: boolean) => void savePolicy({ paid_outside: v ? 'accept_from_source' : 'person_confirms' })}
-                description="Off: a paid-outside declaration needs another person to confirm it before a released bill is marked paid. On: a declaration from the standing-authorization PO source key is effective at once; anyone else's still needs confirming."
+                description="Its declarations count without a second person confirming."
+                labelTooltip="Off: a paid-outside declaration needs another person to confirm it before a released bill is marked paid. On: a declaration from the standing-authorization PO source key is effective at once. Anyone else's still needs confirming."
               />
               <Selector
                 label="Automatic PO matching"
                 value={policy.matching}
                 isDisabled={busy || !canPolicy}
                 onChange={(v) => void savePolicy({ matching: v as VendorPolicy['matching'] })}
-                description="Plain: deterministic rule only (no model calls). Suggest (default): a model locates printed text and suggests a PO for a person. Auto: a verified quote reserves automatically as workflow."
+                labelTooltip="Plain uses the deterministic rule only, with no model calls. Suggest has a model locate printed text and suggest a PO for a person. Auto: a quote Payvy verifies reserves the PO automatically, recorded as workflow."
                 options={[
-                  { value: 'plain', label: 'Plain only (no model)' },
-                  { value: 'suggest', label: 'Suggest for a person (default)' },
-                  { value: 'auto', label: 'Auto-reserve verified matches' },
+                  { value: 'plain', label: 'Plain only (no model)', description: 'Matches only by the fixed rule.' },
+                  { value: 'suggest', label: 'Suggest for a person (default)', description: 'A model suggests a PO. A person decides.' },
+                  { value: 'auto', label: 'Auto-reserve verified matches', description: 'A verified match reserves the PO by itself.' },
                 ]}
               />
               <Selector
@@ -296,25 +324,19 @@ export function VendorPoSettings({
                 value={policy.period_rule}
                 isDisabled={busy || !canPolicy}
                 onChange={(v) => void savePolicy({ period_rule: v as VendorPolicy['period_rule'] })}
-                description="Nearest: a bill dated up to 14 days before a period starts can belong to it, for vendors that invoice ahead. Set the policy before entering this vendor's bills; bills already entered keep the rule they were created under."
+                labelTooltip="Set this before entering this vendor's bills. Bills already entered keep the rule they were created under."
                 options={[
                   { value: 'invoice_date', label: 'The period the invoice date falls in' },
-                  { value: 'nearest_start', label: 'The period starting nearest the invoice date (for vendors that invoice ahead)' },
+                  { value: 'nearest_start', label: 'The period starting nearest the invoice date', description: 'For vendors that invoice ahead: up to 14 days before a period starts.' },
                 ]}
               />
-              <Text type="supporting">
-                Policy version {policy.version === 0 ? '0 (the defaults; nobody has set a policy)' : policy.version}
-                {policy.updated_by ? `, set by ${policy.updated_by}` : ''}. Every bill keeps the policy version
-                in force when it was created, so changing this applies to new bills, never rewrites one
-                already in flight.
-              </Text>
               {!canPolicy && <Text type="supporting">Only an admin changes policies.</Text>}
             </VStack>
           </Card>
         )}
         <Card>
           <VStack gap={3}>
-            <Text weight="semibold">Learned PO matching examples</Text>
+            <Heading level={2}>Learned PO matching examples</Heading>
             {examples.length === 0 ? (
               <Text type="supporting">
                 None yet. When a person matches a bill by hand and tags what on the invoice tied it to the PO, it appears here.
