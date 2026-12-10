@@ -174,7 +174,7 @@ impl Mercury {
         }
         let initial = SpendLimit {
             amount_cents: 0,
-            interval: Interval::Daily,
+            interval: Interval::Yearly,
         };
         let mut input = json!({"type":"virtual","kind":kind,"userId":holder,"nickname":nickname,"spendLimit":initial});
         if let Some(id) = account {

@@ -314,8 +314,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   attempt and consume the token before the Mercury POST. Recovery selects the existing card.
   A reversed charge reopens its bill. A person decides the rest. See `docs/cards.md`.
 - **Per-bill card room belongs to released bills.** Use `cards::funding_target` with payable amounts.
-  Only charges paired to releases offset spend in Mercury's rolling window. An unresolved charge still
-  reduces room once it ages out. Persist the unknown absolute-limit instruction before calling the bank,
+  Per-bill limits are yearly (`Interval::Yearly`, a 365-day rolling window), so a paid amount never
+  becomes chargeable again on its own. Charges paired to a release, resolved by a person, or authorized
+  before the card started following bills (`per_bill_since`) offset spend in the window; an unresolved
+  charge made since then reduces room until a person resolves it, even after it leaves the window.
+  Persist the unknown absolute-limit instruction before calling the bank,
   and reconcile its answer under the payment gate. Card authorizations in tests use the local fake.
 - **A payment declared outside Payvy blocks the bill, and a person's release settles it.**
   `po.declare_paid` records an outside payment on an active or suspended PO (`po_outside_payments`;

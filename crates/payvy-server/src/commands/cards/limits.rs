@@ -35,10 +35,22 @@ async fn target_with_count(
 ) -> Result<(FundingTarget, usize), CommandError> {
     let amounts = db::waiting(&mut cx.tx, card).await?;
     let count = amounts.len();
-    let target = funding_target(amounts, db::charges(&mut cx.tx, card).await?, (cx.clock)())
-        .ok_or_else(|| {
-            CommandError::Conflict("Card funding amounts exceed the supported range".into())
-        })?;
+    // A per-bill card always carries when it started following bills
+    // (migration 0087 backfilled the ones that predate the column). The
+    // epoch fallback offsets nothing: less room, never more.
+    let following_since = store::cards::vendor_card(&mut cx.tx, card)
+        .await?
+        .and_then(|k| k.per_bill_since)
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    let target = funding_target(
+        amounts,
+        db::charges(&mut cx.tx, card).await?,
+        (cx.clock)(),
+        following_since,
+    )
+    .ok_or_else(|| {
+        CommandError::Conflict("Card funding amounts exceed the supported range".into())
+    })?;
     Ok((target, count))
 }
 
@@ -125,10 +137,10 @@ async fn managed(cx: &mut Cx<'_>, id: Uuid) -> Result<VendorCard, CommandError> 
         .ok_or(CommandError::NotFound("active per-bill card"))
 }
 
-fn daily(cents: i64) -> SpendLimit {
+fn yearly(cents: i64) -> SpendLimit {
     SpendLimit {
         amount_cents: cents,
-        interval: Interval::Daily,
+        interval: Interval::Yearly,
     }
 }
 
@@ -227,7 +239,7 @@ async fn prepare(
         Change::Sync(Ok(limit))
             if pending.is_empty()
                 && last == Some(limit.amount_cents)
-                && limit == daily(target(cx, id).await?.limit_cents)
+                && limit == yearly(target(cx, id).await?.limit_cents)
                 && db::latest_state(&mut cx.tx, id).await?.as_deref() == Some("applied") =>
         {
             return Ok(None);
@@ -262,14 +274,14 @@ async fn prepare(
                         purpose: "reconcile".into(),
                         created_at: cx.now,
                     };
-                    db::record(&mut cx.tx, cx.org, &a, "daily", &cx.actor.name).await?;
+                    db::record(&mut cx.tx, cx.org, &a, "yearly", &cx.actor.name).await?;
                 }
             }
             result["card_reconcile_pending"] = json!(true);
             return Ok(None);
         }
     };
-    if pending.is_empty() && last.is_some_and(|v| observed != daily(v)) {
+    if pending.is_empty() && last.is_some_and(|v| observed != yearly(v)) {
         let expected_cents = target(cx, id).await?.limit_cents;
         cx.emit(
             "card.limit_drift",
@@ -279,13 +291,13 @@ async fn prepare(
         .await?;
     }
     for a in pending {
-        finish(cx, &a, observed == daily(a.new_target)).await?;
+        finish(cx, &a, observed == yearly(a.new_target)).await?;
     }
     let wanted = target(cx, id).await?.limit_cents;
     if bill_id.is_none()
         && !converting
         && last == Some(wanted)
-        && observed == daily(wanted)
+        && observed == yearly(wanted)
         && db::latest_state(&mut cx.tx, id).await?.as_deref() == Some("applied")
     {
         return Ok(None);
@@ -313,11 +325,11 @@ async fn prepare(
         &mut cx.tx,
         cx.org,
         &a,
-        interval.as_str().unwrap_or("daily"),
+        interval.as_str().unwrap_or("yearly"),
         &cx.actor.name,
     )
     .await?;
-    if observed == daily(wanted) {
+    if observed == yearly(wanted) {
         finish(cx, &a, true).await?;
         Ok(None)
     } else {
@@ -353,7 +365,7 @@ async fn apply(cx: &mut Cx<'_>, a: &db::Attempt) -> Result<(), CommandError> {
         finish(cx, a, false).await?;
         return Ok(());
     }
-    let desired = daily(a.new_target);
+    let desired = yearly(a.new_target);
     if current.limit == desired {
         finish(cx, a, true).await?;
         return Ok(());
@@ -458,7 +470,7 @@ async fn card_to_change(cx: &mut Cx<'_>, input: &SetFunding) -> Result<VendorCar
 pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, CommandError> {
     let feed = if input.funding == "per_bill" {
         card_to_change(cx, &input).await?;
-        let feed = super::fetch_feed(cx, Some(input.vendor_card_id), false).await?;
+        let feed = super::fetch_feed_for_funding(cx, input.vendor_card_id).await?;
         db::lock_mode_change(&mut cx.tx, cx.org).await?;
         feed
     } else {
@@ -471,12 +483,18 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
     let mut after = old.limit;
     let mut released_bill_count = None;
     let mut released_waiting_cents = None;
+    let mut chargeable_cents = None;
+    let mut funding_target = None;
     if input.funding == "per_bill" {
         let feed = feed
             .filter(|f| f.connection == k.connection_id && f.links.contains(&k.id))
             .ok_or(CommandError::Conflict(
                 "The card link changed. Preview funding again.".into(),
             ))?;
+        // Stamp the switch before reading the feed, so charges from
+        // before this moment record as prior history and the target
+        // below splits spend at the switch.
+        db::set_mode(&mut cx.tx, k.id, "per_bill", cx.now).await?;
         super::record_feed(cx, feed).await?;
         // Legacy releases predate the recorded card id. Only adopt a release
         // whose event explicitly identifies this card and whose route still agrees.
@@ -488,9 +506,11 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
             }
         }
         let (target, count) = target_with_count(cx, k.id).await?;
-        after = daily(target.limit_cents);
+        after = yearly(target.limit_cents);
         released_bill_count = Some(count);
         released_waiting_cents = Some(target.waiting_cents);
+        chargeable_cents = Some(target.chargeable_cents);
+        funding_target = Some(target);
         if after.amount_cents > 0 {
             cx.require(Need::Payments).await?
         }
@@ -500,7 +520,7 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
             "Reconcile the uncertain card limit before changing its funding mode".into(),
         ));
     }
-    db::set_mode(&mut cx.tx, k.id, &input.funding).await?;
+    db::set_mode(&mut cx.tx, k.id, &input.funding, cx.now).await?;
     cx.emit(
         "card.funding_changed",
         k.id,
@@ -509,10 +529,14 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
     .await?;
     let mut card = super::shown(&k);
     card["funding"] = json!(input.funding);
+    if input.funding == "per_bill" {
+        card["per_bill_since"] = json!(cx.now);
+    }
     Ok(
         json!({"card":card,"funding":input.funding,"before":old.limit,"after":after,
               "released_bill_count":released_bill_count,
-              "released_waiting_cents":released_waiting_cents}),
+              "released_waiting_cents":released_waiting_cents,
+              "chargeable_cents": chargeable_cents, "target": funding_target}),
     )
 }
 

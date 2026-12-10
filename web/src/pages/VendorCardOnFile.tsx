@@ -44,7 +44,7 @@ export interface CardOnFile extends Record<string, unknown> {
   last_limit_cents?: number | null;
   limit_pending?: boolean;
   limit_state?: string;
-  target?: {waiting_cents:number; paired_window_cents:number; aged_unresolved_cents:number; limit_cents:number};
+  target?: {waiting_cents:number; offset_window_cents:number; expired_unresolved_cents:number; limit_cents:number; chargeable_cents:number};
   last_drift?: {at:string; payload:{observed:{amountCents:number}; previous_target_cents:number}};
   linked_by: string;
   linked_at: string;
@@ -92,6 +92,7 @@ interface FundingPreview {
   after: Limit;
   released_bill_count?: number | null;
   released_waiting_cents?: number | null;
+  chargeable_cents?: number | null;
 }
 interface FundingReview extends FundingPreview {
   card: FundingCard;
@@ -105,16 +106,17 @@ function fundingExplanation(review: FundingReview, vendor: string) {
     return "Payvy will stop changing this card's limit. Releasing a bill will not make room on the card; set the limit yourself at the bank.";
   }
   const count = review.released_bill_count;
-  if (review.after.amountCents === 0) {
-    if (count) return "Earlier charges use up what's been released for this card, so its limit becomes $0.00.";
-    return "Nothing is released for this card right now, so its limit becomes $0.00 until you release a bill.";
+  const chargeable = review.chargeable_cents ?? review.released_waiting_cents;
+  if (chargeable === 0) {
+    if (count) return "Earlier charges use up what's been released for this card, so the vendor can't charge anything more right now.";
+    return "Nothing is released for this card right now, so the vendor can't charge anything until you release a bill.";
   }
   const follows = 'Payvy lowers the limit as each charge pays its bill, and raises it when you release another.';
   // An older server sends neither figure; say only what the limit itself shows.
-  if (count == null || review.released_waiting_cents == null)
+  if (count == null || chargeable == null)
     return `${vendor} will be able to charge what you've released and they haven't charged yet. ${follows}`;
   const released = count === 1 ? "the bill you've released" : `the ${count} bills you've released`;
-  return `${vendor} will be able to charge ${money(review.released_waiting_cents)}: ${released} that they haven't charged yet. ${follows}`;
+  return `${vendor} will be able to charge ${money(chargeable)}: ${released} that they haven't charged yet. ${follows}`;
 }
 
 /** The released bills behind the figure, when the vendor's bills on screen
@@ -144,15 +146,16 @@ const billColumns: TableColumn<BillRow>[] = [
  *  charge, which bills that is, and the bank limit before and after. */
 function FundingSummary({ review, vendor, bills }: { review: FundingReview; vendor: string; bills: Listed[] | null }) {
   const count = review.released_bill_count;
-  const charging = review.mode === 'per_bill' && review.after.amountCents > 0 && count != null && review.released_waiting_cents != null;
-  const rows = charging ? releasedBills(review, bills) : [];
+  const chargeable = review.chargeable_cents ?? review.released_waiting_cents;
+  const charging = review.mode === 'per_bill' && chargeable != null && chargeable > 0 && count != null;
+  const rows = charging && chargeable === review.released_waiting_cents ? releasedBills(review, bills) : [];
   return (
     <VStack gap={3}>
       {charging ? (
         <VStack gap={1}>
           <Text type="supporting">{vendor} will be able to charge</Text>
           <HStack gap={2} vAlign="center" wrap="wrap">
-            <Text size="xl" weight="semibold">{money(review.released_waiting_cents!)}</Text>
+            <Text size="xl" weight="semibold">{money(chargeable)}</Text>
             <Badge label={count === 1 ? '1 released bill' : `${count} released bills`} variant="info" />
             <Badge label="Not charged yet" variant="neutral" />
           </HStack>
@@ -163,11 +166,11 @@ function FundingSummary({ review, vendor, bills }: { review: FundingReview; vend
       {rows.length > 0 && <Table density="compact" columns={billColumns} data={rows} idKey="id" />}
       <MetadataList>
         <MetadataListItem label="Bank limit now">{money(review.before.amountCents)} {review.before.interval}</MetadataListItem>
-        <MetadataListItem label="After this change">{money(review.after.amountCents)} {review.after.interval}</MetadataListItem>
+        <MetadataListItem label="Bank limit after this change">{money(review.after.amountCents)} {review.after.interval}</MetadataListItem>
       </MetadataList>
       {review.mode === 'per_bill' && (
         <Text type="supporting">
-          The limit drops as each charge pays its bill and rises when you release another. Daily is not a daily allowance: it only stops older charges counting against the limit.
+          The limit drops as each charge pays its bill and rises when you release another. Yearly is not a yearly allowance: each charge counts against the limit for a year, so a paid amount does not come back the next day.
         </Text>
       )}
     </VStack>
@@ -301,7 +304,7 @@ export function VendorCardOnFile({
           {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
         </VStack>
         <HStack gap={1} wrap="wrap">
-          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}
+          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} yearly`}
             onClick={() => { setShowAll(false); setLimits(k.id); }} />}
           {can('vendor.card_set_funding') && <Button label="Change" size="sm" variant="secondary" isDisabled={busy} onClick={() => void reviewFunding(k)} />}
         </HStack>
@@ -435,11 +438,12 @@ export function VendorCardOnFile({
       {limitCard?.target && <Dialog isOpen onOpenChange={open => !open && setLimits(null)} purpose="form">
         <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
         <MetadataList>
-          <MetadataListItem label="Last confirmed limit">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : `${money(limitCard.last_limit_cents)} daily`}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
-          <MetadataListItem label="Target daily limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
+          <MetadataListItem label="Vendor can charge now">{money(limitCard.target.chargeable_cents)}</MetadataListItem>
+          <MetadataListItem label="Bank limit (yearly)">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : money(limitCard.last_limit_cents)}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
+          <MetadataListItem label="Target bank limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
           <MetadataListItem label="Waiting bills">{money(limitCard.target.waiting_cents)}</MetadataListItem>
-          {!!limitCard.target.paired_window_cents && <MetadataListItem label="Paired charges in the last 24 hours">{money(limitCard.target.paired_window_cents)}</MetadataListItem>}
-          {!!limitCard.target.aged_unresolved_cents && <MetadataListItem label="Unresolved charges older than 24 hours">−{money(limitCard.target.aged_unresolved_cents)}</MetadataListItem>}
+          {!!limitCard.target.offset_window_cents && <MetadataListItem label="Charges offset in the last year">{money(limitCard.target.offset_window_cents)}</MetadataListItem>}
+          {!!limitCard.target.expired_unresolved_cents && <MetadataListItem label="Unresolved charges past the yearly window">−{money(limitCard.target.expired_unresolved_cents)}</MetadataListItem>}
           {limitCard.last_drift && <MetadataListItem label="Bank limit differed">{money(limitCard.last_drift.payload.observed.amountCents)} on {date(limitCard.last_drift.at)}</MetadataListItem>}
         </MetadataList>
       </Dialog>}

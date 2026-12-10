@@ -64,7 +64,7 @@ impl Fake {
     ) -> bool {
         let mut b = self.0.lock().unwrap();
         let configured = b.issued.iter().find(|c| c["id"] == card).unwrap();
-        assert_eq!(configured["spendLimit"]["interval"], "daily");
+        assert_eq!(configured["spendLimit"]["interval"], "yearly");
         let limit = configured["spendLimit"]["amountCents"].as_i64().unwrap();
         let mut used = 0;
         for t in &b.transactions {
@@ -76,7 +76,7 @@ impl Fake {
                 .unwrap()
                 .parse::<chrono::DateTime<chrono::Utc>>()
                 .unwrap();
-            if time <= at && at - time < chrono::Duration::hours(24) {
+            if time <= at && at - time < chrono::Duration::days(365) {
                 used += (-100.0 * t["amount"].as_f64().unwrap()).round().max(0.0) as i64;
             }
         }
@@ -153,7 +153,7 @@ async fn issue_card(State(f): State<Fake>, h: HeaderMap, Json(mut input): Json<V
     assert!(authed(&h));
     assert_eq!(
         input["spendLimit"],
-        json!({"amountCents":0,"interval":"daily"})
+        json!({"amountCents":0,"interval":"yearly"})
     );
     let mut bank = f.0.lock().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -791,10 +791,16 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     sync(&db).await;
     assert_eq!(limit() - 3000, 7000);
     assert!(!bank.authorize("inside", &card, 10000, *db.clock.lock().unwrap()));
+    // A day later, and a month later, the stray still counts against the
+    // yearly limit: the bank limit stays put and the room stays $70.
     db.advance(1);
     sync(&db).await;
-    assert_eq!(limit(), 7000);
+    assert_eq!(limit(), 10000);
     assert!(!bank.authorize("outside", &card, 10000, *db.clock.lock().unwrap()));
+    db.advance(30);
+    sync(&db).await;
+    assert_eq!(limit(), 10000);
+    assert!(!bank.authorize("month-later", &card, 7001, *db.clock.lock().unwrap()));
     let charge = commit(
         &db.state,
         &admin,
@@ -812,12 +818,14 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     )
     .await
     .unwrap();
-    assert_eq!(limit(), 10000);
+    // Dismissing the stray offsets it in the yearly limit at once: the
+    // bank limit rises by its amount, and the chargeable room is $100.
+    assert_eq!(limit(), 13000);
     let more = bill(&db, &another, "SECOND", 2500, "2027-01-20").await;
     bank.0.lock().unwrap().lose_update_response = true;
     let unclear = release(&db, &more).await;
     assert_eq!(unclear["card_plan"]["state"], "unknown");
-    assert_eq!(limit(), 12500);
+    assert_eq!(limit(), 15500);
     bank.0.lock().unwrap().lose_update_response = false;
     let before = bank.0.lock().unwrap().limit_writes;
     // Another sender owns this checkpoint. Sync can record observations but
@@ -844,7 +852,7 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     bank.charge("right", &card, -100.0, "sent", "2027-01-20");
     sync(&db).await;
     assert_eq!(get_bill(&db, &waiting).await["bill"]["state"], "paid");
-    assert_eq!(limit(), 12500);
+    assert_eq!(limit(), 15500);
     bank.0.lock().unwrap().issued[1]["spendLimit"]["amountCents"] = json!(50000);
     let drift = commit(
         &db.state,
@@ -860,7 +868,7 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
             .unwrap()
             .contains(&json!("card.limit_drift"))
     );
-    assert_eq!(limit(), 12500);
+    assert_eq!(limit(), 15500);
     confirm(
         &db.state,
         &admin,
@@ -1083,7 +1091,7 @@ async fn changing_funding_mode_confirms_removing_controls_and_lapse_allows_lower
     );
     assert_eq!(
         plan["result"]["after"],
-        json!({"amountCents":10000,"interval":"daily"})
+        json!({"amountCents":10000,"interval":"yearly"})
     );
     assert_eq!(bank.0.lock().unwrap().limit_writes, 0);
     commit(
@@ -1136,6 +1144,88 @@ async fn changing_funding_mode_confirms_removing_controls_and_lapse_allows_lower
 }
 
 #[tokio::test]
+async fn prior_spend_on_a_used_card_does_not_eat_a_release() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, card) = managed_vendor(&db, "manual").await;
+    let admin = person("robert");
+    // The card was used at the bank before it followed bills.
+    confirm(
+        &db.state,
+        &admin,
+        "vendor.card_set_funding",
+        json!({"vendor_card_id":card["id"],"funding":"open"}),
+    )
+    .await
+    .unwrap();
+    bank.0.lock().unwrap().issued[0]["spendLimit"] =
+        json!({"amountCents":100000,"interval":"yearly"});
+    let mercury_card = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(bank.authorize("prior", &mercury_card, 50000, *db.clock.lock().unwrap()));
+    sync(&db).await;
+    db.advance(1);
+    commit(
+        &db.state,
+        &admin,
+        "vendor.card_set_funding",
+        json!({"vendor_card_id":card["id"],"funding":"per_bill"}),
+    )
+    .await
+    .unwrap();
+    let id = bill(&db, &vendor, "AFTER-PRIOR", 10000, "2027-01-20").await;
+    release(&db, &id).await;
+    // The bank counts the $500 prior charge, so the limit carries it as
+    // an offset and the released $100 is still fully chargeable.
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"],
+        json!({"amountCents":60000,"interval":"yearly"})
+    );
+    assert!(bank.authorize(
+        "invoice-charge",
+        &mercury_card,
+        10000,
+        *db.clock.lock().unwrap()
+    ));
+    assert!(!bank.authorize("extra", &mercury_card, 1, *db.clock.lock().unwrap()));
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &id).await["bill"]["state"], "paid");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_daily_limit_left_at_the_bank_is_repaired_to_yearly_on_sync() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, _) = managed_vendor(&db, "manual").await;
+    let id = bill(&db, &vendor, "DRIFT-INTERVAL", 10000, "2027-01-20").await;
+    release(&db, &id).await;
+    // Someone set the same amount back to a daily window at the bank.
+    bank.0.lock().unwrap().issued[0]["spendLimit"] =
+        json!({"amountCents":10000,"interval":"daily"});
+    let synced = sync(&db).await;
+    assert_eq!(synced["cards"], 1);
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"],
+        json!({"amountCents":10000,"interval":"yearly"})
+    );
+    let shown = commit(
+        &db.state,
+        &person("robert"),
+        "vendor.get",
+        json!({"vendor_id":vendor}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown["result"]["cards"][0]["last_limit_cents"], 10000);
+    assert!(
+        shown["result"]["cards"][0]["last_drift"].is_object(),
+        "{shown}"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release() {
     let Some((db, bank)) = db().await else { return };
     let (vendor, _) = managed_vendor(&db, "manual").await;
@@ -1145,10 +1235,10 @@ async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release()
         .as_str()
         .unwrap()
         .to_owned();
-    bank.charge("adjusted", &card, -100.0, "sent", "2027-01-19");
+    bank.charge("adjusted", &card, -100.0, "sent", "2027-01-21");
     sync(&db).await;
     assert_eq!(get_bill(&db, &bill_id).await["bill"]["state"], "paid");
-    bank.charge("adjusted", &card, -30.0, "sent", "2027-01-19");
+    bank.charge("adjusted", &card, -30.0, "sent", "2027-01-21");
     sync(&db).await;
     let corrected = get_bill(&db, &bill_id).await;
     assert_eq!(corrected["bill"]["state"], "open");
@@ -1157,11 +1247,20 @@ async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release()
         bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
         10000
     );
+    // The corrected $30 is unresolved and still counts a day later, and
+    // a month later: the yearly limit stays at the release, so the room
+    // the vendor has is $70, not the $100 released.
     db.advance(1);
     sync(&db).await;
     assert_eq!(
         bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
-        7000
+        10000
+    );
+    db.advance(30);
+    sync(&db).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000
     );
     db.drop().await;
 }

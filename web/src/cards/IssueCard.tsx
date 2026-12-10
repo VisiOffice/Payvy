@@ -154,7 +154,7 @@ export function IssueCard({
                     <Text type="supporting">{cardFunding.per_bill.description}</Text>
                   </VStack>
                 </MetadataListItem>
-                <MetadataListItem label="Starting limit">$0.00 daily</MetadataListItem>
+                <MetadataListItem label="Starting limit">$0.00 yearly</MetadataListItem>
               </MetadataList>
             ) : (
               <>

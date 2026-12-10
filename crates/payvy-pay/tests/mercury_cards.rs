@@ -26,7 +26,7 @@ async fn create(State(cards): State<Cards>, Json(input): Json<Value>) -> Json<Va
     assert_eq!(input["userId"], json!(HOLDER));
     assert_eq!(
         input["spendLimit"],
-        json!({"amountCents":0,"interval":"daily"})
+        json!({"amountCents":0,"interval":"yearly"})
     );
     if input["kind"] == "debit" {
         assert_eq!(input["accountId"], json!(ACCOUNT));
@@ -122,13 +122,13 @@ async fn both_card_kinds_use_absolute_controls_and_only_card_limits_govern_purch
             initial.limit,
             SpendLimit {
                 amount_cents: 0,
-                interval: Interval::Daily
+                interval: Interval::Yearly
             }
         );
         let id = &initial.card.id;
         let limit = SpendLimit {
             amount_cents: 22_995,
-            interval: Interval::Daily,
+            interval: Interval::Yearly,
         };
         assert_eq!(client.set_card_limit(id, limit).await.unwrap().limit, limit);
         assert_eq!(client.get_card(id).await.unwrap().limit, limit);

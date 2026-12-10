@@ -142,12 +142,21 @@ pub async fn bill_attempt(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Option<Atte
         WHERE b.id=$1 AND k.funding='per_bill' AND f.created_at>=b.released_at ORDER BY f.seq DESC LIMIT 1")
         .bind(bill).fetch_optional(&mut **tx).await?)
 }
-pub async fn set_mode(tx: &mut Tx, card: Uuid, mode: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE vendor_cards SET funding=$2 WHERE id=$1")
-        .bind(card)
-        .bind(mode)
-        .execute(&mut **tx)
-        .await?;
+pub async fn set_mode(
+    tx: &mut Tx,
+    card: Uuid,
+    mode: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE vendor_cards SET funding=$2,
+            per_bill_since=CASE WHEN $2='per_bill' THEN $3 ELSE NULL END WHERE id=$1",
+    )
+    .bind(card)
+    .bind(mode)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -222,14 +231,15 @@ pub async fn next_boundaries(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Vec<(DateTime<Utc>, Uuid)>> {
     Ok(sqlx::query_as(
-        "SELECT min(c.charged_at) + interval '24 hours',k.id FROM card_charges c
+        "SELECT min(c.charged_at) + make_interval(days => $2),k.id FROM card_charges c
         JOIN vendor_cards history ON history.id=c.vendor_card_id
         JOIN vendor_cards k ON k.connection_id=history.connection_id AND k.card_id=history.card_id
         WHERE k.status='active' AND k.funding='per_bill' AND c.status<>'reversed'
-        AND c.charged_at > $1::timestamptz - interval '24 hours' AND c.charged_at <= $1
+        AND c.charged_at > $1::timestamptz - make_interval(days => $2) AND c.charged_at <= $1
         GROUP BY k.id ORDER BY min(c.charged_at),k.id",
     )
     .bind(now)
+    .bind(payvy_domain::cards::FUNDING_WINDOW_DAYS as i32)
     .fetch_all(&mut **tx)
     .await?)
 }

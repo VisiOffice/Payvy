@@ -119,7 +119,7 @@ pub async fn issue(cx: &mut Cx<'_>, input: Issue) -> Result<Value, CommandError>
             None
         };
         return Ok(
-            json!({"nickname":nickname,"replaces_last_four":replaces,"holder":holder,"kind":input.kind,"account_id":input.account_id,"site_ids":input.site_ids,"po_ids":input.po_ids,"limit_cents":0,"interval":"daily"}),
+            json!({"nickname":nickname,"replaces_last_four":replaces,"holder":holder,"kind":input.kind,"account_id":input.account_id,"site_ids":input.site_ids,"po_ids":input.po_ids,"limit_cents":0,"interval":"yearly"}),
         );
     }
     store::cards::start_issue(
@@ -223,11 +223,11 @@ async fn finish(
     controlled: ControlledCard,
 ) -> Result<Value, CommandError> {
     if controlled.limit.amount_cents != 0
-        || controlled.limit.interval != Interval::Daily
+        || controlled.limit.interval != Interval::Yearly
         || controlled.card.status != "active"
     {
         return Err(CommandError::Conflict(
-            "The issued card must be active with a zero daily limit in Mercury".into(),
+            "The issued card must be active with a zero yearly limit in Mercury".into(),
         ));
     }
     let linked = link_known(
@@ -251,9 +251,9 @@ async fn finish(
         state: "applied".into(),
         created_at: cx.now,
     };
-    store::cards::funding::record(&mut cx.tx, cx.org, &initial, "daily", &cx.actor.name).await?;
+    store::cards::funding::record(&mut cx.tx, cx.org, &initial, "yearly", &cx.actor.name).await?;
     store::cards::finish_issue(&mut cx.tx, id, Some(card_id)).await?;
-    cx.emit("card.issued",vendor.id,json!({"attempt_id":id,"vendor_card_id":card_id,"last_four":controlled.card.last_four,"limit_cents":0,"interval":"daily"})).await?;
+    cx.emit("card.issued",vendor.id,json!({"attempt_id":id,"vendor_card_id":card_id,"last_four":controlled.card.last_four,"limit_cents":0,"interval":"yearly"})).await?;
     Ok(
         json!({"attempt_id":id,"state":"applied","card":linked["card"],"next":"Give the vendor the card details from the Mercury app."}),
     )
