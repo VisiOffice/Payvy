@@ -187,6 +187,7 @@ test('uncovered bill shows amount on Purchase orders tab, Details line switches 
     const vendorTabs: [string, RegExp][] = [
       ['overview', /^Overview$/],
       ['payment', /^Payment/],
+      ['documents', /^Documents/],
       ['po', /^Purchase orders$/],
       ['workflow', /^Workflow/],
     ];

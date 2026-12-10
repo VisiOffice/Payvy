@@ -46,10 +46,10 @@ export function VendorCredits({ vendor, bills, onChanged }: {
   return <section id="credits" aria-label="Credits"><VStack gap={3}>
     <HStack hAlign="between" vAlign="center">
       <Heading level={2}>Credits</Heading>
-      {can('credit.create') && <Button label="Record credit" size="sm" onClick={() => setRecord(true)} />}
+      {can('credit.create') && <Button label="Record credit" variant="secondary" size="sm" onClick={() => setRecord(true)} />}
     </HStack>
     {error && <Banner status="error" title={error} />}
-    {credits?.length === 0 && <Text type="supporting">No credits recorded.</Text>}
+    {credits?.length === 0 && <Card><Text type="supporting">No credits recorded.</Text></Card>}
     {credits?.map(c => <Card key={c.id}><VStack gap={2}>
       <HStack hAlign="between" vAlign="center">
         <Text weight="semibold">{c.credit_number} · {date(c.credit_date)}</Text>

@@ -1,6 +1,6 @@
 import { Allowed, useCan } from '../permissions';
-// One vendor: Overview (bills, payments and account numbers), Payment (paid to, card on
-// file, auto-pay limit), Purchase orders (when enabled), and Workflow.
+// One vendor: Overview (summary, activity, credits and details), Payment, Documents,
+// Purchase orders (when enabled), Sites, Contacts, Rules, and Workflow.
 import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Button } from '@astryxdesign/core/Button';
@@ -8,6 +8,7 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { BreadcrumbItem, Breadcrumbs } from '@astryxdesign/core/Breadcrumbs';
 import { Card } from '@astryxdesign/core/Card';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
@@ -33,12 +34,12 @@ import { VendorCardOnFile, type CardCharge, type CardOnFile } from './VendorCard
 import { VendorRemittance } from './VendorRemittance';
 import { VendorCredits } from '../credits/VendorCredits';
 import { VendorContacts } from './VendorContacts';
-import { VendorDocuments } from './VendorDocuments';
+import { maskTin, VendorDocuments } from './VendorDocuments';
 import { OpenDisputes } from '../bills/OpenDisputes';
 import type { Listed } from '../bills/BillsTable';
 import { VendorActivity } from '../bills/VendorActivity';
 import { METHOD } from '../inbox/types';
-import { date } from '../money';
+import { date, money, moneyIn } from '../money';
 import { describeStep, type Current } from '../workflow';
 import { Builder, loadPeople } from '../workflows/Builder';
 import type { PersonOption } from '../workflows/StepEditor';
@@ -58,7 +59,7 @@ import {
 
 import { VendorSites } from './Sites';
 import { ChangeNoticeCheckbox } from '../inbox/ChangeNotice';
-type VendorTab = 'contacts' | 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
+type VendorTab = 'contacts' | 'documents' | 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
@@ -172,8 +173,7 @@ function CompanyVendorPage() {
   const [error, setError] = useState<string | null>(null);
   const [editingWorkflow, setEditingWorkflow] = useState(hash === '#workflow');
   const [editing, setEditing] = useState(false);
-  const [accountNumber, setAccountNumber] = useState('');
-  const [location, setLocation] = useState('');
+  const [addingAccount, setAddingAccount] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [decliningPayee, setDecliningPayee] = useState<VendorDetail['payees'][number] | null>(null);
@@ -215,25 +215,33 @@ function CompanyVendorPage() {
 
   const rawTab = params.get('tab');
   const tab: VendorTab =
-    rawTab === 'contacts' && can('vendor.contacts') ? 'contacts' : rawTab === 'sites' ? 'sites' : rawTab === 'payment'
-      ? 'payment'
-      : rawTab === 'purchase-orders' && poEnabled
-        ? 'purchase-orders'
-        : rawTab === 'rules'
-          ? 'rules'
-          : rawTab === 'workflow'
-            ? 'workflow'
-            : rawTab === 'overview'
-              ? 'overview'
-              : hash === '#workflow'
-                ? 'workflow'
-                : hash === '#auto-pay'
-                  ? 'payment'
-                  : hash === '#rules'
-                    ? 'rules'
-                    : hash === '#purchase-orders' && poEnabled
-                      ? 'purchase-orders'
-                      : 'overview';
+    rawTab === 'contacts' && can('vendor.contacts')
+      ? 'contacts'
+      : rawTab === 'documents'
+        ? 'documents'
+        : rawTab === 'sites'
+          ? 'sites'
+          : rawTab === 'payment'
+            ? 'payment'
+            : rawTab === 'purchase-orders' && poEnabled
+              ? 'purchase-orders'
+              : rawTab === 'rules'
+                ? 'rules'
+                : rawTab === 'workflow'
+                  ? 'workflow'
+                  : rawTab === 'overview'
+                    ? 'overview'
+                    : hash === '#workflow'
+                      ? 'workflow'
+                      : hash === '#auto-pay'
+                        ? 'payment'
+                        : hash === '#documents'
+                          ? 'documents'
+                          : hash === '#rules'
+                            ? 'rules'
+                            : hash === '#purchase-orders' && poEnabled
+                              ? 'purchase-orders'
+                              : 'overview';
 
   function selectTab(next: string) {
     const url = next === 'overview' ? `/vendors/${id}` : `/vendors/${id}?tab=${next}`;
@@ -279,6 +287,110 @@ function CompanyVendorPage() {
   const paymentAttention = proposed.length + (stalePayee ? 1 : 0);
   const workflowAttention = detail.workflow.proposals.length;
 
+  const docs = detail.documents ?? [];
+  const docRequests = detail.document_requests ?? [];
+  const pendingDocs = docs.filter((d) => (d.status ?? 'submitted') === 'submitted');
+  const acceptedDocs = docs.filter((d) => d.status === 'accepted');
+  const expiredDocs = acceptedDocs.filter((d) => d.expiry_state === 'expired');
+  const openDocRequests = docRequests.filter((r) => r.status === 'open');
+  const overdueDocRequests = openDocRequests.filter((r) => r.overdue);
+  const documentsAttention = pendingDocs.length + expiredDocs.length + overdueDocRequests.length;
+
+  const openBills = (bills ?? []).filter((b) => b.bill.state === 'open');
+  const openTotals = new Map<string, number>();
+  for (const b of openBills) {
+    const cur = (b.bill.currency ?? 'USD').toUpperCase();
+    openTotals.set(cur, (openTotals.get(cur) ?? 0) + b.payable_cents);
+  }
+  const openTotalText =
+    bills === null
+      ? '—'
+      : openTotals.size === 0
+        ? money(0)
+        : [...openTotals.entries()].map(([cur, amt]) => moneyIn(amt, cur)).join(' · ');
+  const openBillsSub =
+    bills === null
+      ? 'Loading…'
+      : openBills.length === 0
+        ? 'No open bills'
+        : `${openBills.length} ${openBills.length === 1 ? 'bill' : 'bills'} open`;
+
+  const linkedBanks = severalBanks ? banks.filter((b) => b.payee) : [];
+  const hasBankPayee = severalBanks ? linkedBanks.length > 0 : Boolean(active);
+  const cards = detail.cards ?? [];
+  const hasCard = cards.length > 0;
+  const paymentSummary = hasBankPayee
+    ? {
+        headline: 'Ready',
+        sub: severalBanks
+          ? `${linkedBanks.length} ${linkedBanks.length === 1 ? 'bank' : 'banks'}${hasCard ? ` · ${cards.length} ${cards.length === 1 ? 'card' : 'cards'}` : ''}`
+          : `${METHOD[active!.method] ?? active!.method} · ${active!.destination}${hasCard ? ` · Card ••${cards[0]!.last_four}` : ''}`,
+        action: 'Payment settings',
+      }
+    : hasCard
+      ? {
+          headline: 'Card on file',
+          sub: cards.length === 1 ? `Card ••${cards[0]!.last_four}` : `${cards.length} cards on file`,
+          action: 'Payment settings',
+        }
+      : proposed.length > 0
+        ? {
+            headline: 'Pending review',
+            sub: `${proposed.length} proposed ${proposed.length === 1 ? 'payee' : 'payees'}`,
+            action: 'Review payee',
+          }
+        : stalePayee
+          ? {
+              headline: 'Needs update',
+              sub: 'Payee belongs to a previous bank',
+              action: 'Update payment',
+            }
+          : {
+              headline: 'Not set up',
+              sub: 'No bank payee or card on file',
+              action: 'Set up payment',
+            };
+
+  const docsSummary = documentsAttention > 0
+    ? {
+        headline: 'Needs attention',
+        sub: [
+          pendingDocs.length > 0 ? `${pendingDocs.length} awaiting review` : null,
+          expiredDocs.length > 0 ? `${expiredDocs.length} expired` : null,
+          overdueDocRequests.length > 0 ? `${overdueDocRequests.length} overdue` : null,
+        ].filter(Boolean).join(' · '),
+        action: 'Review documents',
+      }
+    : detail.tax_id || acceptedDocs.length > 0
+      ? {
+          headline: 'On file',
+          sub: [
+            detail.tax_id ? maskTin(detail.tax_id) : null,
+            acceptedDocs.length > 0 ? `${acceptedDocs.length} ${acceptedDocs.length === 1 ? 'document' : 'documents'}` : null,
+          ].filter(Boolean).join(' · '),
+          action: 'View documents',
+        }
+      : openDocRequests.length > 0
+        ? {
+            headline: 'Requested',
+            sub: `${openDocRequests.length} open ${openDocRequests.length === 1 ? 'request' : 'requests'}`,
+            action: 'View requests',
+          }
+        : {
+            headline: 'None on file',
+            sub: 'No W-9, documents, or taxpayer ID',
+            action: 'Add documents',
+          };
+
+  const ownerLabel = vendor.owner_actor
+    ? (people.find((p) => p.value === vendor.owner_actor)?.label ?? vendor.owner_actor)
+    : null;
+  const headerMeta = [
+    vendor.email,
+    ownerLabel ? `Owner: ${ownerLabel}` : null,
+    vendor.terms_days == null ? 'No payment terms' : `Net ${vendor.terms_days}`,
+  ].filter(Boolean).join(' · ');
+
   return (
     <Page
       title={vendor.name}
@@ -294,15 +406,7 @@ function CompanyVendorPage() {
           <BreadcrumbItem isCurrent>{vendor.name}</BreadcrumbItem>
         </Breadcrumbs>
       }
-      description={
-        <>
-          {vendor.email ? `${vendor.email} · ` : ''}
-          {vendor.owner_actor ? `Owner: ${people.find(p => p.value === vendor.owner_actor)?.label ?? vendor.owner_actor} · ` : ''}
-          {vendor.terms_days == null
-            ? 'No payment terms: a bill is due when its invoice says'
-            : `Net ${vendor.terms_days}: a bill is due ${vendor.terms_days} days after its invoice date`}
-        </>
-      }
+      description={headerMeta}
     >
       {stalePayee && (
         <Banner
@@ -320,6 +424,12 @@ function CompanyVendorPage() {
           panelId="vendor-payment"
           endContent={paymentAttention > 0 ? <Badge label={String(paymentAttention)} variant="warning" /> : undefined}
         />
+        <Tab
+          value="documents"
+          label="Documents"
+          panelId="vendor-documents"
+          endContent={documentsAttention > 0 ? <Badge label={String(documentsAttention)} variant="warning" /> : undefined}
+        />
         {poEnabled && <Tab value="purchase-orders" label="Purchase orders" panelId="vendor-purchase-orders" />}
         <Tab value="sites" label="Sites" panelId="vendor-sites" />
         {can('vendor.contacts') && <Tab value="contacts" label="Contacts" panelId="vendor-contacts" />}
@@ -335,95 +445,148 @@ function CompanyVendorPage() {
       {tab === 'overview' && (
         <div role="tabpanel" id="vendor-overview">
           <VStack gap={6}>
-            <VStack gap={3}>
-              <Heading level={2}>Bills and payments</Heading>
-              <VendorActivity vendorId={id} bills={bills} onReloadBills={async () => {
-                const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
-                setBills(r.result.bills);
-              }} />
-            </VStack>
-
-            <Allowed command="credit.list"><VendorCredits key={vendor.id} vendor={vendor} bills={bills}
-              onChanged={() => { run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 })
-                .then(r => setBills(r.result.bills)).catch(e => setError(e.message)); }} /></Allowed>
-            <OpenDisputes vendorId={id} bills={bills} />
-
-            <div style={{ maxWidth: 560 }}>
-              <CustomDetailsCard
-                entity="vendor"
-                fields={detail.custom_fields ?? []}
-                defs={customDefs}
-                canEdit={can('vendor.update')}
-                onSave={async (custom) => {
-                  await run('vendor.update', { vendor_id: vendor.id, custom });
-                  toast({ body: 'Details saved' });
-                  await loadVendor();
-                }}
-              />
+            <div className="payvy-vendor-strip">
+              <div>
+                <span className="payvy-stat-label">Open bills</span>
+                <div className="payvy-vendor-strip-value">
+                  <strong>{openTotalText}</strong>
+                </div>
+                <span className="payvy-vendor-strip-sub">{openBillsSub}</span>
+              </div>
+              <div>
+                <span className="payvy-stat-label">Payment</span>
+                <div className="payvy-vendor-strip-value">
+                  <strong>{paymentSummary.headline}</strong>
+                </div>
+                <span className="payvy-vendor-strip-sub">{paymentSummary.sub}</span>
+                <button type="button" className="payvy-vendor-strip-link" onClick={() => selectTab('payment')}>
+                  {paymentSummary.action}
+                </button>
+              </div>
+              <div>
+                <span className="payvy-stat-label">Documents &amp; tax ID</span>
+                <div className="payvy-vendor-strip-value">
+                  <strong>{docsSummary.headline}</strong>
+                </div>
+                <span className="payvy-vendor-strip-sub">{docsSummary.sub}</span>
+                <button type="button" className="payvy-vendor-strip-link" onClick={() => selectTab('documents')}>
+                  {docsSummary.action}
+                </button>
+              </div>
             </div>
 
-            <VStack gap={3} maxWidth={560}>
-              <Heading level={2}>Account numbers</Heading>
-              <Card>
+            <div className="payvy-vendor-overview">
+              <VStack gap={6}>
                 <VStack gap={3}>
-                  {detail.accounts.length === 0 ? (
-                    <Text type="supporting">None yet. Invoices that print one help match bills to this vendor.</Text>
-                  ) : (
-                    <MetadataList>
-                      {detail.accounts.map((a) => (
-                        <MetadataListItem key={a.id} label={a.account_number}>
-                          <HStack gap={2} vAlign="center" hAlign="between">
-                            <Text>{a.location ?? '—'}</Text>
-                            <Allowed command="vendor.remove_account"><Button
-                              label="Remove"
-                              aria-label={`Remove account number ${a.account_number}`}
-                              variant="ghost"
-                              size="sm"
-                              isDisabled={accountBusy}
-                              clickAction={() =>
-                                changeAccounts(() => run('vendor.remove_account', { vendor_id: vendor.id, account_id: a.id }))
-                              }
-                            /></Allowed>
-                          </HStack>
-                        </MetadataListItem>
-                      ))}
-                    </MetadataList>
-                  )}
-                  <HStack gap={2} wrap="wrap" vAlign="end">
-                    <TextInput label="Account number" value={accountNumber} onChange={setAccountNumber} isDisabled={accountBusy} />
-                    <TextInput label="Location" value={location} onChange={setLocation} placeholder="Optional, e.g. a job site" isDisabled={accountBusy} />
-                    <Allowed command="vendor.add_account"><Button
-                      label="Add"
-                      variant="secondary"
-                      isDisabled={accountBusy || !accountNumber.trim()}
-                      clickAction={() =>
-                        changeAccounts(async () => {
-                          await run('vendor.add_account', {
-                            vendor_id: vendor.id,
-                            account_number: accountNumber.trim(),
-                            ...(location.trim() ? { location: location.trim() } : {}),
-                          });
-                          setAccountNumber('');
-                          setLocation('');
-                        })
-                      }
-                    /></Allowed>
-                  </HStack>
-                  {accountError && <Banner status="error" title={accountError} />}
+                  <Heading level={2}>Bills and payments</Heading>
+                  <VendorActivity vendorId={id} bills={bills} onReloadBills={async () => {
+                    const r = await run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 });
+                    setBills(r.result.bills);
+                  }} />
                 </VStack>
-              </Card>
-            </VStack>
-            <VendorDocuments
-              vendorId={vendor.id}
-              vendorName={vendor.name}
-              documents={detail.documents ?? []}
-              documentRequests={detail.document_requests ?? []}
-              taxId={detail.tax_id ?? null}
-              people={people}
-              onChanged={loadVendor}
-            />
-            <VendorRequests requests={detail.requests ?? []} />
+
+                <Allowed command="credit.list"><VendorCredits key={vendor.id} vendor={vendor} bills={bills}
+                  onChanged={() => { run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 })
+                    .then(r => setBills(r.result.bills)).catch(e => setError(e.message)); }} /></Allowed>
+                <OpenDisputes vendorId={id} bills={bills} />
+              </VStack>
+
+              <VStack gap={5}>
+                <VStack gap={3}>
+                  <Heading level={2}>Details</Heading>
+                  <Card>
+                    <MetadataList>
+                      <MetadataListItem label="Terms">
+                        {vendor.terms_days == null
+                          ? 'Invoice due date'
+                          : `Net ${vendor.terms_days}`}
+                      </MetadataListItem>
+                      <MetadataListItem label="Billing email">{vendor.email ?? '—'}</MetadataListItem>
+                      {ownerLabel && <MetadataListItem label="Owner">{ownerLabel}</MetadataListItem>}
+                      <MetadataListItem label="Taxpayer ID">
+                        {detail.tax_id ? maskTin(detail.tax_id) : 'Not on file'}
+                      </MetadataListItem>
+                    </MetadataList>
+                  </Card>
+                </VStack>
+
+                <VStack gap={3}>
+                  <HStack gap={2} hAlign="between" vAlign="center">
+                    <Heading level={2}>Account numbers</Heading>
+                    <Allowed command="vendor.add_account">
+                      <Button
+                        label="Add"
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={accountBusy}
+                        onClick={() => setAddingAccount(true)}
+                      />
+                    </Allowed>
+                  </HStack>
+                  <Card>
+                    <VStack gap={3}>
+                      {detail.accounts.length === 0 ? (
+                        <Text type="supporting">None yet. Invoices that print one help match bills to this vendor.</Text>
+                      ) : (
+                        <div className="payvy-row-list">
+                          {detail.accounts.map((a) => (
+                            <HStack key={a.id} gap={2} vAlign="center" hAlign="between">
+                              <VStack gap={0}>
+                                <Text weight="semibold">{a.account_number}</Text>
+                                {a.location && <Text type="supporting">{a.location}</Text>}
+                              </VStack>
+                              <Allowed command="vendor.remove_account">
+                                <Button
+                                  label="Remove"
+                                  aria-label={`Remove account number ${a.account_number}`}
+                                  variant="ghost"
+                                  size="sm"
+                                  isDisabled={accountBusy}
+                                  clickAction={() =>
+                                    changeAccounts(() => run('vendor.remove_account', { vendor_id: vendor.id, account_id: a.id }))
+                                  }
+                                />
+                              </Allowed>
+                            </HStack>
+                          ))}
+                        </div>
+                      )}
+                      {accountError && <Banner status="error" title={accountError} />}
+                    </VStack>
+                  </Card>
+                </VStack>
+
+                <CustomDetailsCard
+                  entity="vendor"
+                  title="Custom fields"
+                  fields={detail.custom_fields ?? []}
+                  defs={customDefs}
+                  canEdit={can('vendor.update')}
+                  onSave={async (custom) => {
+                    await run('vendor.update', { vendor_id: vendor.id, custom });
+                    toast({ body: 'Details saved' });
+                    await loadVendor();
+                  }}
+                />
+
+                <VendorRequests requests={detail.requests ?? []} />
+              </VStack>
+            </div>
           </VStack>
+        </div>
+      )}
+
+      {tab === 'documents' && (
+        <div role="tabpanel" id="vendor-documents">
+          <VendorDocuments
+            vendorId={vendor.id}
+            vendorName={vendor.name}
+            documents={detail.documents ?? []}
+            documentRequests={detail.document_requests ?? []}
+            taxId={detail.tax_id ?? null}
+            people={people}
+            onChanged={loadVendor}
+          />
         </div>
       )}
 
@@ -650,7 +813,93 @@ function CompanyVendorPage() {
           }}
         />
       )}
+
+      {addingAccount && (
+        <AddAccountDialog
+          vendorId={vendor.id}
+          vendorName={vendor.name}
+          onClose={() => setAddingAccount(false)}
+          onAdded={async () => {
+            setAddingAccount(false);
+            await loadVendor();
+          }}
+        />
+      )}
     </Page>
+  );
+}
+
+function AddAccountDialog({
+  vendorId,
+  vendorName,
+  onClose,
+  onAdded,
+}: {
+  vendorId: string;
+  vendorName: string;
+  onClose: () => void;
+  onAdded: () => Promise<void>;
+}) {
+  const [accountNumber, setAccountNumber] = useState('');
+  const [location, setLocation] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit() {
+    setBusy(true);
+    setError(null);
+    try {
+      await run('vendor.add_account', {
+        vendor_id: vendorId,
+        account_number: accountNumber.trim(),
+        ...(location.trim() ? { location: location.trim() } : {}),
+      });
+      await onAdded();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  }
+
+  const close = () => {
+    if (!busy) onClose();
+  };
+
+  return (
+    <Dialog isOpen onOpenChange={(o) => !o && close()} width={420} purpose="form">
+      <DialogHeader
+        title="Add account number"
+        subtitle={`Invoices that print this number help match bills to ${vendorName}.`}
+        onOpenChange={(o) => !o && close()}
+      />
+      <VStack gap={4} padding={4}>
+        <TextInput
+          label="Account number"
+          isRequired
+          value={accountNumber}
+          onChange={setAccountNumber}
+          isDisabled={busy}
+        />
+        <TextInput
+          label="Location"
+          isOptional
+          value={location}
+          onChange={setLocation}
+          placeholder="e.g. Job site or branch"
+          isDisabled={busy}
+        />
+        {error && <Banner status="error" title={error} />}
+        <HStack gap={2} hAlign="end">
+          <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={close} />
+          <Button
+            label="Add"
+            variant="primary"
+            isDisabled={busy || !accountNumber.trim()}
+            clickAction={submit}
+          />
+        </HStack>
+      </VStack>
+    </Dialog>
   );
 }
 
@@ -658,13 +907,19 @@ function CompanyVendorPage() {
 function VendorRequests({ requests }: { requests: RequestSummary[] }) {
   if (!requests.length) return null;
   return (
-    <VStack gap={3} maxWidth={560}>
+    <VStack gap={3}>
       <Heading level={2}>Requests</Heading>
-      <Card><VStack gap={2}>{requests.map(r => <HStack key={r.id} gap={2} vAlign="center">
-        <Link href={`/requests/${r.id}`}>{r.workflow.name}</Link>
-        <Badge label={LIFECYCLE[r.lifecycle].label} variant={LIFECYCLE[r.lifecycle].variant} />
-        <Text type="supporting">{date(r.created_at)}</Text>
-      </HStack>)}</VStack></Card>
+      <Card>
+        <div className="payvy-row-list">
+          {requests.map((r) => (
+            <HStack key={r.id} gap={2} vAlign="center" wrap="wrap">
+              <Link href={`/requests/${r.id}`}>{r.workflow.name}</Link>
+              <Badge label={LIFECYCLE[r.lifecycle].label} variant={LIFECYCLE[r.lifecycle].variant} />
+              <Text type="supporting">{date(r.created_at)}</Text>
+            </HStack>
+          ))}
+        </div>
+      </Card>
     </VStack>
   );
 }
