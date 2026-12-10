@@ -64,7 +64,7 @@ impl Fake {
     ) -> bool {
         let mut b = self.0.lock().unwrap();
         let configured = b.issued.iter().find(|c| c["id"] == card).unwrap();
-        assert_eq!(configured["spendLimit"]["interval"], "daily");
+        assert_eq!(configured["spendLimit"]["interval"], "yearly");
         let limit = configured["spendLimit"]["amountCents"].as_i64().unwrap();
         let mut used = 0;
         for t in &b.transactions {
@@ -76,7 +76,7 @@ impl Fake {
                 .unwrap()
                 .parse::<chrono::DateTime<chrono::Utc>>()
                 .unwrap();
-            if time <= at && at - time < chrono::Duration::hours(24) {
+            if time <= at && at - time < chrono::Duration::days(365) {
                 used += (-100.0 * t["amount"].as_f64().unwrap()).round().max(0.0) as i64;
             }
         }
@@ -153,7 +153,7 @@ async fn issue_card(State(f): State<Fake>, h: HeaderMap, Json(mut input): Json<V
     assert!(authed(&h));
     assert_eq!(
         input["spendLimit"],
-        json!({"amountCents":0,"interval":"daily"})
+        json!({"amountCents":0,"interval":"yearly"})
     );
     let mut bank = f.0.lock().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -731,6 +731,9 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
             .await
             .is_err()
     );
+    // An attempt from before the yearly deploy may carry a zero daily
+    // limit; recovery accepts it and the next sync converts it.
+    bank.0.lock().unwrap().issued[0]["spendLimit"] = json!({"amountCents":0,"interval":"daily"});
     let picked = bank.0.lock().unwrap().issued[0]["id"].clone();
     let attempt = result["result"]["attempt_id"].clone();
     let recover = json!({"vendor_id":vendor_id,"card_id":picked,"issue_attempt_id":attempt});
@@ -791,10 +794,16 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     sync(&db).await;
     assert_eq!(limit() - 3000, 7000);
     assert!(!bank.authorize("inside", &card, 10000, *db.clock.lock().unwrap()));
+    // A day later, and a month later, the stray still counts against the
+    // yearly limit: the bank limit stays put and the room stays $70.
     db.advance(1);
     sync(&db).await;
-    assert_eq!(limit(), 7000);
+    assert_eq!(limit(), 10000);
     assert!(!bank.authorize("outside", &card, 10000, *db.clock.lock().unwrap()));
+    db.advance(30);
+    sync(&db).await;
+    assert_eq!(limit(), 10000);
+    assert!(!bank.authorize("month-later", &card, 7001, *db.clock.lock().unwrap()));
     let charge = commit(
         &db.state,
         &admin,
@@ -812,12 +821,14 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     )
     .await
     .unwrap();
-    assert_eq!(limit(), 10000);
+    // Dismissing the stray offsets it in the yearly limit at once: the
+    // bank limit rises by its amount, and the chargeable room is $100.
+    assert_eq!(limit(), 13000);
     let more = bill(&db, &another, "SECOND", 2500, "2027-01-20").await;
     bank.0.lock().unwrap().lose_update_response = true;
     let unclear = release(&db, &more).await;
     assert_eq!(unclear["card_plan"]["state"], "unknown");
-    assert_eq!(limit(), 12500);
+    assert_eq!(limit(), 15500);
     bank.0.lock().unwrap().lose_update_response = false;
     let before = bank.0.lock().unwrap().limit_writes;
     // Another sender owns this checkpoint. Sync can record observations but
@@ -844,7 +855,7 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
     bank.charge("right", &card, -100.0, "sent", "2027-01-20");
     sync(&db).await;
     assert_eq!(get_bill(&db, &waiting).await["bill"]["state"], "paid");
-    assert_eq!(limit(), 12500);
+    assert_eq!(limit(), 15500);
     bank.0.lock().unwrap().issued[1]["spendLimit"]["amountCents"] = json!(50000);
     let drift = commit(
         &db.state,
@@ -860,7 +871,7 @@ async fn issue_checkpoint_recovery_and_existing_card_default() {
             .unwrap()
             .contains(&json!("card.limit_drift"))
     );
-    assert_eq!(limit(), 12500);
+    assert_eq!(limit(), 15500);
     confirm(
         &db.state,
         &admin,
@@ -1083,7 +1094,7 @@ async fn changing_funding_mode_confirms_removing_controls_and_lapse_allows_lower
     );
     assert_eq!(
         plan["result"]["after"],
-        json!({"amountCents":10000,"interval":"daily"})
+        json!({"amountCents":10000,"interval":"yearly"})
     );
     assert_eq!(bank.0.lock().unwrap().limit_writes, 0);
     commit(
@@ -1136,6 +1147,107 @@ async fn changing_funding_mode_confirms_removing_controls_and_lapse_allows_lower
 }
 
 #[tokio::test]
+async fn prior_spend_on_a_used_card_does_not_eat_a_release() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, card) = managed_vendor(&db, "manual").await;
+    let admin = person("robert");
+    // The card was used at the bank before it followed bills.
+    confirm(
+        &db.state,
+        &admin,
+        "vendor.card_set_funding",
+        json!({"vendor_card_id":card["id"],"funding":"open"}),
+    )
+    .await
+    .unwrap();
+    bank.0.lock().unwrap().issued[0]["spendLimit"] =
+        json!({"amountCents":100000,"interval":"yearly"});
+    let mercury_card = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(bank.authorize("prior", &mercury_card, 50000, *db.clock.lock().unwrap()));
+    sync(&db).await;
+    db.advance(1);
+    commit(
+        &db.state,
+        &admin,
+        "vendor.card_set_funding",
+        json!({"vendor_card_id":card["id"],"funding":"per_bill"}),
+    )
+    .await
+    .unwrap();
+    let id = bill(&db, &vendor, "AFTER-PRIOR", 10000, "2027-01-20").await;
+    release(&db, &id).await;
+    // The bank counts the $500 prior charge, so the limit carries it as
+    // an offset and the released $100 is still fully chargeable.
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"],
+        json!({"amountCents":60000,"interval":"yearly"})
+    );
+    assert!(bank.authorize(
+        "invoice-charge",
+        &mercury_card,
+        10000,
+        *db.clock.lock().unwrap()
+    ));
+    assert!(!bank.authorize("extra", &mercury_card, 1, *db.clock.lock().unwrap()));
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &id).await["bill"]["state"], "paid");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_daily_limit_left_at_the_bank_is_repaired_to_yearly_on_sync() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, card) = managed_vendor(&db, "manual").await;
+    let id = bill(&db, &vendor, "DRIFT-INTERVAL", 10000, "2027-01-20").await;
+    release(&db, &id).await;
+    // Someone set the same amount back to a daily window at the bank.
+    bank.0.lock().unwrap().issued[0]["spendLimit"] =
+        json!({"amountCents":10000,"interval":"daily"});
+    let synced = sync(&db).await;
+    assert_eq!(synced["cards"], 1);
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"],
+        json!({"amountCents":10000,"interval":"yearly"})
+    );
+    let shown = commit(
+        &db.state,
+        &person("robert"),
+        "vendor.get",
+        json!({"vendor_id":vendor}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown["result"]["cards"][0]["last_limit_cents"], 10000);
+    // The planned daily-to-yearly move at the expected amount is a
+    // conversion, not drift: no "bank limit differed" for it.
+    assert!(
+        shown["result"]["cards"][0]["last_drift"].is_null(),
+        "{shown}"
+    );
+    let events = commit(
+        &db.state,
+        &person("robert"),
+        "event.list",
+        json!({"entity_id": card["id"], "kinds": ["card.limit_converted", "card.limit_drift"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["card.limit_converted"]
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release() {
     let Some((db, bank)) = db().await else { return };
     let (vendor, _) = managed_vendor(&db, "manual").await;
@@ -1145,10 +1257,10 @@ async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release()
         .as_str()
         .unwrap()
         .to_owned();
-    bank.charge("adjusted", &card, -100.0, "sent", "2027-01-19");
+    bank.charge("adjusted", &card, -100.0, "sent", "2027-01-21");
     sync(&db).await;
     assert_eq!(get_bill(&db, &bill_id).await["bill"]["state"], "paid");
-    bank.charge("adjusted", &card, -30.0, "sent", "2027-01-19");
+    bank.charge("adjusted", &card, -30.0, "sent", "2027-01-21");
     sync(&db).await;
     let corrected = get_bill(&db, &bill_id).await;
     assert_eq!(corrected["bill"]["state"], "open");
@@ -1157,11 +1269,20 @@ async fn a_corrected_bank_charge_keeps_its_unmatched_spend_against_the_release()
         bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
         10000
     );
+    // The corrected $30 is unresolved and still counts a day later, and
+    // a month later: the yearly limit stays at the release, so the room
+    // the vendor has is $70, not the $100 released.
     db.advance(1);
     sync(&db).await;
     assert_eq!(
         bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
-        7000
+        10000
+    );
+    db.advance(30);
+    sync(&db).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000
     );
     db.drop().await;
 }
@@ -1411,6 +1532,207 @@ async fn enabling_the_first_funded_card_serializes_with_an_in_flight_bill_change
     assert_eq!(
         converting.await.unwrap().unwrap()["result"]["funding"],
         "per_bill"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn history_only_charges_are_not_a_persons_to_decide_and_do_not_show_as_payments() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, _card) = managed_vendor(&db, "manual").await;
+    let admin = person("robert");
+    let mercury = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Before the day this issued card counts charges from, so the sync
+    // records it history-only for the yearly offset.
+    bank.charge("history-1", &mercury, -75.0, "sent", "2026-12-01");
+    sync(&db).await;
+    let mut tx = db
+        .state
+        .store
+        .begin(payvy_store::DEFAULT_ORG)
+        .await
+        .unwrap();
+    let charge_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM card_charges WHERE transaction_id = 'history-1' AND history_only",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+
+    // Not listed as waiting on a person, and not a vendor payment.
+    let listed = commit(
+        &db.state,
+        &admin,
+        "card.charges",
+        json!({"vendor_id": vendor}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        listed["result"]["charges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != charge_id.to_string())
+    );
+    let payments = commit(
+        &db.state,
+        &admin,
+        "vendor.payments",
+        json!({"vendor_id": vendor}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        payments["result"]["payments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != charge_id.to_string())
+    );
+
+    // Matching or dismissing it answers exactly as a missing charge does.
+    let bill_id = bill(&db, &vendor, "HISTORY-BILL", 7500, "2027-01-15").await;
+    let missing = uuid::Uuid::new_v4();
+    for (name, input) in [
+        (
+            "card.match_charge",
+            json!({"charge_id": charge_id, "bill_id": bill_id}),
+        ),
+        (
+            "card.dismiss_charge",
+            json!({"charge_id": charge_id, "reason": "not ours"}),
+        ),
+    ] {
+        let history_err = commit(&db.state, &admin, name, input.clone())
+            .await
+            .unwrap_err();
+        let mut missing_input = input.clone();
+        missing_input["charge_id"] = json!(missing);
+        let missing_err = commit(&db.state, &admin, name, missing_input)
+            .await
+            .unwrap_err();
+        assert_eq!(history_err.to_string(), missing_err.to_string(), "{name}");
+        assert!(
+            matches!(history_err, CommandError::NotFound(_)),
+            "{name}: {history_err}"
+        );
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_posted_refund_reduces_the_offset_in_the_yearly_limit() {
+    let Some((db, bank)) = db().await else { return };
+    let (vendor, _) = managed_vendor(&db, "manual").await;
+    let first = bill(&db, &vendor, "REFUND-FIRST", 10000, "2027-01-20").await;
+    release(&db, &first).await;
+    let mercury = bank.0.lock().unwrap().issued[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(bank.authorize("invoice-charge", &mercury, 10000, *db.clock.lock().unwrap()));
+    sync(&db).await;
+    assert_eq!(get_bill(&db, &first).await["bill"]["state"], "paid");
+    let second = bill(&db, &vendor, "REFUND-SECOND", 10000, "2027-01-20").await;
+    release(&db, &second).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"],
+        json!({"amountCents":20000,"interval":"yearly"})
+    );
+    db.advance(1);
+    bank.charge("refund-1", &mercury, 30.0, "sent", "2027-01-20");
+    sync(&db).await;
+    // The $30 posted refund is subtracted from the $100 offset.
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"],
+        json!({"amountCents":17000,"interval":"yearly"})
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn one_card_without_a_recorded_start_does_not_break_sync_or_the_vendor_page() {
+    let Some((db, bank)) = db().await else { return };
+    let admin = person("robert");
+    let (good_vendor, _good_card) = managed_vendor(&db, "manual").await;
+    let (bad_vendor, bad_card) = managed_vendor(&db, "manual").await;
+    let bad_id = bad_card["id"].as_str().unwrap().to_owned();
+    // The good card releases $100, so sync has a real limit to repair.
+    let bill_id = bill(&db, &good_vendor, "GOOD-1", 10000, "2027-01-20").await;
+    release(&db, &bill_id).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000
+    );
+    // Simulate a legacy card the 0087 CHECK would now refuse: drop the
+    // constraint in this test database only, then clear its start.
+    let org = admin.org_id;
+    let mut tx = db.state.store.begin(org).await.unwrap();
+    sqlx::query("ALTER TABLE vendor_cards DROP CONSTRAINT vendor_cards_per_bill_since_check")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE vendor_cards SET per_bill_since = NULL WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&bad_id).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Someone raised the good card's limit at the bank; sync must still
+    // repair it even though the bad card's limit cannot be worked out.
+    bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"] = json!(50000);
+    let synced = sync(&db).await;
+    assert_eq!(
+        bank.0.lock().unwrap().issued[0]["spendLimit"]["amountCents"],
+        10000,
+        "the good card's limit is repaired despite the broken card"
+    );
+    let skipped = synced["card_limit_skipped"].as_array().unwrap().clone();
+    assert_eq!(skipped.len(), 1, "{synced}");
+    assert_eq!(skipped[0]["vendor_card_id"], bad_id);
+    assert!(
+        skipped[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded"),
+        "{skipped:?}"
+    );
+    // The broken vendor's page still loads, with the reason on its card.
+    let shown = commit(
+        &db.state,
+        &admin,
+        "vendor.get",
+        json!({ "vendor_id": bad_vendor }),
+    )
+    .await
+    .unwrap();
+    let cards = shown["result"]["cards"].as_array().unwrap().clone();
+    assert_eq!(cards.len(), 1, "{shown}");
+    assert!(cards[0]["target"].is_null(), "{cards:?}");
+    assert!(
+        cards[0]["limit_error"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded"),
+        "{cards:?}"
+    );
+    // And the good vendor's page still shows its target.
+    let shown = commit(
+        &db.state,
+        &admin,
+        "vendor.get",
+        json!({ "vendor_id": good_vendor }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        shown["result"]["cards"][0]["target"]["chargeable_cents"],
+        10000
     );
     db.drop().await;
 }

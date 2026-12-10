@@ -1741,7 +1741,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor.card_set_funding",
-        summary: "Set this Mercury card to per-bill funding, applying its daily limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
+        summary: "Set this Mercury card to per-bill funding, applying its yearly limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Pay,
@@ -1765,7 +1765,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "card.reconcile",
-        summary: "Refresh Mercury charges and reconcile the daily spending limit of a per-bill card against outstanding releases and unresolved charges.",
+        summary: "Refresh Mercury charges and reconcile the yearly spending limit of a per-bill card against outstanding releases and unresolved charges.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Pay,
@@ -1773,7 +1773,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor.issue_card",
-        summary: "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+        summary: "Issue a reusable virtual Mercury card for this vendor at a zero yearly limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Pay,

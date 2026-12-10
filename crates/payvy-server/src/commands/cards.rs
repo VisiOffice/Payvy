@@ -61,6 +61,7 @@ async fn fetch_cards(cx: &Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, Comma
 pub(super) fn shown(k: &VendorCard) -> Value {
     json!({ "id": k.id, "last_four": k.last_four, "nickname": k.nickname, "kind": k.kind,
             "charges_from": k.charges_from, "general": k.general, "funding": k.funding,
+            "per_bill_since": k.per_bill_since,
             "linked_by": k.linked_by, "linked_at": k.linked_at })
 }
 
@@ -69,7 +70,17 @@ pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Va
     let pos = cards::card_pos(&mut cx.tx, k.id).await?;
     let mut v = shown(k);
     if k.funding == "per_bill" {
-        v["target"] = json!(limits::target(cx, k.id).await?);
+        // One card that cannot work out its limit must not fail the
+        // whole vendor (or card) read: show the reason on this card
+        // and leave its target out, and let the other cards show.
+        match limits::target(cx, k.id).await {
+            Ok(target) => v["target"] = json!(target),
+            Err(e) if e.to_string() == limits::MISSING_PER_BILL_SINCE => {
+                v["target"] = json!(null);
+                v["limit_error"] = json!(e.to_string());
+            }
+            Err(e) => return Err(e),
+        }
         v["last_limit_cents"] = json!(cards::funding::latest_applied(&mut cx.tx, k.id).await?);
         v["limit_state"] = json!(cards::funding::latest_state(&mut cx.tx, k.id).await?);
         v["limit_pending"] = json!(!cards::funding::pending(&mut cx.tx, k.id).await?.is_empty());
@@ -520,6 +531,11 @@ async fn link_known(
             charges_from,
             general: !scoped,
             funding,
+            per_bill_since: if funding == "per_bill" {
+                Some(cx.now)
+            } else {
+                None
+            },
             reason: reason.as_deref(),
             linked_by: &cx.actor.name,
             linked_at: cx.now,
@@ -805,7 +821,7 @@ pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> 
     refresh(cx, None).await
 }
 
-struct Feed {
+pub(super) struct Feed {
     connection: Uuid,
     links: BTreeSet<Uuid>,
     transactions: Vec<payvy_pay::CardTransaction>,
@@ -819,6 +835,7 @@ async fn fetch_feeds(
     cx: &mut Cx<'_>,
     only: Option<Uuid>,
     observe_limits: bool,
+    window_for: Option<Uuid>,
 ) -> Result<Vec<Feed>, CommandError> {
     let mut feeds = Vec::new();
     for c in store::live_paying_connections(&mut cx.tx).await? {
@@ -840,22 +857,62 @@ async fn fetch_feeds(
             versions: HashMap::new(),
             limits: HashMap::new(),
         };
-        if let Some(since) = links.iter().map(|k| k.charges_from).min() {
-            let start = cx.start_of_day(since)?;
-            let bank = bank::mercury(cx, &c, Capability::Cards)?;
-            let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
-            feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?;
-            // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
-            feed.transactions = bank
-                .card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
-                .await?;
-            for k in links
-                .iter()
-                .filter(|k| observe_limits && k.funding == "per_bill")
-            {
-                feed.limits
-                    .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
+        // A per-bill card's yearly limit offsets prior spend the bank
+        // still counts, so its feed reaches back to the start of the
+        // window even when charges_from is nearer. record_feed files
+        // that earlier spend as history only. The year is read only for
+        // per-bill cards, by card id: reading a year for the whole
+        // connection would let one card's history push the bank's
+        // ascending, capped pages past another card's recent charges,
+        // and a truncation there would drop the newest charges first.
+        // Two calls per connection keep each card's window its own.
+        if links.is_empty() {
+            feeds.push(feed);
+            continue;
+        }
+        let window_start = cx.today() - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS);
+        let bank = bank::mercury(cx, &c, Capability::Cards)?;
+        let (long, short): (Vec<_>, Vec<_>) = links
+            .iter()
+            .partition(|k| k.funding == "per_bill" || window_for == Some(k.id));
+        for (group, since) in [
+            (
+                long,
+                links
+                    .iter()
+                    .filter(|k| k.funding == "per_bill" || window_for == Some(k.id))
+                    .map(|k| k.charges_from.min(window_start))
+                    .min(),
+            ),
+            (
+                short,
+                links
+                    .iter()
+                    .filter(|k| k.funding != "per_bill" && window_for != Some(k.id))
+                    .map(|k| k.charges_from)
+                    .min(),
+            ),
+        ] {
+            if group.is_empty() {
+                continue;
             }
+            let Some(since) = since else { continue };
+            let start = cx.start_of_day(since)?;
+            let ids: Vec<_> = group.iter().map(|k| k.card_id.clone()).collect();
+            feed.versions
+                .extend(cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?);
+            // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
+            feed.transactions.extend(
+                bank.card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
+                    .await?,
+            );
+        }
+        for k in links
+            .iter()
+            .filter(|k| observe_limits && k.funding == "per_bill")
+        {
+            feed.limits
+                .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
         }
         feeds.push(feed);
     }
@@ -869,7 +926,19 @@ async fn fetch_feed(
     only: Option<Uuid>,
     observe_limits: bool,
 ) -> Result<Option<Feed>, CommandError> {
-    Ok(fetch_feeds(cx, only, observe_limits)
+    Ok(fetch_feeds(cx, only, observe_limits, None)
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// Like `fetch_feed`, but the one card's feed reaches back a full
+/// window: a card about to follow bills needs its prior spend recorded.
+pub(super) async fn fetch_feed_for_funding(
+    cx: &mut Cx<'_>,
+    only: Uuid,
+) -> Result<Option<Feed>, CommandError> {
+    Ok(fetch_feeds(cx, Some(only), false, Some(only))
         .await?
         .into_iter()
         .next())
@@ -890,7 +959,7 @@ pub(super) async fn refresh_for_release(cx: &mut Cx<'_>, id: Uuid) -> Result<(),
 /// Reads charges on every live connection that holds cards, each against
 /// its own cards, and adds up what was found.
 async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandError> {
-    let feeds: Vec<Feed> = fetch_feeds(cx, only, true)
+    let feeds: Vec<Feed> = fetch_feeds(cx, only, true, None)
         .await?
         .into_iter()
         .filter(|f| !f.links.is_empty())
@@ -953,17 +1022,34 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
     let mut recorded = 0;
     let mut vendors = BTreeSet::new();
     for t in &seen {
-        // Charges only: a refund pays no bill.
-        let (Some(k), true) = (links.get(&t.card_id), t.amount_cents < 0) else {
+        // Charges pay bills; a refund (credit) pays none, but on a
+        // per-bill card it is recorded history-only with a negative
+        // amount so the yearly limit can subtract it from its offsets.
+        let Some(k) = links.get(&t.card_id) else {
             continue;
         };
+        let is_refund = t.amount_cents > 0;
+        if t.amount_cents == 0 || (is_refund && k.funding != "per_bill") {
+            continue;
+        }
         let Some(charged_at) = timestamp(&t.created_at) else {
             continue;
         };
-        if cx.date_of(charged_at) < k.charges_from {
+        // Before the day a person said to count charges from, spend is
+        // history Payvy leaves alone — except prior spend a per-bill
+        // card's yearly limit must offset while the bank still counts
+        // it. That is recorded as history only, never matched or shown.
+        let history_only = is_refund
+            || (cx.date_of(charged_at) < k.charges_from
+                && k.funding == "per_bill"
+                && k.per_bill_since.is_some_and(|since| charged_at < since)
+                && charged_at > cx.now - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS));
+        if cx.date_of(charged_at) < k.charges_from && !history_only {
             continue;
         }
-        vendors.insert(k.vendor_id);
+        if !history_only {
+            vendors.insert(k.vendor_id);
+        }
         let status = ChargeStatus::from_mercury(&t.status);
         let Some((id, before)) = cards::record_charge(
             &mut cx.tx,
@@ -979,6 +1065,7 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
                 charged_at,
                 posted_at: t.posted_at.as_deref().and_then(timestamp),
                 link: t.link.as_deref(),
+                history_only,
             },
             cx.now,
             feed.versions.get(&t.id).map(String::as_str),
@@ -993,6 +1080,11 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
                 .as_ref()
                 .is_some_and(|(_, cents)| *cents != -t.amount_cents);
         if previous_status == Some(status.as_str()) && !amount_changed {
+            continue;
+        }
+        if history_only {
+            // The row now carries the spend for the limit; no event, no
+            // matching, nothing for a person to decide.
             continue;
         }
         recorded += 1;

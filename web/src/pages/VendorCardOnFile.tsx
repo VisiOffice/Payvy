@@ -44,7 +44,8 @@ export interface CardOnFile extends Record<string, unknown> {
   last_limit_cents?: number | null;
   limit_pending?: boolean;
   limit_state?: string;
-  target?: {waiting_cents:number; paired_window_cents:number; aged_unresolved_cents:number; limit_cents:number};
+  target?: {waiting_cents:number; offset_window_cents:number; expired_unresolved_cents:number; limit_cents:number; chargeable_cents:number} | null;
+  limit_error?: string;
   last_drift?: {at:string; payload:{observed:{amountCents:number}; previous_target_cents:number}};
   linked_by: string;
   linked_at: string;
@@ -92,6 +93,7 @@ interface FundingPreview {
   after: Limit;
   released_bill_count?: number | null;
   released_waiting_cents?: number | null;
+  chargeable_cents?: number | null;
 }
 interface FundingReview extends FundingPreview {
   card: FundingCard;
@@ -138,28 +140,30 @@ function FundingSummary({ review, vendor, bills }: { review: FundingReview; vend
     );
   }
   const count = review.released_bill_count;
-  const rows = review.after.amountCents > 0 ? releasedBills(review, bills) : [];
-  // An older server sends no count; the limit itself still says what it will be.
+  const chargeable = review.chargeable_cents ?? review.released_waiting_cents;
+  const rows = chargeable != null && chargeable > 0 && chargeable === review.released_waiting_cents ? releasedBills(review, bills) : [];
+  // An older server sends no count; the figure itself still says what it will be.
   const chip = count == null ? null
     : count === 0 ? 'Nothing released yet'
-    : review.after.amountCents === 0 ? 'Already charged'
+    : !chargeable ? 'Already charged'
     : count === 1 ? '1 released bill' : `${count} released bills`;
+  const bankAfter = `${money(review.after.amountCents)} ${review.after.interval}`;
   return (
     <VStack gap={3}>
       <Text>{vendor} will be able to charge this card only for bills you've released.</Text>
       <VStack gap={1}>
-        <Text type="supporting">The limit will be</Text>
+        <Text type="supporting">{vendor} will be able to charge</Text>
         <HStack gap={2} vAlign="center" wrap="wrap">
-          <Text size="xl" weight="semibold">{money(review.after.amountCents)}</Text>
-          {chip && <Badge label={chip} variant={review.after.amountCents > 0 ? 'info' : 'neutral'} />}
+          <Text size="xl" weight="semibold">{money(chargeable ?? review.after.amountCents)}</Text>
+          {chip && <Badge label={chip} variant={chargeable ? 'info' : 'neutral'} />}
         </HStack>
       </VStack>
       {rows.length > 0 && <Table density="compact" columns={billColumns} data={rows} idKey="id" />}
       <Text type="supporting">
-        Releasing a bill raises the limit by that bill's amount. When {vendor} charges it, the limit comes back down.
+        Releasing a bill adds its amount. When {vendor} charges it, that amount is used up and doesn't come back.
       </Text>
       <Text type="supporting">
-        At the bank today: {atBank}. The bank will show the new limit as {review.after.interval}.
+        At the bank today: {atBank}. Limit after this change: {bankAfter}. It can read higher than what {vendor} can charge, because the bank counts a year of charges against it.
       </Text>
     </VStack>
   );
@@ -288,11 +292,12 @@ export function VendorCardOnFile({
         <VStack gap={0}>
           <Text>{cardFunding[k.funding ?? 'open'].name}</Text>
           <Text type="supporting">{cardFunding[k.funding ?? 'open'].description}</Text>
+          {k.limit_error && <Text type="supporting">{k.limit_error}</Text>}
           {k.limit_pending && <Text type="supporting">Update pending</Text>}
           {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
         </VStack>
         <HStack gap={1} wrap="wrap">
-          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} daily`}
+          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} yearly`}
             onClick={() => { setShowAll(false); setLimits(k.id); }} />}
           {can('vendor.card_set_funding') && <Button label="Change" size="sm" variant="secondary" isDisabled={busy} onClick={() => void reviewFunding(k)} />}
         </HStack>
@@ -426,11 +431,12 @@ export function VendorCardOnFile({
       {limitCard?.target && <Dialog isOpen onOpenChange={open => !open && setLimits(null)} purpose="form">
         <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
         <MetadataList>
-          <MetadataListItem label="Last confirmed limit">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : `${money(limitCard.last_limit_cents)} daily`}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
-          <MetadataListItem label="Target daily limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
+          <MetadataListItem label={!limitCard.limit_pending && limitCard.limit_state === 'applied' && limitCard.last_limit_cents === limitCard.target.limit_cents ? 'Vendor can charge now' : 'Vendor can charge once the limit is in place'}>{money(limitCard.target.chargeable_cents)}</MetadataListItem>
+          <MetadataListItem label="Bank limit (yearly)">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : money(limitCard.last_limit_cents)}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
+          <MetadataListItem label="Target bank limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
           <MetadataListItem label="Waiting bills">{money(limitCard.target.waiting_cents)}</MetadataListItem>
-          {!!limitCard.target.paired_window_cents && <MetadataListItem label="Paired charges in the last 24 hours">{money(limitCard.target.paired_window_cents)}</MetadataListItem>}
-          {!!limitCard.target.aged_unresolved_cents && <MetadataListItem label="Unresolved charges older than 24 hours">−{money(limitCard.target.aged_unresolved_cents)}</MetadataListItem>}
+          {!!limitCard.target.offset_window_cents && <MetadataListItem label="Charges offset in the last year">{money(limitCard.target.offset_window_cents)}</MetadataListItem>}
+          {!!limitCard.target.expired_unresolved_cents && <MetadataListItem label="Unresolved charges past the yearly window">−{money(limitCard.target.expired_unresolved_cents)}</MetadataListItem>}
           {limitCard.last_drift && <MetadataListItem label="Bank limit differed">{money(limitCard.last_drift.payload.observed.amountCents)} on {date(limitCard.last_drift.at)}</MetadataListItem>}
         </MetadataList>
       </Dialog>}

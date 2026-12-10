@@ -135,7 +135,7 @@ A card can also be scoped to a vendor’s service sites with `vendor.card_set_si
 
 ## Mercury controls for funded cards
 
-On the vendor’s Payment tab, choose **Issue a virtual card**, select the Mercury cardholder and account, then choose a site, purchase orders, or the vendor’s general scope. Review the nickname, scope and zero daily limit before confirming. Give the vendor its card details from Mercury. An issued card starts with **Limit follows released bills**.
+On the vendor’s Payment tab, choose **Issue a virtual card**, select the Mercury cardholder and account, then choose a site, purchase orders, or the vendor’s general scope. Review the nickname, scope and zero yearly limit before confirming. Give the vendor its card details from Mercury. An issued card starts with **Limit follows released bills**.
 
 Issuance uses `vendor.issue_card`, a person-only confirmed command. Payvy commits the attempt and consumes the confirmation before asking Mercury to issue the card. If the answer is uncertain, the vendor page offers **Recover issued card**. Pick the card after checking it at Mercury. Recovery uses the original vendor and scope, checks the cardholder and account, and records the link without repeating the issuance request.
 
@@ -143,7 +143,7 @@ Mercury exposes absolute spending limits on virtual debit and credit cards. A de
 
 Only reusable virtual cards with `spendLimitType: cardLimit` qualify. Mercury can return a spending limit on a budget-governed debit card even though that limit does not govern purchases. Payvy checks the control type and the returned limit when reading an update. [Card update](https://docs.mercury.com/reference/updatecard)
 
-**Mercury card owner’s report, December 4, 2026.** A zero limit declined an authorization. After the owner changed the limit, the next authorization used the new limit immediately. The exact point at which a charge leaves Mercury’s daily window is still unverified. Payvy and its local fake bank use 24 hours from authorization.
+**Mercury card owner’s report, December 4, 2026.** A zero limit declined an authorization. After the owner changed the limit, the next authorization used the new limit immediately. The exact point at which a charge leaves Mercury’s yearly window is still unverified. Payvy and its local fake banks use 365 days from authorization.
 
 ### Funding and releasing a bill
 
@@ -157,29 +157,50 @@ the current setting, or review the limit it will set and choose **Let Payvy
 set it**. You can also choose **Change** in the Funding column later.
 
 With **Limit follows released bills**, the vendor can charge only what you've
-released. The preview shows the amount and the number of released bills still
-waiting for a charge. With nothing released, the limit becomes $0.00 until
-you release a bill. The bank uses a daily limit so that older charges stop
-counting against it. It is not a new allowance each day. **Stop following
-bills** needs a person's confirmation and leaves the last limit in place at the
-bank. Following bills sets a daily limit immediately, including on a card
-previously limited yearly.
+released. The preview shows what the vendor can charge and the number of
+released bills still waiting for a charge; the bank's limit figure is the
+secondary line, because it can be higher (it carries charges Payvy offsets,
+below). With nothing released, the limit becomes $0.00 until you release a
+bill. The bank uses a yearly limit: each charge counts against it for a
+year, so a paid amount does not become chargeable again the next day. It is
+not a new allowance each year either; Payvy rewrites the absolute limit as
+bills are released and paid. **Stop following bills** needs a person's
+confirmation and leaves the last limit in place at the bank. Following bills
+sets a yearly limit immediately, including on a card previously limited
+daily.
+
+When a card starts following bills is recorded (`per_bill_since`).
+Charges authorized before that moment are the card's prior history: if
+the bank still counts them in the yearly window, Payvy offsets them in
+the limit, so earlier spend on a used card does not eat a release.
+Payvy's feed for a per-bill card reaches back to the start of the window
+(365 days), past the card's "match charges from" day; that earlier spend
+is recorded as history only — never matched to a bill or shown as
+waiting on a person. The year is read only for per-bill cards, by card
+id; the other cards on the same connection keep their shorter feed, so
+one card's history cannot crowd recent charges off the bank's pages.
+Spend from before the feed can reach is not
+offset: Payvy only accounts for charges it has recorded, which errs
+toward less room, never more. Stopping and restarting bill-following
+resets `per_bill_since`, so unresolved strays from the earlier period
+count as prior history in the new period.
 
 Releasing a bill in this mode authorizes its payable amount on the resolved
 card. The release preview shows the card and the bill amount. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization. Voiding, rejecting, disputing or receiving a revised invoice recalls the affected release. A person can release a disputed bill for its payable amount after the usual checks.
 
 ### How much the vendor can spend
 
-When a card has waiting releases, Payvy sets its bank limit to **waiting payable amounts + paired charges inside the last 24 hours − unresolved unmatched charges that have aged out**, with a floor of zero. With no waiting releases the target is zero. The bank already deducts recent authorizations from the limit. Only charges paired to released bills receive an offset. A reversal removes the purchase from the calculation. If the bank corrects a paired purchase to a different amount, its previous pairing is cleared and the revised debit is accounted for again. A person can resolve a stray purchase by pairing it or dismissing it as a separate expense. A dismissed recent purchase still uses the bank’s rolling window until it expires.
+When a card has waiting releases, Payvy sets its bank limit to **waiting payable amounts + offset charges inside the last 365 days − unresolved charges made since the card started following bills that have already left the window**, with a floor of zero. Offset charges are the ones the bank still counts but that must not take released room: charges paired to a release, charges a person resolved (paired by hand or dismissed), and prior-history charges from before the card followed bills. The room the vendor can actually charge is **that limit − the spend the bank counts in the window, floored at zero**. The spend the bank counts is every pending or posted charge still in the window, offset or not. Payvy assumes Mercury's window spend never goes below zero: each counted charge is nonnegative, and a refund does not make the counted spend negative. Two choices err toward less room where Mercury's counting is unknown: posted refunds (credits) inside the window are subtracted from the offsets, floored at zero — if Mercury nets a refund against its charge, the offset would otherwise leave extra room, and if it does not, subtracting only gives less room — and, because a posted refund reduces the offsets without reducing the spend the bank counts, it also reduces the chargeable room; and prior-history or person-resolved charges are offset only once posted, never while still pending, so a hold that vanishes from Mercury's count does not stay as room (a charge paired to a release keeps its offset while pending). So a pending charge from before following bills, and a pending dismissed charge, use room until they post: they are counted by the bank but not yet offset. With no waiting releases the target is zero. A reversal removes the purchase from the calculation. If the bank corrects a paired purchase to a different amount, its previous pairing is cleared and the revised debit is accounted for again. A person can resolve a stray purchase by pairing it or dismissing it as a separate expense; dismissing restores the room only once the dismissed charge has posted and joins the offsets — while it is still pending, dismissing does not restore the room at once, and the charge keeps using room until it posts.
 
-| One $100 release | Daily limit | Available at the fake bank |
+| One $100 release | Yearly limit | Available at the fake bank |
 | --- | ---: | ---: |
 | Before any charge | $100 | $100 |
 | An unmatched $30 charge lands | $100 | $70 |
-| The $30 charge reaches 24 hours, still unresolved | $70 | $70 |
-| A person dismisses the aged charge | $100 | $100 |
+| The $30 charge is a day, then a month old, still unresolved | $100 | $70 |
+| A person dismisses the $30 charge while it is still pending | $100 | $70 |
+| The dismissed $30 charge posts and joins the offsets | $130 | $100 |
 | The $100 invoice charge posts and pairs | $0 | $0 |
 
 A correct charge can decline while an earlier stray charge uses part of the release. The bill continues to show when it was funded. After 14 days it appears in **Waiting on you**. An admin can change the number of days in **Settings → Auto-pay limit**.
 
-Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 24-hour boundaries. It also repairs a bank limit that someone changed and records the observed and expected amounts in a drift event. Bank-side authorization uses the limit Mercury has received. A worker outage, a delayed transaction feed or a delayed limit update can leave the previous limit active across a window boundary. A rolling daily limit alone cannot guarantee a lifetime spending ceiling while Payvy is offline.
+Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 365-day boundaries (a charge leaving the window changes the target). It also repairs a bank limit that someone changed and records the observed and expected amounts in a `card.limit_drift` event; a limit left on a daily interval with the expected amount is the planned move to yearly, so it records `card.limit_converted` instead and is not shown as a bank limit that differed. Bank-side authorization uses the limit Mercury has received. What remains true while Payvy is offline: Mercury enforces the last limit it received, so a delayed limit update leaves the previous limit active, and a charge Payvy has never seen (a late feed) is not in its target. A paid amount stays counted for a year at Mercury, and an offset leaving the window is lowered by Payvy's boundary sync; if that sync is late, that amount can become chargeable.

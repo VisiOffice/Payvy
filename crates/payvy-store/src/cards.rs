@@ -24,6 +24,8 @@ pub struct VendorCard {
     /// The vendor's general card, as opposed to one scoped to POs.
     pub general: bool,
     pub funding: String,
+    /// When this card started following released bills, if it ever has.
+    pub per_bill_since: Option<DateTime<Utc>>,
     pub status: String,
     pub reason: Option<String>,
     pub linked_by: String,
@@ -34,7 +36,7 @@ pub struct VendorCard {
 
 macro_rules! card_cols {
     () => {
-        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, funding, status, reason, linked_by, linked_at, removed_by, removed_at"
+        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, funding, per_bill_since, status, reason, linked_by, linked_at, removed_by, removed_at"
     };
 }
 
@@ -50,6 +52,7 @@ fn card(r: &PgRow) -> VendorCard {
         charges_from: r.get("charges_from"),
         general: r.get("general"),
         funding: r.get("funding"),
+        per_bill_since: r.get("per_bill_since"),
         status: r.get("status"),
         reason: r.get("reason"),
         linked_by: r.get("linked_by"),
@@ -69,6 +72,7 @@ pub struct NewVendorCard<'a> {
     pub charges_from: NaiveDate,
     pub general: bool,
     pub funding: &'a str,
+    pub per_bill_since: Option<DateTime<Utc>>,
     pub reason: Option<&'a str>,
     pub linked_by: &'a str,
     pub linked_at: DateTime<Utc>,
@@ -81,8 +85,8 @@ pub async fn insert_vendor_card(
 ) -> anyhow::Result<VendorCard> {
     let row = sqlx::query(concat!(
         "INSERT INTO vendor_cards (id, org_id, vendor_id, connection_id, card_id, last_four, nickname,
-                                   kind, charges_from, general, status, reason, linked_by, linked_at, funding)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12, $14) RETURNING ",
+                                   kind, charges_from, general, status, reason, linked_by, linked_at, funding, per_bill_since)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $13, 'active', $10, $11, $12, $14, $15) RETURNING ",
         card_cols!()
     ))
     .bind(Uuid::new_v4())
@@ -99,6 +103,7 @@ pub async fn insert_vendor_card(
     .bind(new.linked_at)
     .bind(new.general)
     .bind(new.funding)
+    .bind(new.per_bill_since)
     .fetch_one(&mut **tx)
     .await?;
     Ok(card(&row))
@@ -330,6 +335,9 @@ pub struct CardCharge {
     pub dismissed_by: Option<String>,
     pub dismissed_at: Option<DateTime<Utc>>,
     pub dismissed_reason: Option<String>,
+    /// Recorded only for the yearly limit's offset; never shown.
+    #[serde(skip_serializing)]
+    pub history_only: bool,
 }
 
 macro_rules! charge_select {
@@ -337,7 +345,7 @@ macro_rules! charge_select {
         "SELECT c.id, c.connection_id, c.vendor_card_id, c.vendor_id, v.name AS vendor_name, k.last_four,
                 c.transaction_id, c.amount_cents, c.status, c.counterparty, c.charged_at, c.posted_at,
                 c.link, c.bill_id, b.invoice_number, b.state AS bill_state, c.rule, c.matched_by, c.matched_at,
-                c.dismissed_by, c.dismissed_at, c.dismissed_reason
+                c.dismissed_by, c.dismissed_at, c.dismissed_reason, c.history_only
          FROM card_charges c
          JOIN vendors v ON v.id = c.vendor_id
          JOIN vendor_cards k ON k.id = c.vendor_card_id
@@ -369,6 +377,7 @@ fn charge(r: &PgRow) -> CardCharge {
         dismissed_by: r.get("dismissed_by"),
         dismissed_at: r.get("dismissed_at"),
         dismissed_reason: r.get("dismissed_reason"),
+        history_only: r.get("history_only"),
     }
 }
 
@@ -383,6 +392,9 @@ pub struct SeenCharge<'a> {
     pub charged_at: DateTime<Utc>,
     pub posted_at: Option<DateTime<Utc>>,
     pub link: Option<&'a str>,
+    /// Recorded only for the yearly limit's prior-spend offset: never
+    /// matched, listed or shown as waiting on a person.
+    pub history_only: bool,
 }
 
 /// Row versions at the start of a bank read. Overlapping feeds may finish in
@@ -448,8 +460,8 @@ pub async fn record_charge(
     sqlx::query(
         "INSERT INTO card_charges (id, org_id, connection_id, vendor_card_id, vendor_id, transaction_id,
                                    amount_cents, status, counterparty, charged_at, posted_at, link,
-                                   created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)",
+                                   created_at, updated_at, history_only)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13, $14)",
     )
     .bind(id)
     .bind(org_id)
@@ -464,21 +476,26 @@ pub async fn record_charge(
     .bind(seen.posted_at)
     .bind(seen.link)
     .bind(at)
+    .bind(seen.history_only)
     .execute(&mut **tx)
     .await?;
     Ok(Some((id, None)))
 }
 
-/// Locks the charge for the rest of the transaction.
+/// Locks the charge for the rest of the transaction. A history-only
+/// charge answers as if missing: it is not a person's to decide.
 pub async fn get_charge(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<CardCharge>> {
     sqlx::query("SELECT 1 FROM card_charges WHERE id = $1 FOR UPDATE")
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    let row = sqlx::query(concat!(charge_select!(), "WHERE c.id = $1"))
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let row = sqlx::query(concat!(
+        charge_select!(),
+        "WHERE c.id = $1 AND NOT c.history_only"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(row.as_ref().map(charge))
 }
 
@@ -501,7 +518,7 @@ pub async fn list_charges(
 ) -> anyhow::Result<Vec<CardCharge>> {
     let rows = sqlx::query(concat!(
         charge_select!(),
-        "WHERE ($1::uuid IS NULL OR c.vendor_id = $1)
+        "WHERE ($1::uuid IS NULL OR c.vendor_id = $1) AND NOT c.history_only
            AND (NOT $2 OR (c.status <> 'reversed' AND c.dismissed_at IS NULL
                            AND (c.bill_id IS NULL OR b.state = 'open')))
          ORDER BY c.charged_at DESC, c.id LIMIT $3"
@@ -522,7 +539,7 @@ pub async fn unmatched_posted_charges(
 ) -> anyhow::Result<Vec<CardCharge>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM card_charges
-         WHERE vendor_id = $1 AND status = 'posted' AND bill_id IS NULL AND dismissed_at IS NULL
+         WHERE vendor_id = $1 AND status = 'posted' AND bill_id IS NULL AND dismissed_at IS NULL AND NOT history_only
          ORDER BY charged_at, id FOR UPDATE SKIP LOCKED",
     )
     .bind(vendor_id)

@@ -1,6 +1,6 @@
 //! Facts used by the one domain spending-limit rule.
 use super::*;
-use payvy_domain::cards::{ChargeResolution, ChargeStatus, WindowCharge};
+use payvy_domain::cards::{ChargeResolution, ChargeStatus, WindowCharge, WindowRefund};
 
 /// Bill writers can run concurrently until an active card needs per-bill funding.
 /// The shared mode lock prevents the first activation racing this decision. Check
@@ -71,7 +71,12 @@ pub async fn waiting(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<i64>> {
         .collect())
 }
 
-pub async fn charges(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<WindowCharge>> {
+/// Charges and refunds for the limit. Refunds are the history-only
+/// rows with a negative amount (migration 0088); charges are positive.
+pub async fn charges(
+    tx: &mut Tx,
+    card: Uuid,
+) -> anyhow::Result<(Vec<WindowCharge>, Vec<WindowRefund>)> {
     let rows = sqlx::query("SELECT c.amount_cents,c.charged_at,c.status,
         b.released_at IS NOT NULL AS paired,
         c.dismissed_at IS NOT NULL OR (c.bill_id IS NOT NULL AND c.rule='person') AS decided
@@ -79,16 +84,27 @@ pub async fn charges(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<WindowCharge
         JOIN card_charges c ON c.vendor_card_id=history.id LEFT JOIN bills b ON b.id=c.bill_id
         WHERE k.id=$1 AND c.status <> 'reversed'")
         .bind(card).fetch_all(&mut **tx).await?;
-    Ok(rows
-        .iter()
-        .map(|r| WindowCharge {
-            cents: r.get("amount_cents"),
+    let mut charges = Vec::new();
+    let mut refunds = Vec::new();
+    for r in &rows {
+        let cents: i64 = r.get("amount_cents");
+        let status = if r.get::<&str, _>("status") == "posted" {
+            ChargeStatus::Posted
+        } else {
+            ChargeStatus::Pending
+        };
+        if cents < 0 {
+            refunds.push(WindowRefund {
+                cents: -cents,
+                authorized_at: r.get("charged_at"),
+                status,
+            });
+            continue;
+        }
+        charges.push(WindowCharge {
+            cents,
             authorized_at: r.get("charged_at"),
-            status: if r.get::<&str, _>("status") == "posted" {
-                ChargeStatus::Posted
-            } else {
-                ChargeStatus::Pending
-            },
+            status,
             resolution: if r.get::<Option<bool>, _>("paired") == Some(true) {
                 ChargeResolution::PairedToRelease
             } else if r.get::<Option<bool>, _>("decided") == Some(true) {
@@ -96,8 +112,9 @@ pub async fn charges(tx: &mut Tx, card: Uuid) -> anyhow::Result<Vec<WindowCharge
             } else {
                 ChargeResolution::Unresolved
             },
-        })
-        .collect())
+        });
+    }
+    Ok((charges, refunds))
 }
 
 #[derive(sqlx::FromRow, serde::Serialize)]
@@ -142,12 +159,21 @@ pub async fn bill_attempt(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Option<Atte
         WHERE b.id=$1 AND k.funding='per_bill' AND f.created_at>=b.released_at ORDER BY f.seq DESC LIMIT 1")
         .bind(bill).fetch_optional(&mut **tx).await?)
 }
-pub async fn set_mode(tx: &mut Tx, card: Uuid, mode: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE vendor_cards SET funding=$2 WHERE id=$1")
-        .bind(card)
-        .bind(mode)
-        .execute(&mut **tx)
-        .await?;
+pub async fn set_mode(
+    tx: &mut Tx,
+    card: Uuid,
+    mode: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE vendor_cards SET funding=$2,
+            per_bill_since=CASE WHEN $2='per_bill' THEN $3 ELSE NULL END WHERE id=$1",
+    )
+    .bind(card)
+    .bind(mode)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -222,14 +248,15 @@ pub async fn next_boundaries(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Vec<(DateTime<Utc>, Uuid)>> {
     Ok(sqlx::query_as(
-        "SELECT min(c.charged_at) + interval '24 hours',k.id FROM card_charges c
+        "SELECT min(c.charged_at) + make_interval(days => $2),k.id FROM card_charges c
         JOIN vendor_cards history ON history.id=c.vendor_card_id
         JOIN vendor_cards k ON k.connection_id=history.connection_id AND k.card_id=history.card_id
         WHERE k.status='active' AND k.funding='per_bill' AND c.status<>'reversed'
-        AND c.charged_at > $1::timestamptz - interval '24 hours' AND c.charged_at <= $1
+        AND c.charged_at > $1::timestamptz - make_interval(days => $2) AND c.charged_at <= $1
         GROUP BY k.id ORDER BY min(c.charged_at),k.id",
     )
     .bind(now)
+    .bind(payvy_domain::cards::FUNDING_WINDOW_DAYS as i32)
     .fetch_all(&mut **tx)
     .await?)
 }

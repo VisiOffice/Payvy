@@ -104,7 +104,7 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     await page.getByRole('option', { name: 'North depot' }).click();
     await page.keyboard.press('Escape');
     await dialog.getByRole('button', { name: 'Review card' }).click();
-    await expect(dialog.getByText('$0.00 daily')).toBeVisible();
+    await expect(dialog.getByText('$0.00 yearly')).toBeVisible();
     for (const [width, scheme] of [[1280,'light'],[390,'dark']] as const) {
       await page.setViewportSize({width,height:840});
       await page.emulateMedia({colorScheme:scheme});
@@ -141,30 +141,41 @@ test('a site card funds its released bill and rests at zero after the vendor cha
     expect((await purchase('unmatched',30)).status).toBe(200);
     await agent('card.sync', {});
     expect((await purchase('too-much-inside',100)).status).toBe(422);
+    // A day later the $30 stray still counts against the yearly limit:
+    // the bank limit stays at $100 and the room stays $70.
     now = new Date(authorizedAt.getTime() + 24*60*60*1000).toISOString();
     fs.writeFileSync(TEST_CLOCK, now);
-    // The boundary worker and a manual sync can observe the same expiry.
     await Promise.all([
       agent('card.sync', {}),
       agent('card.reconcile', {vendor_card_id: vendorRecord.cards[0]!.id}),
     ]);
-    // An overlapping sync can return while the worker still owns the limit update.
     await expect.poll(async () => {
       const {cards} = await agent<{cards: {id: string; last_limit_cents: number}[]}>('vendor.get', {vendor_id: vendorId});
       return cards.find(c => c.id === vendorRecord.cards[0]!.id)?.last_limit_cents;
-    }).toBe(7000);
+    }).toBe(10000);
+    expect((await purchase('too-much-after-a-day',100)).status).toBe(422);
+    // Thirty days later it still counts: a paid amount never comes back
+    // on its own under a yearly window.
+    now = new Date(authorizedAt.getTime() + 31*24*60*60*1000).toISOString();
+    fs.writeFileSync(TEST_CLOCK, now);
+    await agent('card.sync', {});
+    expect((await purchase('too-much-after-a-month',100)).status).toBe(422);
+    // Back to the real clock before using the signed-in page again: a
+    // month of test time would expire its session.
+    fs.rmSync(TEST_CLOCK, {force:true});
     await page.goto(`/vendors/${vendorId}?tab=payment`);
-    await expect(page.getByText('$70.00 daily', {exact:true})).toBeVisible();
-    expect((await purchase('too-much-after-expiry',100)).status).toBe(422);
+    await expect(page.getByText('$100.00 yearly', {exact:true})).toBeVisible();
     await page.getByRole('button', {name:'Dismiss…'}).click();
     await page.getByLabel('Why it pays no bill').fill('Settled separately by accounting');
     await page.getByRole('button', {name:'Dismiss',exact:true}).click();
-    await expect(page.getByText('$100.00 daily', {exact:true})).toBeVisible();
+    // Dismissing offsets the stray in the bank limit, so the limit
+    // figure rises to $130 while the chargeable room is the $100 bill.
+    await expect(page.getByText('$130.00 yearly', {exact:true})).toBeVisible();
     expect((await purchase('vendor-charge',100)).status).toBe(200);
     await agent('card.sync', {});
     expect((await agent<{bill:{state:string}}>('bill.get',{bill_id:invoice.bill.id})).bill.state).toBe('paid');
     await page.goto(`/vendors/${vendorId}?tab=payment`);
-    await expect(page.getByText('$0.00 daily', {exact:true})).toBeVisible();
+    await expect(page.getByText('$0.00 yearly', {exact:true})).toBeVisible();
     expect((await purchase('after-pairing',0.01)).status).toBe(422);
   } finally {
     fs.rmSync(TEST_CLOCK, {force:true});
@@ -205,7 +216,7 @@ test('releasing on a card with its limit set at the bank explains what the vendo
     await expect(dialog.getByText(/only for bills you've released/)).toBeVisible();
     await expect(dialog.getByText('$229.95', {exact: true}).first()).toBeVisible();
     await expect(dialog.getByText('1 released bill')).toBeVisible();
-    await expect(dialog.getByText(/At the bank today: .* yearly\./)).toBeVisible();
+    await expect(dialog.getByText(/Limit after this change: .* yearly\./)).toBeVisible();
     if (process.env.PAYVY_E2E_SHOTS) await page.waitForTimeout(600);
     if (process.env.PAYVY_E2E_SHOTS) await page.screenshot({ path: `${process.env.PAYVY_E2E_SHOTS}/funding-dialog.png` });
     // Following bills is routine, so the preview carries no confirmation token.

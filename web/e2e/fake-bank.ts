@@ -120,12 +120,15 @@ export function startFakeBank(port: number): Promise<http.Server> {
       const card = cards.get(String(charge.cardId));
       const limit = card?.spendLimit as { amountCents: number; interval: string } | undefined;
       // Authorizations consume room immediately, settlement of the same transaction consumes it once.
-      if (previous < 0 && limit?.interval === 'daily' && Number(charge.amount) < 0
+      // Each interval is a rolling window: a charge counts from its
+      // authorization until the window has passed (a year for yearly).
+      const windowMs = { daily: 86_400_000, weekly: 7 * 86_400_000, monthly: 30 * 86_400_000, yearly: 365 * 86_400_000 }[limit?.interval ?? ''];
+      if (previous < 0 && limit && windowMs && Number(charge.amount) < 0
           && ['pending', 'sent'].includes(String(charge.status ?? 'sent'))) {
         const now = Date.parse(at);
         const spend = cardTransactions.filter(t => t.cardId === charge.cardId
           && ['pending', 'sent'].includes(String(t.status))
-          && Date.parse(String(t.createdAt)) > now - 86_400_000 && Date.parse(String(t.createdAt)) <= now)
+          && Date.parse(String(t.createdAt)) > now - windowMs && Date.parse(String(t.createdAt)) <= now)
           .reduce((cents, t) => cents + Math.max(0, -Math.round(Number(t.amount) * 100)), 0);
         if (spend - Math.round(Number(charge.amount) * 100) > limit.amountCents) {
           return send(res, 422, { declined: true });

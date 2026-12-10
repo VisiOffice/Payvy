@@ -1677,7 +1677,7 @@
       "name": "vendor.card_set_funding",
       "permission": "pay",
       "person_only": true,
-      "summary": "Set this Mercury card to per-bill funding, applying its daily limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
+      "summary": "Set this Mercury card to per-bill funding, applying its yearly limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
       "tier": "confirmed"
     },
     {
@@ -1701,7 +1701,7 @@
       "name": "card.reconcile",
       "permission": "pay",
       "person_only": false,
-      "summary": "Refresh Mercury charges and reconcile the daily spending limit of a per-bill card against outstanding releases and unresolved charges.",
+      "summary": "Refresh Mercury charges and reconcile the yearly spending limit of a per-bill card against outstanding releases and unresolved charges.",
       "tier": "routine"
     },
     {
@@ -1709,7 +1709,7 @@
       "name": "vendor.issue_card",
       "permission": "pay",
       "person_only": true,
-      "summary": "Issue a reusable virtual Mercury card for this vendor at a zero daily limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+      "summary": "Issue a reusable virtual Mercury card for this vendor at a zero yearly limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
       "tier": "confirmed"
     },
     {
