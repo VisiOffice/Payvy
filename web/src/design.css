@@ -742,3 +742,7 @@ body { -webkit-font-smoothing: antialiased; }
   width: min(720px, calc(100vw - 32px));
   padding-block: 32px 48px;
 }
+/* A bill's lines: the description wraps as printed; numbers keep tabular figures on one line. */
+.payvy-bill-lines .payvy-nums { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.payvy-bill-lines-total { display: flex; justify-content: flex-end; align-items: baseline; gap: 12px; padding: 8px 12px 0; border-top: 1px solid var(--color-border); }
+.payvy-bill-lines-desc, .payvy-bill-lines-desc * { overflow-wrap: break-word; word-break: normal; }
