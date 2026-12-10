@@ -6,7 +6,7 @@ import { Banner } from '@astryxdesign/core/Banner';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Link } from '@astryxdesign/core/Link';
-import { Selector } from '@astryxdesign/core/Selector';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
@@ -189,9 +189,11 @@ export function VendorActivity({ vendorId, bills, onReloadBills }: {
         <div className="payvy-toolbar">
           <TextInput label="Search bills and payments" isLabelHidden type="search" placeholder="Search invoice, amount or method…"
             value={search} onChange={setSearch} width="100%" />
-          <Selector label="Show" isLabelHidden value={show} onChange={(v) => { setShow(v); setSelectedIds(new Set()); }} width={200} options={[
-            { value: 'all', label: 'Bills and payments' }, { value: 'bills', label: 'Bills' }, { value: 'payments', label: 'Payments' },
-          ]} />
+          <SegmentedControl label="Show" value={show} onChange={(v) => { setShow(v); setSelectedIds(new Set()); }}>
+            <SegmentedControlItem value="all" label="All" />
+            <SegmentedControlItem value="bills" label="Bills" />
+            <SegmentedControlItem value="payments" label="Payments" />
+          </SegmentedControl>
         </div>
       )}
       {error && <Banner status="error" title="Couldn't load payments" description={error} />}

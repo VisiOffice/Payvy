@@ -99,22 +99,19 @@ test("a vendor's page lists its bills and payments together, narrowed by kind an
   await expect(payment).toContainText('Nov 15, 2026');
   await expect(payment).toContainText('Recorded as paid');
 
-  const show = page.getByRole('combobox', { name: 'Show' });
-  await show.click();
-  await page.getByRole('option', { name: 'Payments', exact: true }).click();
+  const show = page.getByRole('radiogroup', { name: 'Show' });
+  await show.getByRole('radio', { name: 'Payments', exact: true }).click();
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await expect(page.locator('tbody tr')).toContainText('VBP-PAID');
 
   // Bills alone can be selected for bulk actions.
-  await show.click();
-  await page.getByRole('option', { name: 'Bills', exact: true }).click();
+  await show.getByRole('radio', { name: 'Bills', exact: true }).click();
   await expect(page.locator('tbody tr')).toHaveCount(2);
   await expect(page.getByRole('checkbox', { name: /invoice VBP-OPEN$/ })).toBeVisible();
 
   await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('vbp-open');
   await expect(page.locator('tbody tr')).toHaveCount(1);
-  await show.click();
-  await page.getByRole('option', { name: 'Bills and payments' }).click();
+  await show.getByRole('radio', { name: 'All', exact: true }).click();
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('125.00');
   await expect(page.locator('tbody tr')).toContainText('VBP-OPEN');

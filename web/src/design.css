@@ -138,6 +138,7 @@ body { -webkit-font-smoothing: antialiased; }
   .payvy-toolbar { flex-wrap: wrap; }
   .payvy-toolbar > :first-child { max-width: none; flex-basis: 100%; }
   .payvy-toolbar > :not(:first-child) { flex: 1; min-width: 130px; }
+  .payvy-toolbar > [role='radiogroup'] { flex: 0 0 auto; min-width: 0; }
   .payvy-table td, .payvy-table th { padding: 12px; white-space: nowrap; }
   .payvy-section-heading { flex-wrap: wrap; }
   .payvy-workflow-summary { flex-direction: column; }
