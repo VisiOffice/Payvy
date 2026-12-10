@@ -657,6 +657,51 @@ async fn po_cover_follows_the_payable_amount_and_resize_on_open() {
 }
 
 #[tokio::test]
+async fn a_dispute_on_a_bill_short_of_cover_across_pos_changes_no_cover() {
+    let Some(s) = db().await else { return };
+    let db = &s.db;
+    connect(db).await;
+    let v = acme(db).await;
+    let po_a = active_po(db, &v, "PO-SA", 30_000).await;
+    let po_b = active_po(db, &v, "PO-SB", 15_000).await;
+    // 500 invoiced, 450 reserved over two POs: 50 uncovered.
+    let b = bill(&db.state, &agent("setup"), &v, "INV-SPLIT", 50_000).await;
+    allocate(db, &b, &po_a, 30_000).await;
+    allocate(db, &b, &po_b, 15_000).await;
+    let total = |got: &Value| -> i64 {
+        got["purchase_orders"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["amount_cents"].as_i64().unwrap())
+            .sum()
+    };
+
+    // Paying 475: the cover already fits under it, so nothing moves.
+    dispute(db, &b, 2_500, "overfill billed twice").await;
+    let got = get_bill(db, &b).await;
+    assert_eq!(got["dispute"]["status"], "open", "{got}");
+    assert_eq!(total(&got), 45_000, "{got}");
+
+    // Withdrawn: the dispute released no cover, so none is added back.
+    let d = got["dispute"]["id"].as_str().unwrap().to_owned();
+    commit(
+        &db.state,
+        &person("robert"),
+        "bill.dispute_close",
+        json!({ "dispute_id": d, "outcome": "withdrawn" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(total(&get_bill(db, &b).await), 45_000);
+
+    // Paying 400 releases 50 from the newest allocation.
+    dispute(db, &b, 10_000, "two pulls never happened").await;
+    assert_eq!(total(&get_bill(db, &b).await), 40_000);
+    s.db.drop().await;
+}
+
+#[tokio::test]
 async fn withdraw_before_release_keeps_approvals_as_a_revision_does() {
     let Some(s) = db().await else { return };
     let db = &s.db;

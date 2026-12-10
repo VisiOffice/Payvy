@@ -3025,15 +3025,20 @@ pub async fn override_exception(cx: &mut Cx<'_>, input: OverrideIn) -> Result<Va
     bill_po_view(cx, &bill).await
 }
 
-/// Resize a bill's live allocations to a new total (a dispute opening
-/// or withdrawing changes what the bill pays). Shrinking releases from
-/// the newest allocation, splitting one when only part must go.
-/// Growing adds to the bill's one PO when it has room; across several
-/// POs, or without room, it refuses and says to match by hand.
+/// Resize a bill's live allocations to a new total (a dispute or credit
+/// changes what the bill pays). Shrinking releases from the newest
+/// allocation, splitting one when only part must go. Growing happens only
+/// when `restored` (what the change gave back to the payable amount)
+/// covers the whole shortfall, i.e. when the change itself had released
+/// that cover: a bill that was already short of cover is never topped up,
+/// it keeps showing its uncovered part for a person. When it does grow, it
+/// adds to the bill's one PO when it has room; across several POs, or
+/// without room, it refuses and says to match by hand.
 pub(super) async fn resize_allocations(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
     target: payvy_domain::Cents,
+    restored: payvy_domain::Cents,
     reason: &str,
 ) -> Result<(), CommandError> {
     let allocs = po_store::allocations_for_bill(&mut cx.tx, bill.id).await?;
@@ -3109,7 +3114,10 @@ pub(super) async fn resize_allocations(
         }
         return Ok(());
     }
-    // Growing.
+    // Growing, only back to what the change had released.
+    if current + restored.max(0) < target {
+        return Ok(());
+    }
     let need = target - current;
     if allocs.is_empty() {
         return Ok(());

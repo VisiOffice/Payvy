@@ -1504,7 +1504,7 @@ pub async fn dispute(cx: &mut Cx<'_>, input: DisputeOpen) -> Result<Value, Comma
     )
     .await?;
     let payable_now = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
-    super::purchase_orders::resize_allocations(cx, &bill, payable_now, "dispute opened").await?;
+    super::purchase_orders::resize_allocations(cx, &bill, payable_now, 0, "dispute opened").await?;
     cx.emit(
         "bill.dispute_opened",
         bill.id,
@@ -1584,7 +1584,14 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
     .ok_or(CommandError::NotFound("dispute"))?;
     if input.outcome == "withdrawn" && !paid_short {
         let target = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
-        super::purchase_orders::resize_allocations(cx, &bill, target, "dispute withdrawn").await?;
+        super::purchase_orders::resize_allocations(
+            cx,
+            &bill,
+            target,
+            dispute.disputed_cents,
+            "dispute withdrawn",
+        )
+        .await?;
     }
 
     // Withdrawn after the bill was paid short: the remainder is a new
