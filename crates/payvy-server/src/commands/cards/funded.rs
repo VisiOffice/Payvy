@@ -222,12 +222,18 @@ async fn finish(
     c: &BankConnection,
     controlled: ControlledCard,
 ) -> Result<Value, CommandError> {
+    // An attempt recorded before a deploy may have been issued with a
+    // zero daily limit; either zero limit is safe, and the next sync
+    // converts it to yearly.
     if controlled.limit.amount_cents != 0
-        || controlled.limit.interval != Interval::Yearly
+        || !matches!(
+            controlled.limit.interval,
+            Interval::Daily | Interval::Yearly
+        )
         || controlled.card.status != "active"
     {
         return Err(CommandError::Conflict(
-            "The issued card must be active with a zero yearly limit in Mercury".into(),
+            "The issued card must be active with a zero daily or yearly limit in Mercury".into(),
         ));
     }
     let linked = link_known(

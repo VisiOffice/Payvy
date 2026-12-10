@@ -438,7 +438,7 @@ export function VendorCardOnFile({
       {limitCard?.target && <Dialog isOpen onOpenChange={open => !open && setLimits(null)} purpose="form">
         <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
         <MetadataList>
-          <MetadataListItem label="Vendor can charge now">{money(limitCard.target.chargeable_cents)}</MetadataListItem>
+          <MetadataListItem label={!limitCard.limit_pending && limitCard.limit_state === 'applied' && limitCard.last_limit_cents === limitCard.target.limit_cents ? 'Vendor can charge now' : 'Vendor can charge once the limit is in place'}>{money(limitCard.target.chargeable_cents)}</MetadataListItem>
           <MetadataListItem label="Bank limit (yearly)">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : money(limitCard.last_limit_cents)}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
           <MetadataListItem label="Target bank limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
           <MetadataListItem label="Waiting bills">{money(limitCard.target.waiting_cents)}</MetadataListItem>

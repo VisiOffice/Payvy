@@ -335,6 +335,9 @@ pub struct CardCharge {
     pub dismissed_by: Option<String>,
     pub dismissed_at: Option<DateTime<Utc>>,
     pub dismissed_reason: Option<String>,
+    /// Recorded only for the yearly limit's offset; never shown.
+    #[serde(skip_serializing)]
+    pub history_only: bool,
 }
 
 macro_rules! charge_select {
@@ -342,7 +345,7 @@ macro_rules! charge_select {
         "SELECT c.id, c.connection_id, c.vendor_card_id, c.vendor_id, v.name AS vendor_name, k.last_four,
                 c.transaction_id, c.amount_cents, c.status, c.counterparty, c.charged_at, c.posted_at,
                 c.link, c.bill_id, b.invoice_number, b.state AS bill_state, c.rule, c.matched_by, c.matched_at,
-                c.dismissed_by, c.dismissed_at, c.dismissed_reason
+                c.dismissed_by, c.dismissed_at, c.dismissed_reason, c.history_only
          FROM card_charges c
          JOIN vendors v ON v.id = c.vendor_id
          JOIN vendor_cards k ON k.id = c.vendor_card_id
@@ -374,6 +377,7 @@ fn charge(r: &PgRow) -> CardCharge {
         dismissed_by: r.get("dismissed_by"),
         dismissed_at: r.get("dismissed_at"),
         dismissed_reason: r.get("dismissed_reason"),
+        history_only: r.get("history_only"),
     }
 }
 
@@ -478,16 +482,20 @@ pub async fn record_charge(
     Ok(Some((id, None)))
 }
 
-/// Locks the charge for the rest of the transaction.
+/// Locks the charge for the rest of the transaction. A history-only
+/// charge answers as if missing: it is not a person's to decide.
 pub async fn get_charge(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<CardCharge>> {
     sqlx::query("SELECT 1 FROM card_charges WHERE id = $1 FOR UPDATE")
         .bind(id)
         .execute(&mut **tx)
         .await?;
-    let row = sqlx::query(concat!(charge_select!(), "WHERE c.id = $1"))
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let row = sqlx::query(concat!(
+        charge_select!(),
+        "WHERE c.id = $1 AND NOT c.history_only"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(row.as_ref().map(charge))
 }
 

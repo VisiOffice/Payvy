@@ -3864,7 +3864,7 @@ pub async fn vendor_payments(
              FROM card_charges c
              JOIN vendor_cards vc ON vc.id = c.vendor_card_id
              LEFT JOIN bills b ON b.id = c.bill_id
-            WHERE c.vendor_id = $1
+            WHERE c.vendor_id = $1 AND NOT c.history_only
            UNION ALL
            SELECT 'outside', b.id, b.paid_on::timestamp AT TIME ZONE 'UTC', b.amount_cents, b.paid_method,
                   'recorded', b.id, b.invoice_number, NULL::text, NULL::text

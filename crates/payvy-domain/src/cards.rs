@@ -343,7 +343,7 @@ mod resolution_tests {
     }
 }
 /// How Payvy accounts for a purchase when calculating authorized room.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChargeResolution {
     Unresolved,
     PairedToRelease,
@@ -359,6 +359,15 @@ pub struct WindowCharge {
     pub status: ChargeStatus,
 }
 
+/// A refund (credit) on the card, as the bank reports it: positive cents
+/// that may net against the charge they refund inside the window.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowRefund {
+    pub cents: Cents,
+    pub authorized_at: chrono::DateTime<chrono::Utc>,
+    pub status: ChargeStatus,
+}
+
 /// How long Mercury's per-bill limit window is: a charge counts against a
 /// yearly limit from its authorization until this much time has passed.
 pub const FUNDING_WINDOW_DAYS: i64 = 365;
@@ -366,13 +375,16 @@ pub const FUNDING_WINDOW_DAYS: i64 = 365;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct FundingTarget {
     pub waiting_cents: Cents,
-    /// Spend inside the window that Payvy offsets in the limit: charges
-    /// paired to a release, charges a person resolved, and charges
-    /// authorized before the card started following bills.
+    /// Spend inside the window that Payvy offsets in the limit, net of
+    /// posted refunds in the window: charges paired to a release, charges
+    /// a person resolved, and charges authorized before the card started
+    /// following bills.
     pub offset_window_cents: Cents,
     /// Unresolved charges made since the card started following bills
     /// that have already left the window; they still take room away.
     pub expired_unresolved_cents: Cents,
+    /// Posted refunds inside the window, subtracted from the offsets.
+    pub refund_window_cents: Cents,
     /// The absolute limit to write at the bank.
     pub limit_cents: Cents,
     /// What the vendor can charge once `limit_cents` is in place: the
@@ -408,9 +420,21 @@ pub struct FundingTarget {
 /// reaches (see `charges_from` on the card) is not offset, which errs
 /// toward less room, never more. Invalid amounts or overflow must stop
 /// the update (`None`).
+///
+/// Two choices err toward less room where Mercury's counting is
+/// unknown. Posted refunds (credits) inside the window are subtracted
+/// from the offsets, floored at zero: if Mercury nets a refund against
+/// the charge it refunded, the offset charge would otherwise leave
+/// extra room; if Mercury does not net refunds, subtracting only gives
+/// less room. Prior-history and person-resolved (dismissed) charges are
+/// offset only once posted, never while still pending: a hold that
+/// vanishes from Mercury's count must not stay as room. A charge paired
+/// to a release keeps its offset while pending, because the bank is
+/// holding exactly the spend the release created.
 pub fn funding_target(
     waiting: impl IntoIterator<Item = Cents>,
     charges: impl IntoIterator<Item = WindowCharge>,
+    refunds: impl IntoIterator<Item = WindowRefund>,
     now: chrono::DateTime<chrono::Utc>,
     following_since: chrono::DateTime<chrono::Utc>,
 ) -> Option<FundingTarget> {
@@ -429,15 +453,25 @@ pub fn funding_target(
         }
         let in_window = now - charge.authorized_at < chrono::Duration::days(FUNDING_WINDOW_DAYS);
         if charge.authorized_at < following_since {
-            // Prior history on a used card: offset what the bank counts.
-            if in_window {
+            // Prior history on a used card: offset what the bank counts,
+            // but only once posted (a paired charge keeps its offset).
+            if in_window
+                && (charge.status == ChargeStatus::Posted
+                    || charge.resolution == ChargeResolution::PairedToRelease)
+            {
                 offset_window_cents = offset_window_cents.checked_add(charge.cents)?;
             }
             continue;
         }
         match charge.resolution {
-            ChargeResolution::PairedToRelease | ChargeResolution::ResolvedByPerson => {
+            ChargeResolution::PairedToRelease => {
                 if in_window {
+                    offset_window_cents = offset_window_cents.checked_add(charge.cents)?;
+                }
+            }
+            ChargeResolution::ResolvedByPerson => {
+                // A dismissed charge is offset only once posted.
+                if in_window && charge.status == ChargeStatus::Posted {
                     offset_window_cents = offset_window_cents.checked_add(charge.cents)?;
                 }
             }
@@ -450,12 +484,27 @@ pub fn funding_target(
             }
         }
     }
+    let mut refund_window_cents: Cents = 0;
+    for refund in refunds {
+        if refund.cents < 0 {
+            return None;
+        }
+        if refund.status != ChargeStatus::Posted || refund.authorized_at > now {
+            continue;
+        }
+        if now - refund.authorized_at < chrono::Duration::days(FUNDING_WINDOW_DAYS) {
+            refund_window_cents = refund_window_cents.checked_add(refund.cents)?;
+        }
+    }
+    let effective_offset = offset_window_cents
+        .saturating_sub(refund_window_cents)
+        .max(0);
     let (limit_cents, chargeable_cents) = if waiting_cents == 0 {
         (0, 0)
     } else {
         (
             waiting_cents
-                .checked_add(offset_window_cents)?
+                .checked_add(effective_offset)?
                 .saturating_sub(expired_unresolved_cents)
                 .max(0),
             waiting_cents.saturating_sub(unresolved_cents).max(0),
@@ -463,8 +512,9 @@ pub fn funding_target(
     };
     Some(FundingTarget {
         waiting_cents,
-        offset_window_cents,
+        offset_window_cents: effective_offset,
         expired_unresolved_cents,
+        refund_window_cents,
         limit_cents,
         chargeable_cents,
     })
@@ -499,15 +549,17 @@ mod funding_tests {
             now + Duration::days(FUNDING_WINDOW_DAYS),
             now + Duration::days(FUNDING_WINDOW_DAYS + 30),
         ] {
-            let t = funding_target([10000], [stray], later, since).unwrap();
+            let t = funding_target([10000], [stray], [], later, since).unwrap();
             assert_eq!(t.chargeable_cents, 7000, "at {later}");
         }
-        let in_window = funding_target([10000], [stray], now + Duration::days(30), since).unwrap();
+        let in_window =
+            funding_target([10000], [stray], [], now + Duration::days(30), since).unwrap();
         assert_eq!(
             (in_window.limit_cents, in_window.expired_unresolved_cents),
             (10000, 0)
         );
-        let expired = funding_target([10000], [stray], now + Duration::days(400), since).unwrap();
+        let expired =
+            funding_target([10000], [stray], [], now + Duration::days(400), since).unwrap();
         assert_eq!(
             (expired.limit_cents, expired.expired_unresolved_cents),
             (7000, 3000)
@@ -515,7 +567,7 @@ mod funding_tests {
         // Room never goes negative, and resolving the stray restores it
         // at once, inside the window too.
         assert_eq!(
-            funding_target([2000], [stray], now, since)
+            funding_target([2000], [stray], [], now, since)
                 .unwrap()
                 .chargeable_cents,
             0
@@ -530,6 +582,7 @@ mod funding_tests {
                     resolution,
                     ..stray
                 }],
+                [],
                 now + Duration::days(30),
                 since,
             )
@@ -550,7 +603,7 @@ mod funding_tests {
         };
         // $500 of earlier spend this year: the bank counts it, Payvy
         // offsets it, and the released $100 is fully chargeable.
-        let t = funding_target([10000], [prior], now, since).unwrap();
+        let t = funding_target([10000], [prior], [], now, since).unwrap();
         assert_eq!((t.limit_cents, t.chargeable_cents), (60000, 10000));
         // Prior spend that has left the window needs no offset.
         let t = funding_target(
@@ -559,6 +612,7 @@ mod funding_tests {
                 authorized_at: now - Duration::days(FUNDING_WINDOW_DAYS),
                 ..prior
             }],
+            [],
             now,
             now - Duration::days(300),
         )
@@ -575,7 +629,7 @@ mod funding_tests {
             status: ChargeStatus::Posted,
         };
         for later in [now, now + Duration::days(1), now + Duration::days(30)] {
-            let t = funding_target([2600], [paid], later, since - Duration::days(1)).unwrap();
+            let t = funding_target([2600], [paid], [], later, since - Duration::days(1)).unwrap();
             assert_eq!((t.limit_cents, t.chargeable_cents), (4100, 2600));
         }
     }
@@ -591,9 +645,15 @@ mod funding_tests {
             status: ChargeStatus::Posted,
         };
         let limit = |waiting: &[Cents], charges: &[WindowCharge]| {
-            funding_target(waiting.iter().copied(), charges.iter().copied(), now, since)
-                .unwrap()
-                .limit_cents
+            funding_target(
+                waiting.iter().copied(),
+                charges.iter().copied(),
+                [],
+                now,
+                since,
+            )
+            .unwrap()
+            .limit_cents
         };
         assert_eq!(limit(&[], &[]), 0);
         assert_eq!(limit(&[1500], &[]), 1500);
@@ -631,8 +691,136 @@ mod funding_tests {
             ),
             4100
         );
-        assert!(funding_target([Cents::MAX], [first], now, since).is_none());
-        assert!(funding_target([-1], [], now, since).is_none());
-        assert!(funding_target([100], [WindowCharge { cents: -1, ..first }], now, since).is_none());
+        assert!(funding_target([Cents::MAX], [first], [], now, since).is_none());
+        assert!(funding_target([-1], [], [], now, since).is_none());
+        assert!(
+            funding_target([100], [WindowCharge { cents: -1, ..first }], [], now, since).is_none()
+        );
+    }
+
+    #[test]
+    fn a_posted_refund_inside_the_window_is_subtracted_from_the_offset() {
+        let now = at("2026-12-04T12:34:00Z");
+        let since = now - Duration::days(10);
+        let paired = WindowCharge {
+            cents: 10000,
+            resolution: ChargeResolution::PairedToRelease,
+            authorized_at: now - Duration::days(1),
+            status: ChargeStatus::Posted,
+        };
+        let refund = |cents, status, at| WindowRefund {
+            cents,
+            status,
+            authorized_at: at,
+        };
+        // $100 paired, $30 refunded and posted: the limit carries only
+        // the net $70 offset, so the room stays at the waiting $100.
+        let t = funding_target(
+            [10000],
+            [paired],
+            [refund(3000, ChargeStatus::Posted, now)],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                t.limit_cents,
+                t.chargeable_cents,
+                t.refund_window_cents,
+                t.offset_window_cents
+            ),
+            (17000, 10000, 3000, 7000)
+        );
+        // Refunds larger than the offsets floor the offset at zero.
+        let t = funding_target(
+            [10000],
+            [paired],
+            [refund(15000, ChargeStatus::Posted, now)],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.offset_window_cents), (10000, 0));
+        // A pending or reversed refund, or one outside the window, does
+        // not reduce the offset.
+        for r in [
+            refund(3000, ChargeStatus::Pending, now),
+            refund(3000, ChargeStatus::Reversed, now),
+            refund(
+                3000,
+                ChargeStatus::Posted,
+                now - Duration::days(FUNDING_WINDOW_DAYS),
+            ),
+        ] {
+            let t = funding_target([10000], [paired], [r], now, since).unwrap();
+            assert_eq!((t.limit_cents, t.refund_window_cents), (20000, 0));
+        }
+        assert!(
+            funding_target(
+                [100],
+                [],
+                [refund(-1, ChargeStatus::Posted, now)],
+                now,
+                since
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_prior_and_dismissed_charges_are_not_offset_until_posted() {
+        let now = at("2026-12-04T12:34:00Z");
+        let since = now - Duration::days(10);
+        let prior_pending = WindowCharge {
+            cents: 5000,
+            resolution: ChargeResolution::Unresolved,
+            authorized_at: since - Duration::days(1),
+            status: ChargeStatus::Pending,
+        };
+        // A prior hold still pending gives no offset: less room.
+        let t = funding_target([10000], [prior_pending], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.offset_window_cents), (10000, 0));
+        let t = funding_target(
+            [10000],
+            [WindowCharge {
+                status: ChargeStatus::Posted,
+                ..prior_pending
+            }],
+            [],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.offset_window_cents), (15000, 5000));
+
+        let dismissed_pending = WindowCharge {
+            cents: 3000,
+            resolution: ChargeResolution::ResolvedByPerson,
+            authorized_at: now - Duration::days(1),
+            status: ChargeStatus::Pending,
+        };
+        let t = funding_target([10000], [dismissed_pending], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.offset_window_cents), (10000, 0));
+        let t = funding_target(
+            [10000],
+            [WindowCharge {
+                status: ChargeStatus::Posted,
+                ..dismissed_pending
+            }],
+            [],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.offset_window_cents), (13000, 3000));
+
+        // A charge paired to its release keeps its offset while pending.
+        let paired_pending = WindowCharge {
+            resolution: ChargeResolution::PairedToRelease,
+            ..dismissed_pending
+        };
+        let t = funding_target([10000], [paired_pending], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.offset_window_cents), (13000, 3000));
     }
 }

@@ -11,6 +11,12 @@ ALTER TABLE vendor_cards ADD COLUMN per_bill_since timestamptz;
 -- (should not happen after 0062) starts at this migration's time, so
 -- all of its earlier spend counts as prior history rather than Payvy
 -- guessing an earlier switch it cannot prove.
+-- The migration runs as the app role with no org selected, so forced
+-- RLS would hide every row from the update and its subqueries; lift it
+-- around the backfill (the 0024/0062 pattern) and force it again after.
+ALTER TABLE vendor_cards NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE events NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE card_fundings NO FORCE ROW LEVEL SECURITY;
 UPDATE vendor_cards k SET per_bill_since = COALESCE(
     (SELECT max(e.created_at) FROM events e
      WHERE e.org_id = k.org_id AND e.entity_id = k.id
@@ -20,6 +26,9 @@ UPDATE vendor_cards k SET per_bill_since = COALESCE(
        AND f.purpose IN ('mode_change', 'issue')),
     now()
 ) WHERE k.funding = 'per_bill';
+ALTER TABLE vendor_cards FORCE ROW LEVEL SECURITY;
+ALTER TABLE events FORCE ROW LEVEL SECURITY;
+ALTER TABLE card_fundings FORCE ROW LEVEL SECURITY;
 
 -- Charges recorded only so the yearly offset can see prior spend (back
 -- to the start of the window, before the card's charges_from day).

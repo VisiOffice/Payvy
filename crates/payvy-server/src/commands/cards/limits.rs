@@ -35,22 +35,25 @@ async fn target_with_count(
 ) -> Result<(FundingTarget, usize), CommandError> {
     let amounts = db::waiting(&mut cx.tx, card).await?;
     let count = amounts.len();
-    // A per-bill card always carries when it started following bills
-    // (migration 0087 backfilled the ones that predate the column). The
-    // epoch fallback offsets nothing: less room, never more.
+    // A per-bill card should always carry when it started following
+    // bills (migration 0087 backfilled the ones that predate the
+    // column). If it does not, Payvy cannot tell prior spend from a
+    // stray since it followed bills, so it refuses to raise the limit
+    // and a person must set the funding again rather than Payvy
+    // guessing a start.
     let following_since = store::cards::vendor_card(&mut cx.tx, card)
         .await?
         .and_then(|k| k.per_bill_since)
-        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
-    let target = funding_target(
-        amounts,
-        db::charges(&mut cx.tx, card).await?,
-        (cx.clock)(),
-        following_since,
-    )
-    .ok_or_else(|| {
-        CommandError::Conflict("Card funding amounts exceed the supported range".into())
-    })?;
+        .ok_or_else(|| {
+            CommandError::Conflict(
+                "This card's start at following bills is not recorded, so Payvy will not change its limit. A person must stop following bills and start again for this card.".into(),
+            )
+        })?;
+    let (charges, refunds) = db::charges(&mut cx.tx, card).await?;
+    let target = funding_target(amounts, charges, refunds, (cx.clock)(), following_since)
+        .ok_or_else(|| {
+            CommandError::Conflict("Card funding amounts exceed the supported range".into())
+        })?;
     Ok((target, count))
 }
 
@@ -283,12 +286,23 @@ async fn prepare(
     };
     if pending.is_empty() && last.is_some_and(|v| observed != yearly(v)) {
         let expected_cents = target(cx, id).await?.limit_cents;
-        cx.emit(
-            "card.limit_drift",
-            id,
-            json!({"observed":observed,"previous_target_cents":last,"target_cents":expected_cents}),
-        )
-        .await?;
+        // Only the interval differs, at the expected amount, on a daily
+        // limit: that is the planned move to yearly, not drift.
+        if observed.interval == Interval::Daily && observed.amount_cents == expected_cents {
+            cx.emit(
+                "card.limit_converted",
+                id,
+                json!({"observed":observed,"previous_target_cents":last,"target_cents":expected_cents,"from_interval":"daily","to_interval":"yearly"}),
+            )
+            .await?;
+        } else {
+            cx.emit(
+                "card.limit_drift",
+                id,
+                json!({"observed":observed,"previous_target_cents":last,"target_cents":expected_cents}),
+            )
+            .await?;
+        }
     }
     for a in pending {
         finish(cx, &a, observed == yearly(a.new_target)).await?;

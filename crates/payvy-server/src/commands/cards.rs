@@ -850,34 +850,59 @@ async fn fetch_feeds(
         // A per-bill card's yearly limit offsets prior spend the bank
         // still counts, so its feed reaches back to the start of the
         // window even when charges_from is nearer. record_feed files
-        // that earlier spend as history only.
+        // that earlier spend as history only. The year is read only for
+        // per-bill cards, by card id: reading a year for the whole
+        // connection would let one card's history push the bank's
+        // ascending, capped pages past another card's recent charges,
+        // and a truncation there would drop the newest charges first.
+        // Two calls per connection keep each card's window its own.
+        if links.is_empty() {
+            feeds.push(feed);
+            continue;
+        }
         let window_start = cx.today() - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS);
-        if let Some(since) = links
+        let bank = bank::mercury(cx, &c, Capability::Cards)?;
+        let (long, short): (Vec<_>, Vec<_>) = links
             .iter()
-            .map(|k| {
-                if k.funding == "per_bill" || window_for == Some(k.id) {
-                    k.charges_from.min(window_start)
-                } else {
-                    k.charges_from
-                }
-            })
-            .min()
-        {
-            let start = cx.start_of_day(since)?;
-            let bank = bank::mercury(cx, &c, Capability::Cards)?;
-            let ids: Vec<_> = links.iter().map(|k| k.card_id.clone()).collect();
-            feed.versions = cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?;
-            // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
-            feed.transactions = bank
-                .card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
-                .await?;
-            for k in links
-                .iter()
-                .filter(|k| observe_limits && k.funding == "per_bill")
-            {
-                feed.limits
-                    .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
+            .partition(|k| k.funding == "per_bill" || window_for == Some(k.id));
+        for (group, since) in [
+            (
+                long,
+                links
+                    .iter()
+                    .filter(|k| k.funding == "per_bill" || window_for == Some(k.id))
+                    .map(|k| k.charges_from.min(window_start))
+                    .min(),
+            ),
+            (
+                short,
+                links
+                    .iter()
+                    .filter(|k| k.funding != "per_bill" && window_for != Some(k.id))
+                    .map(|k| k.charges_from)
+                    .min(),
+            ),
+        ] {
+            if group.is_empty() {
+                continue;
             }
+            let Some(since) = since else { continue };
+            let start = cx.start_of_day(since)?;
+            let ids: Vec<_> = group.iter().map(|k| k.card_id.clone()).collect();
+            feed.versions
+                .extend(cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?);
+            // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
+            feed.transactions.extend(
+                bank.card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
+                    .await?,
+            );
+        }
+        for k in links
+            .iter()
+            .filter(|k| observe_limits && k.funding == "per_bill")
+        {
+            feed.limits
+                .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
         }
         feeds.push(feed);
     }
@@ -987,10 +1012,16 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
     let mut recorded = 0;
     let mut vendors = BTreeSet::new();
     for t in &seen {
-        // Charges only: a refund pays no bill.
-        let (Some(k), true) = (links.get(&t.card_id), t.amount_cents < 0) else {
+        // Charges pay bills; a refund (credit) pays none, but on a
+        // per-bill card it is recorded history-only with a negative
+        // amount so the yearly limit can subtract it from its offsets.
+        let Some(k) = links.get(&t.card_id) else {
             continue;
         };
+        let is_refund = t.amount_cents > 0;
+        if t.amount_cents == 0 || (is_refund && k.funding != "per_bill") {
+            continue;
+        }
         let Some(charged_at) = timestamp(&t.created_at) else {
             continue;
         };
@@ -998,10 +1029,11 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
         // history Payvy leaves alone — except prior spend a per-bill
         // card's yearly limit must offset while the bank still counts
         // it. That is recorded as history only, never matched or shown.
-        let history_only = cx.date_of(charged_at) < k.charges_from
-            && k.funding == "per_bill"
-            && k.per_bill_since.is_some_and(|since| charged_at < since)
-            && charged_at > cx.now - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS);
+        let history_only = is_refund
+            || (cx.date_of(charged_at) < k.charges_from
+                && k.funding == "per_bill"
+                && k.per_bill_since.is_some_and(|since| charged_at < since)
+                && charged_at > cx.now - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS));
         if cx.date_of(charged_at) < k.charges_from && !history_only {
             continue;
         }
