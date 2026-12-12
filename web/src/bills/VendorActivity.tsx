@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
+import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Link } from '@astryxdesign/core/Link';
-import { Selector } from '@astryxdesign/core/Selector';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
@@ -113,11 +114,11 @@ function paymentRow(p: VendorPayment): Row {
 }
 
 const COLUMNS: TableColumn<Row>[] = [
-  { key: 'dateText', header: 'Date', width: pixel(130) },
+  { key: 'dateText', header: 'Date', width: pixel(128) },
   {
     key: 'kind',
     header: 'Type',
-    width: pixel(110),
+    width: pixel(82),
     renderCell: (row) => <Badge label={row.kind === 'bill' ? 'Bill' : 'Payment'} variant={row.kind === 'bill' ? 'neutral' : 'info'} />,
   },
   {
@@ -127,18 +128,18 @@ const COLUMNS: TableColumn<Row>[] = [
     renderCell: (row) =>
       row.invoice && row.billId ? <Link href={`/bills/${row.billId}`}>{row.invoice}</Link> : <Text type="supporting">Not paired with a bill</Text>,
   },
-  { key: 'detail', header: 'Details', width: proportional(3) },
+  { key: 'detail', header: 'Details', width: proportional(2) },
   {
     key: 'amount',
     header: 'Amount',
-    width: pixel(140),
+    width: pixel(108),
     align: 'end',
     renderCell: (row) => <Text weight="semibold" hasTabularNumbers>{row.amount}</Text>,
   },
   {
     key: 'status',
     header: 'Status',
-    width: pixel(220),
+    width: pixel(150),
     renderCell: (row) => <Badge label={row.status.label} variant={row.status.variant} />,
   },
 ];
@@ -184,19 +185,27 @@ export function VendorActivity({ vendorId, bills, onReloadBills }: {
 
   return (
     <VStack gap={3}>
-      <div className="payvy-toolbar">
-        <TextInput label="Search bills and payments" isLabelHidden type="search" placeholder="Search invoice, amount or method…"
-          value={search} onChange={setSearch} width="100%" />
-        <Selector label="Show" isLabelHidden value={show} onChange={(v) => { setShow(v); setSelectedIds(new Set()); }} width={200} options={[
-          { value: 'all', label: 'Bills and payments' }, { value: 'bills', label: 'Bills' }, { value: 'payments', label: 'Payments' },
-        ]} />
-      </div>
+      {!loading && total > 0 && (
+        <div className="payvy-toolbar">
+          <TextInput label="Search bills and payments" isLabelHidden type="search" placeholder="Search invoice, amount or method…"
+            value={search} onChange={setSearch} width="100%" />
+          <SegmentedControl label="Show" value={show} onChange={(v) => { setShow(v); setSelectedIds(new Set()); }}>
+            <SegmentedControlItem value="all" label="All" />
+            <SegmentedControlItem value="bills" label="Bills" />
+            <SegmentedControlItem value="payments" label="Payments" />
+          </SegmentedControl>
+        </div>
+      )}
       {error && <Banner status="error" title="Couldn't load payments" description={error} />}
       {loading && <Spinner label="Loading bills and payments" />}
-      {!loading && <>
+      {!loading && total === 0 && !error && (
+        <Card>
+          <Text type="supporting">No bills or payments from this vendor yet.</Text>
+        </Card>
+      )}
+      {!loading && total > 0 && <>
         <div className="payvy-list-caption"><span>{count} {count === 1 ? noun : `${noun}s`}</span></div>
-        {total === 0 ? <EmptyState title="No bills from this vendor yet" />
-          : count === 0 ? <EmptyState title="Nothing matches" description="Try another invoice number or amount, or show everything." />
+        {count === 0 ? <EmptyState title="Nothing matches" description="Try another invoice number or amount, or show everything." />
           : show === 'bills' ? <>
               <BulkBar bills={shownBills.filter((b) => selectedIds.has(b.bill.id))} onClear={() => setSelectedIds(new Set())}
                 onDone={async () => {

@@ -45,12 +45,24 @@ test('a person edits a vendor and manages its account numbers', async ({ page })
   await expect(page.getByRole('heading', { level: 1, name: fixed })).toBeVisible();
   await expect(page.getByText(/ar@fixed\.example · Net 45/)).toBeVisible();
 
-  await page.getByLabel('Account number').fill('99-4417');
-  await page.getByLabel('Location').fill('1420 Elm St site');
+  await expect(page.getByText('No bills or payments from this vendor yet.')).toBeVisible();
+  await expect(page.getByRole('searchbox', { name: 'Search bills and payments' })).toHaveCount(0);
+
   await page.getByRole('button', { name: 'Add', exact: true }).click();
+  const accountDialog = page.getByRole('dialog');
+  await accountDialog.getByLabel(/^Account number/).fill('99-4417');
+  await accountDialog.getByLabel(/^Location/).fill('1420 Elm St site');
+  await accountDialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(accountDialog).toHaveCount(0);
   await expect(page.getByText('1420 Elm St site')).toBeVisible();
   await page.getByRole('button', { name: 'Remove account number 99-4417' }).click();
   await expect(page.getByText('1420 Elm St site')).toHaveCount(0);
+
+  await page.getByRole('tab', { name: /^Documents/ }).click();
+  await expect(page).toHaveURL(`/vendors/${id}?tab=documents`);
+  await expect(page.getByRole('button', { name: 'Upload document' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Request document' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Enter taxpayer ID' })).toBeVisible();
 
   const detail = await agent<{ vendor: { name: string; email: string; terms_days: number }; accounts: unknown[] }>(
     'vendor.get',
@@ -87,22 +99,19 @@ test("a vendor's page lists its bills and payments together, narrowed by kind an
   await expect(payment).toContainText('Nov 15, 2026');
   await expect(payment).toContainText('Recorded as paid');
 
-  const show = page.getByRole('combobox', { name: 'Show' });
-  await show.click();
-  await page.getByRole('option', { name: 'Payments', exact: true }).click();
+  const show = page.getByRole('radiogroup', { name: 'Show' });
+  await show.getByRole('radio', { name: 'Payments', exact: true }).click();
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await expect(page.locator('tbody tr')).toContainText('VBP-PAID');
 
   // Bills alone can be selected for bulk actions.
-  await show.click();
-  await page.getByRole('option', { name: 'Bills', exact: true }).click();
+  await show.getByRole('radio', { name: 'Bills', exact: true }).click();
   await expect(page.locator('tbody tr')).toHaveCount(2);
   await expect(page.getByRole('checkbox', { name: /invoice VBP-OPEN$/ })).toBeVisible();
 
   await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('vbp-open');
   await expect(page.locator('tbody tr')).toHaveCount(1);
-  await show.click();
-  await page.getByRole('option', { name: 'Bills and payments' }).click();
+  await show.getByRole('radio', { name: 'All', exact: true }).click();
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await page.getByRole('searchbox', { name: 'Search bills and payments' }).fill('125.00');
   await expect(page.locator('tbody tr')).toContainText('VBP-OPEN');
