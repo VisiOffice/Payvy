@@ -1,8 +1,8 @@
 //! Office conversion for this server: the `OfficeConverter` trait, the
-//! local LibreOffice backend (from `payvy-convert`, for self-hosters who
-//! prefer one box) and the remote backend that calls the
-//! `payvy-converter` service. The containment itself lives in
-//! `payvy_convert::convert` and moves with LibreOffice.
+//! local backend (from `payvy-convert`, for self-hosters who prefer one
+//! box: `PAYVY_OFFICE_VWRITE` for `.docx` and `PAYVY_OFFICE_CONVERTER`
+//! for `.xlsx`) and the remote backend that calls the `payvy-converter`
+//! service. The containment itself lives in `payvy_convert::convert`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +113,101 @@ impl OfficeConverter for LibreOffice {
         Box<dyn std::future::Future<Output = Result<Vec<u8>, ConvertError>> + Send + 'a>,
     > {
         Box::pin(self.inner.convert(bytes, kind))
+    }
+}
+
+/// The local backend on this host: `PAYVY_OFFICE_VWRITE` for `.docx`
+/// and `PAYVY_OFFICE_CONVERTER` (LibreOffice) for `.xlsx` (and `.docx`
+/// when `PAYVY_OFFICE_VWRITE` is unset).
+pub struct LocalConverter {
+    docx: Option<Arc<dyn payvy_convert::convert::PdfConverter>>,
+    xlsx: Option<Arc<dyn payvy_convert::convert::PdfConverter>>,
+    limiter: Arc<Limiter>,
+}
+
+impl LocalConverter {
+    /// From `PAYVY_OFFICE_VWRITE` and `PAYVY_OFFICE_CONVERTER`; None when
+    /// neither is set or both are empty.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        let vwrite = std::env::var("PAYVY_OFFICE_VWRITE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let soffice = std::env::var("PAYVY_OFFICE_CONVERTER")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        Ok(Self::from_programs(vwrite, soffice))
+    }
+
+    pub fn from_programs(vwrite: Option<String>, soffice: Option<String>) -> Option<Self> {
+        if vwrite.is_none() && soffice.is_none() {
+            return None;
+        }
+        let isolation = payvy_convert::decide_isolation();
+        let limiter = Arc::new(Limiter::new(
+            payvy_convert::concurrency_from_env(),
+            payvy_convert::convert::ACQUIRE_TIMEOUT,
+        ));
+        let vwrite_converter: Option<Arc<dyn payvy_convert::convert::PdfConverter>> =
+            vwrite.map(|program| {
+                if !std::path::Path::new(&program).exists() {
+                    tracing::warn!(
+                        program,
+                        "the configured vwrite converter program does not exist"
+                    );
+                }
+                Arc::new(payvy_convert::Vwrite::with_shared(
+                    program,
+                    limiter.clone(),
+                    isolation.clone(),
+                )) as Arc<dyn payvy_convert::convert::PdfConverter>
+            });
+        let soffice_converter: Option<Arc<dyn payvy_convert::convert::PdfConverter>> =
+            soffice.map(|program| {
+                if !std::path::Path::new(&program).exists() {
+                    tracing::warn!(
+                        program,
+                        "the configured office converter program does not exist"
+                    );
+                }
+                Arc::new(payvy_convert::LibreOffice::with_shared(
+                    program,
+                    limiter.clone(),
+                    isolation.clone(),
+                )) as Arc<dyn payvy_convert::convert::PdfConverter>
+            });
+        let docx = vwrite_converter.or_else(|| soffice_converter.clone());
+        let xlsx = soffice_converter;
+        Some(Self {
+            docx,
+            xlsx,
+            limiter,
+        })
+    }
+}
+
+impl OfficeConverter for LocalConverter {
+    fn convert<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        kind: OfficeKind,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, ConvertError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let converter = match kind {
+                OfficeKind::Docx => self.docx.as_ref(),
+                OfficeKind::Xlsx => self.xlsx.as_ref(),
+            };
+            let Some(converter) = converter else {
+                return Err(ConvertError::NotConfigured);
+            };
+            let _permit = self.limiter.acquire().await?;
+            converter
+                .convert_with_limits(bytes, kind, payvy_convert::ConvertLimits::default())
+                .await
+        })
     }
 }
 
@@ -400,7 +495,7 @@ impl OfficeConverter for RemoteConverter {
 pub fn check_backend_choice(local: bool, remote: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         !(local && remote),
-        "set only one converter: PAYVY_OFFICE_CONVERTER (local) or \
+        "set only one converter: PAYVY_OFFICE_VWRITE / PAYVY_OFFICE_CONVERTER (local) or \
          PAYVY_OFFICE_CONVERTER_URL + PAYVY_OFFICE_CONVERTER_TOKEN (remote), not both"
     );
     Ok(())
@@ -852,6 +947,17 @@ mod tests {
         assert!(
             RemoteConverter::new("http://converter.example.com", "token").is_ok()
                 == cfg!(debug_assertions)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_converter_from_programs_routes_and_handles_missing_xlsx() {
+        assert!(LocalConverter::from_programs(None, None).is_none());
+        let vwrite_only = LocalConverter::from_programs(Some("/usr/local/bin/vwrite".into()), None)
+            .expect("vwrite alone should construct a local converter");
+        assert_eq!(
+            vwrite_only.convert(b"xlsx bytes", OfficeKind::Xlsx).await,
+            Err(ConvertError::NotConfigured)
         );
     }
 

@@ -275,16 +275,180 @@ async fn a_missing_or_wrong_token_is_401() {
 }
 
 #[tokio::test]
-async fn health_names_libreoffice_and_the_scanner() {
+async fn health_names_converters_and_the_scanner() {
     let rig = rig(Fake::pdf(blank_pdf("x"))).await;
-    let body: Value = reqwest::get(format!("{}/health", rig.service))
-        .await
-        .unwrap()
-        .json()
+    let res = reqwest::get(format!("{}/health", rig.service))
         .await
         .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["vwrite"], true);
     assert_eq!(body["libreoffice"], true);
     assert_eq!(body["scanner"], true);
+}
+
+#[tokio::test]
+async fn health_is_degraded_when_either_converter_program_is_missing() {
+    use payvy_convert::convert::{ByKind, LibreOffice, Vwrite};
+
+    for (vwrite_path, soffice_path, want_vwrite, want_lo) in [
+        ("/nonexistent/vwrite", "/bin/sh", false, true),
+        ("/bin/sh", "/nonexistent/soffice", true, false),
+    ] {
+        let storage = Arc::new(FakeStorage::default());
+        let storage_addr = storage_server(storage).await;
+        let converter = ByKind::new(
+            Arc::new(Vwrite::new(vwrite_path)),
+            Arc::new(LibreOffice::new(soffice_path)),
+        );
+        let service = Arc::new(
+            Service::new(
+                Settings {
+                    token: "test-token-0123456789".into(),
+                    storage_host: storage_addr,
+                    concurrency: 2,
+                    allow_private_storage: true,
+                },
+                Arc::new(converter),
+                Some(Scanner::rule(scan_rule)),
+            )
+            .unwrap(),
+        );
+        let addr = serve(router(service)).await;
+        let res = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["vwrite"], want_vwrite);
+        assert_eq!(body["libreoffice"], want_lo);
+        assert_eq!(body["scanner"], true);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_routes_docx_to_vwrite_and_xlsx_to_libreoffice_without_leaking_stderr() {
+    use payvy_convert::convert::{ByKind, TempDir, Vwrite};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().await.unwrap();
+    let docx_pdf_path = dir.path().join("docx.pdf");
+    std::fs::write(&docx_pdf_path, blank_pdf("from-vwrite")).unwrap();
+    let pdf_src = docx_pdf_path.display().to_string();
+
+    // Script driven by the contents of the input file so one service tests
+    // multiple vwrite outcomes end to end over HTTP.
+    let script_path = dir.path().join("fake-vwrite.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         in=\"$2\"\n\
+         out=\"\"\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\n\
+         done\n\
+         mode=$(/bin/cat \"$in\")\n\
+         case \"$mode\" in\n\
+           ok)\n\
+             /bin/cp \"{pdf_src}\" \"$out\"\n\
+             printf '[{{\"code\":\"font_substituted\",\"detail\":\"SECRET-SVC-OK\"}}]\\n' >&2\n\
+             exit 0\n\
+             ;;\n\
+           exit3)\n\
+             printf '{{\"ok\":false,\"error\":\"damaged\",\"detail\":\"SECRET-SVC-3\"}}\\n' >&2\n\
+             exit 3\n\
+             ;;\n\
+           max_pages)\n\
+             printf '{{\"ok\":false,\"error\":\"limit_exceeded\",\"limit\":\"max_pages\",\"detail\":\"SECRET-SVC-PAGES\"}}\\n' >&2\n\
+             exit 4\n\
+             ;;\n\
+           other_limit)\n\
+             printf '{{\"ok\":false,\"error\":\"limit_exceeded\",\"limit\":\"max_input_bytes\",\"detail\":\"SECRET-SVC-BYTES\"}}\\n' >&2\n\
+             exit 4\n\
+             ;;\n\
+           timeout)\n\
+             printf '{{\"ok\":false,\"error\":\"limit_exceeded\",\"limit\":\"timeout\",\"detail\":\"SECRET-SVC-TO\"}}\\n' >&2\n\
+             exit 4\n\
+             ;;\n\
+           no_output)\n\
+             echo 'SECRET-SVC-NOOUT' >&2\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         exit 3\n"
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let storage = Arc::new(FakeStorage::default());
+    let storage_addr = storage_server(storage.clone()).await;
+    let converter = ByKind::new(
+        Arc::new(Vwrite::new(script_path.to_string_lossy())),
+        Arc::new(Fake::pdf(blank_pdf("from-libreoffice"))),
+    );
+    let service = Arc::new(
+        Service::new(
+            Settings {
+                token: "test-token-0123456789".into(),
+                storage_host: storage_addr.clone(),
+                concurrency: 2,
+                allow_private_storage: true,
+            },
+            Arc::new(converter),
+            Some(Scanner::rule(scan_rule)),
+        )
+        .unwrap(),
+    );
+    let service_addr = serve(router(service)).await;
+    let rig = Rig {
+        service: format!("http://{service_addr}"),
+        storage,
+        storage_addr,
+    };
+
+    for (mode, want_status) in [
+        ("ok", "converted"),
+        ("exit3", "failed"),
+        ("max_pages", "too_many_pages"),
+        ("other_limit", "failed"),
+        ("timeout", "timed_out"),
+        ("no_output", "failed"),
+    ] {
+        rig.storage
+            .objects
+            .lock()
+            .unwrap()
+            .insert("input".into(), mode.as_bytes().to_vec());
+        let (_, verdict) = rig.call(rig.request(&rig.url("/obj/input"))).await;
+        assert_eq!(verdict["status"], want_status, "mode={mode}: {verdict}");
+        assert!(
+            !verdict.to_string().contains("SECRET-SVC"),
+            "stderr leaked into verdict for mode={mode}: {verdict}"
+        );
+    }
+
+    // `.xlsx` routes to the LibreOffice side, not `vwrite`.
+    rig.storage
+        .objects
+        .lock()
+        .unwrap()
+        .insert("input".into(), b"exit3".to_vec());
+    let mut xlsx_req = rig.request(&rig.url("/obj/input"));
+    xlsx_req["kind"] = json!("xlsx");
+    let (_, verdict) = rig.call(xlsx_req).await;
+    assert_eq!(verdict["status"], "converted");
+    let stored = rig
+        .storage
+        .objects
+        .lock()
+        .unwrap()
+        .get("output")
+        .cloned()
+        .unwrap();
+    assert!(
+        stored.windows(16).any(|w| w == b"from-libreoffice"),
+        "expected xlsx to route to LibreOffice backend"
+    );
 }
 
 #[tokio::test]

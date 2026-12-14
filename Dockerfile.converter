@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1
-# The converter service: LibreOffice and nothing of Payvy's. It holds no
-# database, no Payvy keys and no bank credentials; its only secret is
-# the caller token. See docs/converter.md.
+# The converter service: vwrite (.docx), LibreOffice (.xlsx), and
+# nothing of Payvy's. It holds no database, no Payvy keys and no bank
+# credentials; its only secret is the caller token. See docs/converter.md.
+
+ARG VWRITE_TAG=vwrite-v0.2.0
+ARG VWRITE_SHA256=fbd2f809478aa96445f843c93829825db39db6d04c228174fc33169fadd9d617
 
 FROM rust:1.99.0-trixie AS build
 WORKDIR /src
@@ -13,6 +16,38 @@ RUN --mount=type=cache,id=payvy-cargo-registry,target=/usr/local/cargo/registry,
     cargo build --locked --release -p payvy-convert --bin payvy-converter \
     && mkdir -p /out && cp target/release/payvy-converter /out/
 
+FROM debian:trixie-slim AS vwrite
+ARG VWRITE_TAG
+ARG VWRITE_SHA256
+# While VisiOffice/visiwrite is private, pass a token as a BuildKit secret:
+#   GITHUB_TOKEN=$(gh auth token) docker build --secret id=github_token,env=GITHUB_TOKEN -f Dockerfile.converter .
+# Once the release is public, building without the secret downloads directly.
+RUN --mount=type=secret,id=github_token \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && asset="vwrite-static-${VWRITE_TAG}-linux-x86_64" \
+    && if [ -s /run/secrets/github_token ]; then \
+         token="$(cat /run/secrets/github_token)" \
+         && meta="$(curl -fsSL \
+              -H "Authorization: Bearer ${token}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/VisiOffice/visiwrite/releases/tags/${VWRITE_TAG}")" \
+         && bin_url="$(printf '%s' "${meta}" | jq -r --arg n "${asset}" '.assets[] | select(.name == $n) | .url')" \
+         && sha_url="$(printf '%s' "${meta}" | jq -r --arg n "${asset}.sha256" '.assets[] | select(.name == $n) | .url')" \
+         && test -n "${bin_url}" && test -n "${sha_url}" \
+         && curl -fsSL -H "Authorization: Bearer ${token}" -H "Accept: application/octet-stream" "${bin_url}" -o "/tmp/${asset}" \
+         && curl -fsSL -H "Authorization: Bearer ${token}" -H "Accept: application/octet-stream" "${sha_url}" -o "/tmp/${asset}.sha256"; \
+       else \
+         base="https://github.com/VisiOffice/visiwrite/releases/download/${VWRITE_TAG}" \
+         && curl -fsSL "${base}/${asset}" -o "/tmp/${asset}" \
+         && curl -fsSL "${base}/${asset}.sha256" -o "/tmp/${asset}.sha256"; \
+       fi \
+    && cd /tmp \
+    && sha256sum -c "${asset}.sha256" \
+    && echo "${VWRITE_SHA256}  ${asset}" | sha256sum -c - \
+    && install -D -m 0755 "/tmp/${asset}" /out/vwrite
+
 FROM debian:trixie-slim AS app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -22,6 +57,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --user-group --create-home converter
 COPY --from=build /out/payvy-converter /usr/local/bin/payvy-converter
+COPY --from=vwrite /out/vwrite /usr/local/bin/vwrite
 USER converter
 ENV PAYVY_CONVERTER_BIND=0.0.0.0:7432
 EXPOSE 7432
@@ -29,10 +65,10 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
     CMD ["payvy-converter", "health"]
 CMD ["payvy-converter"]
 
-# Running it (see docs/converter.md for the full text). The LibreOffice
-# child is wrapped in `unshare` (user, network, PID and mount
-# namespaces where the start-up probe finds they work). No extra
-# capability is added: the user namespace is what lets the non-root
+# Running it (see docs/converter.md for the full text). Each converter
+# child (vwrite or LibreOffice) is wrapped in `unshare` (user, network,
+# PID and mount namespaces where the start-up probe finds they work). No
+# extra capability is added: the user namespace is what lets the non-root
 # service user create the other namespaces. Docker's default seccomp
 # profile blocks creating a user namespace, so the documented run
 # uses `converter-seccomp.json`, next to this file: the default
