@@ -42,20 +42,23 @@ test('an admin adds and removes vendors on a sender, in Settings and on the vend
   await grant.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(grant.getByText('Sender Two')).toBeVisible();
 
-  // The vendor page says the sender covers it, and offers Remove.
+  // The vendor page says the sender covers it, and offers Remove. It
+  // lists every sender in the company, and other specs add their own,
+  // so look only at this sender's line.
   await page.goto(`/vendors/${two}`);
+  const senderLine = page.getByText(/^acme-ops\b/);
   await page.getByRole('tab', { name: 'Purchase orders', exact: true }).click();
   await expect(page.getByText('Systems that can send purchase orders for this vendor')).toBeVisible();
-  await expect(page.getByText('can send for this vendor')).toBeVisible();
+  await expect(senderLine.getByText('can send for this vendor')).toBeVisible();
   await page.getByRole('button', { name: 'Remove this vendor from acme-ops' }).click();
   const confirmRemove = page.getByRole('alertdialog');
   await expect(confirmRemove.getByText(/no longer create or change/)).toBeVisible();
   await confirmRemove.getByRole('button', { name: 'Remove' }).click();
-  await expect(page.getByText('does not cover this vendor')).toBeVisible();
+  await expect(senderLine.getByText('does not cover this vendor')).toBeVisible();
 
   // Back on the vendor page: Add puts it back.
   await page.getByRole('button', { name: 'Add this vendor to acme-ops' }).click();
-  await expect(page.getByText('can send for this vendor')).toBeVisible();
+  await expect(senderLine.getByText('can send for this vendor')).toBeVisible();
 
   // Settings again: remove Sender Two with the confirm.
   await page.goto('/settings/purchase-orders');
