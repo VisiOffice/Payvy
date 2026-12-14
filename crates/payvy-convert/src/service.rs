@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::convert::{ConvertError, Limiter, PdfConverter};
+use crate::convert::{ConvertError, ConvertLimits, Limiter, PdfConverter};
 use crate::fetch::{self, FetchError};
 use crate::scan::{Scanner, Verdict};
 
@@ -78,9 +78,14 @@ impl Service {
         })
     }
 
-    /// Whether LibreOffice looks reachable, for `/health`.
-    pub fn libreoffice_healthy(&self) -> bool {
+    /// Whether all converter programs look reachable, for `/health`.
+    pub fn converters_healthy(&self) -> bool {
         self.converter.healthy()
+    }
+
+    /// Health of each converter program, for `/health`.
+    pub fn programs_healthy(&self) -> Vec<(&'static str, bool)> {
+        self.converter.program_health()
     }
 
     /// The scanner's reachability, cached for about 30 seconds so
@@ -178,19 +183,25 @@ fn token_ok(headers: &HeaderMap, expected: &str) -> bool {
 
 async fn health(State(service): State<Arc<Service>>) -> impl IntoResponse {
     let scanner = service.scanner_healthy().await;
-    let libreoffice = service.libreoffice_healthy();
-    let ok = libreoffice && scanner.unwrap_or(true);
+    let programs = service.programs_healthy();
+    let converters_ok = service.converters_healthy() && programs.iter().all(|(_, ok)| *ok);
+    let ok = converters_ok && scanner.unwrap_or(true);
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "status".into(),
+        serde_json::json!(if ok { "ok" } else { "degraded" }),
+    );
+    for (name, present) in programs {
+        body.insert(name.into(), serde_json::json!(present));
+    }
+    body.insert("scanner".into(), serde_json::json!(scanner));
     (
         if ok {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        Json(serde_json::json!({
-            "status": if ok { "ok" } else { "degraded" },
-            "libreoffice": libreoffice,
-            "scanner": scanner,
-        })),
+        Json(serde_json::Value::Object(body)),
     )
 }
 
@@ -256,13 +267,18 @@ async fn convert(
         .map(Duration::from_millis)
         .unwrap_or(MAX_DEADLINE)
         .clamp(MIN_DEADLINE, MAX_DEADLINE);
+    let deadline_at = Instant::now() + deadline;
     let kind = request.kind;
-    let verdict =
-        match tokio::time::timeout(deadline, run(&service, kind, &input, &output, request)).await {
-            Ok(verdict) => verdict,
-            // Abandoned at the deadline the caller was promised.
-            Err(_) => ConvertVerdict::plain("unavailable"),
-        };
+    let verdict = match tokio::time::timeout(
+        deadline,
+        run(&service, kind, &input, &output, request, deadline_at),
+    )
+    .await
+    {
+        Ok(verdict) => verdict,
+        // Abandoned at the deadline the caller was promised.
+        Err(_) => ConvertVerdict::plain("unavailable"),
+    };
     let code = match verdict.status {
         "busy" | "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::OK,
@@ -276,6 +292,7 @@ async fn run(
     input: &url::Url,
     output: &url::Url,
     request: ConvertRequest,
+    deadline_at: Instant,
 ) -> ConvertVerdict {
     let max_bytes = request
         .max_bytes
@@ -311,7 +328,20 @@ async fn run(
             Err(_) => return ConvertVerdict::plain("unavailable"),
         }
     }
-    let pdf = match service.converter.convert(&bytes, kind, max_pages).await {
+    let remaining = deadline_at.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ConvertVerdict::plain("unavailable");
+    }
+    let limits = ConvertLimits {
+        max_pages,
+        max_bytes,
+        timeout: remaining,
+    };
+    let pdf = match service
+        .converter
+        .convert_with_limits(&bytes, kind, limits)
+        .await
+    {
         Ok(pdf) => pdf,
         Err(ConvertError::TimedOut) => return ConvertVerdict::plain("timed_out"),
         Err(ConvertError::TooManyPages(_)) => return ConvertVerdict::plain("too_many_pages"),
@@ -395,6 +425,14 @@ pub fn program_from_env() -> String {
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/usr/bin/soffice".to_owned())
+}
+
+pub fn vwrite_program_from_env() -> String {
+    std::env::var("PAYVY_CONVERTER_VWRITE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/bin/vwrite".to_owned())
 }
 
 pub fn bind_from_env() -> anyhow::Result<std::net::SocketAddr> {

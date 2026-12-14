@@ -645,9 +645,10 @@ async fn main() -> anyhow::Result<()> {
                     ));
                 }
             }
-            // One converter backend or none: local LibreOffice on this
-            // host, or the remote converter service. Both is an error.
-            let local = payvy_server::convert::LibreOffice::from_env()?;
+            // One converter backend or none: local converters on this
+            // host (`PAYVY_OFFICE_VWRITE` / `PAYVY_OFFICE_CONVERTER`),
+            // or the remote converter service. Both is an error.
+            let local = payvy_server::convert::LocalConverter::from_env()?;
             let remote = payvy_server::convert::RemoteConverter::from_env()?;
             payvy_server::convert::check_backend_choice(local.is_some(), remote.is_some())?;
             match (local, remote) {

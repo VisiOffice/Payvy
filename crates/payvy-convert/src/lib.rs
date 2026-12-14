@@ -1,9 +1,11 @@
-//! LibreOffice conversion and its containment, plus the clamd client,
+//! Office-to-PDF conversion and its containment, plus the clamd client,
 //! shared by the Payvy server (local backend) and the `payvy-converter`
-//! service (remote backend). The file being converted can be hostile, so
-//! the run is contained: cleared environment, fresh strict profile, one
-//! run per file, the whole process group killed on timeout, error or
-//! drop, bounded concurrency, and size- and page-checked output.
+//! service (remote backend). Word files (`.docx`) go through `vwrite`
+//! and spreadsheets (`.xlsx`) go through LibreOffice. The file being
+//! converted can be hostile, so every run is contained: cleared
+//! environment, one run per file, the whole process group killed on
+//! timeout, error or drop, bounded concurrency, and size- and
+//! page-checked output.
 
 pub mod convert;
 pub mod fetch;
@@ -11,7 +13,8 @@ pub mod scan;
 pub mod service;
 
 pub use convert::{
-    ConvertError, Isolation, LibreOffice, Limiter, MAX_PAGES, build_command, check_pdf,
+    ByKind, ConvertError, ConvertLimits, Isolation, LibreOffice, Limiter, MAX_PAGES,
+    MAX_STDERR_BYTES, Vwrite, build_command, build_vwrite_command, check_pdf, check_pdf_with_limit,
     concurrency_from_env, decide_isolation, decide_isolation_service, security_profile_xcu,
 };
 pub use scan::{Scanner, Verdict};

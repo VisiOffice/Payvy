@@ -1,7 +1,8 @@
 # The converter service
 
 Word and Excel invoices become PDFs on the way in. That work runs
-LibreOffice on files anyone can email in, so it does not run on the
+converters (`vwrite` for Word `.docx` files and LibreOffice for Excel
+`.xlsx` files) on files anyone can email in, so it does not run on the
 Payvy server, next to the database connection, the encryption keys and
 the bank tokens. It runs in a separate small service,
 `payvy-converter` (crate `payvy-convert`, image `Dockerfile.converter`),
@@ -15,27 +16,29 @@ One authenticated endpoint:
 - `POST /convert` takes `{kind, input_url, output_url, max_bytes,
   max_pages}`, where `kind` is `docx` or `xlsx` and the two links are
   signed storage links a few minutes old. It downloads the original,
-  scans it with ClamAV when configured, converts it with LibreOffice,
-  and uploads the PDF. It answers only a verdict: `converted` with the
-  page count and the PDF's size and SHA-256, `infected`, `failed`,
-  `timed_out`, `too_many_pages`, `busy` or `unavailable` (and `401`
-  for a missing or wrong token, `400` for a refused link). `failed`
-  means LibreOffice could not convert this file. A refused link, a
-  storage download or upload that fails or has expired, and a
-  scanner that errors or does not answer are `unavailable` (a
-  non-200 answer with that status), never `failed`: they say
-  nothing about the file. Never file contents, never LibreOffice's
-  or ClamAV's output.
-- `GET /health` says whether LibreOffice and the scanner are reachable.
+  scans it with ClamAV when configured, converts `.docx` with `vwrite`
+  and `.xlsx` with LibreOffice, and uploads the PDF. It answers only a
+  verdict: `converted` with the page count and the PDF's size and
+  SHA-256, `infected`, `failed`, `timed_out`, `too_many_pages`, `busy`
+  or `unavailable` (and `401` for a missing or wrong token, `400` for a
+  refused link). `failed` means the converter could not convert this
+  file. A refused link, a storage download or upload that fails or has
+  expired, and a scanner that errors or does not answer are
+  `unavailable` (a non-200 answer with that status), never `failed`:
+  they say nothing about the file. Never file contents, never `vwrite`'s,
+  LibreOffice's or ClamAV's output.
+- `GET /health` says whether each program it needs (`vwrite` and
+  `libreoffice`) and the scanner are reachable.
 
 It holds nothing: no database, no Payvy keys, no bank credentials. Its
 only secret is the token callers present, compared in constant time
 and never logged. Signed links are secrets too: the service logs only
-a converted PDF's hash, page count and kind. It keeps no file after
-answering: every conversion runs in a fresh temporary directory
-(mode `0700`) that is removed on every path, including a dropped
-request, and the whole LibreOffice process group is killed on
-timeout, error or drop.
+a converted PDF's hash, page count and kind (plus, for `vwrite`, the
+allowlisted error/limit code or loss-entry count — never raw stderr). It
+keeps no file after answering: every conversion runs in a fresh
+temporary directory (mode `0700`) that is removed on every path,
+including a dropped request, and the whole converter process group is
+killed on timeout, error or drop.
 
 ## Settings
 
@@ -46,10 +49,11 @@ All from the environment:
 | `PAYVY_CONVERTER_TOKEN` | The token callers present (`Authorization: Bearer …`). Required; the service refuses to start without it. |
 | `PAYVY_CONVERTER_STORAGE_HOST` | The one host the two signed links may point at (exact host, or `host:port`). Required; the service refuses to start without it. |
 | `PAYVY_CONVERTER_BIND` | Where it listens. Default `127.0.0.1:7432`. |
-| `PAYVY_CONVERTER_SOFFICE` | The LibreOffice program. Default `/usr/bin/soffice`. |
+| `PAYVY_CONVERTER_VWRITE` | The `vwrite` program (for `.docx`). Default `/usr/local/bin/vwrite`. |
+| `PAYVY_CONVERTER_SOFFICE` | The LibreOffice program (for `.xlsx`). Default `/usr/bin/soffice`. |
 | `PAYVY_CONVERTER_CLAMD_ADDR` | Optional `clamd` on TCP (`host:port`) that scans each original before conversion. Unset: no scan. |
 | `PAYVY_CONVERTER_CONCURRENCY` | Conversions at once (default 2). A caller that finds no slot is answered `busy` at once. |
-| `PAYVY_CONVERTER_ALLOW_NETWORK` | The only way to run without network isolation for the LibreOffice child. See below. |
+| `PAYVY_CONVERTER_ALLOW_NETWORK` | The only way to run without network isolation for converter children. See below. |
 | `PAYVY_CONVERTER_ALLOW_PRIVATE_STORAGE` | Let signed links resolve to private, loopback or link-local addresses. Off by default; set it for a local object store, and in tests. |
 
 On the Payvy server, the matching settings are
@@ -57,7 +61,7 @@ On the Payvy server, the matching settings are
 `PAYVY_OFFICE_CONVERTER_TOKEN`. The URL must be `https` unless its
 host is loopback (a debug build also accepts a plain local address,
 for tests). Setting both that and the local
-`PAYVY_OFFICE_CONVERTER` is a start-up error. PDFs and images never
+`PAYVY_OFFICE_VWRITE` or `PAYVY_OFFICE_CONVERTER` is a start-up error. PDFs and images never
 touch the converter; when the service is down or busy, Word and Excel
 files are refused with "try again in a few minutes" and nothing is
 filed.
@@ -117,17 +121,27 @@ and time-limited.
 
 ## Containment
 
-The containment that used to run on the Payvy server moves with
-LibreOffice: hostile archives are refused from their bytes first, the
-child's environment is cleared, a fresh profile carries the strict
-security settings (macro security at the highest level, macros
-disabled, no trusted locations, link updates never, untrusted-link
-blocking on), one run per file, a 60-second limit that kills the
-whole process group, and the output is size- and page-checked.
+The containment that used to run on the Payvy server moves with the
+converters: hostile archives are refused from their bytes first, each
+child's environment is cleared (with `HOME` in the fresh temporary
+directory and stdin closed), one run per file, a 60-second limit that
+kills the whole process group, and the output is size- and
+page-checked.
 
-In the service's own container, network isolation for the LibreOffice
-child is required, not best-effort. The conversion wraps LibreOffice
-in `unshare`, in a user namespace (`--user --map-root-user`, so the
+- **`vwrite` (`.docx`)** is a single static binary with built-in fonts
+  that opens no network sockets and runs no macros or scripts. It is
+  invoked with `--max-pages`, `--max-input-bytes` and `--timeout` (set
+  a few seconds under the remaining deadline so it stops itself before
+  Payvy kills it). Its stderr (loss report or failure JSON) is capped
+  at 16 KiB and never logged or returned.
+- **LibreOffice (`.xlsx`)** gets a fresh profile carrying the strict
+  security settings (macro security at the highest level, macros
+  disabled, no trusted locations, link updates never, untrusted-link
+  blocking on).
+
+In the service's own container, network isolation for every converter
+child is required, not best-effort. Each conversion wraps the child in
+`unshare`, in a user namespace (`--user --map-root-user`, so the
 non-root service user can create the namespace) with a network
 namespace, and — where the start-up probe finds they work — its
 own PID and mount namespaces with a fresh `/proc`
@@ -243,13 +257,30 @@ with a streaming size cap at the normal document limit (a larger
 declared length is refused before reading), and the verdict body
 is capped at 8 KB.
 
-Deploying the service and setting the token are operator steps: run
-the image where the Payvy server can reach it, give both the same
-token, and set `PAYVY_OFFICE_CONVERTER_URL` and
+Deploying the service and setting the token are operator steps: build
+the image (`GITHUB_TOKEN=$(gh auth token) docker build --secret id=github_token,env=GITHUB_TOKEN -f Dockerfile.converter -t payvy-converter .`
+while `VisiOffice/visiwrite` is private; once public, `docker build -f Dockerfile.converter -t payvy-converter .`
+works without a secret), run it where the Payvy server can reach it,
+give both the same token, and set `PAYVY_OFFICE_CONVERTER_URL` and
 `PAYVY_OFFICE_CONVERTER_TOKEN` on the server. The local backend
-(`PAYVY_OFFICE_CONVERTER=/usr/bin/soffice`) stays for self-hosters
-who prefer one box; the server image does not gain LibreOffice
-either way.
+(`PAYVY_OFFICE_VWRITE=/usr/local/bin/vwrite` for `.docx` and
+`PAYVY_OFFICE_CONVERTER=/usr/bin/soffice` for `.xlsx`) stays for
+self-hosters who prefer one box; the server image carries neither
+binary.
+
+## Known gaps (`vwrite`)
+
+Word (`.docx`) conversion uses `vwrite` `v0.2.0`. Known differences from
+LibreOffice:
+
+- **Damaged pictures:** in `vwrite` 0.2.0, a picture that does not
+  decode (for example a truncated JPEG logo) fails the whole document as
+  `failed`. An engine fix that drops the damaged picture instead is in
+  progress; until a release with that fix ships, such an invoice is
+  refused with "send a PDF instead", where LibreOffice converted it.
+- **Fonts:** there are no CJK, Indic or Thai fonts bundled, so text in
+  those scripts shows as missing glyphs.
+- **Cropping:** picture cropping is ignored.
 
 Scanning PDFs and images from the portal still uses
 `PAYVY_CLAMAV_ADDR` directly on the Payvy server; routing those

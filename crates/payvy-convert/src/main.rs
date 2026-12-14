@@ -4,10 +4,11 @@
 
 use std::sync::Arc;
 
-use payvy_convert::convert::LibreOffice;
+use payvy_convert::convert::{ByKind, LibreOffice, Vwrite, decide_isolation_service};
 use payvy_convert::scan::Scanner;
 use payvy_convert::service::{
     Service, allow_network_from_env, bind_from_env, program_from_env, router, settings_from_env,
+    vwrite_program_from_env,
 };
 
 /// `payvy-converter health`: asks the running service on its bind
@@ -47,16 +48,34 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let settings = settings_from_env()?;
     let bind = bind_from_env()?;
-    let program = program_from_env();
+    let vwrite_program = vwrite_program_from_env();
+    let soffice_program = program_from_env();
     let allow_network = allow_network_from_env();
-    // Network isolation for the LibreOffice child is required unless the
+    // Network isolation for converter children is required unless the
     // operator explicitly allowed running without it.
-    let converter = LibreOffice::strict(program, settings.concurrency, allow_network)?;
-    if allow_network && !converter.isolation().network {
+    let isolation = decide_isolation_service();
+    anyhow::ensure!(
+        isolation.network || allow_network,
+        "converter children have no network isolation on this host; \
+         install util-linux (unshare) with permission to create a network namespace, \
+         or set PAYVY_CONVERTER_ALLOW_NETWORK=true to run without it"
+    );
+    if allow_network && !isolation.network {
         tracing::warn!(
-            "PAYVY_CONVERTER_ALLOW_NETWORK=true: the LibreOffice child runs without network isolation"
+            "PAYVY_CONVERTER_ALLOW_NETWORK=true: converter children run without network isolation"
         );
     }
+    let docx = Arc::new(Vwrite::with_isolation(
+        vwrite_program,
+        settings.concurrency,
+        isolation.clone(),
+    ));
+    let xlsx = Arc::new(LibreOffice::with_isolation(
+        soffice_program,
+        settings.concurrency,
+        isolation,
+    ));
+    let converter = ByKind::new(docx, xlsx);
     let scanner = match Scanner::from_env_var("PAYVY_CONVERTER_CLAMD_ADDR")? {
         Some(s) => Some(s),
         None => Scanner::from_env()?,
