@@ -702,8 +702,12 @@ fn known_vwrite_limit(limit: &str) -> &'static str {
         "timeout" => "timeout",
         "max_input_bytes" => "max_input_bytes",
         "max_expanded_bytes" => "max_expanded_bytes",
+        "max_total_image_bytes" => "max_total_image_bytes",
+        "max_images" => "max_images",
         "max_total_glyphs" => "max_total_glyphs",
         "max_total_runs" => "max_total_runs",
+        "max_output_bytes" => "max_output_bytes",
+        "too_complex" => "too_complex",
         _ => "other",
     }
 }
@@ -1537,6 +1541,13 @@ mod tests {
             (
                 "21-arabic-diacritics.docx",
                 include_bytes!("../tests/fixtures/21-arabic-diacritics.docx"),
+                1,
+            ),
+            // A truncated PNG: vwrite 0.2.1 leaves the picture out and
+            // converts the rest; 0.2.0 refused the whole file as damaged.
+            (
+                "broken-picture.docx",
+                include_bytes!("../tests/fixtures/broken-picture.docx"),
                 1,
             ),
         ];

@@ -270,14 +270,15 @@ binary.
 
 ## Known gaps (`vwrite`)
 
-Word (`.docx`) conversion uses `vwrite` `v0.2.0`. Known differences from
+Word (`.docx`) conversion uses `vwrite` `v0.2.1`. Known differences from
 LibreOffice:
 
-- **Damaged pictures:** in `vwrite` 0.2.0, a picture that does not
-  decode (for example a truncated JPEG logo) fails the whole document as
-  `failed`. An engine fix that drops the damaged picture instead is in
-  progress; until a release with that fix ships, such an invoice is
-  refused with "send a PDF instead", where LibreOffice converted it.
+- **Damaged pictures:** a picture that does not decode (for example a
+  truncated JPEG logo), or one over 20 MiB or with absurd dimensions, is
+  left out and the rest of the invoice converts. vwrite records it as an
+  `image_dropped` loss. A file
+  whose pictures together exceed 200 MiB, or that has more than 2,000
+  pictures, is still refused (`max_total_image_bytes`, `max_images`).
 - **Fonts:** there are no CJK, Indic or Thai fonts bundled, so text in
   those scripts shows as missing glyphs.
 - **Cropping:** picture cropping is ignored.
