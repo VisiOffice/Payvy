@@ -306,12 +306,7 @@ pub async fn purge_expired_nacha_files(state: &AppState) -> anyhow::Result<u64> 
 /// in SQL, orders never-tried/least-recently-tried first, and advances a
 /// per-org cursor across ticks so skipped bills never starve newer ones.
 pub async fn suggest_po_matches(state: &AppState) -> anyhow::Result<usize> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CURSORS: OnceLock<
-        Mutex<HashMap<uuid::Uuid, store::purchase_orders::PoSuggestionCursor>>,
-    > = OnceLock::new();
-    let cursors = CURSORS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cursors = &state.po_suggestion_cursors;
 
     let mut processed = 0;
     for org in state.store.org_ids().await? {

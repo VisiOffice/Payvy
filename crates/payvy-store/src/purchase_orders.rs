@@ -2361,12 +2361,14 @@ pub async fn supersede_open_po_match_suggestion(tx: &mut Tx, bill_id: Uuid) -> a
 /// `(last_tried_at, received_at, bill_id)`.
 pub type PoSuggestionCursor = (Option<DateTime<Utc>>, DateTime<Utc>, Uuid);
 
-/// Open, unallocated bills with a filed document, no open suggestion, fewer
-/// than `max_attempts` prior attempts, a non-`plain` pinned matching policy
-/// (no pin reads default `'suggest'`), and at least one active PO on their
-/// vendor. Ordered never-tried first (`last_tried_at ASC NULLS FIRST`), then
-/// oldest `received_at`, then `id`. `after` advances past already-seen rows
-/// across ticks so skipped bills never starve newer ones.
+/// Open, unallocated bills with a filed document, either no open suggestion or
+/// an open suggestion older than a newly created, activated, or revised active
+/// PO on their vendor, fewer than `max_attempts` prior attempts, a non-`plain`
+/// pinned matching policy (no pin reads default `'suggest'`), and at least one
+/// active PO on their vendor. Ordered never-tried first
+/// (`last_tried_at ASC NULLS FIRST`), then oldest `received_at`, then `id`.
+/// `after` advances past already-seen rows across ticks so skipped bills never
+/// starve newer ones.
 pub async fn bills_needing_po_suggestion(
     tx: &mut Tx,
     limit: i64,
@@ -2394,7 +2396,22 @@ pub async fn bills_needing_po_suggestion(
                ) \
                AND NOT EXISTS ( \
                    SELECT 1 FROM po_match_suggestions s \
-                   WHERE s.bill_id = b.id AND s.status = 'open' \
+                   WHERE s.bill_id = b.id \
+                     AND s.status = 'open' \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM purchase_orders p \
+                         WHERE p.vendor_id = b.vendor_id \
+                           AND p.status = 'active' \
+                           AND ( \
+                               p.created_at > s.created_at \
+                               OR p.updated_at > s.created_at \
+                               OR EXISTS ( \
+                                   SELECT 1 FROM po_revisions r \
+                                   WHERE r.po_id = p.id \
+                                     AND r.created_at > s.created_at \
+                               ) \
+                           ) \
+                     ) \
                ) \
                AND EXISTS ( \
                    SELECT 1 FROM purchase_orders p \

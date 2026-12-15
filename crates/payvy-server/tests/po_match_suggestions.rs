@@ -1471,3 +1471,718 @@ async fn worker_pass_does_not_starve_newer_eligible_bill_behind_skipped_bills() 
 
     db.drop().await;
 }
+
+#[tokio::test]
+async fn worker_retries_open_not_covered_suggestion_when_new_po_arrives_and_skips_without_one() {
+    let Some((db, fake)) = db_with_model().await else {
+        return;
+    };
+    enable_pos(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Service Vendor").await;
+    commit(
+        &db.state,
+        &robert,
+        "po.policy_set",
+        json!({ "vendor_id": v, "matching": "auto", "reason": "auto-reserve verified matches" }),
+    )
+    .await
+    .unwrap();
+
+    // Original PO is fully billed (0 unbilled cents).
+    let po_old = active_po(
+        &db,
+        &v,
+        "PO-ORIG-100",
+        50_000,
+        Some("100 Oak St"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    let first_bill = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "INV-ORIG-1",
+            "invoice_date": "2026-11-05",
+            "amount_cents": 50_000,
+            "po_number": "PO-ORIG-100",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        first_bill["result"]["auto_matched"]["po_id"].as_str(),
+        Some(po_old.as_str())
+    );
+
+    // Replacement invoice prints the original PO number and the new PO number,
+    // with no extracted hints yet so automatic matching relies on the suggester.
+    let doc = upload_pdf(
+        &db,
+        "replacement.pdf",
+        &[
+            "Service Vendor",
+            "Original PO: PO-ORIG-100",
+            "Replacement PO: PO-REPL-200",
+            "Total $500.00",
+        ],
+    )
+    .await;
+    let bill = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "INV-REPL-1",
+            "invoice_date": "2026-11-10",
+            "amount_cents": 50_000,
+            "document_id": doc,
+        }),
+    )
+    .await
+    .unwrap();
+    let bill_id: Uuid = bill["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // First pass: only PO-ORIG-100 exists, so the suggestion stays open with `not_covered`.
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "po_reference", "quote": "PO-ORIG-100", "page": 1 }]
+        })),
+    );
+    let p1 = payvy_server::payment_worker::suggest_po_matches(&db.state)
+        .await
+        .unwrap();
+    assert_eq!(p1, 1);
+    assert_eq!(fake.calls(), 1);
+
+    let detail1 = commit(
+        &db.state,
+        &robert,
+        "bill.get",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        detail1["result"]["purchase_orders"]["allocations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        detail1["result"]["purchase_orders"]["suggestion"]["status"],
+        "open"
+    );
+    assert_eq!(
+        detail1["result"]["purchase_orders"]["suggestion"]["po_id"],
+        po_old
+    );
+    assert_eq!(
+        detail1["result"]["purchase_orders"]["suggestion"]["reason"],
+        "not_covered"
+    );
+    let old_suggestion_id: Uuid = detail1["result"]["purchase_orders"]["suggestion"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // With no new PO, another worker pass does not pick the bill again.
+    db.advance(1);
+    let p_idle = payvy_server::payment_worker::suggest_po_matches(&db.state)
+        .await
+        .unwrap();
+    assert_eq!(p_idle, 0);
+    assert_eq!(fake.calls(), 1);
+
+    // A new active PO for the vendor arrives whose number is printed on the invoice.
+    let po_new = active_po(
+        &db,
+        &v,
+        "PO-REPL-200",
+        50_000,
+        Some("100 Oak St"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    let po_new_uuid: Uuid = po_new.parse().unwrap();
+
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "po_reference", "quote": "PO-REPL-200", "page": 1 }]
+        })),
+    );
+    let p2 = payvy_server::payment_worker::suggest_po_matches(&db.state)
+        .await
+        .unwrap();
+    assert_eq!(p2, 1);
+    assert_eq!(fake.calls(), 2);
+
+    // The old open suggestion is superseded and the bill reserves against the new PO.
+    let detail2 = commit(
+        &db.state,
+        &robert,
+        "bill.get",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    let allocs = detail2["result"]["purchase_orders"]["allocations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(allocs.len(), 1);
+    assert_eq!(allocs[0]["po_id"], po_new);
+    assert_eq!(allocs[0]["state"], "reserved");
+    assert_eq!(allocs[0]["amount_cents"], 50_000);
+    assert!(detail2["result"]["purchase_orders"]["suggestion"].is_null());
+    assert_eq!(
+        detail2["result"]["purchase_orders"]["applied_suggestion"]["status"],
+        "applied"
+    );
+    assert_eq!(
+        detail2["result"]["purchase_orders"]["applied_suggestion"]["po_id"],
+        po_new
+    );
+
+    let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+    let history = store::purchase_orders::list_po_match_suggestions_for_bill(&mut tx, bill_id)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    let old_row = history.iter().find(|s| s.id == old_suggestion_id).unwrap();
+    assert_eq!(old_row.status, "superseded");
+    let new_row = history.iter().find(|s| s.id != old_suggestion_id).unwrap();
+    assert_eq!(new_row.status, "applied");
+    assert_eq!(new_row.po_id, Some(po_new_uuid));
+
+    let events = store::list_events(&mut tx, Some(bill_id), 50)
+        .await
+        .unwrap();
+    let suggested_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "po.match_suggested")
+        .collect();
+    assert_eq!(suggested_events.len(), 2);
+    assert!(
+        suggested_events
+            .iter()
+            .any(|e| e.payload["suggestion_id"] == new_row.id.to_string()
+                && e.payload["status"] == "applied")
+    );
+    tx.rollback().await.unwrap();
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn worker_retry_on_ambiguous_new_po_records_suggestion_without_reserving() {
+    let Some((db, fake)) = db_with_model().await else {
+        return;
+    };
+    enable_pos(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Field Vendor").await;
+    commit(
+        &db.state,
+        &robert,
+        "po.policy_set",
+        json!({ "vendor_id": v, "matching": "auto", "reason": "auto-reserve verified matches" }),
+    )
+    .await
+    .unwrap();
+
+    let po_old = active_po(
+        &db,
+        &v,
+        "PO-AMB-1",
+        50_000,
+        Some("200 Pine Ave"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "INV-AMB-FULL",
+            "invoice_date": "2026-11-05",
+            "amount_cents": 50_000,
+            "po_number": "PO-AMB-1",
+        }),
+    )
+    .await
+    .unwrap();
+
+    let doc = upload_pdf(
+        &db,
+        "ambiguous.pdf",
+        &[
+            "Field Vendor",
+            "PO: PO-AMB-1",
+            "Service location: 200 Pine Ave",
+            "Total $250.00",
+        ],
+    )
+    .await;
+    let bill = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "INV-AMB-2",
+            "invoice_date": "2026-11-12",
+            "amount_cents": 25_000,
+            "document_id": doc,
+        }),
+    )
+    .await
+    .unwrap();
+    let bill_id: Uuid = bill["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "po_reference", "quote": "PO-AMB-1", "page": 1 }]
+        })),
+    );
+    assert_eq!(
+        payvy_server::payment_worker::suggest_po_matches(&db.state)
+            .await
+            .unwrap(),
+        1
+    );
+    let detail1 = commit(
+        &db.state,
+        &robert,
+        "bill.get",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        detail1["result"]["purchase_orders"]["suggestion"]["po_id"],
+        po_old
+    );
+    assert_eq!(
+        detail1["result"]["purchase_orders"]["suggestion"]["reason"],
+        "not_covered"
+    );
+    let old_suggestion_id: Uuid = detail1["result"]["purchase_orders"]["suggestion"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Two new active POs share the same service address and period: not a plain answer.
+    db.advance(1);
+    active_po(
+        &db,
+        &v,
+        "PO-AMB-2",
+        50_000,
+        Some("200 Pine Ave"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    active_po(
+        &db,
+        &v,
+        "PO-AMB-3",
+        50_000,
+        Some("200 Pine Ave"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "service_address", "quote": "200 Pine Ave", "page": 1 }]
+        })),
+    );
+    assert_eq!(
+        payvy_server::payment_worker::suggest_po_matches(&db.state)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fake.calls(), 2);
+
+    let detail2 = commit(
+        &db.state,
+        &robert,
+        "bill.get",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        detail2["result"]["purchase_orders"]["allocations"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "ambiguous candidates must never reserve automatically"
+    );
+
+    let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+    let history = store::purchase_orders::list_po_match_suggestions_for_bill(&mut tx, bill_id)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    let old_row = history.iter().find(|s| s.id == old_suggestion_id).unwrap();
+    assert_eq!(old_row.status, "superseded");
+    let new_row = history.iter().find(|s| s.id != old_suggestion_id).unwrap();
+    assert_eq!(new_row.po_id, None);
+    assert!(!new_row.verified);
+    assert_eq!(new_row.reason.as_deref(), Some("several_candidates"));
+    tx.rollback().await.unwrap();
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn worker_retry_respects_attempt_cap_and_triggers_on_activation_and_revision() {
+    let Some((db, fake)) = db_with_model().await else {
+        return;
+    };
+    enable_pos(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Cap Vendor").await;
+
+    // PO-CAP-1 is active and fully billed; PO-CAP-2 starts as a draft.
+    active_po(
+        &db,
+        &v,
+        "PO-CAP-1",
+        50_000,
+        Some("300 Elm Rd"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "INV-CAP-FULL",
+            "invoice_date": "2026-11-05",
+            "amount_cents": 50_000,
+            "po_number": "PO-CAP-1",
+        }),
+    )
+    .await
+    .unwrap();
+    let draft = commit(
+        &db.state,
+        &robert,
+        "po.create",
+        json!({
+            "vendor_id": v,
+            "po_number": "PO-CAP-2",
+            "owner": "robert",
+            "authorized_cents": 50_000,
+            "service_address": "300 Elm Rd",
+            "period_start": "2026-11-01",
+            "period_end": "2026-12-31",
+        }),
+    )
+    .await
+    .unwrap();
+    let po2_id = draft["result"]["id"].as_str().unwrap().to_owned();
+
+    let doc = upload_pdf(
+        &db,
+        "cap.pdf",
+        &[
+            "Cap Vendor",
+            "PO: PO-CAP-1",
+            "Alt: PO-CAP-2",
+            "Total $500.00",
+        ],
+    )
+    .await;
+    let bill = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "INV-CAP-2",
+            "invoice_date": "2026-11-12",
+            "amount_cents": 50_000,
+            "document_id": doc,
+        }),
+    )
+    .await
+    .unwrap();
+    let bill_id: Uuid = bill["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Attempt 1: open `not_covered` suggestion on PO-CAP-1.
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "po_reference", "quote": "PO-CAP-1", "page": 1 }]
+        })),
+    );
+    assert_eq!(
+        payvy_server::payment_worker::suggest_po_matches(&db.state)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fake.calls(), 1);
+
+    // Attempt 2: activating the existing draft PO triggers reconsideration.
+    db.advance(1);
+    commit(
+        &db.state,
+        &robert,
+        "po.activate",
+        json!({ "po_id": po2_id }),
+    )
+    .await
+    .unwrap();
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "po_reference", "quote": "PO-CAP-1", "page": 1 }]
+        })),
+    );
+    assert_eq!(
+        payvy_server::payment_worker::suggest_po_matches(&db.state)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fake.calls(), 2);
+
+    // Attempt 3: revising an active PO triggers reconsideration.
+    db.advance(1);
+    commit(
+        &db.state,
+        &robert,
+        "po.update",
+        json!({
+            "po_id": po2_id,
+            "authorized_cents": 60_000,
+            "reason": "increased budget",
+        }),
+    )
+    .await
+    .unwrap();
+    fake.answer(
+        StatusCode::OK,
+        claude_says(&json!({
+            "locations": [{ "field": "po_reference", "quote": "PO-CAP-1", "page": 1 }]
+        })),
+    );
+    assert_eq!(
+        payvy_server::payment_worker::suggest_po_matches(&db.state)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fake.calls(), 3);
+
+    // A fourth PO arrives after MAX_SUGGEST_ATTEMPTS (3): worker and command both stop.
+    db.advance(1);
+    active_po(
+        &db,
+        &v,
+        "PO-CAP-3",
+        50_000,
+        Some("300 Elm Rd"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    assert_eq!(
+        payvy_server::payment_worker::suggest_po_matches(&db.state)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(fake.calls(), 3);
+
+    let direct = commit(
+        &db.state,
+        &agent("workflow"),
+        "po.match_suggest",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct["result"]["skipped_reason"], "attempt_limit_reached");
+    assert_eq!(fake.calls(), 3);
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn bills_needing_po_suggestion_pages_open_suggestion_retry_with_cursor() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    enable_pos(&db).await;
+    let robert = person("robert");
+    let v = vendor(&db.state, &robert, "Cursor Vendor").await;
+    let po_old = active_po(
+        &db,
+        &v,
+        "PO-CUR-1",
+        50_000,
+        Some("400 Cedar Ln"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+    let po_old_uuid: Uuid = po_old.parse().unwrap();
+
+    // Bill A: has an open suggestion created at t0.
+    let doc_a = insert_bare_doc(&db, "cur-a.pdf").await;
+    let bill_a: Uuid = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "CUR-A",
+            "invoice_date": "2026-11-10",
+            "amount_cents": 20_000,
+            "document_id": doc_a,
+        }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let t0 = *db.clock.lock().unwrap();
+    let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+    let ev = json!({ "locations": [], "discarded_ungrounded": 0 });
+    store::purchase_orders::insert_po_match_suggestion(
+        &mut tx,
+        store::DEFAULT_ORG,
+        &store::purchase_orders::NewPoMatchSuggestion {
+            bill_id: bill_a,
+            po_id: Some(po_old_uuid),
+            verified: false,
+            evidence: &ev,
+            reason: Some("not_covered"),
+            status: "open",
+            decided_by: None,
+            decided_at: None,
+            candidate_fingerprint: "fp-old",
+            provider: Some("anthropic"),
+            model: Some("claude-sonnet-5-5"),
+            reading_id: None,
+            error: None,
+            created_by: "workflow",
+            created_at: t0,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Bill B: never tried, created later at t1.
+    db.advance(1);
+    let doc_b = insert_bare_doc(&db, "cur-b.pdf").await;
+    let bill_b: Uuid = commit(
+        &db.state,
+        &robert,
+        "bill.create",
+        json!({
+            "vendor_id": v,
+            "invoice_number": "CUR-B",
+            "invoice_date": "2026-11-11",
+            "amount_cents": 20_000,
+            "document_id": doc_b,
+        }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Before any new PO arrives, only never-tried Bill B is selected.
+    let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+    let before = store::purchase_orders::bills_needing_po_suggestion(&mut tx, 10, 3, None)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        before.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        vec![bill_b]
+    );
+
+    // After a new active PO arrives at t1 > t0, never-tried Bill B still sorts
+    // first, and cursor paging (limit = 1) advances cleanly to Bill A and stops.
+    active_po(
+        &db,
+        &v,
+        "PO-CUR-2",
+        50_000,
+        Some("400 Cedar Ln"),
+        Some("2026-11-01"),
+        Some("2026-12-31"),
+    )
+    .await;
+
+    let mut tx = db.state.store.begin(store::DEFAULT_ORG).await.unwrap();
+    let page1 = store::purchase_orders::bills_needing_po_suggestion(&mut tx, 1, 3, None)
+        .await
+        .unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].0, bill_b);
+    assert!(page1[0].1.is_none());
+
+    let cursor1 = (page1[0].1, page1[0].2, page1[0].0);
+    let page2 = store::purchase_orders::bills_needing_po_suggestion(&mut tx, 1, 3, Some(cursor1))
+        .await
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].0, bill_a);
+    assert_eq!(page2[0].1, Some(t0));
+
+    let cursor2 = (page2[0].1, page2[0].2, page2[0].0);
+    let page3 = store::purchase_orders::bills_needing_po_suggestion(&mut tx, 1, 3, Some(cursor2))
+        .await
+        .unwrap();
+    assert!(page3.is_empty());
+    tx.rollback().await.unwrap();
+
+    db.drop().await;
+}

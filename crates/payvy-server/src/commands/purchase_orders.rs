@@ -3337,6 +3337,7 @@ async fn place_bill(
         cx.now,
     )
     .await?;
+    po_store::supersede_open_po_match_suggestion(&mut cx.tx, bill.id).await?;
     let triggered_by = cx.actor.name.clone();
     cx.emit_as(
         AUTO_MATCHER,
