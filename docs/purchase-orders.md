@@ -572,9 +572,12 @@ can ask the configured extraction model to locate printed text on the invoice.
   - When no model is configured or a hosted plan excludes `Need::Reader`, `matching` behaves as
     `plain` with no error and explains why in `matching_note`.
 - **Background worker & attempt limits.** `payment_worker::suggest_po_matches` runs
-  `po.match_suggest` as `workflow` for open unallocated bills with no open suggestion whose vendor
-  has an active PO. At most one model attempt is made per bill per candidate PO fingerprint, capped
-  at 3 total attempts per bill; failed calls are recorded and counted so nothing loops.
+  `po.match_suggest` as `workflow` for open unallocated bills whose vendor has an active PO when
+  the bill has no open suggestion, or when its open suggestion is older than a newly created,
+  activated, or revised active PO for that vendor. At most one model attempt is made per bill per
+  candidate PO fingerprint, capped at 3 total attempts per bill; a new attempt supersedes any
+  earlier open suggestion in the same transaction, and failed calls are recorded and counted so
+  nothing loops.
 
 Cover, matching and declaration pairing judge a bill by what it will pay (the payable amount), not the invoiced amount, when part of it is disputed. See `docs/disputes.md`.
 

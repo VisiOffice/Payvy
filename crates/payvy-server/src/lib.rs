@@ -321,6 +321,12 @@ pub struct AppState {
     pub office_converter: Option<Arc<dyn convert::OfficeConverter>>,
     /// Per-key sliding-window rate limiter for vendor API keys.
     pub vendor_key_limiter: Arc<oauth::RateLimiter>,
+    /// Per-org paging cursor for `payment_worker::suggest_po_matches`.
+    pub po_suggestion_cursors: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<Uuid, payvy_store::purchase_orders::PoSuggestionCursor>,
+        >,
+    >,
 }
 
 /// Paying through the customer's bank: the key bank tokens are sealed with,
@@ -463,6 +469,9 @@ impl AppState {
             scanner: None,
             office_converter: None,
             vendor_key_limiter: Arc::new(oauth::RateLimiter::default()),
+            po_suggestion_cursors: Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
         }
     }
 
