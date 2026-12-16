@@ -1550,6 +1550,15 @@ mod tests {
                 include_bytes!("../tests/fixtures/broken-picture.docx"),
                 1,
             ),
+            // A made-up invoice whose header and line items are floating
+            // tables pinned on the page (vwrite 0.2.2 places them where Word
+            // does; vwrite's own tests check the placement). Smoke test only:
+            // the page count is the same on 0.2.1.
+            (
+                "floating-tables-invoice.docx",
+                include_bytes!("../tests/fixtures/floating-tables-invoice.docx"),
+                1,
+            ),
         ];
 
         for (name, bytes, expected_pages) in cases {

@@ -270,7 +270,7 @@ binary.
 
 ## Known gaps (`vwrite`)
 
-Word (`.docx`) conversion uses `vwrite` `v0.2.1`. Known differences from
+Word (`.docx`) conversion uses `vwrite` `v0.2.2`. Known differences from
 LibreOffice:
 
 - **Damaged pictures:** a picture that does not decode (for example a
@@ -279,6 +279,11 @@ LibreOffice:
   `image_dropped` loss. A file
   whose pictures together exceed 200 MiB, or that has more than 2,000
   pictures, is still refused (`max_total_image_bytes`, `max_images`).
+- **Floating tables:** tables Word pins to a spot on the page (common in
+  invoice headers) are placed where Word puts them, but body text does
+  not flow beside them yet; it moves below. A floating table that can't
+  be placed (in a header or footer, or taller than the page) is kept
+  inline and recorded as a `floating_table_inlined` loss.
 - **Fonts:** there are no CJK, Indic or Thai fonts bundled, so text in
   those scripts shows as missing glyphs.
 - **Cropping:** picture cropping is ignored.
