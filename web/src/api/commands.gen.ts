@@ -510,6 +510,36 @@ export interface VendorPageRuleRetireInput {
   rule_id: string;
 }
 
+export interface VendorMarkerAddInput {
+  vendor_id: string;
+  document_id: string;
+  /**
+   * Verbatim text printed on the invoice
+   */
+  quote: string;
+  /**
+   * Page number where the quote appears (optional; checked against that page when given)
+   */
+  page?: number;
+  /**
+   * How the quote was chosen (defaults to person_selected)
+   */
+  source?: "person_selected" | "printed_name";
+}
+
+export interface VendorMarkerRetireInput {
+  marker_id: string;
+  /**
+   * Why this marker is being retired
+   */
+  reason: string;
+}
+
+export interface VendorMarkerListInput {
+  vendor_id?: string;
+  include_retired?: boolean;
+}
+
 export interface VendorFileDocumentInput {
   vendor_id: string;
   /**
@@ -1062,6 +1092,14 @@ export interface BillCreateInput {
    * A person can record the printed customer account number for the selected vendor when extraction_id identifies a current single-invoice reading and the bill includes every visible page.
    */
   remember_account?: boolean;
+  /**
+   * A person can save a grounded quote from document_id (or the reading's unmatched printed vendor_name) as a vendor marker in the same transaction as creating the bill.
+   */
+  remember_marker?: {
+    quote: string;
+    page?: number;
+    source?: "person_selected" | "printed_name";
+  };
   /**
    * The inbox document this bill was read from; it is filed with the bill, which pins its current page arrangement
    */
@@ -3781,6 +3819,9 @@ export interface CommandInputs {
   "vendor.update": VendorUpdateInput;
   "vendor.page_rule_add": VendorPageRuleAddInput;
   "vendor.page_rule_retire": VendorPageRuleRetireInput;
+  "vendor.marker_add": VendorMarkerAddInput;
+  "vendor.marker_retire": VendorMarkerRetireInput;
+  "vendor.marker_list": VendorMarkerListInput;
   "vendor.file_document": VendorFileDocumentInput;
   "vendor.list_documents": VendorListDocumentsInput;
   "vendor.accept_document": VendorAcceptDocumentInput;
@@ -4093,6 +4134,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "vendor.update": { tier: "routine", personOnly: false, summary: "Change a vendor's name, email, payment terms, owner or custom fields. Send null to clear a field; leave a field out to keep it. Only a person can change name, email or owner, since they decide which invoices match the vendor and where payment-detail invitations go." },
   "vendor.page_rule_add": { tier: "routine", personOnly: true, summary: "Add a rule to automatically hide pages of a given kind (statement, remittance, terms or cover — never invoice, credit_memo or other) on incoming files matched to this vendor. Person-only. Refused if an active rule for the same kind already exists." },
   "vendor.page_rule_retire": { tier: "routine", personOnly: true, summary: "Retire an active vendor page rule so future readings stop hiding that kind of page for the vendor. Person-only. Already-hidden pages on existing documents stay as they are." },
+  "vendor.marker_add": { tier: "routine", personOnly: true, summary: "Remember a verbatim printed phrase from an invoice document so future invoices printing it match this vendor at high confidence. Person-only. The quote is grounded against the document's page text; short, numeric/date/amount, generic invoice words, the company's own name, and keys already live for another vendor are refused. Re-checks unmatched inbox documents using stored page text with no new model call." },
+  "vendor.marker_retire": { tier: "routine", personOnly: true, summary: "Retire a live vendor marker with a reason so future readings stop matching by it. Person-only." },
+  "vendor.marker_list": { tier: "read", personOnly: false, summary: "List vendor markers for one vendor or the whole company (live only by default; pass include_retired: true for history). Agents may list markers but never add or retire them." },
   "vendor.file_document": { tier: "routine", personOnly: false, summary: "File an uploaded document on a vendor as tax, insurance, or contract paperwork (W-9, W-8, COI, order form, SOW, contract, other). Starts in submitted status until a person accepts it. Never enters the invoice inbox or automatic invoice reader." },
   "vendor.list_documents": { tier: "read", personOnly: false, summary: "List a vendor's filed documents (current and history), document requests, expiry status in the company's time zone, and taxpayer ID summary (type and last four digits only)." },
   "vendor.accept_document": { tier: "routine", personOnly: true, summary: "Accept a submitted vendor document. Person-only. Supersedes any previously accepted document of the same kind (keeping history) and fulfils matching open document requests. For a W-9, may optionally record or confirm the vendor's taxpayer ID (EIN or SSN, sealed under PAYVY_SECRETS_KEY)." },

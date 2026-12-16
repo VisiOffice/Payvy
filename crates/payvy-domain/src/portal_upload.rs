@@ -63,7 +63,8 @@ pub fn hinted_match<Id: Clone + PartialEq>(
         VendorMatch::Matched {
             vendor_id, reasons, ..
         } if vendor_id == *hint => agreed(reasons),
-        VendorMatch::NoMatch => agreed(Vec::new()),
+        VendorMatch::NoMatch { reason: None } => agreed(Vec::new()),
+        VendorMatch::NoMatch { reason: Some(r) } => disagreed(vendor, &portal, &r),
         VendorMatch::Ambiguous { vendor_ids } if vendor_ids.contains(hint) => agreed(Vec::new()),
         VendorMatch::Matched { name, .. } => {
             disagreed(vendor, &portal, &format!("matches {name} on file"))
@@ -188,7 +189,7 @@ mod tests {
     #[test]
     fn no_vendor_on_file_or_a_tie_including_it_settles_on_the_hint() {
         for reading in [
-            VendorMatch::NoMatch,
+            VendorMatch::no_match(),
             VendorMatch::Ambiguous {
                 vendor_ids: vec![1, 2],
             },
@@ -232,9 +233,9 @@ mod tests {
 
     #[test]
     fn a_vendor_gone_from_file_leaves_the_reading_and_flags_it() {
-        let (m, check) = hinted_match(VendorMatch::NoMatch, &1, None);
+        let (m, check) = hinted_match(VendorMatch::no_match(), &1, None);
         assert!(!check.ok);
-        assert_eq!(m, VendorMatch::NoMatch);
+        assert_eq!(m, VendorMatch::no_match());
     }
 
     #[test]

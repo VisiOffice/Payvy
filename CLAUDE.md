@@ -175,6 +175,7 @@ Conventions follow Visirent (`~/Code/visirent`).
   An extraction never creates a bill: `bill.create` with `extraction_id` does, and records what was
   corrected. A person's vendor correction can record the printed account number in the same step.
   Agents record account numbers only through `vendor.add_account`.
+  A person can also teach a vendor's invoices with grounded `vendor_markers` (`vendor.marker_add`/`vendor.marker_retire` person-only Prepare, `bill.create` `remember_marker`, migration 0090): markers match as whole normalized phrases (or the printed `vendor_name` key) at High confidence, never widen fuzzy name matching, refuse short/numeric/date/amount/generic/own-company/duplicate keys, treat cross-vendor marker or account conflicts as no match with a reason, re-check unmatched inbox documents from stored page text with no new model call, and agents may only list them (`vendor.marker_list`).
   When the prompt or schema changes, run `payvy extract-eval fixtures/invoices`.
 - **Vendor page rules hide non-invoice pages only with a person's say-so** (`vendor_page_rules`,
   `vendor.page_rule_add`/`vendor.page_rule_retire`, person-only `Prepare`). Each reading classifies

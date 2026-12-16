@@ -19,7 +19,7 @@ export interface Glance {
     /** The vendor on file it matched, else the name printed on the document. */
     name: string | null;
     printed: string | null;
-    match: { result: 'matched' | 'ambiguous' | 'new'; confidence?: string } | null;
+    match: { result: 'matched' | 'ambiguous' | 'new' | 'conflict'; confidence?: string } | null;
   };
   invoice_count: number;
   invoice_numbers: (string | null)[];
@@ -53,6 +53,7 @@ export function needs(d: Row): string[] {
   if (r.invoice_count > 1) out.push(`Split into ${r.invoice_count} bills`);
   if (r.vendor.match?.result === 'new') out.push('New vendor');
   if (r.vendor.match?.result === 'ambiguous') out.push('Choose the vendor');
+  if (r.vendor.match?.result === 'conflict') out.push('Vendor conflict');
   for (const c of r.failed_checks) {
     if (c === 'one_invoice' || (c === 'vendor' && r.vendor.match?.result !== 'matched') || (c === 'is_invoice' && r.kind !== 'invoice')) continue;
     out.push(c === 'not_a_duplicate' ? 'Possible duplicate' : `Check: ${CHECK[c] ?? c}`);

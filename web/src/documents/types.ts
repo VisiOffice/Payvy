@@ -86,7 +86,7 @@ export interface Check {
 export type VendorMatch =
   | { result: 'matched'; vendor_id: string; name: string; confidence: string; reasons: string[] }
   | { result: 'ambiguous'; vendor_ids: string[] }
-  | { result: 'no_match' };
+  | { result: 'no_match'; reason?: string };
 
 export interface Draft {
   account_number?: string | null;
@@ -155,6 +155,12 @@ export interface ExtractionSummary {
   new_vendor: { name: string; email: string | null } | null;
   suggested_vendors?: { id: string; name: string }[];
   account_owners?: { id: string; name: string }[];
+  printed_name_marker?: {
+    quote: string;
+    valid: boolean;
+    invalid_reason?: string | null;
+    owner?: { id: string; name: string } | null;
+  };
   /** Advisory notice comparing a carried balance against open earlier bills. */
   carried_balance?: CarriedBalanceNotice | null;
   /** Read before the pages were last rearranged. */

@@ -101,7 +101,12 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
 
         let files = originals.fetch(storage).await?;
         let (bytes, kind) = &files[0];
-        let text = || originals.source_text(&files, &selected_pages);
+        let text_pages: Vec<u32> = if selected_pages.is_empty() {
+            vec![1]
+        } else {
+            selected_pages.clone()
+        };
+        let text = || originals.source_text(&files, &text_pages);
 
         // Write a durable attempt row before calling the provider so usage and
         // cost survive parse/validation failures or downstream DB failures.
@@ -140,13 +145,8 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                 extractor.read_pages_tracked(bytes, *kind, hint.as_deref()).await
             }
         };
-        let attempt = if v2 {
-            let (attempt, pages) = tokio::join!(read, text());
-            source_pages = pages;
-            attempt
-        } else {
-            read.await
-        };
+        let (attempt, pages) = tokio::join!(read, text());
+        source_pages = pages;
 
         let err_msg = attempt.outcome.fixed_error_message();
         let priced_model = attempt
@@ -191,10 +191,10 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
         if !v2
             && let Some(quote) = out.read.vendor_reference.as_deref().filter(|s| !s.trim().is_empty())
         {
-            vendor_reference_page = text()
-                .await
-                .into_iter()
-                .find(|p| evidence::quote_located(quote, Some(p.page), std::slice::from_ref(p)));
+            vendor_reference_page = source_pages
+                .iter()
+                .find(|p| evidence::quote_located(quote, Some(p.page), std::slice::from_ref(p)))
+                .cloned();
         }
         Ok(out)
     }
@@ -306,8 +306,10 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                     .collect();
                 analysis["coverage"] = json!(out.read.coverage);
                 analysis["coverage_ok"] = json!(coverage_ok);
-                analysis["source_pages"] = json!(source_pages);
                 analysis["rows"] = json!(rows);
+            }
+            if !source_pages.is_empty() {
+                analysis["source_pages"] = json!(source_pages);
             }
             let Checked {
                 draft,
@@ -315,7 +317,16 @@ pub async fn extract(cx: &mut Cx<'_>, input: Extract) -> Result<Value, CommandEr
                 matched,
                 invoices,
                 page_kinds,
-            } = check_reading(cx, &doc, &out.read, &doc_pages, &selected_pages, extra).await?;
+            } = check_reading(
+                cx,
+                &doc,
+                &out.read,
+                &doc_pages,
+                &selected_pages,
+                &source_pages,
+                extra,
+            )
+            .await?;
             found = invoices;
             let invoices_json = (!found.is_empty()).then(|| json!(found));
             let page_kinds_json = (!page_kinds.is_empty()).then(|| json!(page_kinds));
@@ -417,6 +428,20 @@ pub(super) struct Checked {
     pub page_kinds: Vec<rules::PageClassification>,
 }
 
+pub(super) async fn live_domain_markers(
+    cx: &mut Cx<'_>,
+) -> Result<Vec<payvy_domain::vendor_markers::Marker<Uuid>>, CommandError> {
+    let rows = store::list_vendor_markers(&mut cx.tx, None, false).await?;
+    Ok(rows
+        .into_iter()
+        .map(|m| payvy_domain::vendor_markers::Marker {
+            vendor_id: m.vendor_id,
+            quote: m.quote,
+            key: m.key,
+        })
+        .collect())
+}
+
 pub(super) async fn check_reading(
     cx: &mut Cx<'_>,
     doc: &store::Document,
@@ -425,6 +450,7 @@ pub(super) async fn check_reading(
     // Credit drafts are kept only for pages a person can see: a hidden or
     // nonexistent page never leaves a stored credit.
     visible_pages: &[u32],
+    source_pages: &[evidence::SourcePage],
     extra: Vec<Check>,
 ) -> Result<Checked, CommandError> {
     let (draft, mut checks) = rules::interpret(read, visible_pages);
@@ -436,7 +462,15 @@ pub(super) async fn check_reading(
         None => None,
     };
     let candidates = store::vendor_candidates(&mut cx.tx).await?;
-    let mut matched = rules::match_vendor(&draft, sender.as_deref(), &candidates);
+    let markers = live_domain_markers(cx).await?;
+    let page_text = payvy_domain::vendor_markers::normalized_page_text(source_pages);
+    let mut matched = rules::match_vendor(
+        &draft,
+        sender.as_deref(),
+        &candidates,
+        &markers,
+        (!page_text.is_empty()).then_some(page_text.as_str()),
+    );
     // Uploaded through the vendor portal: the signed-in vendor is a hint.
     // It settles a reading that names no other vendor on file, and is
     // flagged for a person, never silently taken, when the reading points
@@ -737,6 +771,112 @@ pub(super) async fn auto_split(
     Ok(())
 }
 
+/// Re-checks every unmatched inbox document using its stored reading and
+/// stored page text, with no new model call. Returns the document ids that now
+/// match a vendor.
+pub(super) async fn recheck_unmatched_inbox(
+    cx: &mut Cx<'_>,
+    exclude_document: Option<Uuid>,
+) -> Result<Vec<Uuid>, CommandError> {
+    let extractions = store::unmatched_inbox_extractions(&mut cx.tx).await?;
+    if extractions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidates = store::vendor_candidates(&mut cx.tx).await?;
+    let markers = live_domain_markers(cx).await?;
+    let mut rematched = Vec::new();
+    for row in extractions {
+        if Some(row.document_id) == exclude_document {
+            continue;
+        }
+        let Some(doc) = store::get_document(&mut cx.tx, row.document_id).await? else {
+            continue;
+        };
+        if doc.status != "inbox" {
+            continue;
+        }
+        let current_version = super::documents::current_arrangement(cx, doc.id)
+            .await?
+            .map_or(0, |a| a.version);
+        if row.arrangement_version != current_version {
+            continue;
+        }
+        let Some(draft) = row
+            .draft
+            .clone()
+            .and_then(|d| serde_json::from_value::<Draft>(d).ok())
+        else {
+            continue;
+        };
+        let old_match: Option<VendorMatch<Uuid>> = row
+            .vendor_match
+            .clone()
+            .and_then(|m| serde_json::from_value(m).ok());
+        let source_pages: Vec<evidence::SourcePage> = row
+            .analysis
+            .as_ref()
+            .and_then(|a| serde_json::from_value(a["source_pages"].clone()).ok())
+            .unwrap_or_default();
+        let page_text = payvy_domain::vendor_markers::normalized_page_text(&source_pages);
+        let sender = match doc.email_id {
+            Some(id) => store::get_email(&mut cx.tx, id)
+                .await?
+                .and_then(|e| e.from_address),
+            None => None,
+        };
+        let mut matched = rules::match_vendor(
+            &draft,
+            sender.as_deref(),
+            &candidates,
+            &markers,
+            (!page_text.is_empty()).then_some(page_text.as_str()),
+        );
+        let mut portal_check = None;
+        if let Some(hint) = doc.portal_vendor_id {
+            let vendor = candidates.iter().find(|c| c.id == hint);
+            let (hinted, check) = portal_upload::hinted_match(matched, &hint, vendor);
+            matched = hinted;
+            portal_check = Some(check);
+        }
+        if old_match.as_ref() == Some(&matched) {
+            continue;
+        }
+        let mut checks: Vec<Check> = row
+            .checks
+            .clone()
+            .and_then(|c| serde_json::from_value(c).ok())
+            .unwrap_or_default();
+        checks.retain(|c| {
+            !matches!(
+                c.check.as_str(),
+                "vendor" | "not_a_duplicate" | "portal_vendor"
+            )
+        });
+        if let Some(pc) = portal_check {
+            checks.push(pc);
+        }
+        vendor_checks(cx, &draft, &matched, &mut checks).await?;
+        store::update_extraction_vendor_match(&mut cx.tx, row.id, &json!(matched), &json!(checks))
+            .await?;
+        let ready = checks.iter().all(|c| c.ok);
+        cx.emit(
+            "document.vendor_rematched",
+            doc.id,
+            json!({
+                "document_id": doc.id,
+                "extraction_id": row.id,
+                "vendor_match": matched,
+                "ready": ready,
+            }),
+        )
+        .await?;
+        if matches!(matched, VendorMatch::Matched { .. }) {
+            rematched.push(doc.id);
+        }
+    }
+    Ok(rematched)
+}
+
 /// Adds the vendor and duplicate checks, which need the database.
 async fn vendor_checks(
     cx: &mut Cx<'_>,
@@ -744,28 +884,7 @@ async fn vendor_checks(
     matched: &VendorMatch<Uuid>,
     checks: &mut Vec<Check>,
 ) -> Result<(), CommandError> {
-    let (ok, detail) = match matched {
-        VendorMatch::Matched { reasons, .. } => (true, reasons.join("; ")),
-        VendorMatch::Ambiguous { vendor_ids } => (
-            false,
-            format!(
-                "{} vendors on file fit equally well; pick one",
-                vendor_ids.len()
-            ),
-        ),
-        VendorMatch::NoMatch => (
-            false,
-            match &draft.vendor_name {
-                Some(n) => format!("no vendor on file matches {n}; create it with vendor.create"),
-                None => "no vendor name found".into(),
-            },
-        ),
-    };
-    checks.push(Check {
-        check: "vendor".into(),
-        ok,
-        detail,
-    });
+    checks.push(rules::vendor_check(draft.vendor_name.as_deref(), matched));
     if let (VendorMatch::Matched { vendor_id, .. }, Some(number)) =
         (matched, draft.invoice_number.as_deref())
         && let Some(existing) =
@@ -810,7 +929,7 @@ pub(super) fn summary(row: &Extraction) -> Value {
         .as_ref()
         .and_then(|d| bill_input(row, d, matched.as_ref()));
     let new_vendor = match (&matched, &draft) {
-        (Some(VendorMatch::NoMatch), Some(d)) if d.vendor_name.is_some() => {
+        (Some(VendorMatch::NoMatch { reason: None }), Some(d)) if d.vendor_name.is_some() => {
             Some(json!({ "name": d.vendor_name, "email": d.vendor_email }))
         }
         _ => None,
@@ -997,7 +1116,10 @@ pub(super) fn glance(row: &Extraction) -> Value {
             json!({ "result": "matched", "confidence": confidence }),
         ),
         Some(VendorMatch::Ambiguous { .. }) => (None, None, json!({ "result": "ambiguous" })),
-        Some(VendorMatch::NoMatch) => (None, None, json!({ "result": "new" })),
+        Some(VendorMatch::NoMatch { reason: Some(_) }) => {
+            (None, None, json!({ "result": "conflict" }))
+        }
+        Some(VendorMatch::NoMatch { reason: None }) => (None, None, json!({ "result": "new" })),
         None => (None, None, Value::Null),
     };
     let printed = draft.as_ref().and_then(|d| d.vendor_name.clone());

@@ -209,7 +209,7 @@ pub struct Grounding {
     pub quote: Option<String>,
     pub status: String,
 }
-fn normalized(s: &str) -> String {
+pub fn normalized(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

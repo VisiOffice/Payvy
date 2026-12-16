@@ -481,6 +481,7 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
     // Ownership and suggestions are current at review time, including for a
     // saved review pinned to an older reading. Fetch the company directory once.
     let mut candidates = None;
+    let mut org_name: Option<String> = None;
     let mut extractions = Vec::with_capacity(extraction_rows.len());
     for row in &extraction_rows {
         let mut summary = super::extract::summary(row);
@@ -488,8 +489,20 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
             .draft
             .as_ref()
             .and_then(|d| d["account_number"].as_str());
+        let printed_name = row
+            .draft
+            .as_ref()
+            .and_then(|d| d["vendor_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let vendor_unmatched =
+            row.vendor_match.as_ref().and_then(|m| m["result"].as_str()) != Some("matched");
         let new_name = summary["new_vendor"]["name"].as_str();
-        if doc.status == "inbox" && (account.is_some() || new_name.is_some()) {
+        if doc.status == "inbox"
+            && (account.is_some()
+                || new_name.is_some()
+                || (vendor_unmatched && printed_name.is_some()))
+        {
             let vendors = match &candidates {
                 Some(vendors) => vendors,
                 None => candidates.insert(store::vendor_candidates(&mut cx.tx).await?),
@@ -523,6 +536,48 @@ pub(super) async fn detail(cx: &mut Cx<'_>, doc: store::Document) -> Result<Valu
                             .map(|v| json!({"id": v.id, "name": v.name}))
                             .collect::<Vec<_>>()
                     );
+                }
+            }
+            if vendor_unmatched && let Some(printed) = printed_name {
+                let company = match &org_name {
+                    Some(n) => n.as_str(),
+                    None => org_name
+                        .insert(
+                            store::organization(&mut cx.tx, cx.org)
+                                .await?
+                                .map(|o| o.name)
+                                .unwrap_or_default(),
+                        )
+                        .as_str(),
+                };
+                match payvy_domain::vendor_markers::validate_marker(printed, company) {
+                    Ok(key) => {
+                        let owner = match store::live_vendor_marker_by_key(&mut cx.tx, &key).await?
+                        {
+                            Some(m) => {
+                                let name = vendors
+                                    .iter()
+                                    .find(|v| v.id == m.vendor_id)
+                                    .map(|v| v.name.clone())
+                                    .unwrap_or_else(|| m.vendor_id.to_string());
+                                Some(json!({ "id": m.vendor_id, "name": name }))
+                            }
+                            None => None,
+                        };
+                        summary["printed_name_marker"] = json!({
+                            "quote": printed,
+                            "valid": true,
+                            "owner": owner,
+                        });
+                    }
+                    Err(reason) => {
+                        summary["printed_name_marker"] = json!({
+                            "quote": printed,
+                            "valid": false,
+                            "invalid_reason": reason,
+                            "owner": null,
+                        });
+                    }
                 }
             }
         }

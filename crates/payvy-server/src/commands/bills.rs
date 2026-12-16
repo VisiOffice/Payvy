@@ -495,6 +495,14 @@ pub(super) async fn evaluated_status_name(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RememberMarker {
+    pub quote: String,
+    pub page: Option<u32>,
+    pub source: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Create {
     vendor_id: Uuid,
     invoice_number: String,
@@ -513,6 +521,7 @@ pub struct Create {
     extraction_id: Option<Uuid>,
     #[serde(default)]
     remember_account: bool,
+    remember_marker: Option<RememberMarker>,
     review_id: Option<Uuid>,
     /// The PO number the invoice prints; from the extraction when left out.
     po_number: Option<String>,
@@ -544,6 +553,28 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
             ));
         }
     }
+    let marker_prep = if let Some(rm) = input.remember_marker.take() {
+        if cx.actor.kind != ActorKind::Person {
+            return Err(CommandError::Invalid(
+                "only a person can use remember_marker when creating a bill".into(),
+            ));
+        }
+        let doc_id = input
+            .document_id
+            .ok_or_else(|| CommandError::Invalid("remember_marker requires document_id".into()))?;
+        let source = super::vendors::parse_marker_source(rm.source.as_deref())?;
+        if rm.page == Some(0) {
+            return Err(CommandError::Invalid("page must be >= 1".into()));
+        }
+        let doc = store::get_document(&mut cx.tx, doc_id)
+            .await?
+            .ok_or(CommandError::NotFound("document"))?;
+        let (source_pages, printed_vendor_name) =
+            super::vendors::load_marker_source_pages(cx, &doc, rm.page, false).await?;
+        Some((doc_id, rm, source, source_pages, printed_vendor_name))
+    } else {
+        None
+    };
     let review = match input.document_id {
         Some(doc) => {
             // Keep enrollment changes atomic with document-backed bill creation.
@@ -786,6 +817,28 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         }
         _ => None,
     };
+    let (marker_remembered, rematched_documents) = match marker_prep {
+        Some((orig_doc_id, rm, source, source_pages, printed_vendor_name)) => {
+            match super::vendors::save_marker(
+                cx,
+                &vendor,
+                orig_doc_id,
+                &rm.quote,
+                rm.page,
+                source,
+                &source_pages,
+                printed_vendor_name.as_deref(),
+                true,
+                input.document_id,
+            )
+            .await?
+            {
+                Some((marker, rematched)) => (Some(marker), rematched),
+                None => (None, Vec::new()),
+            }
+        }
+        None => (None, Vec::new()),
+    };
     // A bill from a document pins the page arrangement it was entered from.
     let arrangement_id = match document_id {
         Some(doc) => documents::current_arrangement(cx, doc).await?.map(|a| a.id),
@@ -824,6 +877,8 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 document_id,
                 corrected,
                 account_remembered.as_deref(),
+                marker_remembered.as_ref(),
+                &rematched_documents,
             )
             .await;
         }
@@ -846,6 +901,13 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
                 "split_from": split_from });
     if let Some(number) = &account_remembered {
         created_payload["account_remembered"] = json!(number);
+    }
+    if let Some(marker) = &marker_remembered {
+        created_payload["marker_remembered"] = json!({
+            "id": marker.id,
+            "quote": marker.quote,
+            "source": marker.source,
+        });
     }
     if !custom_outcome.after.is_empty() {
         created_payload["custom"] = Value::Object(custom_outcome.after);
@@ -872,6 +934,12 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     let mut result = detail(cx, id).await?;
     if let Some(number) = account_remembered {
         result["account_remembered"] = json!(number);
+    }
+    if let Some(marker) = marker_remembered {
+        result["marker_remembered"] = json!(marker);
+    }
+    if !rematched_documents.is_empty() {
+        result["rematched_documents"] = json!(rematched_documents);
     }
     if let Some(m) = matched {
         result["auto_matched"] = m;
@@ -901,6 +969,8 @@ pub(crate) async fn stack_arrival(
     document_id: Option<Uuid>,
     corrected: Option<Vec<String>>,
     account_remembered: Option<&str>,
+    marker_remembered: Option<&store::VendorMarker>,
+    rematched_documents: &[Uuid],
 ) -> Result<Value, CommandError> {
     // Locks the bill, so two copies arriving at once stack in order.
     let bill = store::get_bill(&mut cx.tx, existing)
@@ -951,10 +1021,23 @@ pub(crate) async fn stack_arrival(
     if let Some(number) = account_remembered {
         payload["account_remembered"] = json!(number);
     }
+    if let Some(marker) = marker_remembered {
+        payload["marker_remembered"] = json!({
+            "id": marker.id,
+            "quote": marker.quote,
+            "source": marker.source,
+        });
+    }
     cx.emit("bill.invoice_received", bill.id, payload).await?;
     let mut out = detail(cx, bill.id).await?;
     if let Some(number) = account_remembered {
         out["account_remembered"] = json!(number);
+    }
+    if let Some(marker) = marker_remembered {
+        out["marker_remembered"] = json!(marker);
+    }
+    if !rematched_documents.is_empty() {
+        out["rematched_documents"] = json!(rematched_documents);
     }
     out["arrival"] = json!({ "received_count": received_count,
         "kind": if revised { "revision" } else { "resend" }, "pending": pending });
@@ -1618,6 +1701,7 @@ pub async fn dispute_close(cx: &mut Cx<'_>, input: DisputeClose) -> Result<Value
                 document_id: None,
                 extraction_id: None,
                 remember_account: false,
+                remember_marker: None,
                 review_id: None,
                 po_number: None,
                 service_address: bill.service_address.clone(),

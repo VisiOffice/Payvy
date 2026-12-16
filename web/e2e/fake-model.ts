@@ -36,6 +36,16 @@ const READS: [string, Read][] = [
     account_number: 'WH-0041', invoice_date: '2026-11-11', currency: 'USD', total: '12.00',
     lines: [{ description: 'Service', amount: '12.00' }],
   }]),
+  ...['VM-401', 'VM-402'].map((invoice): [string, Read] => [invoice, {
+    ...blank, kind: 'invoice', vendor_name: null, invoice_number: invoice,
+    invoice_date: '2026-11-14', currency: 'USD', total: '240.00',
+    lines: [{ description: 'Roll-off container haul', amount: '240.00' }],
+  }]),
+  ...['VMP-501', 'VMP-502'].map((invoice): [string, Read] => [invoice, {
+    ...blank, kind: 'invoice', vendor_name: 'NW Dumpsters LLC', invoice_number: invoice,
+    invoice_date: '2026-11-15', currency: 'USD', total: '180.00',
+    lines: [{ description: 'Dumpster pickup', amount: '180.00' }],
+  }]),
   ['SITE-104', {
     ...blank, kind: 'invoice', vendor_name: 'Harbor Equipment', invoice_number: 'SITE-104',
     invoice_date: '2026-11-11', currency: 'USD', total: '30.86', service_address: '18 Harbor Road',

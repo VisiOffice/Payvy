@@ -25,6 +25,7 @@ pub mod purchase_orders;
 pub mod quantity;
 pub mod requests;
 pub mod vendor_documents;
+pub mod vendor_markers;
 pub mod webhooks;
 pub mod workflow;
 

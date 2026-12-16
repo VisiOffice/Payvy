@@ -60,6 +60,18 @@ import { VendorSites } from './Sites';
 import { ChangeNoticeCheckbox } from '../inbox/ChangeNotice';
 type VendorTab = 'contacts' | 'sites' | 'overview' | 'payment' | 'purchase-orders' | 'rules' | 'workflow';
 
+interface VendorMarker {
+  id: string;
+  vendor_id: string;
+  quote: string;
+  key: string;
+  document_id: string;
+  page: number | null;
+  source: 'person_selected' | 'printed_name';
+  created_by: string;
+  created_at: string;
+}
+
 interface VendorDetail {
   vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
   documents?: VendorDocument[];
@@ -68,6 +80,7 @@ interface VendorDetail {
   tax_id?: VendorTaxId | null;
   requests?: RequestSummary[];
   accounts: { id: string; account_number: string; location: string | null }[];
+  markers?: VendorMarker[];
   workflow: Current;
   auto_pay_limit: Parameters<typeof VendorAutoPayLimit>[0]['limit'];
   payee_invites: PayeeInvite[];
@@ -177,6 +190,7 @@ function CompanyVendorPage() {
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [decliningPayee, setDecliningPayee] = useState<VendorDetail['payees'][number] | null>(null);
+  const [retiringMarker, setRetiringMarker] = useState<VendorMarker | null>(null);
   const [noNotice, setNoNotice] = useState<Set<string>>(() => new Set());
   const toast = useToast();
 
@@ -413,6 +427,47 @@ function CompanyVendorPage() {
                 </VStack>
               </Card>
             </VStack>
+            <VStack gap={3} maxWidth={560}>
+              <Heading level={2}>Invoice markers</Heading>
+              <Card>
+                <VStack gap={3}>
+                  {(detail.markers ?? []).length === 0 ? (
+                    <Text type="supporting">
+                      None yet. Select identifying text during invoice review (or remember an unmatched printed name) to teach Payvy how to recognise this vendor&apos;s invoices.
+                    </Text>
+                  ) : (
+                    <VStack gap={3}>
+                      {(detail.markers ?? []).map((m) => (
+                        <HStack key={m.id} gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                          <VStack gap={0}>
+                            <HStack gap={2} vAlign="center" wrap="wrap">
+                              <Text weight="semibold">“{m.quote}”</Text>
+                              <Badge
+                                label={m.source === 'printed_name' ? 'Printed name' : 'Selected from invoice'}
+                                variant="neutral"
+                              />
+                            </HStack>
+                            <Text type="supporting">
+                              Added by {people.find((p) => p.value === m.created_by)?.label ?? m.created_by} on {date(m.created_at)}
+                              {m.page != null ? ` · Page ${m.page}` : ''}
+                            </Text>
+                          </VStack>
+                          <Allowed command="vendor.marker_retire">
+                            <Button
+                              label="Retire"
+                              aria-label={`Retire marker ${m.quote}`}
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setRetiringMarker(m)}
+                            />
+                          </Allowed>
+                        </HStack>
+                      ))}
+                    </VStack>
+                  )}
+                </VStack>
+              </Card>
+            </VStack>
             <VendorDocuments
               vendorId={vendor.id}
               vendorName={vendor.name}
@@ -614,6 +669,27 @@ function CompanyVendorPage() {
             </div>}
           </section>
         </div>
+      )}
+
+      {retiringMarker && (
+        <ReasonDialog
+          title={`Retire marker “${retiringMarker.quote}”`}
+          subtitle="Future invoices printing this text will no longer match this vendor by it."
+          actionLabel="Retire"
+          isRequired
+          onClose={() => setRetiringMarker(null)}
+          onSubmit={async (reason) => {
+            try {
+              await run('vendor.marker_retire', { marker_id: retiringMarker.id, reason });
+              toast({ body: 'Marker retired' });
+              setRetiringMarker(null);
+              await loadVendor();
+            } catch (e) {
+              toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+              throw e;
+            }
+          }}
+        />
       )}
 
       {decliningPayee && (

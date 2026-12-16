@@ -64,6 +64,26 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
         Some(m) => m.to_owned(),
     };
 
+    // Best-effort source text capture for marker matching when storage holds
+    // the file; never fails document.submit_reading if storage is absent.
+    let mut source_pages = Vec::new();
+    if let Ok(storage) = cx.storage()
+        && let Some(pre_doc) = store::get_document(&mut cx.tx, document_id).await?
+        && pre_doc.status == "inbox"
+    {
+        let pre_arr = super::documents::current_arrangement(cx, pre_doc.id).await?;
+        if let Ok(originals) =
+            super::reading_files::ReadingFiles::capture(cx, &pre_doc, pre_arr.as_ref()).await
+        {
+            let (pre_pages, pre_hint) = super::documents::pages_to_read(cx, &pre_doc).await?;
+            let vis = pre_hint.unwrap_or(pre_pages);
+            let text_pages: Vec<u32> = if vis.is_empty() { vec![1] } else { vis };
+            if let Ok(files) = originals.fetch(storage).await {
+                source_pages = originals.source_text(&files, &text_pages).await;
+            }
+        }
+    }
+
     // The same order and refusals as document.extract.
     store::lock_invoice_settings(&mut cx.tx, cx.org).await?;
     let doc = store::get_document(&mut cx.tx, document_id)
@@ -94,7 +114,16 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
         matched,
         invoices,
         page_kinds,
-    } = check_reading(cx, &doc, &reading, &doc_pages, &visible_pages, Vec::new()).await?;
+    } = check_reading(
+        cx,
+        &doc,
+        &reading,
+        &doc_pages,
+        &visible_pages,
+        &source_pages,
+        Vec::new(),
+    )
+    .await?;
     let invoices_json = (!invoices.is_empty()).then(|| json!(invoices));
     let page_kinds_json = (!page_kinds.is_empty()).then(|| json!(page_kinds));
     let answer = json!(reading);
@@ -121,7 +150,7 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
     .await?;
     // Schema version 1: the as-printed schema. The hash says which one the
     // agent was given, so a later schema change is visible on old readings.
-    let analysis = json!({
+    let mut analysis = json!({
         "schema_version": 1,
         "source": AGENT_PROVIDER,
         "schema_hash": hex::encode(Sha256::digest(serde_json::to_vec(&rules::schema()).unwrap_or_default())),
@@ -130,6 +159,9 @@ pub async fn submit(cx: &mut Cx<'_>, input: SubmitReading) -> Result<Value, Comm
         "arrangement_version": arrangement_version,
         "stale": false,
     });
+    if !source_pages.is_empty() {
+        analysis["source_pages"] = json!(source_pages);
+    }
     store::set_extraction_analysis(&mut cx.tx, row.id, &analysis).await?;
     row.analysis = Some(analysis);
     let ready = checks.iter().all(|c| c.ok);
