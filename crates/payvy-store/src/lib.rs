@@ -2466,6 +2466,53 @@ pub async fn stamp_extraction_arrangement_version(
     Ok(())
 }
 
+/// Updates an extraction's vendor match and checks after a marker (or vendor
+/// teaching) re-checks an unmatched inbox document without a new model call.
+pub async fn update_extraction_vendor_match(
+    tx: &mut Tx,
+    id: Uuid,
+    vendor_match: &serde_json::Value,
+    checks: &serde_json::Value,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE extractions SET vendor_match = $2, checks = $3 WHERE id = $1")
+        .bind(id)
+        .bind(vendor_match)
+        .bind(checks)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Latest `read` extractions for inbox documents whose vendor has not matched
+/// yet, oldest document first. Used when a new vendor marker is added to
+/// re-check waiting documents without calling the model again.
+pub async fn unmatched_inbox_extractions(tx: &mut Tx) -> anyhow::Result<Vec<Extraction>> {
+    let rows = sqlx::query(
+        "SELECT e.id, e.document_id, e.status, e.provider, e.model, e.answer, e.draft, e.checks,
+                e.vendor_match, e.error, e.created_at, e.created_by, e.arrangement_version,
+                e.invoices, e.page_kinds, e.analysis
+         FROM documents d
+         JOIN LATERAL (
+             SELECT * FROM extractions e2
+             WHERE e2.document_id = d.id
+             ORDER BY e2.created_at DESC, e2.id
+             LIMIT 1
+         ) e ON true
+         WHERE d.status = 'inbox'
+           AND d.bill_id IS NULL
+           AND d.credit_id IS NULL
+           AND d.receipt_charge_id IS NULL
+           AND e.status = 'read'
+           AND COALESCE(e.vendor_match->>'result', '') <> 'matched'
+           AND COALESCE(e.analysis->>'stale', 'false') <> 'true'
+         ORDER BY d.received_at ASC, d.id ASC
+         LIMIT 500",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(extraction).collect())
+}
+
 pub async fn get_extraction(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Extraction>> {
     let row = sqlx::query(concat!(
         "SELECT ",
@@ -2687,6 +2734,168 @@ pub async fn retire_vendor_page_rule(
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.as_ref().map(vendor_page_rule))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VendorMarker {
+    pub id: Uuid,
+    pub vendor_id: Uuid,
+    pub quote: String,
+    pub key: String,
+    pub document_id: Uuid,
+    pub page: Option<i32>,
+    pub source: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub retired_by: Option<String>,
+    pub retired_at: Option<DateTime<Utc>>,
+    pub retired_reason: Option<String>,
+}
+
+pub struct NewVendorMarker<'a> {
+    pub vendor_id: Uuid,
+    pub quote: &'a str,
+    pub key: &'a str,
+    pub document_id: Uuid,
+    pub page: Option<i32>,
+    pub source: &'a str,
+    pub created_by: &'a str,
+    pub created_at: DateTime<Utc>,
+}
+
+macro_rules! vendor_marker_cols {
+    () => {
+        "id, vendor_id, quote, key, document_id, page, source, created_by, created_at, retired_by, retired_at, retired_reason"
+    };
+}
+
+fn vendor_marker(r: &PgRow) -> VendorMarker {
+    VendorMarker {
+        id: r.get("id"),
+        vendor_id: r.get("vendor_id"),
+        quote: r.get("quote"),
+        key: r.get("key"),
+        document_id: r.get("document_id"),
+        page: r.get("page"),
+        source: r.get("source"),
+        created_by: r.get("created_by"),
+        created_at: r.get("created_at"),
+        retired_by: r.get("retired_by"),
+        retired_at: r.get("retired_at"),
+        retired_reason: r.get("retired_reason"),
+    }
+}
+
+pub async fn lock_vendor_marker(tx: &mut Tx, org: Uuid, key: &str) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("payvy.vendor_marker.{org}.{key}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Lists vendor markers for one vendor (or the whole company when `vendor_id`
+/// is `None`), oldest first.
+pub async fn list_vendor_markers(
+    tx: &mut Tx,
+    vendor_id: Option<Uuid>,
+    include_retired: bool,
+) -> anyhow::Result<Vec<VendorMarker>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        vendor_marker_cols!(),
+        " FROM vendor_markers
+          WHERE ($1::uuid IS NULL OR vendor_id = $1)
+            AND ($2::bool OR retired_at IS NULL)
+          ORDER BY created_at, id"
+    ))
+    .bind(vendor_id)
+    .bind(include_retired)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(vendor_marker).collect())
+}
+
+pub async fn live_vendor_marker_by_key(
+    tx: &mut Tx,
+    key: &str,
+) -> anyhow::Result<Option<VendorMarker>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        vendor_marker_cols!(),
+        " FROM vendor_markers WHERE key = $1 AND retired_at IS NULL"
+    ))
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_marker))
+}
+
+pub async fn get_vendor_marker(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<VendorMarker>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        vendor_marker_cols!(),
+        " FROM vendor_markers WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_marker))
+}
+
+/// Inserts a live vendor marker. Returns `None` if a live marker with the same
+/// `(org_id, key)` already exists.
+pub async fn insert_vendor_marker(
+    tx: &mut Tx,
+    org_id: Uuid,
+    new: &NewVendorMarker<'_>,
+) -> anyhow::Result<Option<VendorMarker>> {
+    let row = sqlx::query(concat!(
+        "INSERT INTO vendor_markers
+             (id, org_id, vendor_id, quote, key, document_id, page, source, created_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (org_id, key) WHERE retired_at IS NULL DO NOTHING
+         RETURNING ",
+        vendor_marker_cols!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(new.vendor_id)
+    .bind(new.quote)
+    .bind(new.key)
+    .bind(new.document_id)
+    .bind(new.page)
+    .bind(new.source)
+    .bind(new.created_by)
+    .bind(new.created_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_marker))
+}
+
+/// Retires a live vendor marker. Returns `None` if it does not exist or is
+/// already retired.
+pub async fn retire_vendor_marker(
+    tx: &mut Tx,
+    id: Uuid,
+    by: &str,
+    at: DateTime<Utc>,
+    reason: &str,
+) -> anyhow::Result<Option<VendorMarker>> {
+    let row = sqlx::query(concat!(
+        "UPDATE vendor_markers
+         SET retired_by = $2, retired_at = $3, retired_reason = $4
+         WHERE id = $1 AND retired_at IS NULL
+         RETURNING ",
+        vendor_marker_cols!()
+    ))
+    .bind(id)
+    .bind(by)
+    .bind(at)
+    .bind(reason)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(vendor_marker))
 }
 
 /// Every vendor with its email and account numbers, for matching.

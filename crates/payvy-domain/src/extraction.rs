@@ -1446,8 +1446,18 @@ pub enum VendorMatch<Id> {
     },
     /// More than one vendor fits equally well; a person picks.
     Ambiguous { vendor_ids: Vec<Id> },
-    /// No vendor on file fits; this is probably a new one.
-    NoMatch,
+    /// No vendor on file fits; this is probably a new one, or markers/accounts
+    /// conflicted (explained in `reason`).
+    NoMatch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl<Id> VendorMatch<Id> {
+    pub fn no_match() -> Self {
+        Self::NoMatch { reason: None }
+    }
 }
 
 /// Mail providers anyone can sign up to: sharing one says nothing about
@@ -1557,11 +1567,15 @@ impl<Id> Candidate<Id> {
 }
 
 /// Finds the vendor a draft is from. `sender` is the address the document
-/// was emailed from, when it came by email.
+/// was emailed from, when it came by email. `markers` are the company's live
+/// vendor markers and `page_text` is the document's normalized page text (each
+/// page normalized via `invoice_evidence::normalized` and joined by `"\n"`).
 pub fn match_vendor<Id: Clone + PartialEq>(
     draft: &Draft,
     sender: Option<&str>,
     candidates: &[Candidate<Id>],
+    markers: &[crate::vendor_markers::Marker<Id>],
+    page_text: Option<&str>,
 ) -> VendorMatch<Id> {
     let account = draft
         .account_number
@@ -1578,6 +1592,94 @@ pub fn match_vendor<Id: Clone + PartialEq>(
         .as_deref()
         .map(name_key)
         .filter(|k| !k.is_empty());
+    let printed_name_key = draft
+        .vendor_name
+        .as_deref()
+        .map(crate::vendor_markers::marker_key)
+        .filter(|k| !k.is_empty());
+    let normalized_pages: Option<String> = page_text.map(|t| {
+        t.split('\n')
+            .map(crate::invoice_evidence::normalized)
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    // Find every live marker that matches a candidate (either as a whole phrase
+    // in the page text or equal to the read vendor_name's normalized key).
+    let mut marker_hits: Vec<(&Candidate<Id>, Vec<&crate::vendor_markers::Marker<Id>>)> =
+        Vec::new();
+    for c in candidates {
+        let matched_for_vendor: Vec<&crate::vendor_markers::Marker<Id>> = markers
+            .iter()
+            .filter(|m| {
+                m.vendor_id == c.id
+                    && !m.key.is_empty()
+                    && (printed_name_key.as_deref() == Some(m.key.as_str())
+                        || normalized_pages.as_deref().is_some_and(|t| {
+                            crate::vendor_markers::contains_whole_phrase(t, &m.key)
+                        }))
+            })
+            .collect();
+        if !matched_for_vendor.is_empty() {
+            marker_hits.push((c, matched_for_vendor));
+        }
+    }
+
+    // Markers for two or more different vendors: never guess, report a conflict naming them.
+    if marker_hits.len() >= 2 {
+        let parts: Vec<String> = marker_hits
+            .iter()
+            .map(|(c, ms)| format!("'{}' ({})", ms[0].quote, c.name))
+            .collect();
+        return VendorMatch::NoMatch {
+            reason: Some(format!(
+                "markers for multiple vendors found on this invoice: {}; pick one",
+                join_names(&parts)
+            )),
+        };
+    }
+
+    // Account-number matches never get overridden by a marker for a different vendor.
+    if let Some((marker_vendor, ms)) = marker_hits.first()
+        && let Some(a) = &account
+    {
+        let conflicting_accounts: Vec<&Candidate<Id>> = candidates
+            .iter()
+            .filter(|c| c.has_account_key(a) && c.id != marker_vendor.id)
+            .collect();
+        if !conflicting_accounts.is_empty() {
+            let acct_names: Vec<String> = conflicting_accounts
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            return VendorMatch::NoMatch {
+                reason: Some(format!(
+                    "account number {} is on file for {}, but marker '{}' is remembered for {}; pick one",
+                    draft.account_number.as_deref().unwrap_or_default(),
+                    join_names(&acct_names),
+                    ms[0].quote,
+                    marker_vendor.name
+                )),
+            };
+        }
+    }
+
+    // A remembered phrase never outranks another vendor's own name printed as
+    // the vendor: that is a conflict for a person, not a match.
+    if let Some((marker_vendor, ms)) = marker_hits.first()
+        && let Some(n) = &name
+        && let Some(named) = candidates
+            .iter()
+            .find(|c| c.id != marker_vendor.id && *n == name_key(&c.name))
+    {
+        return VendorMatch::NoMatch {
+            reason: Some(format!(
+                "the invoice names {}, but marker '{}' is remembered for {}; pick one",
+                named.name, ms[0].quote, marker_vendor.name
+            )),
+        };
+    }
 
     let mut best: Vec<(Confidence, &Candidate<Id>, Vec<String>)> = Vec::new();
     for c in candidates {
@@ -1591,6 +1693,12 @@ pub fn match_vendor<Id: Clone + PartialEq>(
                 draft.account_number.as_deref().unwrap_or_default(),
                 c.name
             ));
+            confidence = Some(Confidence::High);
+        }
+        if let Some((_, ms)) = marker_hits.iter().find(|(mc, _)| mc.id == c.id) {
+            for m in ms {
+                reasons.push(format!("printed '{}', remembered for {}", m.quote, c.name));
+            }
             confidence = Some(Confidence::High);
         }
         if let Some(d) = c.email.as_deref().and_then(domain)
@@ -1608,7 +1716,7 @@ pub fn match_vendor<Id: Clone + PartialEq>(
         }
     }
     let Some(top) = best.iter().map(|(c, _, _)| *c).max() else {
-        return VendorMatch::NoMatch;
+        return VendorMatch::no_match();
     };
     let mut top: Vec<_> = best.into_iter().filter(|(c, _, _)| *c == top).collect();
     if top.len() > 1 {
@@ -1628,10 +1736,19 @@ pub fn match_vendor<Id: Clone + PartialEq>(
                 reasons,
             }
         }
-        0 => VendorMatch::NoMatch,
+        0 => VendorMatch::no_match(),
         _ => VendorMatch::Ambiguous {
             vendor_ids: top.into_iter().map(|(_, c, _)| c.id.clone()).collect(),
         },
+    }
+}
+
+fn join_names(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
 
@@ -1701,7 +1818,7 @@ fn credit_groups_for_drafts(
     groups
 }
 
-fn vendor_check<Id>(vendor_name: Option<&str>, matched: &VendorMatch<Id>) -> Check {
+pub fn vendor_check<Id>(vendor_name: Option<&str>, matched: &VendorMatch<Id>) -> Check {
     let (ok, detail) = match matched {
         VendorMatch::Matched { reasons, .. } => (true, reasons.join("; ")),
         VendorMatch::Ambiguous { vendor_ids } => (
@@ -1711,7 +1828,8 @@ fn vendor_check<Id>(vendor_name: Option<&str>, matched: &VendorMatch<Id>) -> Che
                 vendor_ids.len()
             ),
         ),
-        VendorMatch::NoMatch => (
+        VendorMatch::NoMatch { reason: Some(r) } => (false, r.clone()),
+        VendorMatch::NoMatch { reason: None } => (
             false,
             match vendor_name {
                 Some(n) => format!("no vendor on file matches {n}; create it with vendor.create"),
@@ -1913,7 +2031,7 @@ pub fn credit_from_read<Id: Clone + PartialEq>(
     candidates: &[Candidate<Id>],
 ) -> (CreditDraft<Id>, Vec<Check>) {
     let (draft, _) = interpret_invoice(read);
-    let vendor = match_vendor(&draft, sender, candidates);
+    let vendor = match_vendor(&draft, sender, candidates, &[], None);
     credit_from_read_with_vendor(read, pages, vendor)
 }
 
@@ -1975,7 +2093,7 @@ pub fn credit_from_group<Id: Clone + PartialEq>(
     candidates: &[Candidate<Id>],
 ) -> (CreditDraft<Id>, Vec<Check>) {
     let (draft, _) = interpret_invoice(read);
-    let vendor = match_vendor(&draft, sender, candidates);
+    let vendor = match_vendor(&draft, sender, candidates, &[], None);
     credit_from_group_with_vendor(read, group, vendor)
 }
 
@@ -2043,7 +2161,7 @@ pub fn credit_drafts<Id: Clone + PartialEq>(
     candidates: &[Candidate<Id>],
 ) -> Vec<(CreditDraft<Id>, Vec<Check>)> {
     let (draft, _) = interpret_invoice(read);
-    let vendor = match_vendor(&draft, sender, candidates);
+    let vendor = match_vendor(&draft, sender, candidates, &[], None);
     credit_drafts_with_vendor(read, pages, &vendor)
 }
 
@@ -2370,7 +2488,7 @@ mod tests {
         let (mut draft, _) = interpret(&invoice(), &[1]);
         // Account number 004417 is Acme's; the email domain is King's. Both
         // are strong, so the account number decides.
-        match match_vendor(&draft, None, &vendors()) {
+        match match_vendor(&draft, None, &vendors(), &[], None) {
             VendorMatch::Matched {
                 vendor_id,
                 confidence,
@@ -2382,7 +2500,7 @@ mod tests {
         }
         draft.account_number = None;
         assert!(matches!(
-            match_vendor(&draft, None, &vendors()),
+            match_vendor(&draft, None, &vendors(), &[], None),
             VendorMatch::Matched {
                 vendor_id: 1,
                 confidence: Confidence::High,
@@ -2392,7 +2510,7 @@ mod tests {
         // A shared mail provider proves nothing; the name alone is medium.
         draft.vendor_email = s("someone@gmail.com");
         assert!(matches!(
-            match_vendor(&draft, Some("acme.supply@gmail.com"), &vendors()),
+            match_vendor(&draft, Some("acme.supply@gmail.com"), &vendors(), &[], None),
             VendorMatch::Matched {
                 vendor_id: 1,
                 confidence: Confidence::Medium,
@@ -2401,13 +2519,169 @@ mod tests {
         ));
         draft.vendor_name = s("ACME SUPPLY, INC.");
         assert_eq!(
-            match_vendor(&draft, None, &vendors()),
+            match_vendor(&draft, None, &vendors(), &[], None),
             VendorMatch::Ambiguous {
                 vendor_ids: vec![2, 3]
             }
         );
         draft.vendor_name = s("Unknown Hauling");
-        assert_eq!(match_vendor(&draft, None, &vendors()), VendorMatch::NoMatch);
+        assert_eq!(
+            match_vendor(&draft, None, &vendors(), &[], None),
+            VendorMatch::no_match()
+        );
+    }
+
+    #[test]
+    fn vendor_markers_match_high_and_report_conflicts() {
+        use crate::vendor_markers::{Marker, marker_key};
+
+        let candidates = vec![
+            Candidate {
+                id: 1,
+                name: "Northwind Dumpsters".into(),
+                email: None,
+                account_numbers: vec![],
+            },
+            Candidate {
+                id: 2,
+                name: "Desert Hauling".into(),
+                email: None,
+                account_numbers: vec!["DH-9001".into()],
+            },
+        ];
+        let nw_marker = Marker {
+            vendor_id: 1,
+            quote: "NW Dumpsters LLC".into(),
+            key: marker_key("NW Dumpsters LLC"),
+        };
+        let dh_marker = Marker {
+            vendor_id: 2,
+            quote: "Desert Dispatch".into(),
+            key: marker_key("Desert Dispatch"),
+        };
+
+        // 1. Marker found in normalized page text -> High confidence with exact reason.
+        let mut draft = Draft::default();
+        let m = match_vendor(
+            &draft,
+            None,
+            &candidates,
+            std::slice::from_ref(&nw_marker),
+            Some("remit to: nw dumpsters llc, po box 12"),
+        );
+        assert_eq!(
+            m,
+            VendorMatch::Matched {
+                vendor_id: 1,
+                name: "Northwind Dumpsters".into(),
+                confidence: Confidence::High,
+                reasons: vec![
+                    "printed 'NW Dumpsters LLC', remembered for Northwind Dumpsters".into()
+                ],
+            }
+        );
+
+        // 2. Marker matching read vendor_name's key even without page text -> High confidence.
+        draft.vendor_name = s("NW Dumpsters LLC");
+        let m = match_vendor(
+            &draft,
+            None,
+            &candidates,
+            std::slice::from_ref(&nw_marker),
+            None,
+        );
+        assert!(matches!(
+            m,
+            VendorMatch::Matched {
+                vendor_id: 1,
+                confidence: Confidence::High,
+                ..
+            }
+        ));
+
+        // 3. Partial word does not match as a whole phrase.
+        draft.vendor_name = None;
+        let short_marker = Marker {
+            vendor_id: 1,
+            quote: "North".into(),
+            key: marker_key("North"),
+        };
+        assert_eq!(
+            match_vendor(
+                &draft,
+                None,
+                &candidates,
+                &[short_marker],
+                Some("northwest dumpsters")
+            ),
+            VendorMatch::no_match()
+        );
+
+        // 4. Markers for two different vendors -> NoMatch naming both in check detail.
+        let m = match_vendor(
+            &draft,
+            None,
+            &candidates,
+            &[nw_marker.clone(), dh_marker],
+            Some("nw dumpsters llc / desert dispatch"),
+        );
+        match &m {
+            VendorMatch::NoMatch { reason: Some(r) } => {
+                assert!(r.contains("Northwind Dumpsters"), "{r}");
+                assert!(r.contains("Desert Hauling"), "{r}");
+            }
+            other => panic!("expected NoMatch with conflict reason, got {other:?}"),
+        }
+        let check = vendor_check(None, &m);
+        assert!(!check.ok);
+        assert!(check.detail.contains("Northwind Dumpsters"));
+        assert!(check.detail.contains("Desert Hauling"));
+
+        // 5. Marker conflicting with an account number for a different vendor -> NoMatch with reason.
+        draft.account_number = s("DH-9001");
+        let m = match_vendor(
+            &draft,
+            None,
+            &candidates,
+            std::slice::from_ref(&nw_marker),
+            Some("remit to nw dumpsters llc"),
+        );
+        match &m {
+            VendorMatch::NoMatch { reason: Some(r) } => {
+                assert!(r.contains("DH-9001"), "{r}");
+                assert!(r.contains("Desert Hauling"), "{r}");
+                assert!(r.contains("Northwind Dumpsters"), "{r}");
+            }
+            other => panic!("expected NoMatch conflict with account, got {other:?}"),
+        }
+
+        // 5b. Marker for one vendor while the invoice prints another vendor's own name.
+        draft.account_number = None;
+        draft.vendor_name = s("Desert Hauling");
+        let m = match_vendor(
+            &draft,
+            None,
+            &candidates,
+            std::slice::from_ref(&nw_marker),
+            Some("desert hauling, subcontracted via nw dumpsters llc"),
+        );
+        match &m {
+            VendorMatch::NoMatch { reason: Some(r) } => {
+                assert!(r.contains("names Desert Hauling"), "{r}");
+                assert!(r.contains("Northwind Dumpsters"), "{r}");
+            }
+            other => panic!("expected NoMatch conflict with printed name, got {other:?}"),
+        }
+        draft.vendor_name = None;
+
+        // 6. Legacy JSON {"result":"no_match"} still deserializes cleanly.
+        let legacy: VendorMatch<u32> =
+            serde_json::from_value(serde_json::json!({"result": "no_match"})).unwrap();
+        assert_eq!(legacy, VendorMatch::no_match());
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"result": "no_match"})
+        );
     }
 
     #[test]
@@ -3245,7 +3519,7 @@ mod tests {
         let (draft, checks) = credit_from_read(&bad, &[1], None, &vendors());
         assert_eq!(draft.amount_cents, Some(2_000));
         assert_eq!(draft.credit_date, None);
-        assert_eq!(draft.vendor, VendorMatch::NoMatch);
+        assert_eq!(draft.vendor, VendorMatch::no_match());
         let failed: Vec<&str> = checks
             .iter()
             .filter(|c| !c.ok)

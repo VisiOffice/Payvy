@@ -30,7 +30,9 @@ import { ReasonDialog } from '../inbox/ReasonDialog';
 import { cents, date, dollars, money } from '../money';
 import { DocumentViewer } from '../viewer/DocumentViewer';
 import { parseAmount, parseDate } from '../viewer/match';
+import { validateMarkerQuote } from '../viewer/select';
 import { FIELD_LABEL, searchFor, searchSelector, short, useClickToCopy, type ClickToCopy, type FillKey, type Filled } from '../documents/clickToCopy';
+import { useFieldSelect } from '../documents/fieldSelect';
 import {
   highlightsOf,
   type BillLine,
@@ -206,6 +208,9 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   const [reviewDetail, setReviewDetail] = useState<ReviewDetail | null>(null);
   const [reviewPayload, setReviewPayload] = useState<ReviewPayload | null>(null);
   const [declinedAccount, setDeclinedAccount] = useState<string | null>(null);
+  const [declinedMarker, setDeclinedMarker] = useState<string | null>(null);
+  const [hasViewerText, setHasViewerText] = useState<boolean | null>(null);
+  const fieldSelect = useFieldSelect<'vendor'>();
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewExtraction, setReviewExtraction] = useState<string | null>(null);
   const [focus, setFocus] = useState<string | null>(null);
@@ -302,9 +307,12 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   useEffect(() => {
     setDetail(null);
     setCurrent(null);
+    setHasViewerText(null);
+    setDeclinedMarker(null);
+    fieldSelect.reset();
     void load();
     return () => { request.current++; };
-  }, [load]);
+  }, [load, fieldSelect.reset]);
 
   /** The document again, keeping what was typed in the form. */
   const refresh = useCallback(async () => {
@@ -339,11 +347,17 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
   }, []);
 
   const latest = detail?.extractions[0];
+  const vendorSelection = fieldSelect.selections.vendor ?? null;
   const highlights = useMemo(() => {
     const answer = detail?.extractions.find(x => x.extraction.id === reviewExtraction)?.extraction.answer;
     const sourceLines = answer?.lines ?? [];
-    return [...(evidenceFocus?.quote ? [{key:'evidence',label:'Cited source text',candidates:[evidenceFocus.quote],page:evidenceFocus.page ?? undefined}] : []), ...highlightsOf(latest?.extraction.answer), ...sourceLines.map((row,i) => ({key:`line-${i}`,label:`Original line ${i+1}`,candidates:[row.description].filter(Boolean)}))];
-  }, [latest, detail, reviewExtraction, evidenceFocus]);
+    return [
+      ...(vendorSelection ? [{ key: 'selected-vendor', label: 'Selected for vendor', candidates: [vendorSelection.quote], page: vendorSelection.page }] : []),
+      ...(evidenceFocus?.quote ? [{key:'evidence',label:'Cited source text',candidates:[evidenceFocus.quote],page:evidenceFocus.page ?? undefined}] : []),
+      ...highlightsOf(latest?.extraction.answer),
+      ...sourceLines.map((row,i) => ({key:`line-${i}`,label:`Original line ${i+1}`,candidates:[row.description].filter(Boolean)})),
+    ];
+  }, [latest, detail, reviewExtraction, evidenceFocus, vendorSelection]);
 
   const activeReview = !!reviewDetail?.required;
   const currentReview: ReviewPayload | null = reviewPayload ? { ...reviewPayload,
@@ -391,6 +405,11 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     }
   };
   const copying = useClickToCopy(editable, fill);
+  const setCopyHasText = copying.onHasText;
+  const handleHasText = useCallback((has: boolean) => {
+    setHasViewerText(has);
+    setCopyHasText(has);
+  }, [setCopyHasText]);
 
   // Straight from an upload: the document shows at once and its first
   // reading starts here, so nobody waits on a blank screen for the model.
@@ -458,6 +477,32 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
     ? vendors.find(v => v.id === form.vendor_id) : undefined;
   const accountChoice = `${billReading?.extraction.id}/${form.vendor_id}`;
   const rememberAccount = !!accountVendor && declinedAccount !== accountChoice;
+  const chosenVendor = vendors.find((v) => v.id === form.vendor_id);
+  const selectedQuoteError = vendorSelection
+    ? validateMarkerQuote(vendorSelection.quote, me.organization.name)
+    : null;
+  const printedMarker = billReading?.extraction.vendor_match?.result !== 'matched'
+    ? billReading?.printed_name_marker
+    : undefined;
+  const printedMarkerConflict =
+    !vendorSelection &&
+    !!form.vendor_id &&
+    !!printedMarker?.owner &&
+    printedMarker.owner.id !== form.vendor_id
+      ? printedMarker
+      : null;
+  const candidateMarker: { quote: string; page?: number; source: 'person_selected' | 'printed_name' } | null =
+    can('vendor.marker_add') && chosenVendor
+      ? vendorSelection && !selectedQuoteError
+        ? { quote: vendorSelection.quote, page: vendorSelection.page, source: 'person_selected' }
+        : !vendorSelection && printedMarker?.valid && !printedMarker.owner
+          ? { quote: printedMarker.quote, source: 'printed_name' }
+          : null
+      : null;
+  const markerChoice = candidateMarker
+    ? `${doc.id}/${form.vendor_id}/${candidateMarker.source}/${candidateMarker.quote}`
+    : null;
+  const rememberMarker = !!candidateMarker && declinedMarker !== markerChoice;
   multi.current = groups.length > 1;
   // The suggested lines only add up while the amount is the one they were read with.
   const lines: BillLine[] | undefined =
@@ -582,15 +627,26 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
         ...(allowDuplicate ? { allow_duplicate: true } : {}),
         ...(partial ? { pages: picked, expected_version: detail!.pages.version } : {}),
       };
-      type Created = { bill: { id: string }; account_remembered?: string; arrival?: { kind: string; received_count: number } };
+      type Created = {
+        bill: { id: string };
+        account_remembered?: string;
+        marker_remembered?: { quote: string };
+        rematched_documents?: string[];
+        arrival?: { kind: string; received_count: number };
+      };
       let accountUnsupported = false;
       const r = await run<Created>('bill.create', {
-        ...input, ...(rememberAccount ? { remember_account: true } : {}),
+        ...input,
+        ...(rememberAccount ? { remember_account: true } : {}),
+        ...(rememberMarker && candidateMarker ? { remember_marker: candidateMarker } : {}),
       }).catch((err: unknown) => {
         if (!rememberAccount || !(err instanceof ApiError) || err.code !== 'invalid_input'
           || !/unknown field [`'"]remember_account[`'"]/.test(err.message)) throw err;
         accountUnsupported = true;
-        return run<Created>('bill.create', input);
+        return run<Created>('bill.create', {
+          ...input,
+          ...(rememberMarker && candidateMarker ? { remember_marker: candidateMarker } : {}),
+        });
       });
       if (r.result.arrival) {
         toast({
@@ -604,6 +660,14 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
       }
       if (r.result.account_remembered && accountVendor) {
         toast({ body: `Account ${r.result.account_remembered} saved for ${accountVendor.name}` });
+      }
+      if (r.result.marker_remembered && chosenVendor) {
+        const rematched = r.result.rematched_documents?.length ?? 0;
+        toast({
+          body: rematched > 0
+            ? `Remembered “${r.result.marker_remembered.quote}” for ${chosenVendor.name} and matched ${rematched} waiting ${rematched === 1 ? 'document' : 'documents'}`
+            : `Remembered “${r.result.marker_remembered.quote}” for ${chosenVendor.name}`,
+        });
       }
       if (accountUnsupported) toast({ body: 'The account was not remembered. This server does not support remembering accounts during bill creation.' });
       let offers: PageRuleOfferItem[] = [];
@@ -943,6 +1007,7 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   onChange={(v) => {
                     if (v !== form.vendor_id) copying.chose('vendor_name');
                     setDeclinedAccount(null);
+                    setDeclinedMarker(null);
                     set({ vendor_id: v });
                   }}
                   placeholder="Choose a vendor"
@@ -950,6 +1015,72 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
                   options={vendors.map((v) => ({ value: v.id, label: v.name }))}
                 />
               </Field>
+              <Allowed command="vendor.marker_add">
+                <VStack gap={2}>
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Button
+                      label={fieldSelect.active === 'vendor' ? 'Cancel selection' : 'Select from invoice'}
+                      size="sm"
+                      variant={fieldSelect.active === 'vendor' ? 'primary' : 'secondary'}
+                      isDisabled={hasViewerText === false}
+                      onClick={() => {
+                        if (fieldSelect.active === 'vendor') {
+                          fieldSelect.cancel();
+                        } else {
+                          fieldSelect.start('vendor');
+                          if (cards) setSplitMode('pages');
+                          setMobileView('original');
+                        }
+                      }}
+                    />
+                    {hasViewerText === false && (
+                      <Text type="supporting">
+                        Select from invoice needs a PDF with selectable text; scanned pages don&apos;t have word positions yet.
+                      </Text>
+                    )}
+                  </HStack>
+                  {vendorSelection && (
+                    <div className="payvy-marker-quote">
+                      <Text>
+                        Selected (page {vendorSelection.page}): <strong>“{vendorSelection.quote}”</strong>
+                      </Text>
+                      <Button
+                        label="Clear"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          fieldSelect.clear('vendor');
+                          setDeclinedMarker(null);
+                        }}
+                      />
+                    </div>
+                  )}
+                  {selectedQuoteError && (
+                    <Banner status="warning" title={selectedQuoteError} />
+                  )}
+                  {vendorSelection && !selectedQuoteError && !chosenVendor && (
+                    <Text type="supporting">Choose a vendor above to remember this text for it.</Text>
+                  )}
+                  {candidateMarker && chosenVendor && (
+                    <CheckboxInput
+                      label={`Remember this for ${chosenVendor.name}`}
+                      description={
+                        candidateMarker.source === 'printed_name'
+                          ? `Save printed name “${candidateMarker.quote}” so future invoices match this vendor.`
+                          : `Invoices printing “${candidateMarker.quote}” will match this vendor.`
+                      }
+                      value={rememberMarker}
+                      onChange={(checked) => setDeclinedMarker(checked ? null : markerChoice)}
+                    />
+                  )}
+                  {printedMarkerConflict && (
+                    <Banner
+                      status="warning"
+                      title={`“${printedMarkerConflict.quote}” is already remembered for ${printedMarkerConflict.owner!.name}.`}
+                    />
+                  )}
+                </VStack>
+              </Allowed>
               {accountVendor && <CheckboxInput
                 label={`Remember account ${printedAccount} for ${accountVendor.name}`}
                 description="Invoices printing this account will match this vendor."
@@ -1202,7 +1333,8 @@ export function DocumentReview({ id: given, embedded = false, onDone }: { id?: s
             focus={focus}
             sources={detail.pages.sources}
             arrangement={detail.pages.arrangement}
-            copy={{ onCopy: copying.onCopy, onHasText: copying.onHasText }}
+            copy={{ onCopy: copying.onCopy, onHasText: handleHasText }}
+            selecting={fieldSelect.viewer({ vendor: 'Vendor' }, () => setMobileView('details'))}
             paging={{
               current,
               onCurrentChange: setCurrent,

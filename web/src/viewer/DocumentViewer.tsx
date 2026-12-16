@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type SVGProps } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type SVGProps } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -7,6 +7,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { VStack } from '@astryxdesign/core/VStack';
 import { find, type Item, type Rect } from './match';
 import { runs, type Run } from './runs';
+import { joinSelectedWords, orderedWords, wordsInRect } from './select';
 
 export interface Highlight {
   key: string;
@@ -226,6 +227,23 @@ export interface Copying {
   onHasText?: (hasText: boolean) => void;
 }
 
+/** A verbatim quote dragged from one page of the document. */
+export interface TextSelection {
+  quote: string;
+  page: number;
+}
+
+/**
+ * Drag-to-select mode over a PDF's text layer, reusable by any form field
+ * (e.g. Vendor, PO number, Service address).
+ */
+export interface Selecting {
+  label: string;
+  selection?: TextSelection | null;
+  onSelect: (selection: TextSelection) => void;
+  onCancel: () => void;
+}
+
 /** Each page's runs of text, worked out once per page. */
 const pageRuns = new WeakMap<Page, Run[]>();
 function runsOf(page: Page): Run[] {
@@ -273,6 +291,7 @@ export function DocumentViewer({
   arrangement,
   paging,
   copy,
+  selecting,
 }: {
   documentId: string;
   contentType: string;
@@ -282,6 +301,7 @@ export function DocumentViewer({
   sources?: SourceFiles;
   paging?: Paging;
   copy?: Copying;
+  selecting?: Selecting | null;
 }) {
   const [attempt, setAttempt] = useState(0);
   const loaded = useDocumentPages(documentId, contentType, arrangement, sources, attempt);
@@ -443,6 +463,18 @@ export function DocumentViewer({
   useEffect(() => {
     if (ready) onHasText?.(hasText);
   }, [ready, hasText, onHasText]);
+  const cancelSelect = selecting?.onCancel;
+  useEffect(() => {
+    if (!cancelSelect) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')) return;
+      e.preventDefault();
+      cancelSelect();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [cancelSelect]);
   const missing = useMemo(() => {
     if (!hasText) return [];
     const seen = new Set(found.flat().map((r) => r.key));
@@ -551,6 +583,12 @@ export function DocumentViewer({
           {zoomControls}
         </div>
       )}
+      {selecting && (
+        <div className="payvy-select-banner" role="status">
+          <span>Drag over text on the page to select for <strong>{selecting.label}</strong>.</span>
+          <Button label="Cancel" size="sm" variant="ghost" onClick={selecting.onCancel} />
+        </div>
+      )}
       {copy && ready && !hasText && (
         <div className="payvy-viewer-hint">Copying text from the page needs a PDF with text in it.</div>
       )}
@@ -612,6 +650,7 @@ export function DocumentViewer({
                 rects={found[offset + i] ?? []}
                 focus={focus ?? null}
                 onCopy={copy?.onCopy}
+                onSelect={selecting?.onSelect}
               />
             ))}
           </VStack>
@@ -647,6 +686,7 @@ function PageView({
   rects,
   focus,
   onCopy,
+  onSelect,
 }: {
   page: Page;
   pageNumber: number;
@@ -655,6 +695,7 @@ function PageView({
   rects: (Rect & { key: string; label: string })[];
   focus: string | null;
   onCopy?: (text: string) => void;
+  onSelect?: (selection: TextSelection) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -697,7 +738,157 @@ function PageView({
           }}
         />
       ))}
-      {onCopy && <CopyLayer page={page} rotation={rotation} scale={scale} onCopy={onCopy} />}
+      {onSelect ? (
+        <TextSelectLayer page={page} pageNumber={pageNumber} rotation={rotation} scale={scale} onSelect={onSelect} />
+      ) : onCopy ? (
+        <CopyLayer page={page} rotation={rotation} scale={scale} onCopy={onCopy} />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Drag-selection overlay over a PDF page's text layer. Intersects the dragged
+ * rectangle with the page's word boxes in visual reading order and reports the
+ * verbatim quote and page number when released.
+ */
+function TextSelectLayer({
+  page,
+  pageNumber,
+  rotation,
+  scale,
+  onSelect,
+}: {
+  page: Page;
+  pageNumber: number;
+  rotation: number;
+  scale: number;
+  onSelect: (selection: TextSelection) => void;
+}) {
+  const layerRef = useRef<HTMLDivElement>(null);
+  const wordBoxes = useMemo(
+    () => orderedWords(runsOf(page), (r) => turnRect(r, page, rotation)),
+    [page, rotation],
+  );
+  const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const wordBoxesRef = useRef(wordBoxes);
+  wordBoxesRef.current = wordBoxes;
+
+  if (wordBoxes.length === 0) return null;
+
+  const dragRect: Rect | null = drag
+    ? {
+        x: Math.min(drag.x0, drag.x1),
+        y: Math.min(drag.y0, drag.y1),
+        w: Math.abs(drag.x1 - drag.x0),
+        h: Math.abs(drag.y1 - drag.y0),
+      }
+    : null;
+  const hitWords = dragRect ? wordsInRect(wordBoxes, dragRect) : [];
+  const liveQuote = joinSelectedWords(hitWords);
+
+  function toPagePoint(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = layerRef.current!.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left) / scale,
+      y: (clientY - rect.top) / scale,
+    };
+  }
+
+  function startDrag(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 || !layerRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const start = toPagePoint(e.clientX, e.clientY);
+    let current = { x0: start.x, y0: start.y, x1: start.x, y1: start.y };
+    setDrag(current);
+
+    const onMove = (ev: PointerEvent) => {
+      if (!layerRef.current) return;
+      const pt = toPagePoint(ev.clientX, ev.clientY);
+      current = { x0: start.x, y0: start.y, x1: pt.x, y1: pt.y };
+      setDrag(current);
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (layerRef.current) {
+        const pt = toPagePoint(ev.clientX, ev.clientY);
+        current = { x0: start.x, y0: start.y, x1: pt.x, y1: pt.y };
+      }
+      const rect: Rect = {
+        x: Math.min(current.x0, current.x1),
+        y: Math.min(current.y0, current.y1),
+        w: Math.abs(current.x1 - current.x0),
+        h: Math.abs(current.y1 - current.y0),
+      };
+      setDrag(null);
+      const quote = joinSelectedWords(wordsInRect(wordBoxesRef.current, rect));
+      if (quote) onSelectRef.current({ quote, page: pageNumber });
+    };
+
+    const onCancel = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      setDrag(null);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+  }
+
+  const hitSet = new Set(hitWords);
+
+  return (
+    <div
+      ref={layerRef}
+      className="payvy-select-layer"
+      data-select-layer=""
+      data-select-page={pageNumber}
+      onPointerDown={startDrag}
+    >
+      {wordBoxes.map((w, i) => (
+        <div
+          key={i}
+          className={hitSet.has(w) ? 'payvy-select-word payvy-select-word-hit' : 'payvy-select-word'}
+          data-word={w.str}
+          style={{
+            left: w.box.x * scale - 1,
+            top: w.box.y * scale - 1,
+            width: w.box.w * scale + 2,
+            height: w.box.h * scale + 2,
+          }}
+        />
+      ))}
+      {dragRect && (
+        <div
+          className="payvy-select-marquee"
+          style={{
+            left: dragRect.x * scale,
+            top: dragRect.y * scale,
+            width: Math.max(dragRect.w * scale, 2),
+            height: Math.max(dragRect.h * scale, 2),
+          }}
+        />
+      )}
+      {dragRect && liveQuote && (
+        <div
+          className="payvy-copy-tip"
+          data-below={dragRect.y * scale < 36 ? '' : undefined}
+          style={{
+            left: Math.max(dragRect.x * scale, 4),
+            top: dragRect.y * scale < 36 ? (dragRect.y + dragRect.h) * scale + 6 : dragRect.y * scale - 6,
+          }}
+        >
+          <strong>{liveQuote}</strong>
+        </div>
+      )}
     </div>
   );
 }

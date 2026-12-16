@@ -17,10 +17,11 @@ with it.
    lines must add up to the total, with or without the tax. Subtotal plus tax must equal the total.
    The due date can't be before the invoice date. The document must be an invoice, not a statement,
    credit memo, receipt or quote, and in US dollars.
-3. **Payvy matches the vendor.** An account number on file is the strongest match, then the email
-   domain (free mail like gmail.com doesn't count), then the name, ignoring case, punctuation and
-   suffixes like LLC. If two vendors fit equally well, a person chooses. If the vendor already has
-   a bill with this invoice number, the draft is flagged as a duplicate.
+3. **Payvy matches the vendor.** An account number on file is the strongest match, then remembered
+   vendor markers (high confidence) and the email domain (free mail like gmail.com doesn't count),
+   then the name, ignoring case, punctuation and suffixes like LLC. If two vendors fit equally
+   well, a person chooses. If the vendor already has a bill with this invoice number, the draft is
+   flagged as a duplicate.
    When the printed name includes a branch or location, review can suggest an existing vendor
    before offering to add a new one. A bare prefix requires at least two words in the existing
    name after removing legal suffixes. A single word needs a branch separated by a spaced dash,
@@ -36,6 +37,31 @@ with it.
    vendor in the company has the number, review names it and the person can still enter the bill
    without remembering it.
    Agents can maintain accounts explicitly with `vendor.add_account`.
+
+   **Vendor markers** let a person teach Payvy how a vendor's invoices identify it even when the
+   invoice has no account number:
+   - In invoice review, **Select from invoice** lets a person drag over text on the PDF's text
+     layer (disabled with an explanation on scanned pages without word positions), pick or confirm
+     the vendor, and save the quote with **Remember this for \<vendor\>** (checked by default) when
+     creating the bill (`bill.create` with `remember_marker`), or directly through `vendor.marker_add`
+     (person-only, Prepare).
+   - When a person corrects the vendor on a reading whose printed `vendor_name` didn't match, the
+     same checkbox offers to save that printed name (`source = printed_name`) with no selection.
+   - Quotes are grounded against the document's page text (`source_text.rs` / `invoice_evidence`
+     normalisation) and stored in `vendor_markers` with a unique live `(org_id, key)` index. Keys
+     shorter than 4 non-space characters, pure digits/dates/amounts, common invoice labels
+     ("invoice", "total", "service dates", "bill to", …), the company's own name, and keys already
+     live for another vendor are refused.
+   - During matching (`extraction::match_vendor`), a live marker key found as a whole phrase in the
+     document's normalized page text — or equal to the read `vendor_name`'s normalized key — matches
+     at **High** confidence (`printed '<quote>', remembered for <vendor>`). Markers never widen name
+     matching to anything fuzzy. If markers for two different vendors appear, or a marker conflicts
+     with an account-number match for a different vendor, Payvy reports no match with a reason
+     naming both.
+   - Adding a marker re-checks unmatched inbox documents using their stored page text and readings,
+     with no new model call. Live markers show on the vendor page with **Retire**
+     (`vendor.marker_retire`, person-only, reason required). Agents may list markers
+     (`vendor.marker_list`) but never add or retire them.
 4. **The result is kept** on the document (`document.get` → `extractions`). It has every check with
    its reason, `ready` (true when every check passed) and `bill_input`: the exact `bill.create`
    input it suggests. That input includes the lines when they can carry the total, with tax as its

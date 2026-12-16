@@ -269,6 +269,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         }
     }
     let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
+    let markers = store::list_vendor_markers(&mut cx.tx, Some(v.id), false).await?;
     let mut vendor_json = json!(v);
     super::custom_fields::attach_read_fields(
         &mut vendor_json,
@@ -277,7 +278,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         &v.custom,
         false,
     );
-    let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "workflow": workflow, "payees": payees,
+    let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "markers": markers, "workflow": workflow, "payees": payees,
                "banks": banks, "preferred_connection_id": preferred, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
                "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "card_charges": card_charges,
                "open_disputes": open_disputes, "unapplied_credit_cents": unapplied, "field_examples": field_examples, "page_rules": page_rules,
@@ -914,4 +915,320 @@ pub async fn set_preferred_bank(
         json!({ "vendor_id": vendor.id, "preferred_connection_id": input.connection_id,
                "note": note }),
     )
+}
+
+// ── Vendor markers ──────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddMarker {
+    vendor_id: Uuid,
+    document_id: Uuid,
+    quote: String,
+    page: Option<u32>,
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireMarker {
+    marker_id: Uuid,
+    reason: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListMarkers {
+    vendor_id: Option<Uuid>,
+    #[serde(default)]
+    include_retired: bool,
+}
+
+pub(super) fn parse_marker_source(raw: Option<&str>) -> Result<&'static str, CommandError> {
+    match raw.unwrap_or("person_selected") {
+        "person_selected" => Ok("person_selected"),
+        "printed_name" => Ok("printed_name"),
+        other => Err(CommandError::Invalid(format!(
+            "source must be person_selected or printed_name, got {other:?}"
+        ))),
+    }
+}
+
+fn has_source_text_for(
+    pages: &[payvy_domain::invoice_evidence::SourcePage],
+    page: Option<u32>,
+) -> bool {
+    match page {
+        Some(n) => pages.iter().any(|p| p.page == n && p.text.is_some()),
+        None => pages.iter().any(|p| p.text.is_some()),
+    }
+}
+
+fn locate_quote_page(
+    quote: &str,
+    page: Option<u32>,
+    pages: &[payvy_domain::invoice_evidence::SourcePage],
+) -> Option<u32> {
+    match page {
+        Some(n) => {
+            payvy_domain::invoice_evidence::quote_located(quote, Some(n), pages).then_some(n)
+        }
+        None => pages.iter().find_map(|p| {
+            payvy_domain::invoice_evidence::quote_located(
+                quote,
+                Some(p.page),
+                std::slice::from_ref(p),
+            )
+            .then_some(p.page)
+        }),
+    }
+}
+
+/// Loads `source_pages` for `doc`, preferring stored `analysis["source_pages"]`
+/// and falling back to `source_text::read` from storage when the needed page(s)
+/// are missing. Call before taking write locks.
+pub(super) async fn load_marker_source_pages(
+    cx: &mut Cx<'_>,
+    doc: &store::Document,
+    page: Option<u32>,
+    release_tx_for_io: bool,
+) -> Result<
+    (
+        Vec<payvy_domain::invoice_evidence::SourcePage>,
+        Option<String>,
+    ),
+    CommandError,
+> {
+    let extractions = store::document_extractions(&mut cx.tx, doc.id).await?;
+    let latest_read = extractions.iter().find(|e| e.status == "read");
+    let printed_vendor_name = latest_read
+        .and_then(|e| e.draft.as_ref())
+        .and_then(|d| d["vendor_name"].as_str())
+        .map(str::to_owned);
+    let stored: Vec<payvy_domain::invoice_evidence::SourcePage> = latest_read
+        .and_then(|e| e.analysis.as_ref())
+        .and_then(|a| serde_json::from_value(a["source_pages"].clone()).ok())
+        .unwrap_or_default();
+    if has_source_text_for(&stored, page) {
+        return Ok((stored, printed_vendor_name));
+    }
+    let Ok(storage) = cx.storage() else {
+        return Ok((stored, printed_vendor_name));
+    };
+    let arrangement = super::documents::current_arrangement(cx, doc.id).await?;
+    let originals =
+        super::reading_files::ReadingFiles::capture(cx, doc, arrangement.as_ref()).await?;
+    let target_pages: Vec<u32> = match page {
+        Some(p) => vec![p],
+        None => {
+            let (doc_pages, hint) = super::documents::pages_to_read(cx, doc).await?;
+            let vis = hint.unwrap_or(doc_pages);
+            if vis.is_empty() { vec![1] } else { vis }
+        }
+    };
+    if release_tx_for_io && !cx.preview {
+        let next = cx.store.begin(cx.org).await?;
+        let previous = std::mem::replace(&mut cx.tx, next);
+        previous.commit().await.map_err(anyhow::Error::from)?;
+    }
+    let fetched = match originals.fetch(storage).await {
+        Ok(files) => originals.source_text(&files, &target_pages).await,
+        Err(_) => stored,
+    };
+    Ok((fetched, printed_vendor_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn save_marker(
+    cx: &mut Cx<'_>,
+    vendor: &store::Vendor,
+    document_id: Uuid,
+    quote: &str,
+    page: Option<u32>,
+    source: &'static str,
+    source_pages: &[payvy_domain::invoice_evidence::SourcePage],
+    printed_vendor_name: Option<&str>,
+    allow_same_vendor_noop: bool,
+    exclude_recheck_doc: Option<Uuid>,
+) -> Result<Option<(store::VendorMarker, Vec<Uuid>)>, CommandError> {
+    let org = store::organization(&mut cx.tx, cx.org)
+        .await?
+        .ok_or(CommandError::NotFound("organization"))?;
+    let trimmed = quote.trim();
+    let key = payvy_domain::vendor_markers::validate_marker(trimmed, &org.name)
+        .map_err(CommandError::Invalid)?;
+    if page == Some(0) {
+        return Err(CommandError::Invalid("page must be >= 1".into()));
+    }
+    let located_page = locate_quote_page(trimmed, page, source_pages);
+    let grounded = located_page.is_some()
+        || (source == "printed_name"
+            && page.is_none()
+            && printed_vendor_name
+                .map(payvy_domain::vendor_markers::marker_key)
+                .as_deref()
+                == Some(key.as_str()));
+    if !grounded {
+        return Err(CommandError::Invalid(match page {
+            Some(p) => format!("quote {trimmed:?} was not found on page {p} of this document"),
+            None => format!("quote {trimmed:?} was not found in this document's text"),
+        }));
+    }
+    store::lock_vendor_marker(&mut cx.tx, cx.org, &key).await?;
+    if let Some(existing) = store::live_vendor_marker_by_key(&mut cx.tx, &key).await? {
+        if existing.vendor_id != vendor.id {
+            let other_name = store::get_vendor(&mut cx.tx, existing.vendor_id)
+                .await?
+                .map_or_else(|| existing.vendor_id.to_string(), |v| v.name);
+            return Err(CommandError::Conflict(format!(
+                "Marker {:?} is already remembered for {other_name}",
+                existing.quote
+            )));
+        }
+        if allow_same_vendor_noop {
+            return Ok(None);
+        }
+        return Err(CommandError::Conflict(format!(
+            "{} already has marker {:?}",
+            vendor.name, existing.quote
+        )));
+    }
+    let page_i32 = located_page
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| CommandError::Invalid("page number is out of range".into()))?;
+    let marker = store::insert_vendor_marker(
+        &mut cx.tx,
+        cx.org,
+        &store::NewVendorMarker {
+            vendor_id: vendor.id,
+            quote: trimmed,
+            key: &key,
+            document_id,
+            page: page_i32,
+            source,
+            created_by: &cx.actor.name,
+            created_at: cx.now,
+        },
+    )
+    .await?
+    .ok_or_else(|| CommandError::Conflict(format!("marker {trimmed:?} is already remembered")))?;
+    cx.emit(
+        "vendor.marker_added",
+        vendor.id,
+        json!({
+            "marker_id": marker.id,
+            "vendor_id": vendor.id,
+            "quote": marker.quote,
+            "key": marker.key,
+            "document_id": marker.document_id,
+            "page": marker.page,
+            "source": marker.source,
+        }),
+    )
+    .await?;
+    let rematched = super::extract::recheck_unmatched_inbox(cx, exclude_recheck_doc).await?;
+    Ok(Some((marker, rematched)))
+}
+
+/// `vendor.marker_add`: person-only, Prepare. Grounds the quote against the
+/// document's page text, saves the marker, emits `vendor.marker_added`, and
+/// re-checks unmatched inbox documents using stored page text.
+pub async fn marker_add(cx: &mut Cx<'_>, input: AddMarker) -> Result<Value, CommandError> {
+    let source = parse_marker_source(input.source.as_deref())?;
+    if input.page == Some(0) {
+        return Err(CommandError::Invalid("page must be >= 1".into()));
+    }
+    store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    let doc = store::get_document(&mut cx.tx, input.document_id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+    let (source_pages, printed_vendor_name) =
+        load_marker_source_pages(cx, &doc, input.page, true).await?;
+
+    // Re-check permissions and entities after any storage/OCR I/O.
+    cx.roles = crate::permissions::roles(&mut cx.tx, cx.actor).await?;
+    if !cx.can("vendor.marker_add") {
+        return Err(CommandError::Forbidden(
+            "Permission changed while grounding vendor marker".into(),
+        ));
+    }
+    let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor"))?;
+    store::get_document(&mut cx.tx, input.document_id)
+        .await?
+        .ok_or(CommandError::NotFound("document"))?;
+
+    let (marker, rematched) = save_marker(
+        cx,
+        &vendor,
+        input.document_id,
+        &input.quote,
+        input.page,
+        source,
+        &source_pages,
+        printed_vendor_name.as_deref(),
+        false,
+        None,
+    )
+    .await?
+    .ok_or_else(|| CommandError::Conflict("marker already exists".into()))?;
+    let mut out = json!(marker);
+    out["rematched_documents"] = json!(rematched);
+    Ok(out)
+}
+
+/// `vendor.marker_retire`: person-only, Prepare. Retires a live marker with a
+/// reason so future readings stop matching by it.
+pub async fn marker_retire(cx: &mut Cx<'_>, input: RetireMarker) -> Result<Value, CommandError> {
+    let reason = text(Some(input.reason))
+        .ok_or_else(|| CommandError::Invalid("reason is required".into()))?;
+    if reason.chars().count() > 500 {
+        return Err(CommandError::Invalid(
+            "reason is at most 500 characters".into(),
+        ));
+    }
+    let existing = store::get_vendor_marker(&mut cx.tx, input.marker_id)
+        .await?
+        .ok_or(CommandError::NotFound("vendor marker"))?;
+    if existing.retired_at.is_some() {
+        return Err(CommandError::Conflict(
+            "this vendor marker is already retired".into(),
+        ));
+    }
+    let marker =
+        store::retire_vendor_marker(&mut cx.tx, existing.id, &cx.actor.name, cx.now, &reason)
+            .await?
+            .ok_or_else(|| {
+                CommandError::Conflict("this vendor marker is already retired".into())
+            })?;
+    cx.emit(
+        "vendor.marker_retired",
+        marker.vendor_id,
+        json!({
+            "marker_id": marker.id,
+            "vendor_id": marker.vendor_id,
+            "quote": marker.quote,
+            "key": marker.key,
+            "reason": reason,
+        }),
+    )
+    .await?;
+    Ok(json!(marker))
+}
+
+/// `vendor.marker_list`: lists vendor markers (live only by default; agents
+/// may list markers).
+pub async fn marker_list(cx: &mut Cx<'_>, input: ListMarkers) -> Result<Value, CommandError> {
+    if let Some(vid) = input.vendor_id {
+        store::get_vendor(&mut cx.tx, vid)
+            .await?
+            .ok_or(CommandError::NotFound("vendor"))?;
+    }
+    let markers =
+        store::list_vendor_markers(&mut cx.tx, input.vendor_id, input.include_retired).await?;
+    Ok(json!({ "markers": markers }))
 }
