@@ -3,8 +3,8 @@
 # nothing of Payvy's. It holds no database, no Payvy keys and no bank
 # credentials; its only secret is the caller token. See docs/converter.md.
 
-ARG VWRITE_TAG=vwrite-v0.2.1
-ARG VWRITE_SHA256=2bda755bfa1e804ad02249255510b1177ff1e2ba1c495739fe987a32a4061eae
+ARG VWRITE_TAG=vwrite-v0.2.2
+ARG VWRITE_SHA256=c5d80c6a9966cebdf0b3e8731290eb5bb6cfcb1d8acd141ebbdda9b9a0b6fd38
 
 FROM rust:1.99.0-trixie AS build
 WORKDIR /src
