@@ -2519,7 +2519,7 @@ export interface DocumentSubmitReadingInput {
      */
     vendor_email: string | null;
     /**
-     * The business the document is from
+     * The business issuing the invoice, read only from what is printed on the document. When there is no separate sender block, a business name printed in the title or header area (including a subtitle line such as "NAME • Service dates …") is the vendor, as long as it isn't the bill-to or ship-to party. Never take a name from a filename, email or the customer; placeholders like "[Customer / Company]" are not names
      */
     vendor_name: string | null;
     /**

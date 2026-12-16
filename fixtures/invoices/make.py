@@ -13,13 +13,13 @@ import pathlib
 HERE = pathlib.Path(__file__).parent
 
 
-def _page_stream(rows):
+def _page_stream(rows, encoding="latin-1"):
     def esc(s):
         return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
     ops = []
     for x, y, size, bold, text in rows:
         ops.append(f"BT /{'F2' if bold else 'F1'} {size} Tf {x} {y} Td ({esc(text)}) Tj ET")
-    return "\n".join(ops).encode("latin-1")
+    return "\n".join(ops).encode(encoding)
 
 
 def _assemble_pdf(objects):
@@ -111,6 +111,48 @@ def document_rows(head, meta, lines, totals, foot=()):
 
 def document(head, meta, lines, totals, foot=()):
     return pdf(document_rows(head, meta, lines, totals, foot))
+
+
+def header_invoice(title, subtitle, bill_to, meta, lines, totals):
+    """A word-processor layout with no letterhead or sender block: only a
+    centered title and subtitle naming the vendor above the bill-to block."""
+    rows = [
+        (270, 740, 18, True, title),
+        (140, 718, 11, False, subtitle),
+    ]
+    y = 674
+    for i, text in enumerate(bill_to):
+        rows.append((50, y, 10, i == 0, text))
+        y -= 14
+    my = 674
+    for label, value in meta:
+        rows.append((380, my, 10, True, label))
+        rows.append((470, my, 10, False, value))
+        my -= 14
+    y = min(y, my) - 20
+    rows.append((50, y, 10, True, "Description"))
+    rows.append((470, y, 10, True, "Amount"))
+    y -= 18
+    for desc, amount in lines:
+        rows.append((50, y, 10, False, desc))
+        rows.append((470, y, 10, False, amount))
+        y -= 16
+    y -= 10
+    for label, value in totals:
+        rows.append((380, y, 10, True, label))
+        rows.append((470, y, 10, True, value))
+        y -= 14
+    stream = _page_stream(rows, encoding="cp1252")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+    ]
+    return _assemble_pdf(objects)
 
 
 CASES = {
@@ -256,6 +298,53 @@ CASES = {
              {"credit_number": "CM-1108", "credit_date": "2026-11-15", "amount_cents": 3500,
               "names_invoice_number": "RG-6042", "pages": [1]}
          ]},
+    ),
+    "northwind-dumpsters-1130": (
+        header_invoice(
+            "INVOICE",
+            "NORTHWIND DUMPSTERS \u2022 Service dates: November 2\u201330, 2026",
+            ["Invoice To", "[Customer / Company]"],
+            [("Invoice #", "2026-1130"), ("Date", "12/01/2026"), ("Due", "12/15/2026")],
+            [
+                ("11/02/2026 - 20 yd dumpster haul, 410 Cedar Ave", "275.00"),
+                ("11/05/2026 - 20 yd dumpster haul, 410 Cedar Ave", "275.00"),
+                ("11/09/2026 - 30 yd dumpster swap, 820 Birch Rd", "350.00"),
+                ("11/12/2026 - 20 yd dumpster haul, 410 Cedar Ave", "275.00"),
+                ("11/16/2026 - 30 yd dumpster swap, 820 Birch Rd", "350.00"),
+                ("11/19/2026 - 20 yd dumpster haul, 410 Cedar Ave", "275.00"),
+                ("11/23/2026 - 30 yd dumpster swap, 820 Birch Rd", "350.00"),
+                ("11/25/2026 - 20 yd dumpster haul, 410 Cedar Ave", "275.00"),
+                ("11/27/2026 - Extra tonnage disposal, 1.5 tons", "112.50"),
+                ("11/30/2026 - 30 yd dumpster pickup, 820 Birch Rd", "350.00"),
+                ("Billing adjustment (late pickup credit)", "-25.00"),
+            ],
+            [("TOTAL DUE", "$2,862.50")],
+        ),
+        {
+            "kind": "invoice",
+            "vendor_name": "Northwind Dumpsters",
+            "vendor_email": None,
+            "account_number": None,
+            "invoice_number": "2026-1130",
+            "invoice_date": "2026-12-01",
+            "due_date": "2026-12-15",
+            "tax_cents": None,
+            "total_cents": 286250,
+            "line_count": 11,
+            "lines": [
+                {"description": "11/02/2026 - 20 yd dumpster haul, 410 Cedar Ave", "amount_cents": 27500},
+                {"description": "11/05/2026 - 20 yd dumpster haul, 410 Cedar Ave", "amount_cents": 27500},
+                {"description": "11/09/2026 - 30 yd dumpster swap, 820 Birch Rd", "amount_cents": 35000},
+                {"description": "11/12/2026 - 20 yd dumpster haul, 410 Cedar Ave", "amount_cents": 27500},
+                {"description": "11/16/2026 - 30 yd dumpster swap, 820 Birch Rd", "amount_cents": 35000},
+                {"description": "11/19/2026 - 20 yd dumpster haul, 410 Cedar Ave", "amount_cents": 27500},
+                {"description": "11/23/2026 - 30 yd dumpster swap, 820 Birch Rd", "amount_cents": 35000},
+                {"description": "11/25/2026 - 20 yd dumpster haul, 410 Cedar Ave", "amount_cents": 27500},
+                {"description": "11/27/2026 - Extra tonnage disposal, 1.5 tons", "amount_cents": 11250},
+                {"description": "11/30/2026 - 30 yd dumpster pickup, 820 Birch Rd", "amount_cents": 35000},
+                {"description": "Billing adjustment (late pickup credit)", "amount_cents": -2500},
+            ],
+        },
     ),
 }
 

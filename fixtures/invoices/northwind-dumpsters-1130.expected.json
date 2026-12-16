@@ -1,0 +1,58 @@
+{
+  "kind": "invoice",
+  "vendor_name": "Northwind Dumpsters",
+  "vendor_email": null,
+  "account_number": null,
+  "invoice_number": "2026-1130",
+  "invoice_date": "2026-12-01",
+  "due_date": "2026-12-15",
+  "tax_cents": null,
+  "total_cents": 286250,
+  "line_count": 11,
+  "lines": [
+    {
+      "description": "11/02/2026 - 20 yd dumpster haul, 410 Cedar Ave",
+      "amount_cents": 27500
+    },
+    {
+      "description": "11/05/2026 - 20 yd dumpster haul, 410 Cedar Ave",
+      "amount_cents": 27500
+    },
+    {
+      "description": "11/09/2026 - 30 yd dumpster swap, 820 Birch Rd",
+      "amount_cents": 35000
+    },
+    {
+      "description": "11/12/2026 - 20 yd dumpster haul, 410 Cedar Ave",
+      "amount_cents": 27500
+    },
+    {
+      "description": "11/16/2026 - 30 yd dumpster swap, 820 Birch Rd",
+      "amount_cents": 35000
+    },
+    {
+      "description": "11/19/2026 - 20 yd dumpster haul, 410 Cedar Ave",
+      "amount_cents": 27500
+    },
+    {
+      "description": "11/23/2026 - 30 yd dumpster swap, 820 Birch Rd",
+      "amount_cents": 35000
+    },
+    {
+      "description": "11/25/2026 - 20 yd dumpster haul, 410 Cedar Ave",
+      "amount_cents": 27500
+    },
+    {
+      "description": "11/27/2026 - Extra tonnage disposal, 1.5 tons",
+      "amount_cents": 11250
+    },
+    {
+      "description": "11/30/2026 - 30 yd dumpster pickup, 820 Birch Rd",
+      "amount_cents": 35000
+    },
+    {
+      "description": "Billing adjustment (late pickup credit)",
+      "amount_cents": -2500
+    }
+  ]
+}
