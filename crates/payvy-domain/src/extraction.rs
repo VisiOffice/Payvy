@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use crate::Cents;
 use crate::bills::{Line, invoice_key};
 
+pub const PROMPT_VERSION: &str = "invoice-v1-2026-12-16";
+
 /// What the model is told. The schema carries the field-by-field detail.
 pub const INSTRUCTIONS: &str = "\
 You are reading one document that a business received, for its accounts payable. \
@@ -20,6 +22,11 @@ Fill in the JSON schema from what is printed on the document. \
 Copy amounts exactly as printed, including the decimal point (\"1,234.56\"); don't add currency \
 symbols, do arithmetic or round. Write dates as YYYY-MM-DD. Use null for anything the document \
 doesn't show; never guess. \
+`vendor_name` is the business issuing the invoice, read only from what is printed on the \
+document: when the invoice prints no separate sender block, a business name printed in the \
+title or header area (including a subtitle line such as \"NAME • Service dates …\") is the \
+vendor, as long as it isn't the bill-to or ship-to party. Never take a name from a filename, \
+email or the customer; placeholders like \"[Customer / Company]\" are not names. \
 List the line items as printed. Put tax in `tax`, not in the lines. Shipping, fees and \
 discounts that are printed as their own lines are lines (a discount's amount is negative). \
 `total` is the charges of this invoice alone (tax included, excluding any previous or past-due \
@@ -552,7 +559,10 @@ pub fn schema() -> Value {
         json!({ "anyOf": [{ "type": "string" }, { "type": "null" }], "description": description })
     }
     let fields = [
-        ("vendor_name", "The business the document is from"),
+        (
+            "vendor_name",
+            "The business issuing the invoice, read only from what is printed on the document. When there is no separate sender block, a business name printed in the title or header area (including a subtitle line such as \"NAME • Service dates …\") is the vendor, as long as it isn't the bill-to or ship-to party. Never take a name from a filename, email or the customer; placeholders like \"[Customer / Company]\" are not names",
+        ),
         ("vendor_email", "The vendor's email address, if printed"),
         ("vendor_address", "The vendor's address, one line"),
         (
