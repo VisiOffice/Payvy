@@ -1665,6 +1665,22 @@ pub fn match_vendor<Id: Clone + PartialEq>(
         }
     }
 
+    // A remembered phrase never outranks another vendor's own name printed as
+    // the vendor: that is a conflict for a person, not a match.
+    if let Some((marker_vendor, ms)) = marker_hits.first()
+        && let Some(n) = &name
+        && let Some(named) = candidates
+            .iter()
+            .find(|c| c.id != marker_vendor.id && *n == name_key(&c.name))
+    {
+        return VendorMatch::NoMatch {
+            reason: Some(format!(
+                "the invoice names {}, but marker '{}' is remembered for {}; pick one",
+                named.name, ms[0].quote, marker_vendor.name
+            )),
+        };
+    }
+
     let mut best: Vec<(Confidence, &Candidate<Id>, Vec<String>)> = Vec::new();
     for c in candidates {
         let mut reasons = Vec::new();
@@ -2638,6 +2654,25 @@ mod tests {
             }
             other => panic!("expected NoMatch conflict with account, got {other:?}"),
         }
+
+        // 5b. Marker for one vendor while the invoice prints another vendor's own name.
+        draft.account_number = None;
+        draft.vendor_name = s("Desert Hauling");
+        let m = match_vendor(
+            &draft,
+            None,
+            &candidates,
+            std::slice::from_ref(&nw_marker),
+            Some("desert hauling, subcontracted via nw dumpsters llc"),
+        );
+        match &m {
+            VendorMatch::NoMatch { reason: Some(r) } => {
+                assert!(r.contains("names Desert Hauling"), "{r}");
+                assert!(r.contains("Northwind Dumpsters"), "{r}");
+            }
+            other => panic!("expected NoMatch conflict with printed name, got {other:?}"),
+        }
+        draft.vendor_name = None;
 
         // 6. Legacy JSON {"result":"no_match"} still deserializes cleanly.
         let legacy: VendorMatch<u32> =
