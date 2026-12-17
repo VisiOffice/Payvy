@@ -142,8 +142,8 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
                     "released_at": bill.released_at,
                     "reason": funding.withdrawal_reason,
                     "unfunded_pos": funding.po_funded.iter()
-                        .filter(|(_, _, f)| !f)
-                        .map(|(id, n, _)| json!({ "po_id": id, "po_number": n }))
+                        .filter(|(_, _, f, _)| !f)
+                        .map(|(id, n, _, state)| json!({ "po_id": id, "po_number": n, "funding_state": state }))
                         .collect::<Vec<_>>(),
                 }));
             }

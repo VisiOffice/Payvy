@@ -117,6 +117,7 @@ interface Detail extends ReleaseContext, BillCredits {
     receipt_filename: string | null;
   } | null;
   card_funding?: { state:string; created_at:string } | null;
+  card_funding_recall?: { id: string; po_number: string; reason: string; recalled_at: string } | null;
   card_on_file?: {
     card: { last_four: string; nickname: string | null; funding?: FundingMode } | null;
     ambiguous_cards: { last_four: string; nickname: string | null }[];
@@ -166,9 +167,19 @@ interface Detail extends ReleaseContext, BillCredits {
     overridden_by: string | null;
     covered_cents: number;
     uncovered_cents: number;
-    allocations: (PoLocation & { allocation_id: string; po_id: string; po_number: string | null; amount_cents: number; state: string; kind: string; po_funded?: boolean })[];
+    allocations: (PoLocation & {
+      allocation_id: string;
+      po_id: string;
+      po_number: string | null;
+      amount_cents: number;
+      state: string;
+      kind: string;
+      po_funded?: boolean;
+      po_funding_state?: 'funded' | 'held' | 'partial' | 'none';
+    })[];
     /** Whether the customer has paid for this bill, and by which route. */
     customer_funded?: boolean;
+    funding_state?: 'funded' | 'held' | 'partial' | 'none';
     funded_by?: 'signal' | 'purchase_orders' | null;
     /** Customer funding was withdrawn after release/payment (notice only). */
     funding_withdrawn?: { reason: string | null } | null;
@@ -193,7 +204,7 @@ interface Detail extends ReleaseContext, BillCredits {
     notices: { kind: string; po_number: string | null; detail: string }[];
     quantity_lines: { po_number: string; description: string; unit: string | null; ordered: string; billed: string; remaining: string; unit_price_cents: number | null }[];
     quantity_findings: { kind: string; detail: string; po_number: string }[];
-    policy: { over_period: string; quantity_matching: string; paid_outside?: string; matching?: string; version: number | null };
+    policy: { over_period: string; quantity_matching: string; paid_outside?: string; matching?: string; funding_counts?: 'settled' | 'held'; version: number | null };
   };
   arrivals: {
     id: string;
@@ -422,6 +433,9 @@ export function BillPage() {
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Heading level={1}>{b.vendor_name}</Heading>
           <Badge label={badge.label} variant={badge.variant} />
+          {po.funding_state === 'funded' && <Badge label="Funded" variant="success" />}
+          {po.funding_state === 'held' && <Badge label="Held" variant="info" />}
+          {po.funding_state === 'partial' && <Badge label="Part funded" variant="warning" />}
           {detail.visible_to_vendor && (
             <Text type="supporting">Visible to vendor as: {detail.visible_to_vendor.label}</Text>
           )}
@@ -448,7 +462,15 @@ export function BillPage() {
       </VStack>
 
       {typeof p === 'object' && typeof p?.reason === 'string' && !detail.outside_payment && (
-        <Banner status="info" title={p.reason} description="Its workflow pays automatically, but a person releases bills over the limit." />
+        <Banner
+          status={detail.card_funding_recall ? 'warning' : 'info'}
+          title={p.reason}
+          description={
+            detail.card_funding_recall
+              ? "The card's room was lowered before the vendor charged. Review customer funding before releasing this bill again."
+              : 'Its workflow pays automatically, but a person releases bills over the limit.'
+          }
+        />
       )}
 
       {detail.outside_payment && (
@@ -1788,7 +1810,10 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
                   </div>
                   <div className="payvy-po-row-sub">
                     <Badge label={badge.label} variant={badge.variant} />
-                    {a.po_funded && <Badge label="Funded" variant="success" />}
+                    {a.po_funding_state === 'funded' && <Badge label="Funded" variant="success" />}
+                    {a.po_funding_state === 'held' && <Badge label="Held" variant="info" />}
+                    {a.po_funding_state === 'partial' && <Badge label="Part funded" variant="warning" />}
+                    {!a.po_funding_state && a.po_funded && <Badge label="Funded" variant="success" />}
                     <span className="payvy-po-number" title={poLabel}>{shortPoNumber(poLabel)}</span>
                   </div>
                   <div className="payvy-po-row-actions">

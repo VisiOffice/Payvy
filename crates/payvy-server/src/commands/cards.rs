@@ -1494,7 +1494,15 @@ async fn unpair(
             if cards::funding::card_for_release(&mut cx.tx, bill.id).await?
                 == Some(charge.vendor_card_id)
             {
-                cards::funding::reopen_funded(&mut cx.tx, bill.id).await?;
+                if !super::purchase_orders::recall_card_if_funding_lost(
+                    cx,
+                    &bill,
+                    charge.vendor_card_id,
+                )
+                .await?
+                {
+                    cards::funding::reopen_funded(&mut cx.tx, bill.id).await?;
+                }
             } else {
                 store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
             }
@@ -1506,6 +1514,14 @@ async fn unpair(
                         "failure": reason }),
             )
             .await?;
+        } else if bill.state == payvy_domain::bills::State::Open
+            && cards::funding::active_card_for_release(&mut cx.tx, bill.id).await?
+                == Some(charge.vendor_card_id)
+        {
+            // A pending paired charge was reversed before posting: do not
+            // restore card room if PO funding was already lost after release.
+            super::purchase_orders::recall_card_if_funding_lost(cx, &bill, charge.vendor_card_id)
+                .await?;
         }
     }
     Ok(())

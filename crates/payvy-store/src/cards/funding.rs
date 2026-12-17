@@ -311,3 +311,131 @@ pub async fn reopen_dismissal(tx: &mut Tx, id: Uuid) -> anyhow::Result<()> {
         .bind(id).execute(&mut **tx).await?;
     Ok(())
 }
+
+/// Active per-bill card this bill is currently released to, if any.
+pub async fn active_card_for_release(tx: &mut Tx, bill: Uuid) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT b.released_vendor_card_id FROM bills b
+         JOIN vendor_cards k ON k.id = b.released_vendor_card_id
+         WHERE b.id = $1 AND b.released_at IS NOT NULL
+           AND k.funding = 'per_bill' AND k.status = 'active'",
+    )
+    .bind(bill)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// True when a non-reversed card charge (pending or posted) is already paired to `bill`.
+pub async fn has_live_charge_for_bill(tx: &mut Tx, bill: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM card_charge_bills l
+             JOIN card_charges c ON c.id = l.charge_id
+             WHERE l.bill_id = $1 AND c.status <> 'reversed'
+         )",
+    )
+    .bind(bill)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Append-only fact recording that a bill's per-bill card room was recalled
+/// because PO customer funding dropped below its pinned policy before the
+/// vendor charged.
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct CardFundingRecall {
+    pub id: Uuid,
+    pub bill_id: Uuid,
+    pub vendor_card_id: Uuid,
+    pub po_id: Uuid,
+    pub po_number: String,
+    pub funding_id: Uuid,
+    pub reason: String,
+    pub recalled_by: String,
+    pub recalled_at: DateTime<Utc>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_recall(
+    tx: &mut Tx,
+    org: Uuid,
+    bill_id: Uuid,
+    vendor_card_id: Uuid,
+    po_id: Uuid,
+    po_number: &str,
+    funding_id: Uuid,
+    reason: &str,
+    recalled_by: &str,
+    recalled_at: DateTime<Utc>,
+) -> anyhow::Result<CardFundingRecall> {
+    let prior_seq: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM card_fundings WHERE bill_id = $1")
+            .bind(bill_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let row = sqlx::query_as(
+        "INSERT INTO card_funding_recalls
+             (id, org_id, bill_id, vendor_card_id, po_id, po_number, funding_id, prior_card_funding_seq, reason, recalled_by, recalled_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         RETURNING id, bill_id, vendor_card_id, po_id, po_number, funding_id, reason, recalled_by, recalled_at",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .bind(bill_id)
+    .bind(vendor_card_id)
+    .bind(po_id)
+    .bind(po_number)
+    .bind(funding_id)
+    .bind(prior_seq)
+    .bind(reason)
+    .bind(recalled_by)
+    .bind(recalled_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
+/// Derived active card-room recall for each bill in `bill_ids`: the latest
+/// recall fact on an open, unreleased (`release_by_person`) bill that has had
+/// no newer card release or bank payment since that recall.
+pub async fn active_recalls_for_bills(
+    tx: &mut Tx,
+    bill_ids: &[Uuid],
+) -> anyhow::Result<Vec<CardFundingRecall>> {
+    if bill_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT ON (r.bill_id)
+             r.id, r.bill_id, r.vendor_card_id, r.po_id, r.po_number, r.funding_id,
+             r.reason, r.recalled_by, r.recalled_at
+         FROM card_funding_recalls r
+         JOIN bills b ON b.id = r.bill_id
+         WHERE r.bill_id = ANY($1)
+           AND b.state = 'open'
+           AND b.released_at IS NULL
+           AND b.release_by_person = true
+           AND NOT EXISTS (
+               SELECT 1 FROM card_fundings f
+               WHERE f.bill_id = r.bill_id
+                 AND f.purpose IN ('release', 'auto_release')
+                 AND f.seq > r.prior_card_funding_seq
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM payments p
+               WHERE p.bill_id = r.bill_id
+                 AND p.created_at > r.recalled_at
+           )
+         ORDER BY r.bill_id, r.seq DESC",
+    )
+    .bind(bill_ids)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+pub async fn active_recall_for_bill(
+    tx: &mut Tx,
+    bill_id: Uuid,
+) -> anyhow::Result<Option<CardFundingRecall>> {
+    Ok(active_recalls_for_bills(tx, &[bill_id]).await?.pop())
+}

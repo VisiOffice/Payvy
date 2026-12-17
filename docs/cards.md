@@ -261,7 +261,7 @@ resets `per_bill_since`, so unresolved strays from the earlier period
 count as prior history in the new period.
 
 Releasing a bill in this mode authorizes its payable amount on the resolved
-card. The release preview shows the card and the bill amount. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization. Voiding, rejecting, disputing or receiving a revised invoice recalls the affected release. A person can release a disputed bill for its payable amount after the usual checks.
+card. The release preview shows the card and the bill amount. Multiple bills may share a card. The vendor initiates purchases. A posted charge paired with the bill marks it paid. A reversal reopens a previously funded bill and restores its authorization — unless its PO customer funding was already lost after release, in which case the release is recalled instead. Voiding, rejecting, disputing, receiving a revised invoice, or losing PO customer funding below the bill's pinned `funding_counts` policy before the vendor charges recalls the affected release: Payvy lowers the card's limit under the payment gate lock using the same unknown-instruction-first path, and the bill waits for a person with a derived reason naming the lost funding (if the vendor has already charged, nothing on the card changes and the funding-withdrawn notice shows instead). A person can release a disputed bill for its payable amount after the usual checks.
 
 ### How much the vendor can spend
 
