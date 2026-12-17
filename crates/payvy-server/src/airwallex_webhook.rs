@@ -1,17 +1,19 @@
 //! Airwallex's webhook. A person registers
 //! `/webhooks/airwallex/{connection}` in Airwallex (Developer > Webhooks,
-//! events `payout.transfer.*`) and pastes its endpoint secret into Payvy
-//! (`bank.airwallex_webhook_secret`); Airwallex signs each delivery:
+//! events `payout.transfer.*` and `issuing.card_transaction.*`) and pastes
+//! its endpoint secret into Payvy (`bank.airwallex_webhook_secret`);
+//! Airwallex signs each delivery:
 //!
 //! ```text
 //! x-timestamp: <unix milliseconds>
 //! x-signature: hex(HMAC-SHA256(secret, "{x-timestamp}{raw body}"))
 //! ```
 //!
-//! A delivery is only a nudge. Payvy never takes a payment's state from
-//! it: it runs the same `payment.refresh` the payment checker runs, as
-//! the agent `bank`, asking Airwallex itself. Verified event ids are
-//! stored once, so repeats and out-of-order deliveries change nothing,
+//! A delivery is only a nudge. Payvy never takes a payment's state or a
+//! card charge's amount from it: for transfer events it runs `payment.refresh`,
+//! and for `issuing.card_transaction.*` events it runs `card.sync` for that
+//! card, both as the agent `bank`, asking Airwallex itself. Verified event
+//! ids are stored once, so repeats and out-of-order deliveries change nothing,
 //! and a missed one is caught by the checker, which keeps polling.
 //! Refusals say nothing about why: the same 400 and body for a bad
 //! signature, an old timestamp, a missing secret and an unknown
@@ -154,36 +156,92 @@ pub async fn webhook(
             return unavailable();
         }
     };
-    if !first || !name.starts_with("payout.transfer.") {
+    if !first {
         return received();
     }
-    // The transfer the event is about, under `data` (newer payloads) or
-    // `data.object`. Only its ids are read; its state never is.
-    let data = if event["data"]["id"].is_string() {
-        &event["data"]
-    } else {
-        &event["data"]["object"]
-    };
-    let transfer = data["id"].as_str().map(str::to_owned);
-    let request = data["request_id"].as_str().map(str::to_owned);
-    if transfer.is_none() && request.is_none() {
-        return received();
-    }
-    // Answer at once; ask Airwallex afterwards.
-    tokio::spawn(async move {
-        if let Err(e) = refresh(
-            &state,
-            org,
-            connection,
-            transfer.as_deref(),
-            request.as_deref(),
-        )
-        .await
-        {
-            tracing::warn!(%connection, "airwallex webhook: {e:#}");
+    if name.starts_with("payout.transfer.") {
+        // The transfer the event is about, under `data` (newer payloads) or
+        // `data.object`. Only its ids are read; its state never is.
+        let data = if event["data"]["id"].is_string() {
+            &event["data"]
+        } else {
+            &event["data"]["object"]
+        };
+        let transfer = data["id"].as_str().map(str::to_owned);
+        let request = data["request_id"].as_str().map(str::to_owned);
+        if transfer.is_none() && request.is_none() {
+            return received();
         }
-    });
+        // Answer at once; ask Airwallex afterwards.
+        tokio::spawn(async move {
+            if let Err(e) = refresh(
+                &state,
+                org,
+                connection,
+                transfer.as_deref(),
+                request.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(%connection, "airwallex webhook: {e:#}");
+            }
+        });
+        return received();
+    }
+    if name.starts_with("issuing.card_transaction.") {
+        // Only the card id is read; amounts and statuses come from Airwallex
+        // via `card.sync`, never from the webhook payload.
+        let card_id = event["data"]["card_id"]
+            .as_str()
+            .or_else(|| event["data"]["object"]["card_id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(card_id) = card_id else {
+            return received();
+        };
+        tokio::spawn(async move {
+            if let Err(e) = sync_card(&state, org, connection, &card_id).await {
+                tracing::warn!(%connection, "airwallex card webhook: {e:#}");
+            }
+        });
+        return received();
+    }
     received()
+}
+
+/// Runs `card.sync` as the agent `bank` for the linked card identified by
+/// Airwallex's `card_id` on `connection`. Returns `true` when the card was
+/// found on file and synced.
+pub async fn sync_card(
+    state: &AppState,
+    org: Uuid,
+    connection: Uuid,
+    card_id: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = state.store.begin(org).await?;
+    let linked = store::cards::vendor_card_by_card(&mut tx, connection, card_id).await?;
+    tx.rollback().await?;
+    let Some(card) = linked else {
+        return Ok(false);
+    };
+    let mode = Mode::Commit {
+        confirm_token: None,
+    };
+    match commands::run(
+        state,
+        &Actor::agent(org, payment_worker::ACTOR),
+        "card.sync",
+        json!({ "vendor_card_id": card.id }),
+        mode,
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            tracing::warn!(card = %card.id, "airwallex card webhook: {e}");
+            Ok(false)
+        }
+    }
 }
 
 /// Asks Airwallex about every payment a transfer event may concern, via

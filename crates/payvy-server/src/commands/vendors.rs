@@ -236,6 +236,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
             "account_name": c.account_name, "is_default": c.is_default,
             "is_preferred": preferred == Some(c.id),
             "can_pay": p.can(super::provider::Capability::Pay),
+            "can_cards": p.can(super::provider::Capability::Cards),
             "payee": here.iter().find(|x| x["status"] == "active"),
             "proposals": here.iter().filter(|x| x["status"] == "proposed").collect::<Vec<_>>(),
         }));
@@ -260,10 +261,17 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         store::purchase_orders::list_live_vendor_field_examples(&mut cx.tx, v.id).await?;
     // An uncertain card issue on any live bank that issues cards.
     let mut pending_card_issue = None;
+    let mut pending_card_issue_bank = None;
     if cx.can("vendor.link_card") {
         for c in &banks_live {
             if let Some((id, _)) = store::cards::pending_issue(&mut cx.tx, v.id, c.id).await? {
+                let p = super::provider::Provider::of(c)?;
                 pending_card_issue = Some(id);
+                pending_card_issue_bank = Some(json!({
+                    "connection_id": c.id,
+                    "provider": p.as_str(),
+                    "provider_name": p.name(),
+                }));
                 break;
             }
         }
@@ -280,7 +288,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     );
     let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "markers": markers, "workflow": workflow, "payees": payees,
                "banks": banks, "preferred_connection_id": preferred, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
-               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "card_charges": card_charges,
+               "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "pending_card_issue_bank": pending_card_issue_bank, "card_charges": card_charges,
                "open_disputes": open_disputes, "unapplied_credit_cents": unapplied, "field_examples": field_examples, "page_rules": page_rules,
                "documents": doc_summary["documents"], "document_requests": doc_summary["document_requests"],
                "document_expiry": doc_summary["document_expiry"], "tax_id": doc_summary["tax_id"],

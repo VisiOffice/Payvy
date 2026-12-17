@@ -378,9 +378,12 @@ pub(super) async fn ensure_card_limits_can_disconnect(
     cx: &mut Cx<'_>,
     c: &BankConnection,
 ) -> Result<(), CommandError> {
-    if Provider::of(c)?.can(Capability::Cards)
-        && store::cards::funding::needs_connection(&mut cx.tx, c.id).await?
-    {
+    let rolling_window = match Provider::of(c)? {
+        Provider::Mercury => true,
+        Provider::Airwallex => false,
+        Provider::Rho | Provider::Nacha | Provider::Ramp => return Ok(()),
+    };
+    if store::cards::funding::needs_connection(&mut cx.tx, c.id, rolling_window).await? {
         return Err(CommandError::Conflict("This connection is managing a funded or unconfirmed card limit. Settle the release, reconcile the card, or confirm a return to bank-managed funding before disconnecting.".into()));
     }
     Ok(())

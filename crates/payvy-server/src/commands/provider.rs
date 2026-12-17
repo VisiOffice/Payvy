@@ -184,7 +184,8 @@ impl Provider {
             Provider::Ramp => matches!(what, ListPayees),
             Provider::Nacha => matches!(what, ExportFiles),
             // Beneficiaries are read, and created from details a person
-            // types (#212); Airwallex has no invitation.
+            // types (#212); Airwallex has no invitation. Issuing supports
+            // virtual cards on file (#270).
             Provider::Airwallex => matches!(
                 what,
                 ReadAccounts
@@ -193,6 +194,7 @@ impl Provider {
                     | CreatePayees
                     | Pay
                     | PaymentStatus
+                    | Cards
                     | ReplaceToken
             ),
         }
@@ -290,6 +292,7 @@ mod tests {
         assert!(airwallex.contains(&Capability::CreatePayees));
         assert!(!airwallex.contains(&Capability::InvitePayees));
         assert!(airwallex.contains(&Capability::ReadTransactions));
+        assert!(airwallex.contains(&Capability::Cards));
         assert!(!Provider::Airwallex.read_only());
         // Rho never pays, holds payees or replaces the paying bank.
         for what in EVERY {

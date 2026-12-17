@@ -597,7 +597,7 @@ export function BillPage() {
                 </MetadataListItem>
               )}
               {detail.card_funding && b.state === 'open' && <MetadataListItem label="Card funding">
-                {detail.card_funding.state === 'applied' ? `Funded · waiting for the charge since ${date(detail.card_funding.created_at)}` : 'Waiting for Mercury to confirm the card limit'}
+                {detail.card_funding.state === 'applied' ? `Funded · waiting for the charge since ${date(detail.card_funding.created_at)}` : 'Waiting for the bank to confirm the card limit'}
               </MetadataListItem>}
               {!!detail.card_on_file?.ambiguous_cards.length && (
                 <MetadataListItem label="Card on file">

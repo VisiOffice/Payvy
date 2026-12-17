@@ -23,7 +23,7 @@ import { RemittanceChoice } from '../notifications/RemittanceChoice';
 import type { Listed } from '../bills/BillsTable';
 import { date, money } from '../money';
 import { cardFunding, type FundingMode } from '../cards/funding';
-import { IssueCard } from '../cards/IssueCard';
+import { IssueCard, type CardBankOption } from '../cards/IssueCard';
 import { Allowed, useCan } from '../permissions';
 
 type CardScope = 'general' | 'pos' | 'sites';
@@ -35,6 +35,10 @@ const scopeOptions = [
 
 export interface CardOnFile extends Record<string, unknown> {
   id: string;
+  connection_id?: string;
+  provider?: string;
+  provider_name?: string;
+  limit_interval?: string;
   last_four: string;
   nickname: string | null;
   kind: string;
@@ -47,12 +51,15 @@ export interface CardOnFile extends Record<string, unknown> {
   target?: {waiting_cents:number; offset_window_cents:number; expired_unresolved_cents:number; limit_cents:number; chargeable_cents:number} | null;
   limit_error?: string;
   last_drift?: {at:string; payload:{observed:{amountCents:number}; previous_target_cents:number}};
+  last_mismatch?: {at:string; payload:{expected_remaining_cents:number; observed_remaining_cents:number; limit_cents:number}};
   linked_by: string;
   linked_at: string;
   site_ids?: string[];
   sites?: { id: string; name: string }[];
   pos: { po_id: string; po_number: string; service_address: string | null }[];
 }
+
+const intervalLabel = (interval?: string) => (interval === 'all_time' ? 'all-time' : interval ?? 'yearly');
 
 interface VendorPo { id: string; street_key: string | null; po_number: string; service_address: string | null; status: string }
 
@@ -138,7 +145,7 @@ const billColumns: TableColumn<BillRow>[] = [
 /** What the change does, in as few words as it takes: who sets the limit,
  *  what it is right now, and what moves it. */
 function FundingSummary({ review, vendor, bills }: { review: FundingReview; vendor: string; bills: Listed[] | null }) {
-  const atBank = `${money(review.before.amountCents)} ${review.before.interval}`;
+  const atBank = `${money(review.before.amountCents)} ${intervalLabel(review.before.interval)}`;
   if (review.mode === 'open') {
     return (
       <VStack gap={3}>
@@ -157,7 +164,8 @@ function FundingSummary({ review, vendor, bills }: { review: FundingReview; vend
     : count === 0 ? 'Nothing released yet'
     : !chargeable ? 'Already charged'
     : count === 1 ? '1 released bill' : `${count} released bills`;
-  const bankAfter = `${money(review.after.amountCents)} ${review.after.interval}`;
+  const isAllTime = review.after.interval === 'all_time';
+  const bankAfter = `${money(review.after.amountCents)} ${intervalLabel(review.after.interval)}`;
   return (
     <VStack gap={3}>
       <Text>{vendor} will be able to charge this card only for bills you've released.</Text>
@@ -173,7 +181,10 @@ function FundingSummary({ review, vendor, bills }: { review: FundingReview; vend
         Releasing a bill adds its amount. When {vendor} charges it, that amount is used up and doesn't come back.
       </Text>
       <Text type="supporting">
-        At the bank today: {atBank}. Limit after this change: {bankAfter}. It can read higher than what {vendor} can charge, because the bank counts a year of charges against it.
+        At the bank today: {atBank}. Limit after this change: {bankAfter}.{' '}
+        {isAllTime
+          ? `It can read higher than what ${vendor} can charge, because the bank counts lifetime net spend against an all-time limit.`
+          : `It can read higher than what ${vendor} can charge, because the bank counts a year of charges against it.`}
       </Text>
     </VStack>
   );
@@ -182,16 +193,20 @@ function FundingSummary({ review, vendor, bills }: { review: FundingReview; vend
 export function VendorCardOnFile({
   vendorId,
   vendorName,
+  cardBanks = [],
   cardsOnFile,
   pendingIssue,
+  pendingIssueBank,
   charges,
   bills,
   onChanged,
 }: {
   vendorId: string;
   vendorName: string;
+  cardBanks?: CardBankOption[];
   cardsOnFile: CardOnFile[];
   pendingIssue?: string | null;
+  pendingIssueBank?: { connection_id: string; provider: string; provider_name: string } | null;
   charges: CardCharge[];
   bills: Listed[] | null;
   onChanged: () => Promise<void>;
@@ -226,6 +241,7 @@ export function VendorCardOnFile({
   const [editSites, setEditSites] = useState<string[]>([]);
   const [editPos, setEditPos] = useState<string[]>([]);
   const [choosing, setChoosing] = useState(false);
+  const [linkConnectionId, setLinkConnectionId] = useState<string | undefined>();
   const [cards, setCards] = useState<BankCard[] | null>(null);
   const [chosen, setChosen] = useState<string | undefined>();
   const [from, setFrom] = useState<string>('');
@@ -263,6 +279,18 @@ export function VendorCardOnFile({
     return live.length > 0 || new Set(addresses).size > 1;
   }
 
+  async function loadBankCards(conn?: string) {
+    setCards(null);
+    setChosen(undefined);
+    setError(null);
+    const r = await run<{ connection_id: string; cards: BankCard[] }>(
+      'bank.cards',
+      conn ? { connection_id: conn } : {},
+    );
+    setLinkConnectionId(r.result.connection_id ?? conn);
+    setCards(r.result.cards);
+  }
+
   async function openChooser() {
     setScope(undefined);
     setCards(null);
@@ -271,11 +299,17 @@ export function VendorCardOnFile({
     setChoosing(true);
     setChosen(undefined);
     setError(null);
+    const initialConn = pendingIssueBank?.connection_id ?? cardBanks[0]?.connection_id;
+    setLinkConnectionId(initialConn);
     try {
       const [r, requiresChoice] = await Promise.all([
-        run<{ cards: BankCard[] }>('bank.cards', {}),
+        run<{ connection_id: string; cards: BankCard[] }>(
+          'bank.cards',
+          initialConn ? { connection_id: initialConn } : {},
+        ),
         pendingIssue ? Promise.resolve(false) : loadScopes(),
       ]);
+      setLinkConnectionId(r.result.connection_id ?? initialConn);
       setScope(requiresChoice ? undefined : 'general');
       setCards(r.result.cards);
     } catch (e) {
@@ -307,7 +341,7 @@ export function VendorCardOnFile({
           {k.limit_state === 'failed' && <Text type="supporting">Update refused</Text>}
         </VStack>
         <HStack gap={1} wrap="wrap">
-          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} yearly`}
+          {k.target && <Button size="sm" variant="secondary" label={k.last_limit_cents == null ? 'Awaiting confirmation' : `${money(k.last_limit_cents)} ${intervalLabel(k.limit_interval)}`}
             onClick={() => { setShowAll(false); setLimits(k.id); }} />}
           {can('vendor.card_set_funding') && <Button label="Change" size="sm" variant="secondary" isDisabled={busy} onClick={() => void reviewFunding(k)} />}
         </HStack>
@@ -341,12 +375,12 @@ export function VendorCardOnFile({
   return (
     <VStack gap={3}>
       <Text type="supporting">{vendorName} charges the card, so releasing a bill sends no transfer and the matching posted charge marks it paid.</Text>
-      {pendingIssue && <Banner status="warning" title="Check the card in Mercury"
-        description="Mercury did not confirm whether it created the card. Select the issued card to recover its original scope." />}
+      {pendingIssue && <Banner status="warning" title={`Check the card in ${pendingIssueBank?.provider_name ?? 'Mercury'}`}
+        description={`${pendingIssueBank?.provider_name ?? 'Mercury'} did not confirm whether it created the card. Select the issued card to recover its original scope.`} />}
       {!choosing && !removing && (
         <HStack gap={2} wrap="wrap">
           <Allowed command="vendor.issue_card">
-            {!pendingIssue && <IssueCard vendorId={vendorId} sites={siteOptions} loadScopes={async () => { await loadScopes(); }} refresh={onChanged}
+            {!pendingIssue && <IssueCard vendorId={vendorId} cardBanks={cardBanks} sites={siteOptions} loadScopes={async () => { await loadScopes(); }} refresh={onChanged}
               pos={(vendorPos ?? []).map(po => ({value:po.id,label:po.po_number}))} />}
           </Allowed>
           <Allowed command="vendor.link_card">
@@ -360,6 +394,20 @@ export function VendorCardOnFile({
           <DialogHeader title={pendingIssue ? 'Recover issued card' : 'Link a card'} />
           <VStack gap={2} padding={3}>
             {error && <Banner status="error" title={error} />}
+            {!pendingIssue && cardBanks.length > 1 && (
+              <Selector
+                label="Bank"
+                value={linkConnectionId}
+                onChange={(v) => {
+                  void loadBankCards(v).catch((e) => setError(message(e)));
+                }}
+                isDisabled={busy}
+                options={cardBanks.map((b) => ({
+                  value: b.connection_id,
+                  label: `${b.provider_name} · ${b.account_name}`,
+                }))}
+              />
+            )}
             {!cards && error && <Button label="Retry" size="sm" clickAction={openChooser} />}
             {!cards && !error && <Text type="supporting">Asking the bank for your cards…</Text>}
             {cards && usable.length === 0 && <Text>No other active card is free to link. A card can be on file with one vendor only.</Text>}
@@ -405,6 +453,7 @@ export function VendorCardOnFile({
                   const ok = await act(async () => {
                     const response = await run<{ card: FundingCard }>('vendor.link_card', {
                       vendor_id: vendorId, card_id: chosen!,
+                      ...(linkConnectionId ? { connection_id: linkConnectionId } : {}),
                       ...(pendingIssue ? {issue_attempt_id:pendingIssue} : from ? { charges_from: from } : {}),
                       ...(scope === 'sites' ? { site_ids: linkSites } : {}),
                       ...(scope === 'pos' ? { po_ids: linkPos as [string, ...string[]] } : {}),
@@ -442,12 +491,13 @@ export function VendorCardOnFile({
         <DialogHeader title={`Funding for ••${limitCard.last_four}`} />
         <MetadataList>
           <MetadataListItem label={!limitCard.limit_pending && limitCard.limit_state === 'applied' && limitCard.last_limit_cents === limitCard.target.limit_cents ? 'Vendor can charge now' : 'Vendor can charge once the limit is in place'}>{money(limitCard.target.chargeable_cents)}</MetadataListItem>
-          <MetadataListItem label="Bank limit (yearly)">{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : money(limitCard.last_limit_cents)}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
+          <MetadataListItem label={`Bank limit (${intervalLabel(limitCard.limit_interval)})`}>{limitCard.last_limit_cents == null ? 'Awaiting confirmation' : money(limitCard.last_limit_cents)}{limitCard.limit_pending && ' · update pending'}{limitCard.limit_state === 'failed' && ' · update refused'}</MetadataListItem>
           <MetadataListItem label="Target bank limit">{money(limitCard.target.limit_cents)}</MetadataListItem>
           <MetadataListItem label="Waiting bills">{money(limitCard.target.waiting_cents)}</MetadataListItem>
-          {!!limitCard.target.offset_window_cents && <MetadataListItem label="Charges offset in the last year">{money(limitCard.target.offset_window_cents)}</MetadataListItem>}
+          {!!limitCard.target.offset_window_cents && <MetadataListItem label={limitCard.limit_interval === 'all_time' ? 'Charges offset (lifetime)' : 'Charges offset in the last year'}>{money(limitCard.target.offset_window_cents)}</MetadataListItem>}
           {!!limitCard.target.expired_unresolved_cents && <MetadataListItem label="Unresolved charges past the yearly window">−{money(limitCard.target.expired_unresolved_cents)}</MetadataListItem>}
           {limitCard.last_drift && <MetadataListItem label="Bank limit differed">{money(limitCard.last_drift.payload.observed.amountCents)} on {date(limitCard.last_drift.at)}</MetadataListItem>}
+          {limitCard.last_mismatch && <MetadataListItem label="Remaining room differed">Bank reported {money(limitCard.last_mismatch.payload.observed_remaining_cents)} (expected {money(limitCard.last_mismatch.payload.expected_remaining_cents)}) on {date(limitCard.last_mismatch.at)}</MetadataListItem>}
         </MetadataList>
       </Dialog>}
       {fundingReview && <Dialog isOpen onOpenChange={open => !open && !busy && setFundingReview(null)} purpose="form" width={480}>

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub mod airwallex;
+pub mod cards;
 pub mod mercury_cards;
 pub mod ramp;
 

@@ -47,9 +47,11 @@ interface NachaOriginator {
 interface AirwallexState {
   can: {
     balances: boolean; transactions: boolean; beneficiaries: boolean;
+    cards?: boolean;
     transfers: 'unknown' | 'allowed' | 'refused';
     beneficiaries_write?: 'unknown' | 'allowed' | 'refused';
   };
+  delegate_cardholder_id?: string | null;
   approval: 'unknown' | 'on' | 'off';
   unknown_status?: string | null;
   webhook_status?: { configured: boolean; last_event_at?: string | null };
@@ -198,6 +200,9 @@ const AIRWALLEX_SCOPES = [
   'Beneficiaries: Read',
   'Transfers: Write',
   "Beneficiaries: Write (optional: lets a person enter a vendor's bank details in Payvy)",
+  'Issuing → Cardholders: Read / Write (optional: for cards on file)',
+  'Issuing → Cards: Read / Write (optional: for cards on file)',
+  'Issuing → Authorizations and Transactions: Read (optional: for cards on file)',
 ];
 
 const MODE: Record<string, string> = {
@@ -533,7 +538,7 @@ function AirwallexWebhook({ c, onChange }: { c: Connection; onChange: () => void
       <Text weight="semibold">Payment updates as they happen</Text>
       <Text type="supporting">
         In Airwallex, open Developer → Webhooks, add this address, and choose the events{' '}
-        <code>payout.transfer.*</code>. Then paste the endpoint secret Airwallex shows for it here. Payvy still
+        <code>payout.transfer.*</code> and <code>issuing.card_transaction.*</code>. Then paste the endpoint secret Airwallex shows for it here. Payvy still
         checks every minute, so nothing is lost if an event is missed.
       </Text>
       <HStack gap={3} vAlign="center" wrap="wrap">
@@ -732,6 +737,7 @@ function AirwallexAbilities({ a }: { a: AirwallexState }) {
       <Text>{item(a.can.balances, 'Read balances')}</Text>
       <Text>{item(a.can.transactions, 'Read transactions')}</Text>
       <Text>{item(a.can.beneficiaries, 'Read beneficiaries')}</Text>
+      <Text>{item(Boolean(a.can.cards), 'Read cards (Issuing)')}</Text>
       <Text>
         {a.can.transfers === 'unknown'
           ? '? Create transfers (known after the first payment)'
@@ -759,6 +765,7 @@ function AirwallexScopes() {
       <ul style={{ margin: 0, paddingLeft: 20 }}>
         {AIRWALLEX_SCOPES.map((s) => <li key={s}><Text>{s}</Text></li>)}
       </ul>
+      <Text type="supporting">PAN Tokens and Digital Wallet Tokens are not needed.</Text>
     </VStack>
   );
 }

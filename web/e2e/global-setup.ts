@@ -181,6 +181,7 @@ export default async function globalSetup() {
     PAYVY_INBOUND_DOMAIN: 'in.payvy.test',
     PAYVY_INBOUND_SECRET: randomBytes(32).toString('hex'),
     PAYVY_MERCURY_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/mercury`,
+    PAYVY_AIRWALLEX_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/airwallex`,
     PAYVY_RHO_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/rho`,
     PAYVY_SSO_TEST_DNS_URL: oidcUrl,
     // A documentation address (RFC 5737): Settings > Bank shows it for Mercury's allowlist.
@@ -254,7 +255,7 @@ export default async function globalSetup() {
       origins: [skippedFirstRun(orgId)],
     }),
   );
-  fs.writeFileSync(STATE_FILE, JSON.stringify({ agentKey, orgId, ssoOrgId, oidcUrl, serverLog, mercuryUrl: `http://127.0.0.1:${BANK_PORT}/mercury` } satisfies State));
+  fs.writeFileSync(STATE_FILE, JSON.stringify({ agentKey, orgId, ssoOrgId, oidcUrl, serverLog, mercuryUrl: `http://127.0.0.1:${BANK_PORT}/mercury`, airwallexUrl: `http://127.0.0.1:${BANK_PORT}/airwallex` } satisfies State));
 
   return async () => {
     if (edge && edge.exitCode === null) {

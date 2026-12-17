@@ -19,6 +19,7 @@ use payvy_domain::cards::{
     plain_receipt_charge, plain_set_matches, resolve, set_candidates_exceed_bound,
 };
 use payvy_domain::extraction::{Confidence, Draft, Kind, VendorMatch};
+use payvy_pay::cards::{CardClient, CardRoom};
 use payvy_pay::{BankError, Card};
 use payvy_store::cards::{self as cards, NewVendorCard, SeenCharge, VendorCard};
 use payvy_store::{self as store, BankConnection};
@@ -36,33 +37,64 @@ pub(super) const MATCHER: &str = "bank";
 /// linking it says otherwise.
 const DEFAULT_LOOKBACK_DAYS: i64 = 30;
 
-/// The paying bank that holds cards: the default when it can, else the
-/// first that can (#242). A card on file keeps its own connection.
-async fn mercury_connection(cx: &mut Cx<'_>) -> Result<BankConnection, CommandError> {
-    bank::pick(cx, None, Capability::Cards).await
+/// The paying bank that holds cards: the named one, else the default when it
+/// can, else the first that can (#242). A card on file keeps its own connection.
+pub(super) async fn card_connection(
+    cx: &mut Cx<'_>,
+    connection_id: Option<Uuid>,
+) -> Result<BankConnection, CommandError> {
+    bank::pick(cx, connection_id, Capability::Cards).await
 }
 
-fn card_error(e: BankError) -> CommandError {
-    match e {
-        BankError::Unauthorized(m) => CommandError::Bank(format!(
+/// Builds the unified card client for `c` by exhaustive match on [`Provider`].
+pub(super) async fn card_client(
+    cx: &mut Cx<'_>,
+    c: &BankConnection,
+) -> Result<CardClient, CommandError> {
+    match super::provider::require(c, Capability::Cards)? {
+        Provider::Mercury => Ok(CardClient::Mercury(bank::mercury(
+            cx,
+            c,
+            Capability::Cards,
+        )?)),
+        Provider::Airwallex => Ok(CardClient::Airwallex(
+            super::airwallex::client(cx, c).await?,
+        )),
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            Err(p.unsupported(Capability::Cards))
+        }
+    }
+}
+
+fn card_error(provider: Provider, e: BankError) -> CommandError {
+    match (provider, e) {
+        (Provider::Mercury, BankError::Unauthorized(m)) => CommandError::Bank(format!(
             "Mercury won't show this token the company's cards ({m}). The token needs permission \
              to read cards; Mercury can't add it to an existing token, so make a new one and \
              reconnect with bank.connect"
         )),
-        e => e.into(),
+        (Provider::Airwallex, BankError::Unauthorized(m)) => CommandError::Bank(format!(
+            "Airwallex refused this key for cards ({m}). The API key needs Issuing: Cardholders \
+             Read/Write, Cards Read/Write, and Authorizations and Transactions Read (PAN Tokens \
+             and Digital Wallet Tokens are not needed). Replace the key with bank.replace_token"
+        )),
+        (_, e) => e.into(),
     }
 }
 
-async fn fetch_cards(cx: &Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, CommandError> {
-    bank::mercury(cx, c, Capability::Cards)?
-        .cards()
+async fn fetch_cards(cx: &mut Cx<'_>, c: &BankConnection) -> Result<Vec<Card>, CommandError> {
+    let provider = Provider::of(c)?;
+    card_client(cx, c)
+        .await?
+        .list_cards()
         .await
-        .map_err(card_error)
+        .map_err(|e| card_error(provider, e))
 }
 
 /// What a vendor's card looks like to people and in events.
 pub(super) fn shown(k: &VendorCard) -> Value {
-    json!({ "id": k.id, "last_four": k.last_four, "nickname": k.nickname, "kind": k.kind,
+    json!({ "id": k.id, "connection_id": k.connection_id, "last_four": k.last_four,
+            "nickname": k.nickname, "kind": k.kind,
             "charges_from": k.charges_from, "general": k.general, "funding": k.funding,
             "per_bill_since": k.per_bill_since,
             "linked_by": k.linked_by, "linked_at": k.linked_at })
@@ -72,6 +104,16 @@ pub(super) fn shown(k: &VendorCard) -> Value {
 pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Value, CommandError> {
     let pos = cards::card_pos(&mut cx.tx, k.id).await?;
     let mut v = shown(k);
+    if let Some(c) = store::get_connection(&mut cx.tx, k.connection_id).await? {
+        let provider = Provider::of(&c)?;
+        v["provider"] = json!(provider.as_str());
+        v["provider_name"] = json!(provider.name());
+        v["limit_interval"] = json!(match provider {
+            Provider::Mercury => "yearly",
+            Provider::Airwallex => "all_time",
+            Provider::Rho | Provider::Ramp | Provider::Nacha => "yearly",
+        });
+    }
     if k.funding == "per_bill" {
         // One card that cannot work out its limit must not fail the
         // whole vendor (or card) read: show the reason on this card
@@ -89,6 +131,11 @@ pub(super) async fn described_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Va
         v["limit_pending"] = json!(!cards::funding::pending(&mut cx.tx, k.id).await?.is_empty());
         v["last_drift"] = json!(
             store::list_events_filtered(&mut cx.tx, Some(k.id), &["card.limit_drift".into()], 1)
+                .await?
+                .first()
+        );
+        v["last_mismatch"] = json!(
+            store::list_events_filtered(&mut cx.tx, Some(k.id), &["card.limit_mismatch".into()], 1)
                 .await?
                 .first()
         );
@@ -264,30 +311,161 @@ pub(super) fn plan(k: &VendorCard, vendor: &str) -> Value {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct ListCards {}
+pub struct ListCards {
+    connection_id: Option<Uuid>,
+}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
 pub struct Holders {
-    #[serde(default)]
+    connection_id: Option<Uuid>,
     include_accounts: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCardholder {
+    connection_id: Option<Uuid>,
+    email: String,
+}
+
 pub async fn card_holders(cx: &mut Cx<'_>, input: Holders) -> Result<Value, CommandError> {
-    let c = mercury_connection(cx).await?;
-    let client = bank::mercury(cx, &c, Capability::Cards)?;
-    let holders = client.list_card_holders().await?;
-    let mut out = json!({ "holders": holders });
-    if input.include_accounts {
-        out["checking_accounts"] = json!(client.card_checking_accounts().await?);
+    let c = card_connection(cx, input.connection_id).await?;
+    let provider = Provider::of(&c)?;
+    match provider {
+        Provider::Mercury => {
+            let client = bank::mercury(cx, &c, Capability::Cards)?;
+            let holders = client.list_card_holders().await?;
+            let mut out = json!({
+                "provider": provider.as_str(),
+                "connection_id": c.id,
+                "holders": holders,
+            });
+            if input.include_accounts {
+                out["checking_accounts"] = json!(client.card_checking_accounts().await?);
+            }
+            Ok(out)
+        }
+        Provider::Airwallex => {
+            let client = super::airwallex::client(cx, &c).await?;
+            let all = client
+                .list_cardholders()
+                .await
+                .map_err(|e| card_error(provider, e))?;
+            let ready: Vec<_> = all.into_iter().filter(|h| h.is_ready_delegate()).collect();
+            let stored = store::airwallex::get(&mut cx.tx, c.id)
+                .await?
+                .and_then(|d| d.delegate_cardholder_id);
+            let delegate_cardholder_id = stored
+                .filter(|id| ready.iter().any(|h| &h.cardholder_id == id))
+                .or_else(|| ready.first().map(|h| h.cardholder_id.clone()));
+            Ok(json!({
+                "provider": provider.as_str(),
+                "connection_id": c.id,
+                "holders": ready,
+                "delegate_cardholder_id": delegate_cardholder_id,
+            }))
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            Err(p.unsupported(Capability::Cards))
+        }
     }
-    Ok(out)
+}
+
+/// Person-only: finds an existing READY DELEGATE cardholder on the Airwallex
+/// connection, or creates one. Stores only its cardholder id.
+pub async fn create_cardholder(
+    cx: &mut Cx<'_>,
+    input: CreateCardholder,
+) -> Result<Value, CommandError> {
+    let email = input.email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err(CommandError::Invalid(
+            "Enter a valid email address for the delegate cardholder".into(),
+        ));
+    }
+    let c = bank::pick_kind(
+        cx,
+        input.connection_id,
+        Capability::Cards,
+        Some(Provider::Airwallex),
+    )
+    .await?;
+    let provider = Provider::of(&c)?;
+    match provider {
+        Provider::Airwallex => {}
+        p @ (Provider::Mercury | Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(CommandError::Conflict(format!(
+                "Creating a delegate cardholder is only used for Airwallex, not {}",
+                p.name()
+            )));
+        }
+    }
+    let client = super::airwallex::client(cx, &c).await?;
+    let existing = client
+        .list_cardholders()
+        .await
+        .map_err(|e| card_error(provider, e))?;
+    let stored = store::airwallex::get(&mut cx.tx, c.id)
+        .await?
+        .and_then(|d| d.delegate_cardholder_id);
+    if let Some(id) = &stored
+        && existing
+            .iter()
+            .any(|h| &h.cardholder_id == id && h.is_ready_delegate())
+    {
+        return Err(CommandError::Conflict(
+            "This Airwallex connection already has a READY DELEGATE cardholder configured".into(),
+        ));
+    }
+    let (holder, reused) = if let Some(found) = existing.into_iter().find(|h| h.is_ready_delegate())
+    {
+        (found, true)
+    } else {
+        let created = client
+            .create_delegate_cardholder(email)
+            .await
+            .map_err(|e| card_error(provider, e))?;
+        (created, false)
+    };
+    store::lock_bank(&mut cx.tx, cx.org).await?;
+    if store::live_paying_connection_by_id(&mut cx.tx, c.id)
+        .await?
+        .is_none()
+    {
+        return Err(CommandError::Conflict(
+            "The Airwallex connection changed meanwhile; try again".into(),
+        ));
+    }
+    store::airwallex::set_delegate_cardholder(&mut cx.tx, c.id, &holder.cardholder_id).await?;
+    cx.emit(
+        if reused {
+            "bank.cardholder_configured"
+        } else {
+            "bank.cardholder_created"
+        },
+        c.id,
+        json!({
+            "connection_id": c.id,
+            "cardholder_id": holder.cardholder_id,
+            "status": holder.status,
+            "reused": reused,
+        }),
+    )
+    .await?;
+    Ok(json!({
+        "connection_id": c.id,
+        "cardholder_id": holder.cardholder_id,
+        "status": holder.status,
+        "reused": reused,
+    }))
 }
 
 /// The company's cards at the connected bank, and which vendor each is on
 /// file with.
-pub async fn list_cards(cx: &mut Cx<'_>, _input: ListCards) -> Result<Value, CommandError> {
-    let c = mercury_connection(cx).await?;
+pub async fn list_cards(cx: &mut Cx<'_>, input: ListCards) -> Result<Value, CommandError> {
+    let c = card_connection(cx, input.connection_id).await?;
+    let provider = Provider::of(&c)?;
     let found = fetch_cards(cx, &c).await?;
     let linked = cards::vendor_cards_at(&mut cx.tx, c.id).await?;
     let mut out = Vec::new();
@@ -300,7 +478,13 @@ pub async fn list_cards(cx: &mut Cx<'_>, _input: ListCards) -> Result<Value, Com
         }
         out.push(v);
     }
-    Ok(json!({ "connection_id": c.id, "account_name": c.account_name, "cards": out }))
+    Ok(json!({
+        "connection_id": c.id,
+        "provider": provider.as_str(),
+        "provider_name": provider.name(),
+        "account_name": c.account_name,
+        "cards": out,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -408,6 +592,7 @@ fn described_with_hint(c: cards::CardCharge, too_many_candidates: bool) -> Value
 #[serde(deny_unknown_fields)]
 pub struct Link {
     vendor_id: Uuid,
+    connection_id: Option<Uuid>,
     card_id: String,
     issue_attempt_id: Option<Uuid>,
     charges_from: Option<NaiveDate>,
@@ -444,7 +629,14 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
     let vendor = store::get_vendor(&mut cx.tx, input.vendor_id)
         .await?
         .ok_or(CommandError::NotFound("vendor"))?;
-    let c = mercury_connection(cx).await?;
+    let connection_id = match (input.connection_id, input.issue_attempt_id) {
+        (Some(id), _) => Some(id),
+        (None, Some(attempt_id)) => cards::pending_issue_by_id(&mut cx.tx, attempt_id, vendor.id)
+            .await?
+            .map(|(cid, _)| cid),
+        (None, None) => None,
+    };
+    let c = card_connection(cx, connection_id).await?;
     // Ask the bank first, then take the lock and check nothing moved.
     let card = fetch_cards(cx, &c)
         .await?
@@ -481,8 +673,9 @@ async fn link_known(
     if funding == "open"
         && let Some((id, _)) = cards::pending_issue(&mut cx.tx, vendor.id, c.id).await?
     {
+        let bank_name = Provider::of(c)?.name();
         return Err(CommandError::Conflict(format!(
-            "Card issuance is uncertain. Select the issued card in Mercury and recover it with issue_attempt_id {id}."
+            "Card issuance is uncertain. Select the issued card in {bank_name} and recover it with issue_attempt_id {id}."
         )));
     }
     if store::live_paying_connection_by_id(&mut cx.tx, c.id)
@@ -873,28 +1066,34 @@ async fn set_scope(
 
 fn timestamp(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
+        .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%z"))
         .ok()
         .map(|t| t.with_timezone(&Utc))
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct Sync {}
+pub struct Sync {
+    vendor_card_id: Option<Uuid>,
+}
 
-/// Reads the charges on every card on file from the bank, records them,
-/// pairs the plain ones with bills and marks cleared bills paid. The
-/// payment worker runs it every few minutes as the agent `bank`; anyone
+/// Reads the charges on every card on file (or one named card) from the bank,
+/// records them, pairs the plain ones with bills and marks cleared bills paid.
+/// The payment worker runs it every few minutes as the agent `bank`; anyone
 /// may run it to check now.
-pub async fn sync(cx: &mut Cx<'_>, _input: Sync) -> Result<Value, CommandError> {
-    refresh(cx, None).await
+pub async fn sync(cx: &mut Cx<'_>, input: Sync) -> Result<Value, CommandError> {
+    refresh(cx, input.vendor_card_id).await
 }
 
 pub(super) struct Feed {
     connection: Uuid,
+    provider: Provider,
     links: BTreeSet<Uuid>,
+    synced_cards: Vec<Uuid>,
     transactions: Vec<payvy_pay::CardTransaction>,
     versions: HashMap<String, String>,
-    limits: HashMap<Uuid, Result<payvy_pay::mercury_cards::SpendLimit, BankError>>,
+    limits: HashMap<Uuid, Result<CardRoom, BankError>>,
 }
 
 /// One feed per live paying connection that holds cards (#242), each
@@ -907,7 +1106,10 @@ async fn fetch_feeds(
 ) -> Result<Vec<Feed>, CommandError> {
     let mut feeds = Vec::new();
     for c in store::live_paying_connections(&mut cx.tx).await? {
-        if !Provider::of(&c).is_ok_and(|p| p.can(Capability::Cards)) {
+        let Ok(provider) = Provider::of(&c) else {
+            continue;
+        };
+        if !provider.can(Capability::Cards) {
             continue;
         }
         let links: Vec<_> = cards::vendor_cards_at(&mut cx.tx, c.id)
@@ -920,67 +1122,98 @@ async fn fetch_feeds(
         }
         let mut feed = Feed {
             connection: c.id,
+            provider,
             links: links.iter().map(|k| k.id).collect(),
+            synced_cards: Vec::new(),
             transactions: Vec::new(),
             versions: HashMap::new(),
             limits: HashMap::new(),
         };
-        // A per-bill card's yearly limit offsets prior spend the bank
-        // still counts, so its feed reaches back to the start of the
-        // window even when charges_from is nearer. record_feed files
-        // that earlier spend as history only. The year is read only for
-        // per-bill cards, by card id: reading a year for the whole
-        // connection would let one card's history push the bank's
-        // ascending, capped pages past another card's recent charges,
-        // and a truncation there would drop the newest charges first.
-        // Two calls per connection keep each card's window its own.
         if links.is_empty() {
             feeds.push(feed);
             continue;
         }
-        let window_start = cx.today() - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS);
-        let bank = bank::mercury(cx, &c, Capability::Cards)?;
-        let (long, short): (Vec<_>, Vec<_>) = links
-            .iter()
-            .partition(|k| k.funding == "per_bill" || window_for == Some(k.id));
-        for (group, since) in [
-            (
-                long,
-                links
+        let client = card_client(cx, &c).await?;
+        match provider {
+            Provider::Mercury => {
+                // A per-bill card's yearly limit offsets prior spend the bank
+                // still counts, so its feed reaches back to the start of the
+                // window even when charges_from is nearer. record_feed files
+                // that earlier spend as history only. The year is read only for
+                // per-bill cards, by card id: reading a year for the whole
+                // connection would let one card's history push the bank's
+                // ascending, capped pages past another card's recent charges,
+                // and a truncation there would drop the newest charges first.
+                // Two calls per connection keep each card's window its own.
+                let window_start =
+                    cx.today() - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS);
+                let (long, short): (Vec<_>, Vec<_>) = links
                     .iter()
-                    .filter(|k| k.funding == "per_bill" || window_for == Some(k.id))
-                    .map(|k| k.charges_from.min(window_start))
-                    .min(),
-            ),
-            (
-                short,
-                links
-                    .iter()
-                    .filter(|k| k.funding != "per_bill" && window_for != Some(k.id))
-                    .map(|k| k.charges_from)
-                    .min(),
-            ),
-        ] {
-            if group.is_empty() {
-                continue;
+                    .partition(|k| k.funding == "per_bill" || window_for == Some(k.id));
+                for (group, since) in [
+                    (
+                        long,
+                        links
+                            .iter()
+                            .filter(|k| k.funding == "per_bill" || window_for == Some(k.id))
+                            .map(|k| k.charges_from.min(window_start))
+                            .min(),
+                    ),
+                    (
+                        short,
+                        links
+                            .iter()
+                            .filter(|k| k.funding != "per_bill" && window_for != Some(k.id))
+                            .map(|k| k.charges_from)
+                            .min(),
+                    ),
+                ] {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    let Some(since) = since else { continue };
+                    let start = cx.start_of_day(since)?;
+                    let ids: Vec<_> = group.iter().map(|k| k.card_id.clone()).collect();
+                    feed.versions
+                        .extend(cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?);
+                    // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
+                    let since_date = start.format("%Y-%m-%d").to_string();
+                    feed.transactions
+                        .extend(client.list_transactions(&ids, Some(&since_date)).await?);
+                }
             }
-            let Some(since) = since else { continue };
-            let start = cx.start_of_day(since)?;
-            let ids: Vec<_> = group.iter().map(|k| k.card_id.clone()).collect();
-            feed.versions
-                .extend(cards::charge_versions(&mut cx.tx, c.id, &ids, start).await?);
-            // Mercury takes a whole UTC date. record_feed checks the exact local date per card.
-            feed.transactions.extend(
-                bank.card_transactions(&ids, &start.format("%Y-%m-%d").to_string())
-                    .await?,
-            );
+            Provider::Airwallex => {
+                for k in &links {
+                    let since: Option<DateTime<Utc>> = if window_for == Some(k.id)
+                        || (k.funding == "per_bill" && k.last_synced_at.is_none())
+                    {
+                        // ALL_TIME limit counts lifetime spend: read the full card
+                        // history on first sync or when enabling per-bill funding.
+                        None
+                    } else if let Some(last) = k.last_synced_at {
+                        let earliest_pending =
+                            cards::earliest_pending_charge_at(&mut cx.tx, k.id).await?;
+                        let skew_safe = last - Duration::minutes(5);
+                        Some(earliest_pending.map_or(skew_safe, |p| p.min(skew_safe)))
+                    } else {
+                        Some(cx.start_of_day(k.charges_from)?)
+                    };
+                    let ids = [k.card_id.clone()];
+                    feed.versions
+                        .extend(cards::charge_versions_opt(&mut cx.tx, c.id, &ids, since).await?);
+                    let since_rfc = since.map(|t| t.to_rfc3339());
+                    feed.transactions
+                        .extend(client.list_transactions(&ids, since_rfc.as_deref()).await?);
+                    feed.synced_cards.push(k.id);
+                }
+            }
+            Provider::Rho | Provider::Ramp | Provider::Nacha => continue,
         }
         for k in links
             .iter()
             .filter(|k| observe_limits && k.funding == "per_bill")
         {
-            feed.limits
-                .insert(k.id, bank.get_card(&k.card_id).await.map(|c| c.limit));
+            feed.limits.insert(k.id, client.read_room(&k.card_id).await);
         }
         feeds.push(feed);
     }
@@ -1018,7 +1251,7 @@ pub(super) async fn refresh_for_release(cx: &mut Cx<'_>, id: Uuid) -> Result<(),
     let feed = fetch_feed(cx, Some(id), false)
         .await?
         .filter(|f| f.links.contains(&id))
-        .ok_or(CommandError::NotFound("linked Mercury card"))?;
+        .ok_or(CommandError::NotFound("linked card"))?;
     store::lock_bank(&mut cx.tx, cx.org).await?;
     record_feed(cx, feed).await?;
     Ok(())
@@ -1034,7 +1267,7 @@ async fn refresh(cx: &mut Cx<'_>, only: Option<Uuid>) -> Result<Value, CommandEr
         .collect();
     if feeds.is_empty() {
         return Ok(if only.is_none() && !any_card_bank(cx).await? {
-            json!({ "cards": 0, "note": "no Mercury connection" })
+            json!({ "cards": 0, "note": "no card-issuing bank connection" })
         } else {
             json!({ "cards": 0 })
         });
@@ -1063,13 +1296,13 @@ async fn any_card_bank(cx: &mut Cx<'_>) -> Result<bool, CommandError> {
 }
 
 /// Check the original connection and link IDs under the bank lock. Even a new
-/// link to the same Mercury card must wait for its own feed.
+/// link to the same bank card must wait for its own feed.
 async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandError> {
     if store::live_paying_connection_by_id(&mut cx.tx, feed.connection)
         .await?
         .is_none()
     {
-        return Ok(json!({ "cards": 0, "note": "Mercury connection changed" }));
+        return Ok(json!({ "cards": 0, "note": "bank connection changed" }));
     }
     let links: HashMap<String, VendorCard> = cards::vendor_cards_at(&mut cx.tx, feed.connection)
         .await?
@@ -1105,20 +1338,34 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
         };
         // Before the day a person said to count charges from, spend is
         // history Payvy leaves alone — except prior spend a per-bill
-        // card's yearly limit must offset while the bank still counts
-        // it. That is recorded as history only, never matched or shown.
+        // card's limit must offset while the bank still counts it
+        // (365-day window on Mercury, lifetime on Airwallex ALL_TIME).
+        // That is recorded as history only, never matched or shown.
+        let counts_as_prior = match feed.provider {
+            Provider::Mercury => {
+                charged_at > cx.now - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS)
+            }
+            Provider::Airwallex => true,
+            Provider::Rho | Provider::Ramp | Provider::Nacha => false,
+        };
         let history_only = is_refund
             || (cx.date_of(charged_at) < k.charges_from
                 && k.funding == "per_bill"
                 && k.per_bill_since.is_some_and(|since| charged_at < since)
-                && charged_at > cx.now - Duration::days(payvy_domain::cards::FUNDING_WINDOW_DAYS));
+                && counts_as_prior);
         if cx.date_of(charged_at) < k.charges_from && !history_only {
             continue;
         }
+        let Some(status) = (match feed.provider {
+            Provider::Mercury => Some(ChargeStatus::from_mercury(&t.status)),
+            Provider::Airwallex => ChargeStatus::from_airwallex(&t.status),
+            Provider::Rho | Provider::Ramp | Provider::Nacha => None,
+        }) else {
+            continue;
+        };
         if !history_only {
             vendors.insert(k.vendor_id);
         }
-        let status = ChargeStatus::from_mercury(&t.status);
         let Some((id, before)) = cards::record_charge(
             &mut cx.tx,
             cx.org,
@@ -1203,6 +1450,13 @@ async fn record_feed(cx: &mut Cx<'_>, mut feed: Feed) -> Result<Value, CommandEr
                 cards::funding::reopen_dismissal(&mut cx.tx, charge.id).await?;
             }
             cx.emit("card.charge_amount_changed",k.vendor_id,json!({"charge_id":charge.id,"previous_cents":before.map(|(_,c)|c),"amount_cents":charge.amount_cents})).await?;
+        }
+    }
+    if feed.provider == Provider::Airwallex {
+        for card_id in feed.synced_cards {
+            if links.values().any(|k| k.id == card_id) {
+                cards::set_last_synced_at(&mut cx.tx, card_id, cx.now).await?;
+            }
         }
     }
     let mut matched = 0;
