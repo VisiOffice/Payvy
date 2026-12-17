@@ -32,15 +32,16 @@ impl ChargeStatus {
     /// Airwallex Issuing `card_transactions` status.
     ///
     /// `DECLINED` and `VERIFIED` are not charges (`None`). `AUTHORIZED` is
-    /// pending, `CLEARED` is posted, and `REVERSED` / `EXPIRED` (or anything
-    /// unrecognized) are reversed so Payvy never assumes money moved.
+    /// pending, `CLEARED` is posted, and `REVERSED` / `EXPIRED` are reversed.
+    /// A status Payvy doesn't know is skipped (`None`), leaving any recorded
+    /// charge as it was: treating it as reversed would reopen the bills a
+    /// charge paid, inviting a second payment.
     pub fn from_airwallex(s: &str) -> Option<Self> {
         match s {
             "AUTHORIZED" => Some(ChargeStatus::Pending),
             "CLEARED" => Some(ChargeStatus::Posted),
-            "DECLINED" | "VERIFIED" => None,
             "REVERSED" | "EXPIRED" => Some(ChargeStatus::Reversed),
-            _ => Some(ChargeStatus::Reversed),
+            _ => None,
         }
     }
 
@@ -409,7 +410,8 @@ mod tests {
         );
         assert_eq!(ChargeStatus::from_airwallex("DECLINED"), None);
         assert_eq!(ChargeStatus::from_airwallex("VERIFIED"), None);
-        for s in ["REVERSED", "EXPIRED", "UNKNOWN_FUTURE_STATUS"] {
+        assert_eq!(ChargeStatus::from_airwallex("UNKNOWN_FUTURE_STATUS"), None);
+        for s in ["REVERSED", "EXPIRED"] {
             assert_eq!(
                 ChargeStatus::from_airwallex(s),
                 Some(ChargeStatus::Reversed),
