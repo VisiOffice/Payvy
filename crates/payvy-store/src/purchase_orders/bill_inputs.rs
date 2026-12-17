@@ -26,18 +26,30 @@ pub struct BillInputs {
     pub available: HashMap<Uuid, i64>,
     pub po_lines: HashMap<Uuid, Vec<PoLine>>,
     pub stakes: HashMap<Uuid, Vec<AllocatedBill>>,
+    pub card_funding_recalls: HashMap<Uuid, crate::cards::funding::CardFundingRecall>,
 }
 
 impl BillInputs {
-    pub async fn load(tx: &mut Tx, bills: &[&Bill], funding_only: &[Uuid]) -> anyhow::Result<Self> {
+    pub async fn load(
+        tx: &mut Tx,
+        bills: &[&Bill],
+        funding_only: &[&Bill],
+    ) -> anyhow::Result<Self> {
         let ids: Vec<_> = bills.iter().map(|b| b.id).collect();
+        let funding_only_ids: Vec<_> = funding_only.iter().map(|b| b.id).collect();
         let vendors: Vec<_> = bills.iter().map(|b| b.vendor_id).collect();
-        let policy_ids: Vec<_> = bills.iter().filter_map(|b| b.policy_version_id).collect();
+        let mut policy_ids: Vec<_> = bills
+            .iter()
+            .chain(funding_only.iter())
+            .filter_map(|b| b.policy_version_id)
+            .collect();
+        policy_ids.sort_unstable();
+        policy_ids.dedup();
         let mut out = Self::default();
-        if ids.is_empty() && funding_only.is_empty() {
+        if ids.is_empty() && funding_only_ids.is_empty() {
             return Ok(out);
         }
-        let allocation_ids: Vec<_> = ids.iter().chain(funding_only).copied().collect();
+        let allocation_ids: Vec<_> = ids.iter().chain(&funding_only_ids).copied().collect();
         let rows = sqlx::query("SELECT * FROM po_allocations WHERE bill_id=ANY($1) AND state <> 'released' ORDER BY created_at,seq")
             .bind(&allocation_ids).fetch_all(&mut **tx).await?;
         for r in rows {
@@ -76,7 +88,7 @@ impl BillInputs {
             }
         }
         po_ids.extend(
-            funding_only
+            funding_only_ids
                 .iter()
                 .filter_map(|id| out.allocations.get(id))
                 .flatten()
@@ -102,10 +114,6 @@ impl BillInputs {
         .await?
         .into_iter()
         .collect();
-        if bills.is_empty() {
-            return Ok(out);
-        }
-        out.enabled = company_settings(tx).await?.enabled;
         for r in sqlx::query(concat!(
             "SELECT ",
             policy_cols!(),
@@ -116,6 +124,13 @@ impl BillInputs {
         .await?
         {
             out.policies.insert(r.get("id"), policy_version(&r));
+        }
+        if bills.is_empty() {
+            return Ok(out);
+        }
+        out.enabled = company_settings(tx).await?.enabled;
+        for recall in cards::funding::active_recalls_for_bills(tx, &ids).await? {
+            out.card_funding_recalls.insert(recall.bill_id, recall);
         }
         if out
             .policies

@@ -52,14 +52,18 @@ A suspended PO can still be closed or canceled.
 ## The enumerated policy registry
 
 Vendor/company-specific cases (an invoice larger than its order period, a suspended
-order) are data, never core code. Policies live in `vendor_po_policies`, versioned like
-workflows: `po.policy_set` (person only, Admin) supersedes the active version with a
-new immutable one and emits `po.policy_changed`; asking for what is already in force is
-refused. Every bill pins the version in force when it is created
-(`bills.policy_version_id`), so a policy change applies to new bills and never rewrites
+order, what customer funding counts) are data, never core code. Policies live in
+`vendor_po_policies`, versioned like workflows, either as the **company default**
+(`vendor_id` omitted) or **per vendor**: `po.policy_set` (person only, Admin — with the
+sole agent exception of per-vendor `period_rule`) supersedes the active version for that
+scope with a new immutable one and emits `po.policy_changed`; asking for what is already
+in force is refused. Every bill pins the effective version in force when it is created
+(the vendor's own active version, else the company default active version, else none) in
+`bills.policy_version_id`, so a policy change applies to new bills and never rewrites
 one in flight. A bill with no pin reads the defaults. `po.policy_get` reports the
-version in force (0 is the defaults). Agents may not set policy; agent-proposed policy
-changes are a later build.
+effective version in force (0 is the built-in defaults) and its `source` (`vendor`,
+`company`, or `default`). Agents may not set policy (except per-vendor `period_rule`
+with a reason); agent-proposed policy changes are a later build.
 
 The first registered policy is `over_period` — an invoice whose date falls outside the
 service period of the PO it is allocated to:
@@ -389,35 +393,56 @@ funding is recorded on the **purchase order**, by that system or by a
 person, and a bill counts as funded when the purchase orders it is
 matched to are funded.
 
-**The model** (`po_funding`, migration 0052): each row is one customer
+**The model** (`po_funding`, migrations 0052 and 0091): each row is one customer
 payment as the caller reports it — the caller's own stable `event_key`
-(unique per PO), `status` (`full` or `partial`), `received_cents` and
+(unique per PO), `status` (`full`, `held`, or `partial`), `received_cents` and
 optional `due_cents`, `funded_on`, optional `method`, `reference` (at
 most 64 characters, never a card, account or routing number) and `note`,
 who and when recorded it, and who, when and why it was withdrawn. Rows
-are never deleted. `full` means the customer has paid in full for what
-this PO covers; Payvy does not work that out. Customer prices and vendor
+are never deleted. `full` means the customer has paid in full and funds
+are settled; `held` means the customer's money is secured for this PO
+but not yet settled (a card authorization, pending ACH, escrow deposit,
+or payment hold); `partial` means only part has been paid. Payvy never
+works out the funding level from amounts. Customer prices and vendor
 costs are different money: `received_cents` and `due_cents` are **never
 compared** with the PO's amounts or a bill's amount. They are recorded
 and shown, nothing more.
 
+**The `funding_counts` policy** (`vendor_po_policies`, migration 0091, company
+default or per vendor, person-only Admin, versioned and pinned on each bill
+at creation):
+
+- `settled` (default, and what an unpinned bill reads): only a live `full`
+  row funds a PO.
+- `held`: a live `held` **or** `full` row funds a PO.
+
+`require_funding` is unchanged: it still decides *whether* funding is
+required, while `funding_counts` decides *what* satisfies it. Agents may not
+set `funding_counts` (naming it from an agent refuses the call, like every
+policy except per-vendor `period_rule`).
+
 Derived, never stored:
 
-- A PO is **funded** when it has at least one live (not withdrawn) row
-  with `status = 'full'`; **part funded** with a live partial row only.
-- A bill is **customer funded** when it has a `customer_funded` signal
-  (`bill.signal`, unchanged), or it has at least one live allocation and
-  **every** PO it is allocated on is funded. An unmatched bill is not
-  funded by the second route. One pure rule per level lives in
-  `payvy-domain/src/purchase_orders.rs` (`po_funded`, `bill_funded`),
-  and one server helper (`bill_customer_funded`) feeds every caller:
-  the `funding_not_verified` exception (whose detail names the PO that
-  is not funded, or that the bill is matched to no PO), the workflow
-  `wait_for customer_funded` step (passed to `workflow::evaluate` as the
-  `customer_funded` fact — who recorded the latest live funding and
-  when), lists and bill/PO reads, and the payment gate. Funding declared
-  or withdrawn runs `ledger::on_bill_progressed` for every open bill
-  allocated on the PO, as `bill.signal` does.
+- A PO's display funding state is `"funded"` (at least one live `full`
+  row), `"held"` (no live `full` row, at least one live `held` row),
+  `"partial"` (live `partial` row only), or `"none"`. Whether a PO counts
+  as funded under a pinned `funding_counts` policy is `po_funded(entries,
+  policy)`.
+- A bill is **customer funded** under its pinned `funding_counts` policy
+  when it has a `customer_funded` signal (`bill.signal`, unchanged), or it
+  has at least one live allocation and **every** PO it is allocated on is
+  funded under that policy. An unmatched bill is not funded by the second
+  route. One pure rule per level lives in
+  `payvy-domain/src/purchase_orders.rs` (`po_funded`, `bill_funded`), and
+  one server helper (`bill_customer_funded`) passes the bill's pinned
+  policy and feeds every caller: the `funding_not_verified` exception
+  (whose detail names the PO that is not funded — or held when settled is
+  required — or that the bill is matched to no PO), the workflow `wait_for
+  customer_funded` step (passed to `workflow::evaluate` as the
+  `customer_funded` fact — who recorded the latest qualifying live funding
+  and when), lists and bill/PO/inbox reads, and the payment gate. Funding
+  declared or withdrawn runs `ledger::on_bill_progressed` for every open
+  bill allocated on the PO, as `bill.signal` does.
 
 **The commands.** `po.declare_funded` (Routine, `Permission::Prepare`)
 takes `po_id`, or `external_source` + `external_id` exactly as
@@ -433,45 +458,65 @@ active and closed, since a customer can pay before a PO is activated
 and after it is closed; suspension is a separate flag and is ignored.
 A new `event_key` inserts and emits `po.funding_declared`. The same key
 with different details updates and emits `po.funding_updated` with
-before and after — a payment applied in steps grows, `partial` becomes
-`full`, and `full` corrected to `partial` un-funds the PO exactly as a
-withdrawal does. An exact repeat is refused with a conflict starting
-`po_funding_unchanged:`, as `po_already_declared:` does for
-`po.declare_paid`. A withdrawn key is never revived: it is refused and
-the caller sends a new `event_key`. `po.withdraw_funded` (same callers,
-including the source key — on purpose, unlike person-only
-`po.withdraw_paid`: the sending system is the one that learns of a
-refund, and withdrawing can only stop a payment) takes the PO,
+before and after: `partial -> held -> full` are upgrades, while `full ->
+held`, `full -> partial`, and `held -> partial` are downgrades (recording
+`downgraded_at` just as a withdrawal records `withdrawn_at`). An exact
+repeat is refused with a conflict starting `po_funding_unchanged:`, as
+`po_already_declared:` does for `po.declare_paid`. A withdrawn key is
+never revived: it is refused and the caller sends a new `event_key`.
+`po.withdraw_funded` (same callers, including the source key — on purpose,
+unlike person-only `po.withdraw_paid`: the sending system is the one that
+learns of a refund, and withdrawing can only stop a payment) takes the PO,
 `event_key` and a required `reason`, marks the row withdrawn and emits
 `po.funding_withdrawn`. Both return the PO as `po.get` does. `po.get`
-returns `funding: { funded, state, live_keys, rows }`, `po.list` rows
-carry the same `funding`, and `bill.get`'s `purchase_orders` carries
-`customer_funded`, `funded_by` (`signal` | `purchase_orders`) and a
-per-allocation `po_funded`.
+returns `funding: { funded, state, live_keys, rows }` (`state` is
+`"funded"`, `"held"`, `"partial"`, or `"none"`), `po.list` rows carry the
+same `funding`, `bill.get`'s `purchase_orders` carries `customer_funded`,
+`funding_state`, `funded_by` (`signal` | `purchase_orders`) and a
+per-allocation `po_funded` and `po_funding_state`, and `bill.list` /
+`inbox.get` bills carry `funding_state`.
 
 **Withdrawal and payment.** Before a bill is released there is nothing
 to do: the bill is derived, so it goes back to waiting and an automatic
-pay step no longer sees it as ready. `payments::submit` re-checks under
-its locks, as it does for the auto-pay limit and outside declarations:
-a bill whose vendor requires funding, or whose pinned workflow waits
-for `customer_funded`, is not sent if it is not funded at that moment,
-unless a person permitted its funding exception by override (such a
-bill was released knowingly; the gate honours that). Funding commands
-take the same per-org advisory lock `submit` takes
-(`lock_outside_payments`), then the PO row — the documented order — so
-a withdrawal or a full-to-partial correction and a payment never
-interleave (`tests/po_funding.rs` holds the lock, un-funds inside it,
-and proves auto-pay refuses). After a bill is released or paid nothing
-is reversed: the derived `funding_withdrawn` notice (released or paid,
-funding required, not now funded, not permitted by an override, and
-funding was taken away — a withdrawal or a full-to-partial correction —
-at or after the release; a bill released while funding was not required
-had nothing withdrawn and gets no notice)
-shows on the bill's Purchase orders tab and beside the bill on the PO
-with the latest withdrawal reason for as long as it holds, and in
-Waiting on you — for bills released and not yet paid, for people who
-can release — as a notice with no action. It goes away when funding is
-declared again.
+pay step no longer sees it as ready. `payments::submit` and the per-bill
+card release path (`cards::limits::release_checks`) re-check under their
+locks, as they do for the auto-pay limit and outside declarations: a bill
+whose vendor requires funding, or whose pinned workflow waits for
+`customer_funded`, is not sent or released if it is not funded under its
+pinned `funding_counts` policy at that moment, unless a person permitted
+its funding exception by override (such a bill was released knowingly; the
+gate honours that). Funding commands take the same per-org advisory lock
+`submit` takes (`lock_outside_payments`), then the PO row — the documented
+order — so a withdrawal or downgrade and a payment or card charge pairing
+never interleave (`tests/po_funding.rs` and `tests/held_funding.rs`).
+
+After release:
+
+- **Per-bill card on file, before the vendor charges:** if PO funding
+  drops below what the bill's pinned `funding_counts` policy counts
+  (withdrawn, or downgraded to `partial` — or `full -> held` under
+  `settled`) and no non-reversed card charge is paired to that bill yet,
+  Payvy recalls the release under the payment gate lock, appends a recall
+  fact (`card_funding_recalls`, emitting `card.funding_recalled`), and
+  queues the same unknown-instruction-first limit update (`card_fundings`)
+  used for every card limit change so the bill stops contributing to the
+  card's room. Where the bill stands remains derived by
+  `workflow::evaluate`: it now waits for a person (`awaiting_release`)
+  with a reason naming the lost funding, and automatic payment will not
+  retry even if funding is declared again later.
+- **After a paired charge, or for bank payments / open cards:** nothing is
+  reversed and nothing on the card changes. The derived
+  `funding_withdrawn` notice (released or paid, funding required, not now
+  funded under the pinned policy, not permitted by an override, and
+  funding was taken away at or after the release; a bill released while
+  funding was not required had nothing withdrawn and gets no notice) shows
+  on the bill's Purchase orders tab and beside the bill on the PO with the
+  latest withdrawal reason for as long as it holds, and in Waiting on you
+  — for bills released and not yet paid, for people who can release — as a
+  notice with no action. It goes away when funding is declared again. If a
+  paired card charge on a per-bill card is later reversed while funding is
+  still lost, reopening does not restore card room and recalls the release
+  instead.
 
 ## Payments made outside Payvy
 

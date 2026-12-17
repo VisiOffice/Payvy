@@ -21,6 +21,7 @@ interface BillRow extends Record<string, unknown> {
   disputed: boolean;
   creditAvailable: boolean;
   poSuggested: boolean;
+  fundingState: 'funded' | 'held' | 'partial' | 'none';
   outsideState: string | null;
   paidDate: string;
   badge: ReturnType<typeof billStatus>;
@@ -45,6 +46,7 @@ export interface Listed extends ReleaseContext {
   /** A revised copy's amount while it awaits a person's decision. */
   pending_revision_amount_cents?: number | null;
   has_po_suggestion?: boolean;
+  funding_state?: 'funded' | 'held' | 'partial' | 'none';
   outside_payment?: { state: string; po_number: string } | null;
   disputed_cents?: number;
   vendor_has_unapplied_credit?: boolean;
@@ -73,6 +75,9 @@ const COLUMNS: TableColumn<BillRow>[] = [
         {row.creditAvailable && <> <Badge label="Credit available" variant="info" /></>}
         {row.disputed && <> <Badge label="Disputed" variant="warning" /></>}
         {row.poSuggested && <> <Badge label="PO suggested" variant="info" /></>}
+        {row.fundingState === 'funded' && <> <Badge label="Funded" variant="success" /></>}
+        {row.fundingState === 'held' && <> <Badge label="Held" variant="info" /></>}
+        {row.fundingState === 'partial' && <> <Badge label="Part funded" variant="warning" /></>}
         {row.outsideState && (
           <>
             {' '}
@@ -156,6 +161,7 @@ export function rows(bills: Listed[]): BillRow[] {
     disputed: !!l.disputed_cents,
     creditAvailable: !!l.vendor_has_unapplied_credit,
     poSuggested: !!l.has_po_suggestion,
+    fundingState: l.funding_state ?? 'none',
     outsideState: l.outside_payment?.state ?? null,
   }));
 }

@@ -119,7 +119,7 @@ async fn view(cx: &mut Cx<'_>, po: &po_store::PurchaseOrder) -> Result<Value, Co
     };
     let allocations = po_store::allocations_for(&mut cx.tx, po.id).await?;
     let outside_payments = po_store::outside_payments_for_po(&mut cx.tx, po.id).await?;
-    let funding = funding_for_view(cx, po.id).await?;
+    let funding = funding_for_view(cx, po.id, po.vendor_id).await?;
     let cf_defs = super::custom_fields::load_defs(cx).await?;
     let site_name = match po.site_id {
         Some(id) => store::sites::get(&mut cx.tx, id).await?.map(|s| s.name),
@@ -1091,23 +1091,33 @@ pub async fn set_vendor_settings(
 // ── The enumerated policy registry ───────────────────────────────────────
 
 use payvy_domain::purchase_orders::{
-    OverPeriod, PaidOutside, PeriodRule, PoMatching, Policies, QuantityMatching,
+    FundingCounts, FundingStatus, OverPeriod, PaidOutside, PeriodRule, PoMatching, Policies,
+    QuantityMatching,
 };
 
-fn policy_view(vendor_id: Uuid, v: Option<&po_store::PolicyVersion>) -> Value {
+fn policy_view(vendor_id: Option<Uuid>, v: Option<&po_store::PolicyVersion>) -> Value {
+    let source = match v {
+        Some(v) if v.vendor_id.is_some() => "vendor",
+        Some(_) => "company",
+        None => "default",
+    };
     match v {
-        Some(v) => json!({ "vendor_id": vendor_id, "version": v.version,
+        Some(v) => json!({ "vendor_id": vendor_id, "source": source, "version": v.version,
             "over_period": v.over_period, "quantity_matching": v.quantity_matching,
             "paid_outside": v.paid_outside, "matching": v.matching,
-            "period_rule": v.period_rule, "site_expectation":v.site_expectation,"site_grace_days":v.site_grace_days,"site_tolerance_cents":v.site_tolerance_cents,
+            "period_rule": v.period_rule, "funding_counts": v.funding_counts,
+            "site_expectation": v.site_expectation, "site_grace_days": v.site_grace_days,
+            "site_tolerance_cents": v.site_tolerance_cents,
             "reason": v.reason,
             "updated_by": v.created_by, "updated_at": v.created_at }),
-        None => json!({ "vendor_id": vendor_id, "version": 0,
+        None => json!({ "vendor_id": vendor_id, "source": source, "version": 0,
             "over_period": Policies::default().over_period.as_str(),
             "quantity_matching": Policies::default().quantity_matching.as_str(),
             "paid_outside": Policies::default().paid_outside.as_str(),
             "matching": Policies::default().matching.as_str(),
-            "period_rule": Policies::default().period_rule.as_str(), "site_expectation":"flag_only","site_grace_days":10,"site_tolerance_cents":0,
+            "period_rule": Policies::default().period_rule.as_str(),
+            "funding_counts": Policies::default().funding_counts.as_str(),
+            "site_expectation": "flag_only", "site_grace_days": 10, "site_tolerance_cents": 0,
             "reason": null, "updated_by": null, "updated_at": null }),
     }
 }
@@ -1118,20 +1128,26 @@ pub struct PolicyIn {
     site_expectation: Option<String>,
     site_grace_days: Option<i32>,
     site_tolerance_cents: Option<i64>,
-    vendor_id: Uuid,
+    vendor_id: Option<Uuid>,
     over_period: Option<String>,
     quantity_matching: Option<String>,
     paid_outside: Option<String>,
     matching: Option<String>,
     period_rule: Option<String>,
+    funding_counts: Option<String>,
     reason: Option<String>,
 }
 
 pub async fn policy_get(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, CommandError> {
-    store::get_vendor(&mut cx.tx, input.vendor_id)
-        .await?
-        .ok_or(CommandError::NotFound("vendor"))?;
-    let v = po_store::current_policy(&mut cx.tx, input.vendor_id).await?;
+    let v = match input.vendor_id {
+        Some(vid) => {
+            store::get_vendor(&mut cx.tx, vid)
+                .await?
+                .ok_or(CommandError::NotFound("vendor"))?;
+            po_store::effective_policy(&mut cx.tx, vid).await?
+        }
+        None => po_store::current_policy(&mut cx.tx, None).await?,
+    };
     Ok(policy_view(input.vendor_id, v.as_ref()))
 }
 
@@ -1141,17 +1157,19 @@ pub async fn policy_get(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
 pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, CommandError> {
     ensure_enabled(cx).await?;
     // The one named exception to "agents may not set policy": an agent
-    // may set period_rule, and only period_rule (with a reason). Naming
-    // any other policy, even with its current value, refuses the whole
-    // call and writes nothing.
+    // may set period_rule on a vendor, and only period_rule (with a reason).
+    // Naming any other policy (including funding_counts) or omitting vendor_id
+    // (company default) refuses the whole call and writes nothing.
     if cx.actor.kind == store::ActorKind::Agent {
-        if input.site_expectation.is_some()
+        if input.vendor_id.is_none()
+            || input.site_expectation.is_some()
             || input.site_grace_days.is_some()
             || input.site_tolerance_cents.is_some()
             || input.over_period.is_some()
             || input.quantity_matching.is_some()
             || input.paid_outside.is_some()
             || input.matching.is_some()
+            || input.funding_counts.is_some()
         {
             return Err(CommandError::Forbidden(
                 "agents may only set the period_rule policy; every other PO policy is a person's to set"
@@ -1165,10 +1183,18 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         }
     }
     // Lock before reading the base version so concurrent edits preserve each other's fields.
-    if po_store::lock_vendors(&mut cx.tx, &[input.vendor_id]).await? == 0 {
-        return Err(CommandError::NotFound("vendor"));
-    }
-    let cur = po_store::current_policy(&mut cx.tx, input.vendor_id).await?;
+    let cur = match input.vendor_id {
+        Some(vid) => {
+            if po_store::lock_vendors(&mut cx.tx, &[vid]).await? == 0 {
+                return Err(CommandError::NotFound("vendor"));
+            }
+            po_store::effective_policy(&mut cx.tx, vid).await?
+        }
+        None => {
+            po_store::lock_default_policy(&mut cx.tx, cx.org).await?;
+            po_store::current_policy(&mut cx.tx, None).await?
+        }
+    };
     let prior_site = cur
         .as_ref()
         .map_or("flag_only", |p| p.site_expectation.as_str());
@@ -1210,6 +1236,11 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         })?,
         None => cur_policies.period_rule,
     };
+    let next_funding_counts = match input.funding_counts.as_deref() {
+        Some(s) => FundingCounts::parse(s)
+            .ok_or_else(|| CommandError::Invalid("funding_counts is settled or held".into()))?,
+        None => cur_policies.funding_counts,
+    };
     if site == prior_site
         && grace == prior_grace
         && tolerance == prior_tolerance
@@ -1218,10 +1249,13 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         && next_paid_outside == cur_policies.paid_outside
         && next_matching == cur_policies.matching
         && next_period == cur_policies.period_rule
+        && next_funding_counts == cur_policies.funding_counts
     {
-        return Err(CommandError::Conflict(
-            "these policies are already in force for this vendor".into(),
-        ));
+        return Err(CommandError::Conflict(if input.vendor_id.is_some() {
+            "these policies are already in force for this vendor".into()
+        } else {
+            "these company default policies are already in force".into()
+        }));
     }
     let reason = text(input.reason);
     let v = po_store::set_policy(
@@ -1233,6 +1267,7 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
         next_paid_outside.as_str(),
         next_matching.as_str(),
         next_period.as_str(),
+        next_funding_counts.as_str(),
         site,
         grace,
         tolerance,
@@ -1243,18 +1278,23 @@ pub async fn policy_set(cx: &mut Cx<'_>, input: PolicyIn) -> Result<Value, Comma
     .await?;
     cx.emit(
         "po.policy_changed",
-        input.vendor_id,
+        input.vendor_id.unwrap_or(cx.org),
         json!({ "vendor_id": input.vendor_id, "version": v.version,
-                "from": { "site_expectation":prior_site,"site_grace_days":prior_grace,"site_tolerance_cents":prior_tolerance,"over_period": cur_policies.over_period.as_str(),
+                "from": { "site_expectation": prior_site, "site_grace_days": prior_grace, "site_tolerance_cents": prior_tolerance,
+                          "over_period": cur_policies.over_period.as_str(),
                           "quantity_matching": cur_policies.quantity_matching.as_str(),
                           "paid_outside": cur_policies.paid_outside.as_str(),
                           "matching": cur_policies.matching.as_str(),
-                          "period_rule": cur_policies.period_rule.as_str() },
-                "to": { "site_expectation":site,"site_grace_days":grace,"site_tolerance_cents":tolerance,"over_period": next_over.as_str(),
+                          "period_rule": cur_policies.period_rule.as_str(),
+                          "funding_counts": cur_policies.funding_counts.as_str() },
+                "to": { "site_expectation": site, "site_grace_days": grace, "site_tolerance_cents": tolerance,
+                        "over_period": next_over.as_str(),
                         "quantity_matching": next_qty.as_str(),
                         "paid_outside": next_paid_outside.as_str(),
                         "matching": next_matching.as_str(),
-                        "period_rule": next_period.as_str() }, "reason": reason }),
+                        "period_rule": next_period.as_str(),
+                        "funding_counts": next_funding_counts.as_str() },
+                "reason": reason }),
     )
     .await?;
     Ok(policy_view(input.vendor_id, Some(&v)))
@@ -1275,6 +1315,8 @@ fn policies_of(v: Option<&po_store::PolicyVersion>) -> Policies {
                 .unwrap_or(PaidOutside::PersonConfirms),
             matching: PoMatching::parse(&v.matching).unwrap_or(PoMatching::Suggest),
             period_rule: PeriodRule::parse(&v.period_rule).unwrap_or(PeriodRule::InvoiceDate),
+            funding_counts: FundingCounts::parse(&v.funding_counts)
+                .unwrap_or(FundingCounts::Settled),
         },
         None => Policies::default(),
     }
@@ -2223,7 +2265,7 @@ pub async fn bill_exceptions(
         });
     }
     if settings.require_funding {
-        let funding = bill_customer_funded(cx, bill.id).await?;
+        let funding = bill_customer_funded(cx, bill).await?;
         if !funding.funded {
             let detail = if funding.po_funded.is_empty() {
                 "customer funding is required and the bill is matched to no purchase order and has no customer_funded signal (a report, not verified payment)".to_string()
@@ -2231,13 +2273,25 @@ pub async fn bill_exceptions(
                 let unfunded: Vec<&str> = funding
                     .po_funded
                     .iter()
-                    .filter(|(_, _, f)| !f)
-                    .map(|(_, n, _)| n.as_str())
+                    .filter(|(_, _, f, _)| !f)
+                    .map(|(_, n, _, _)| n.as_str())
                     .collect();
-                format!(
-                    "customer funding is required and PO {} is not funded (a report, not verified payment)",
-                    unfunded.join(", PO ")
-                )
+                let held_only = funding
+                    .po_funded
+                    .iter()
+                    .filter(|(_, _, f, _)| !f)
+                    .all(|(_, _, _, state)| *state == "held");
+                if held_only {
+                    format!(
+                        "customer funding is required and PO {} is held, not settled (a report, not verified payment)",
+                        unfunded.join(", PO ")
+                    )
+                } else {
+                    format!(
+                        "customer funding is required and PO {} is not funded (a report, not verified payment)",
+                        unfunded.join(", PO ")
+                    )
+                }
             };
             out.push(Exception {
                 kind: "funding_not_verified",
@@ -2306,16 +2360,20 @@ pub async fn bill_exceptions(
 /// this (exceptions, workflow evaluation, the payment gate, reads).
 pub struct BillFunding {
     pub funded: bool,
+    /// Derived display state: `"funded"`, `"held"`, `"partial"`, or `"none"`.
+    pub funding_state: &'static str,
     /// `"signal"`, `"purchase_orders"`, or neither.
     pub funded_by: Option<&'static str>,
-    /// Who recorded the latest live funding and when (PO route only).
+    /// Who recorded the latest live funding that satisfies the bill's pinned
+    /// policy and when (PO route only).
     pub mark: Option<payvy_domain::workflow::FundedMark>,
-    /// Each distinct PO the bill is allocated on: id, number, funded.
-    pub po_funded: Vec<(Uuid, String, bool)>,
+    /// Each distinct PO the bill is allocated on: id, number, funded under the
+    /// bill's pinned `funding_counts` policy, and its display state.
+    pub po_funded: Vec<(Uuid, String, bool, &'static str)>,
     /// The latest withdrawal reason across the bill's POs, if any.
     pub withdrawal_reason: Option<String>,
     /// When funding was last taken away on one of the bill's POs: a
-    /// withdrawal, or a correction from full to partial.
+    /// withdrawal, or a downgrade (full -> held/partial, held -> partial).
     pub unfunded_at: Option<DateTime<Utc>>,
 }
 
@@ -2348,8 +2406,11 @@ pub async fn bill_po_period_ends(
 
 pub async fn bill_customer_funded(
     cx: &mut Cx<'_>,
-    bill_id: Uuid,
+    bill: &store::Bill,
 ) -> Result<BillFunding, CommandError> {
+    let bill_id = bill.id;
+    let (policies, _) = policies_for_bill(cx, bill).await?;
+    let funding_counts = policies.funding_counts;
     let has_signal = match &cx.bill_inputs {
         Some(f) => f.signalled.contains(&bill_id),
         None => po_store::bill_has_signal(&mut cx.tx, bill_id, "customer_funded").await?,
@@ -2369,6 +2430,7 @@ pub async fn bill_customer_funded(
         None => po_store::funding_for_pos(&mut cx.tx, &po_ids).await?,
     };
     let mut po_funded = Vec::new();
+    let mut po_entries: Vec<Vec<payvy_domain::purchase_orders::FundingEntry>> = Vec::new();
     for id in &po_ids {
         let Some(po) = bill_po(cx, *id).await? else {
             continue;
@@ -2377,18 +2439,21 @@ pub async fn bill_customer_funded(
             .iter()
             .filter(|r| r.po_id == *id)
             .map(|r| payvy_domain::purchase_orders::FundingEntry {
-                full: r.status == "full",
+                status: FundingStatus::parse(&r.status).unwrap_or(FundingStatus::Partial),
                 withdrawn: r.withdrawn_at.is_some(),
             })
             .collect();
-        po_funded.push((
-            *id,
-            po.po_number,
-            payvy_domain::purchase_orders::po_funded(&entries),
-        ));
+        let satisfies = payvy_domain::purchase_orders::po_funded(&entries, funding_counts);
+        let state = payvy_domain::purchase_orders::po_funding_state(&entries);
+        po_funded.push((*id, po.po_number, satisfies, state));
+        po_entries.push(entries);
     }
-    let flags: Vec<bool> = po_funded.iter().map(|(_, _, f)| *f).collect();
-    let funded = payvy_domain::purchase_orders::bill_funded(has_signal, &flags);
+    let entry_slices: Vec<&[payvy_domain::purchase_orders::FundingEntry]> =
+        po_entries.iter().map(Vec::as_slice).collect();
+    let funded =
+        payvy_domain::purchase_orders::bill_funded(has_signal, &entry_slices, funding_counts);
+    let po_states: Vec<&str> = po_funded.iter().map(|(_, _, _, s)| *s).collect();
+    let funding_state = payvy_domain::purchase_orders::bill_funding_state(has_signal, &po_states);
     let funded_by = if has_signal {
         Some("signal")
     } else if funded {
@@ -2398,7 +2463,10 @@ pub async fn bill_customer_funded(
     };
     let mark = if !has_signal && funded {
         rows.iter()
-            .filter(|r| r.status == "full" && r.withdrawn_at.is_none())
+            .filter(|r| {
+                r.withdrawn_at.is_none()
+                    && FundingStatus::parse(&r.status).is_some_and(|s| s.satisfies(funding_counts))
+            })
             .max_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then(a.id.cmp(&b.id)))
             .map(|r| payvy_domain::workflow::FundedMark {
                 by: r.recorded_by.clone(),
@@ -2419,6 +2487,7 @@ pub async fn bill_customer_funded(
         .max();
     Ok(BillFunding {
         funded,
+        funding_state,
         funded_by,
         mark,
         po_funded,
@@ -2447,7 +2516,7 @@ pub async fn funding_block_reason(
     if !settings.require_funding && !waits {
         return Ok(None);
     }
-    let funding = bill_customer_funded(cx, bill.id).await?;
+    let funding = bill_customer_funded(cx, bill).await?;
     if funding.funded {
         return Ok(None);
     }
@@ -2470,10 +2539,19 @@ pub async fn funding_block_reason(
         let unfunded: Vec<&str> = funding
             .po_funded
             .iter()
-            .filter(|(_, _, f)| !f)
-            .map(|(_, n, _)| n.as_str())
+            .filter(|(_, _, f, _)| !f)
+            .map(|(_, n, _, _)| n.as_str())
             .collect();
-        format!("PO {} is not customer funded", unfunded.join(", PO "))
+        let held_only = funding
+            .po_funded
+            .iter()
+            .filter(|(_, _, f, _)| !f)
+            .all(|(_, _, _, state)| *state == "held");
+        if held_only {
+            format!("PO {} is held, not settled", unfunded.join(", PO "))
+        } else {
+            format!("PO {} is not customer funded", unfunded.join(", PO "))
+        }
     };
     Ok(Some(format!(
         "customer funding is required and {detail} (a report, not verified payment)"
@@ -2483,9 +2561,9 @@ pub async fn funding_block_reason(
 /// The funding-withdrawn notice, derived, never stored: the bill is
 /// released or paid, funding gates it, it is not funded now, no override
 /// permitted that knowingly, and funding was taken away (a withdrawal or
-/// a full-to-partial correction) after the release. A bill released
-/// while funding was not required, or before any funding was recorded,
-/// had nothing withdrawn and gets no notice.
+/// a downgrade) at or after the release. A bill released while funding
+/// was not required, or before any funding was recorded, had nothing
+/// withdrawn and gets no notice.
 pub async fn funding_withdrawn_notice(
     cx: &mut Cx<'_>,
     bill: &store::Bill,
@@ -2496,7 +2574,7 @@ pub async fn funding_withdrawn_notice(
     if funding_block_reason(cx, bill).await?.is_none() {
         return Ok(None);
     }
-    let funding = bill_customer_funded(cx, bill.id).await?;
+    let funding = bill_customer_funded(cx, bill).await?;
     let after_release = match (funding.unfunded_at, bill.released_at) {
         (Some(unfunded), Some(released)) => unfunded >= released,
         (Some(_), None) => true,
@@ -2519,6 +2597,138 @@ async fn funding_progressed(cx: &mut Cx<'_>, po_id: Uuid) -> Result<(), CommandE
     Ok(())
 }
 
+/// When PO customer funding drops below what a bill's pinned policy counts
+/// (withdrawn or downgraded), any open bill released to a per-bill card on
+/// file that has NOT yet been charged by the vendor stops contributing to
+/// that card's room. Runs under the payment gate's advisory lock; queues
+/// the unknown-instruction-first limit update via `cx.card_updates`.
+async fn recall_per_bill_cards_for_lost_funding(
+    cx: &mut Cx<'_>,
+    po: &po_store::PurchaseOrder,
+    funding_id: Uuid,
+    recall_reason: &str,
+) -> Result<Vec<Uuid>, CommandError> {
+    let mut recalled = Vec::new();
+    for bill_id in po_store::bills_allocated_to_po(&mut cx.tx, po.id).await? {
+        let Some(bill) = store::get_bill(&mut cx.tx, bill_id).await? else {
+            continue;
+        };
+        if bill.state != payvy_domain::bills::State::Open || bill.released_at.is_none() {
+            continue;
+        }
+        let Some(card_id) =
+            store::cards::funding::active_card_for_release(&mut cx.tx, bill.id).await?
+        else {
+            continue;
+        };
+        if store::cards::funding::has_live_charge_for_bill(&mut cx.tx, bill.id).await? {
+            continue;
+        }
+        if funding_withdrawn_notice(cx, &bill).await?.is_none() {
+            continue;
+        }
+        store::unrelease_bill(&mut cx.tx, bill.id).await?;
+        store::cards::funding::insert_recall(
+            &mut cx.tx,
+            cx.org,
+            bill.id,
+            card_id,
+            po.id,
+            &po.po_number,
+            funding_id,
+            recall_reason,
+            &cx.actor.name,
+            cx.now,
+        )
+        .await?;
+        cx.card_updates.entry(card_id).or_default();
+        cx.emit(
+            "card.funding_recalled",
+            bill.id,
+            json!({
+                "bill_id": bill.id,
+                "vendor_card_id": card_id,
+                "po_id": po.id,
+                "po_number": po.po_number,
+                "funding_id": funding_id,
+                "reason": recall_reason,
+            }),
+        )
+        .await?;
+        recalled.push(bill.id);
+    }
+    Ok(recalled)
+}
+
+/// When a card charge is reversed on a per-bill card, do not restore room
+/// for a bill whose PO customer funding was already lost after release.
+pub async fn recall_card_if_funding_lost(
+    cx: &mut Cx<'_>,
+    bill: &store::Bill,
+    card_id: Uuid,
+) -> Result<bool, CommandError> {
+    let Some(funding) = funding_withdrawn_notice(cx, bill).await? else {
+        return Ok(false);
+    };
+    let Some((po_id, po_number, _, _)) = funding.po_funded.iter().find(|(_, _, f, _)| !f) else {
+        return Ok(false);
+    };
+    let rows = po_store::funding_for_po(&mut cx.tx, *po_id).await?;
+    let Some(latest) = rows
+        .iter()
+        .filter(|r| r.withdrawn_at.is_some() || r.downgraded_at.is_some())
+        .max_by(|a, b| {
+            let ta = a.withdrawn_at.max(a.downgraded_at);
+            let tb = b.withdrawn_at.max(b.downgraded_at);
+            ta.cmp(&tb).then(a.id.cmp(&b.id))
+        })
+    else {
+        return Ok(false);
+    };
+    let recall_reason = match latest.withdrawn_reason.as_deref() {
+        Some(why) => {
+            format!("Card room withdrawn: customer funding on PO {po_number} was withdrawn ({why})")
+        }
+        None => format!(
+            "Card room withdrawn: customer funding on PO {po_number} dropped to {}",
+            latest.status
+        ),
+    };
+    if bill.state == payvy_domain::bills::State::Paid {
+        store::reopen_returned_bill(&mut cx.tx, bill.id).await?;
+    } else {
+        store::unrelease_bill(&mut cx.tx, bill.id).await?;
+    }
+    store::cards::funding::insert_recall(
+        &mut cx.tx,
+        cx.org,
+        bill.id,
+        card_id,
+        *po_id,
+        po_number,
+        latest.id,
+        &recall_reason,
+        &cx.actor.name,
+        cx.now,
+    )
+    .await?;
+    cx.card_updates.entry(card_id).or_default();
+    cx.emit(
+        "card.funding_recalled",
+        bill.id,
+        json!({
+            "bill_id": bill.id,
+            "vendor_card_id": card_id,
+            "po_id": po_id,
+            "po_number": po_number,
+            "funding_id": latest.id,
+            "reason": recall_reason,
+        }),
+    )
+    .await?;
+    Ok(true)
+}
+
 fn funding_view(r: &po_store::FundingRow) -> Value {
     json!({
         "id": r.id, "po_id": r.po_id, "event_key": r.event_key, "status": r.status,
@@ -2532,23 +2742,23 @@ fn funding_view(r: &po_store::FundingRow) -> Value {
 }
 
 /// A PO's funding as reads return it: derived state plus every row.
-pub async fn funding_for_view(cx: &mut Cx<'_>, po_id: Uuid) -> Result<Value, CommandError> {
+pub async fn funding_for_view(
+    cx: &mut Cx<'_>,
+    po_id: Uuid,
+    vendor_id: Uuid,
+) -> Result<Value, CommandError> {
     let rows = po_store::funding_for_po(&mut cx.tx, po_id).await?;
+    let policy = po_store::effective_policy(&mut cx.tx, vendor_id).await?;
+    let funding_counts = policies_of(policy.as_ref()).funding_counts;
     let entries: Vec<payvy_domain::purchase_orders::FundingEntry> = rows
         .iter()
         .map(|r| payvy_domain::purchase_orders::FundingEntry {
-            full: r.status == "full",
+            status: FundingStatus::parse(&r.status).unwrap_or(FundingStatus::Partial),
             withdrawn: r.withdrawn_at.is_some(),
         })
         .collect();
-    let funded = payvy_domain::purchase_orders::po_funded(&entries);
-    let state = if funded {
-        "funded"
-    } else if payvy_domain::purchase_orders::po_part_funded(&entries) {
-        "partial"
-    } else {
-        "none"
-    };
+    let funded = payvy_domain::purchase_orders::po_funded(&entries, funding_counts);
+    let state = payvy_domain::purchase_orders::po_funding_state(&entries);
     Ok(json!({
         "funded": funded, "state": state,
         "live_keys": rows.iter().filter(|r| r.withdrawn_at.is_none()).map(|r| r.event_key.clone()).collect::<Vec<_>>(),
@@ -2790,20 +3000,20 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
             "amount_cents": a.amount_cents, "allocated_cents": a.amount_cents,
             "state": a.state, "kind": a.kind }));
     }
-    let funding = bill_customer_funded(cx, bill.id).await?;
+    let funding = bill_customer_funded(cx, bill).await?;
     {
-        let funded_by_po: std::collections::HashMap<Uuid, bool> = funding
+        let funded_by_po: std::collections::HashMap<Uuid, (bool, &'static str)> = funding
             .po_funded
             .iter()
-            .map(|(id, _, f)| (*id, *f))
+            .map(|(id, _, f, state)| (*id, (*f, *state)))
             .collect();
         for row in rows.iter_mut() {
             let po_id = row["po_id"].as_str().and_then(|s| s.parse::<Uuid>().ok());
-            row["po_funded"] = json!(
-                po_id
-                    .and_then(|id| funded_by_po.get(&id).copied())
-                    .unwrap_or(false)
-            );
+            let (po_funded, po_state) = po_id
+                .and_then(|id| funded_by_po.get(&id).copied())
+                .unwrap_or((false, "none"));
+            row["po_funded"] = json!(po_funded);
+            row["po_funding_state"] = json!(po_state);
         }
     }
     // The funding-withdrawn notice, derived: released or paid, funding
@@ -2948,12 +3158,14 @@ pub async fn bill_po_view(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Value, 
         "quantity_lines": quantity_lines,
         "quantity_findings": quantity_findings,
         "customer_funded": funding.funded,
+        "funding_state": funding.funding_state,
         "funded_by": funding.funded_by,
         "funding_withdrawn": funding_notice,
         "policy": { "over_period": policies.over_period.as_str(),
                     "quantity_matching": policies.quantity_matching.as_str(),
                     "paid_outside": policies.paid_outside.as_str(),
                     "matching": policies.matching.as_str(),
+                    "funding_counts": policies.funding_counts.as_str(),
                     "version": policy_version },
     });
     if let Some(offer) = offer {
@@ -4571,9 +4783,8 @@ pub async fn declare_funded(cx: &mut Cx<'_>, input: DeclareFunded) -> Result<Val
             "event_key must be at most 120 characters".into(),
         ));
     }
-    if input.status != "full" && input.status != "partial" {
-        return Err(CommandError::Invalid("status is full or partial".into()));
-    }
+    let next_status = FundingStatus::parse(&input.status)
+        .ok_or_else(|| CommandError::Invalid("status is full, held or partial".into()))?;
     if input.received_cents <= 0 {
         return Err(CommandError::Invalid(
             "received_cents must be greater than zero".into(),
@@ -4654,7 +4865,8 @@ pub async fn declare_funded(cx: &mut Cx<'_>, input: DeclareFunded) -> Result<Val
                 )));
             }
             let before = funding_view(&row);
-            let downgraded = (row.status == "full" && new.status == "partial").then_some(cx.now);
+            let prev_status = FundingStatus::parse(&row.status).unwrap_or(FundingStatus::Partial);
+            let downgraded = prev_status.is_downgrade(next_status).then_some(cx.now);
             let updated = po_store::update_funding(&mut cx.tx, row.id, &new, downgraded).await?;
             cx.emit(
                 "po.funding_updated",
@@ -4663,6 +4875,15 @@ pub async fn declare_funded(cx: &mut Cx<'_>, input: DeclareFunded) -> Result<Val
                         "event_key": event_key, "before": before, "after": funding_view(&updated) }),
             )
             .await?;
+            if downgraded.is_some() {
+                let recall_reason = format!(
+                    "Card room withdrawn: customer funding on PO {} was downgraded from {} to {}",
+                    po.po_number,
+                    prev_status.as_str(),
+                    next_status.as_str()
+                );
+                recall_per_bill_cards_for_lost_funding(cx, &po, updated.id, &recall_reason).await?;
+            }
             funding_progressed(cx, po.id).await?;
             Ok(json!({ "funding": funding_view(&updated), "purchase_order": view(cx, &po).await? }))
         }
@@ -4732,6 +4953,11 @@ pub async fn withdraw_funded(
                 "event_key": event_key, "reason": reason }),
     )
     .await?;
+    let recall_reason = format!(
+        "Card room withdrawn: customer funding on PO {} was withdrawn ({reason})",
+        po.po_number
+    );
+    recall_per_bill_cards_for_lost_funding(cx, &po, withdrawn.id, &recall_reason).await?;
     funding_progressed(cx, po.id).await?;
     Ok(json!({ "funding": funding_view(&withdrawn), "purchase_order": view(cx, &po).await? }))
 }

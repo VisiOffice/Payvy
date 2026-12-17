@@ -515,6 +515,9 @@ function billColumns(
           {item.pending_revision_amount_cents != null && <Badge label="Revised" variant="warning" />}
           {item.vendor_has_unapplied_credit && <Badge label="Credit available" variant="info" />}
           {item.has_po_suggestion && <Badge label="PO suggested" variant="info" />}
+          {item.funding_state === 'funded' && <Badge label="Funded" variant="success" />}
+          {item.funding_state === 'held' && <Badge label="Held" variant="info" />}
+          {item.funding_state === 'partial' && <Badge label="Part funded" variant="warning" />}
         </HStack>
       ),
     },

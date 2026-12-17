@@ -148,12 +148,16 @@ async fn matching_open(
             .workflow_id
             .and_then(|id| workflows.get(&id))
             .unwrap_or(&default);
-        if index < workflow_window && (input.mine || automatic_step_can_apply(wf, bill)) {
+        if index < workflow_window
+            && (input.mine
+                || automatic_step_can_apply(wf, bill)
+                || (bill.released_at.is_none() && bill.release_by_person))
+        {
             pay_inputs.push(bill);
         } else if needs_po_funding(wf, signals.get(&bill.id).map_or(&[], Vec::as_slice))
             || needs_po_period_ends(wf)
         {
-            funding_only.push(bill.id);
+            funding_only.push(bill);
         }
     }
     cx.bill_inputs = Some(

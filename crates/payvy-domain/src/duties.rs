@@ -515,6 +515,7 @@ mod tests {
                     signals: &[],
                     released_at: None,
                     release_by_person: false,
+                    card_funding_withdrawn: None,
                     payable_by_override: false,
                     declared_paid_outside: None,
                     card_conflict: None,
