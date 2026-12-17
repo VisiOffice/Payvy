@@ -56,7 +56,10 @@ test('G then S opens settings, but not while typing', async ({ page }) => {
   await search.click();
   await page.keyboard.type('gs');
   await expect(search).toHaveValue('gs');
-  await expect(page).toHaveURL('/bills');
+  // The search writes to the address after a short pause. Wait for it, so
+  // its update can't land between the shortcut keys below; landing here also
+  // shows typing gs searched rather than opening settings.
+  await expect(page).toHaveURL('/bills?q=gs');
   await search.blur();
   // blur() returns before focus has actually left under load; the
   // shortcut keys must not land in the search box.
