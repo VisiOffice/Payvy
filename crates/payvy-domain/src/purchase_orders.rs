@@ -175,6 +175,37 @@ impl PeriodRule {
     }
 }
 
+/// Which customer funding status satisfies a funding requirement on a PO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FundingCounts {
+    /// Only a live `full` row funds a PO (the default, and what an unpinned bill reads).
+    Settled,
+    /// A live `held` or `full` row funds a PO.
+    Held,
+}
+
+impl FundingCounts {
+    fn settled() -> Self {
+        FundingCounts::Settled
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FundingCounts::Settled => "settled",
+            FundingCounts::Held => "held",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "settled" => FundingCounts::Settled,
+            "held" => FundingCounts::Held,
+            _ => return None,
+        })
+    }
+}
+
 /// How far before a period starts an invoice may be dated and still
 /// belong to it under `nearest_start`.
 pub const LEAD_DAYS: i64 = 14;
@@ -189,6 +220,8 @@ pub struct Policies {
     pub matching: PoMatching,
     #[serde(default = "PeriodRule::invoice_date")]
     pub period_rule: PeriodRule,
+    #[serde(default = "FundingCounts::settled")]
+    pub funding_counts: FundingCounts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -209,7 +242,8 @@ impl Default for SitePolicy {
 
 impl Default for Policies {
     /// The safe defaults: flag; do not silently match; person confirms outside
-    /// payments; model suggests but never reserves without a person.
+    /// payments; model suggests but never reserves without a person; only
+    /// settled (`full`) funding counts.
     fn default() -> Self {
         Policies {
             sites: SitePolicy::default(),
@@ -218,6 +252,7 @@ impl Default for Policies {
             paid_outside: PaidOutside::PersonConfirms,
             matching: PoMatching::Suggest,
             period_rule: PeriodRule::InvoiceDate,
+            funding_counts: FundingCounts::Settled,
         }
     }
 }
@@ -1179,33 +1214,146 @@ pub fn check_located_hints(
 // covers. Amounts are the customer's and are never compared with PO or
 // bill amounts.
 
+/// Customer funding status on one `po_funding` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FundingStatus {
+    /// Customer has paid in full and funds are settled.
+    Full,
+    /// Customer's money is secured for this PO but not yet settled
+    /// (card authorization, pending ACH, escrow deposit, payment hold).
+    Held,
+    /// Customer has paid only in part.
+    Partial,
+}
+
+impl FundingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FundingStatus::Full => "full",
+            FundingStatus::Held => "held",
+            FundingStatus::Partial => "partial",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "full" => FundingStatus::Full,
+            "held" => FundingStatus::Held,
+            "partial" => FundingStatus::Partial,
+            _ => return None,
+        })
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            FundingStatus::Partial => 0,
+            FundingStatus::Held => 1,
+            FundingStatus::Full => 2,
+        }
+    }
+
+    /// True when changing from `self` to `next` lowers the funding level
+    /// (`full -> held`, `full -> partial`, or `held -> partial`).
+    pub fn is_downgrade(self, next: Self) -> bool {
+        self.rank() > next.rank()
+    }
+
+    /// True when this status satisfies `policy`.
+    pub fn satisfies(self, policy: FundingCounts) -> bool {
+        match policy {
+            FundingCounts::Settled => self == FundingStatus::Full,
+            FundingCounts::Held => matches!(self, FundingStatus::Full | FundingStatus::Held),
+        }
+    }
+}
+
 /// What one recorded funding row says, for the derived rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FundingEntry {
-    /// The customer has paid in full for what this PO covers.
-    pub full: bool,
+    /// The funding level recorded on this row.
+    pub status: FundingStatus,
     /// The row was withdrawn (a refund or a returned payment).
     pub withdrawn: bool,
 }
 
-/// A PO is funded when at least one live (not withdrawn) row says the
-/// customer paid in full.
-pub fn po_funded(entries: &[FundingEntry]) -> bool {
-    entries.iter().any(|e| e.full && !e.withdrawn)
+/// A PO is funded under `policy` when at least one live (not withdrawn) row
+/// satisfies `policy`: `full` under `Settled`, or `held`/`full` under `Held`.
+pub fn po_funded(entries: &[FundingEntry], policy: FundingCounts) -> bool {
+    entries
+        .iter()
+        .any(|e| !e.withdrawn && e.status.satisfies(policy))
 }
 
-/// Whether a PO counts as part funded for display: a live partial row
-/// and no live full row.
+/// Derived display state for a PO's customer funding, distinct across levels:
+/// `"funded"` (live `full`), `"held"` (live `held`, no live `full`),
+/// `"partial"` (live `partial` only), or `"none"` (no live rows).
+pub fn po_funding_state(entries: &[FundingEntry]) -> &'static str {
+    if entries
+        .iter()
+        .any(|e| !e.withdrawn && e.status == FundingStatus::Full)
+    {
+        "funded"
+    } else if entries
+        .iter()
+        .any(|e| !e.withdrawn && e.status == FundingStatus::Held)
+    {
+        "held"
+    } else if entries
+        .iter()
+        .any(|e| !e.withdrawn && e.status == FundingStatus::Partial)
+    {
+        "partial"
+    } else {
+        "none"
+    }
+}
+
+/// Whether a PO counts as part funded for display: a live partial row only.
 pub fn po_part_funded(entries: &[FundingEntry]) -> bool {
-    !po_funded(entries) && entries.iter().any(|e| !e.withdrawn)
+    po_funding_state(entries) == "partial"
 }
 
-/// A bill is customer funded when it carries the `customer_funded`
-/// signal, or it has at least one live allocation and every PO it is
-/// allocated on is funded. An unmatched bill is not funded by the
-/// second route.
-pub fn bill_funded(has_signal: bool, allocated_po_funded: &[bool]) -> bool {
-    has_signal || (!allocated_po_funded.is_empty() && allocated_po_funded.iter().all(|f| *f))
+/// A bill is customer funded under `policy` when it carries the
+/// `customer_funded` signal, or it has at least one live allocation and
+/// every PO it is allocated on is funded under `policy`. An unmatched bill
+/// is not funded by the second route.
+pub fn bill_funded(
+    has_signal: bool,
+    allocated_po_entries: &[&[FundingEntry]],
+    policy: FundingCounts,
+) -> bool {
+    has_signal
+        || (!allocated_po_entries.is_empty()
+            && allocated_po_entries
+                .iter()
+                .all(|entries| po_funded(entries, policy)))
+}
+
+/// Derived display state for a bill's customer funding: `"funded"` if it
+/// carries the `customer_funded` signal or every allocated PO is `"funded"`;
+/// `"held"` if every allocated PO is `"funded"` or `"held"` (at least one
+/// `"held"`); `"partial"` if at least one allocated PO has any live funding
+/// row; otherwise `"none"`.
+pub fn bill_funding_state(has_signal: bool, po_states: &[&str]) -> &'static str {
+    if has_signal {
+        return "funded";
+    }
+    if po_states.is_empty() {
+        return "none";
+    }
+    if po_states.iter().all(|s| *s == "funded") {
+        "funded"
+    } else if po_states.iter().all(|s| matches!(*s, "funded" | "held")) {
+        "held"
+    } else if po_states
+        .iter()
+        .any(|s| matches!(*s, "funded" | "held" | "partial"))
+    {
+        "partial"
+    } else {
+        "none"
+    }
 }
 
 #[cfg(test)]
@@ -1231,26 +1379,113 @@ mod tests {
 
     #[test]
     fn funding_rules() {
-        let entry = |full: bool, withdrawn: bool| FundingEntry { full, withdrawn };
-        // A PO: no rows, partial only, full, full then withdrawn, two rows.
-        assert!(!po_funded(&[]));
-        assert!(!po_funded(&[entry(false, false)]));
-        assert!(po_part_funded(&[entry(false, false)]));
-        assert!(po_funded(&[entry(true, false)]));
-        assert!(!po_funded(&[entry(true, true)]));
-        assert!(!po_part_funded(&[entry(true, true)]));
-        assert!(po_funded(&[entry(false, false), entry(true, false)]));
-        assert!(po_funded(&[entry(true, true), entry(true, false)]));
-        assert!(!po_funded(&[entry(false, true), entry(true, true)]));
+        let entry = |status: FundingStatus, withdrawn: bool| FundingEntry { status, withdrawn };
+        let full = [entry(FundingStatus::Full, false)];
+        let held = [entry(FundingStatus::Held, false)];
+        let partial = [entry(FundingStatus::Partial, false)];
+        let full_withdrawn = [entry(FundingStatus::Full, true)];
+        let held_withdrawn = [entry(FundingStatus::Held, true)];
 
-        // A bill: no allocation, one PO, two POs (one unfunded), signal.
-        assert!(!bill_funded(false, &[]));
-        assert!(bill_funded(false, &[true]));
-        assert!(!bill_funded(false, &[false]));
-        assert!(!bill_funded(false, &[true, false]));
-        assert!(bill_funded(false, &[true, true]));
-        assert!(bill_funded(true, &[]));
-        assert!(bill_funded(true, &[false]));
+        // Under settled (default): only a live `full` row funds a PO.
+        assert!(!po_funded(&[], FundingCounts::Settled));
+        assert!(!po_funded(&partial, FundingCounts::Settled));
+        assert!(!po_funded(&held, FundingCounts::Settled));
+        assert!(po_funded(&full, FundingCounts::Settled));
+        assert!(!po_funded(&full_withdrawn, FundingCounts::Settled));
+        assert!(po_funded(
+            &[
+                entry(FundingStatus::Partial, false),
+                entry(FundingStatus::Full, false),
+            ],
+            FundingCounts::Settled
+        ));
+        assert!(po_funded(
+            &[
+                entry(FundingStatus::Full, true),
+                entry(FundingStatus::Full, false),
+            ],
+            FundingCounts::Settled
+        ));
+        assert!(!po_funded(
+            &[
+                entry(FundingStatus::Partial, true),
+                entry(FundingStatus::Full, true),
+            ],
+            FundingCounts::Settled
+        ));
+
+        // Under held: a live `held` or `full` row funds a PO; `partial` still does not.
+        assert!(!po_funded(&[], FundingCounts::Held));
+        assert!(!po_funded(&partial, FundingCounts::Held));
+        assert!(po_funded(&held, FundingCounts::Held));
+        assert!(po_funded(&full, FundingCounts::Held));
+        assert!(!po_funded(&held_withdrawn, FundingCounts::Held));
+        assert!(po_funded(
+            &[
+                entry(FundingStatus::Partial, false),
+                entry(FundingStatus::Held, false),
+            ],
+            FundingCounts::Held
+        ));
+
+        // Display state is distinct across funded, held, partial, none.
+        assert_eq!(po_funding_state(&[]), "none");
+        assert_eq!(po_funding_state(&partial), "partial");
+        assert!(po_part_funded(&partial));
+        assert_eq!(po_funding_state(&held), "held");
+        assert!(!po_part_funded(&held));
+        assert_eq!(po_funding_state(&full), "funded");
+        assert_eq!(
+            po_funding_state(&[
+                entry(FundingStatus::Held, false),
+                entry(FundingStatus::Full, false),
+            ]),
+            "funded"
+        );
+        assert_eq!(
+            po_funding_state(&[
+                entry(FundingStatus::Partial, false),
+                entry(FundingStatus::Held, false),
+            ]),
+            "held"
+        );
+        assert_eq!(po_funding_state(&held_withdrawn), "none");
+
+        // Downgrades vs upgrades.
+        assert!(FundingStatus::Full.is_downgrade(FundingStatus::Held));
+        assert!(FundingStatus::Full.is_downgrade(FundingStatus::Partial));
+        assert!(FundingStatus::Held.is_downgrade(FundingStatus::Partial));
+        assert!(!FundingStatus::Held.is_downgrade(FundingStatus::Full));
+        assert!(!FundingStatus::Partial.is_downgrade(FundingStatus::Held));
+        assert!(!FundingStatus::Partial.is_downgrade(FundingStatus::Full));
+        assert!(!FundingStatus::Held.is_downgrade(FundingStatus::Held));
+
+        // A bill: no allocation, one PO, two POs, signal, under both policies.
+        assert!(!bill_funded(false, &[], FundingCounts::Settled));
+        assert!(!bill_funded(false, &[], FundingCounts::Held));
+        assert!(bill_funded(false, &[&full], FundingCounts::Settled));
+        assert!(!bill_funded(false, &[&held], FundingCounts::Settled));
+        assert!(bill_funded(false, &[&held], FundingCounts::Held));
+        assert!(!bill_funded(
+            false,
+            &[&full, &partial],
+            FundingCounts::Settled
+        ));
+        assert!(!bill_funded(false, &[&full, &held], FundingCounts::Settled));
+        assert!(bill_funded(false, &[&full, &held], FundingCounts::Held));
+        assert!(!bill_funded(false, &[&held, &partial], FundingCounts::Held));
+        assert!(bill_funded(true, &[], FundingCounts::Settled));
+        assert!(bill_funded(true, &[&partial], FundingCounts::Settled));
+
+        // Bill display funding state.
+        assert_eq!(bill_funding_state(true, &[]), "funded");
+        assert_eq!(bill_funding_state(false, &[]), "none");
+        assert_eq!(bill_funding_state(false, &["funded"]), "funded");
+        assert_eq!(bill_funding_state(false, &["held"]), "held");
+        assert_eq!(bill_funding_state(false, &["funded", "held"]), "held");
+        assert_eq!(bill_funding_state(false, &["held", "none"]), "partial");
+        assert_eq!(bill_funding_state(false, &["partial"]), "partial");
+        assert_eq!(bill_funding_state(false, &["none"]), "none");
     }
 
     #[test]

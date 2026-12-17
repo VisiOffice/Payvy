@@ -59,7 +59,8 @@ interface Sender {
 }
 
 interface VendorPolicy {
-  vendor_id: string;
+  vendor_id: string | null;
+  source?: 'vendor' | 'company' | 'default';
   version: number;
   over_period: 'flag_only' | 'require_full_cover';
   site_expectation: 'flag_only' | 'enforce';
@@ -67,6 +68,7 @@ interface VendorPolicy {
   paid_outside: 'person_confirms' | 'accept_from_source';
   matching: 'plain' | 'suggest' | 'auto';
   period_rule: 'invoice_date' | 'nearest_start';
+  funding_counts: 'settled' | 'held';
   reason: string | null;
   updated_by: string | null;
 }
@@ -263,13 +265,23 @@ export function VendorPoSettings({
             <VStack gap={3}>
               <HStack gap={2} vAlign="center" wrap="wrap">
                 <Heading level={2}>Matching</Heading>
-                <Badge label={policy.version === 0 ? 'Defaults' : `Version ${policy.version}`} />
+                <Badge
+                  label={
+                    policy.version === 0
+                      ? 'Defaults'
+                      : policy.source === 'company'
+                        ? `Company default v${policy.version}`
+                        : `Version ${policy.version}`
+                  }
+                />
                 <InfoTip
                   label="About policy versions"
                   content={
                     (policy.version === 0
                       ? 'Nobody has set a policy for this vendor yet, so the defaults apply. '
-                      : `Policy version ${policy.version}${policy.updated_by ? `, set by ${policy.updated_by}` : ''}. `) +
+                      : policy.source === 'company'
+                        ? `Inheriting company default policy version ${policy.version}${policy.updated_by ? `, set by ${policy.updated_by}` : ''}. `
+                        : `Policy version ${policy.version}${policy.updated_by ? `, set by ${policy.updated_by}` : ''}. `) +
                     'Every bill keeps the policy version in force when it was created.'
                   }
                 />
@@ -328,6 +340,17 @@ export function VendorPoSettings({
                 options={[
                   { value: 'invoice_date', label: 'The period the invoice date falls in' },
                   { value: 'nearest_start', label: 'The period starting nearest the invoice date', description: 'For vendors that invoice ahead: up to 14 days before a period starts.' },
+                ]}
+              />
+              <Selector
+                label="What customer funding counts"
+                value={policy.funding_counts}
+                isDisabled={busy || !canPolicy}
+                onChange={(v) => void savePolicy({ funding_counts: v as VendorPolicy['funding_counts'] })}
+                labelTooltip="Applies when funding is required. Settled requires a live full payment row. Held counts either held (secured, not yet settled) or full."
+                options={[
+                  { value: 'settled', label: 'Settled only (default)', description: 'Only a live paid-in-full customer payment satisfies funding.' },
+                  { value: 'held', label: 'Held or settled', description: 'Secured funds (card hold, pending ACH, escrow) or settled payment satisfy funding.' },
                 ]}
               />
               {!canPolicy && <Text type="supporting">Only an admin changes policies.</Text>}
@@ -394,7 +417,7 @@ export function VendorPoSettings({
     </section>
   );
 
-  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'site_expectation' | 'quantity_matching' | 'paid_outside' | 'matching' | 'period_rule'>>) {
+  async function savePolicy(patch: Partial<Pick<VendorPolicy, 'over_period' | 'site_expectation' | 'quantity_matching' | 'paid_outside' | 'matching' | 'period_rule' | 'funding_counts'>>) {
     setBusy(true);
     try {
       const r = await run<VendorPolicy>('po.policy_set', { vendor_id: vendorId, ...patch });

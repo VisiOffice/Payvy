@@ -57,9 +57,22 @@ async fn evaluate_with_outside(
         (false, None, None)
     };
     let customer_funded = if needs_po_funding(workflow, signals) {
-        super::purchase_orders::bill_customer_funded(cx, bill.id)
+        super::purchase_orders::bill_customer_funded(cx, bill)
             .await?
             .mark
+    } else {
+        None
+    };
+    let card_funding_withdrawn = if bill.released_at.is_none() && bill.release_by_person {
+        match &cx.bill_inputs {
+            Some(f) => f
+                .card_funding_recalls
+                .get(&bill.id)
+                .map(|r| r.reason.clone()),
+            None => store::cards::funding::active_recall_for_bill(&mut cx.tx, bill.id)
+                .await?
+                .map(|r| r.reason),
+        }
     } else {
         None
     };
@@ -78,6 +91,7 @@ async fn evaluate_with_outside(
             signals,
             released_at: bill.released_at,
             release_by_person: bill.release_by_person,
+            card_funding_withdrawn,
             payable_by_override,
             declared_paid_outside,
             card_conflict,
@@ -331,6 +345,8 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         None
     };
     let card_funding = store::cards::funding::bill_attempt(&mut cx.tx, bill.id).await?;
+    let card_funding_recall =
+        store::cards::funding::active_recall_for_bill(&mut cx.tx, bill.id).await?;
     let card_charge = store::cards::charge_for_bill(&mut cx.tx, bill.id).await?;
     let card_on_file = match super::cards::resolve_bill(cx, &bill).await? {
         super::cards::Resolved::One(k) => {
@@ -420,7 +436,8 @@ async fn detail(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Value, CommandError> {
         "released_to_card": release_context.is_some_and(|r|r.3),
         "outside_payment": outside_payment,
         "card_charge": card_charge,
-        "card_funding":card_funding,
+        "card_funding": card_funding,
+        "card_funding_recall": card_funding_recall,
         "card_on_file": card_on_file,
         "invoice_review": invoice_review,
         "invoice_review_pages_changed": invoice_review_pages_changed,
@@ -787,9 +804,10 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     let workflow_id = store::effective_workflow(&mut cx.tx, vendor.id)
         .await?
         .map(|w| w.id);
-    // Pin the vendor's PO policy version in force now, like the workflow:
-    // a later policy change never rewrites a bill already in flight.
-    let policy_version_id = store::purchase_orders::current_policy(&mut cx.tx, vendor.id)
+    // Pin the effective PO policy version in force now (vendor's own, else
+    // company default), like the workflow: a later policy change never
+    // rewrites a bill already in flight.
+    let policy_version_id = store::purchase_orders::effective_policy(&mut cx.tx, vendor.id)
         .await?
         .map(|p| p.id);
     // Some pages of a document: they become a document of their own first,
@@ -1194,6 +1212,9 @@ async fn list_rows(
             &bill.custom,
             false,
         );
+        let funding_state = super::purchase_orders::bill_customer_funded(cx, bill)
+            .await?
+            .funding_state;
         let mut item = json!({ "bill": bill_json, "progress": progress.map(|p| p.status),
             "disputed_cents": amounts.disputed_cents, "credited_cents": amounts.credited_cents, "payable_cents": amounts.payable_cents,
             "credited_dispute": amounts.credited_dispute,
@@ -1203,7 +1224,8 @@ async fn list_rows(
             "vendor_has_unapplied_credit": bill.state == State::Open && bill.released_at.is_none() && vendors_with_credit.contains(&bill.vendor_id),
             "has_po_suggestion": po_suggestion_bills.contains(&bill.id),
             "grouped": grouped_ids.contains(&bill.id),
-            "outside_payment": outside_payment });
+            "outside_payment": outside_payment,
+            "funding_state": funding_state });
         super::custom_fields::attach_read_fields(
             &mut item,
             &cf_defs,

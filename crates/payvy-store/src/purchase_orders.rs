@@ -666,7 +666,8 @@ pub struct PolicyVersion {
     pub site_grace_days: i32,
     pub site_tolerance_cents: i64,
     pub id: Uuid,
-    pub vendor_id: Uuid,
+    /// None for the company default policy; Some(vendor_id) for a vendor's own policy.
+    pub vendor_id: Option<Uuid>,
     pub version: i32,
     pub status: String,
     /// flag_only | require_full_cover (payvy-domain::purchase_orders::OverPeriod)
@@ -679,6 +680,8 @@ pub struct PolicyVersion {
     pub matching: String,
     /// invoice_date | nearest_start (payvy-domain::purchase_orders::PeriodRule)
     pub period_rule: String,
+    /// settled | held (payvy-domain::purchase_orders::FundingCounts)
+    pub funding_counts: String,
     pub reason: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -698,6 +701,7 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
         paid_outside: r.get("paid_outside"),
         matching: r.get("matching"),
         period_rule: r.get("period_rule"),
+        funding_counts: r.get("funding_counts"),
         reason: r.get("reason"),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
@@ -706,21 +710,50 @@ fn policy_version(r: &PgRow) -> PolicyVersion {
 
 macro_rules! policy_cols {
     () => {
-        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, site_expectation,site_grace_days,site_tolerance_cents,reason, created_by, created_at"
+        "id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, funding_counts, site_expectation, site_grace_days, site_tolerance_cents, reason, created_by, created_at"
     };
 }
 
-/// The vendor's policy version in force now, if a person has ever set one.
-pub async fn current_policy(tx: &mut Tx, vendor_id: Uuid) -> anyhow::Result<Option<PolicyVersion>> {
-    let row = sqlx::query(concat!(
-        "SELECT ",
-        policy_cols!(),
-        " FROM vendor_po_policies WHERE vendor_id = $1 AND status = 'active'"
-    ))
-    .bind(vendor_id)
-    .fetch_optional(&mut **tx)
-    .await?;
+/// The active policy version for one scope: a vendor (`Some(vendor_id)`),
+/// or the company default (`None`).
+pub async fn current_policy(
+    tx: &mut Tx,
+    vendor_id: Option<Uuid>,
+) -> anyhow::Result<Option<PolicyVersion>> {
+    let row = match vendor_id {
+        Some(vid) => {
+            sqlx::query(concat!(
+                "SELECT ",
+                policy_cols!(),
+                " FROM vendor_po_policies WHERE vendor_id = $1 AND status = 'active'"
+            ))
+            .bind(vid)
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+        None => {
+            sqlx::query(concat!(
+                "SELECT ",
+                policy_cols!(),
+                " FROM vendor_po_policies WHERE vendor_id IS NULL AND status = 'active'"
+            ))
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+    };
     Ok(row.as_ref().map(policy_version))
+}
+
+/// The policy version in force for `vendor_id`: its own active version,
+/// else the company default active version, else None (built-in defaults).
+pub async fn effective_policy(
+    tx: &mut Tx,
+    vendor_id: Uuid,
+) -> anyhow::Result<Option<PolicyVersion>> {
+    if let Some(v) = current_policy(tx, Some(vendor_id)).await? {
+        return Ok(Some(v));
+    }
+    current_policy(tx, None).await
 }
 
 pub async fn policy_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PolicyVersion>> {
@@ -735,19 +768,30 @@ pub async fn policy_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Policy
     Ok(row.as_ref().map(policy_version))
 }
 
-/// A person's change: the active version is superseded and a new one takes
-/// its place. Old versions are never edited, so a bill's pin keeps meaning
-/// what it meant when the bill was created.
+/// Serialize concurrent updates to the company default PO policy.
+pub async fn lock_default_policy(tx: &mut Tx, org: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("po_policy_default:{org}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A person's change: the active version for this scope (vendor or company
+/// default) is superseded and a new one takes its place. Old versions are
+/// never edited, so a bill's pin keeps meaning what it meant when the bill
+/// was created.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_policy(
     tx: &mut Tx,
     org: Uuid,
-    vendor_id: Uuid,
+    vendor_id: Option<Uuid>,
     over_period: &str,
     quantity_matching: &str,
     paid_outside: &str,
     matching: &str,
     period_rule: &str,
+    funding_counts: &str,
     site_expectation: &str,
     site_grace_days: i32,
     site_tolerance_cents: i64,
@@ -755,31 +799,64 @@ pub async fn set_policy(
     by: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<PolicyVersion> {
-    // Serialize policy changes per vendor: two first-ever sets would
+    // Serialize policy changes per scope: two first-ever sets would
     // otherwise both compute version 1 and one would fail on the unique
     // constraint instead of superseding (or refusing) cleanly.
-    sqlx::query("SELECT id FROM vendors WHERE id = $1 FOR UPDATE")
-        .bind(vendor_id)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(
-        "UPDATE vendor_po_policies SET status = 'superseded' WHERE vendor_id = $1 AND status = 'active'",
-    )
-    .bind(vendor_id)
-    .execute(&mut **tx)
-    .await?;
-    let version: i32 = sqlx::query(
-        "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM vendor_po_policies WHERE vendor_id = $1",
-    )
-    .bind(vendor_id)
-    .fetch_one(&mut **tx)
-    .await?
-    .get("v");
+    let version: i32 = match vendor_id {
+        Some(vid) => {
+            sqlx::query("SELECT id FROM vendors WHERE id = $1 FOR UPDATE")
+                .bind(vid)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(
+                "UPDATE vendor_po_policies SET status = 'superseded' WHERE vendor_id = $1 AND status = 'active'",
+            )
+            .bind(vid)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM vendor_po_policies WHERE vendor_id = $1",
+            )
+            .bind(vid)
+            .fetch_one(&mut **tx)
+            .await?
+            .get("v")
+        }
+        None => {
+            lock_default_policy(tx, org).await?;
+            sqlx::query(
+                "UPDATE vendor_po_policies SET status = 'superseded' WHERE vendor_id IS NULL AND status = 'active'",
+            )
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM vendor_po_policies WHERE vendor_id IS NULL",
+            )
+            .fetch_one(&mut **tx)
+            .await?
+            .get("v")
+        }
+    };
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, reason, created_by, created_at,site_expectation,site_grace_days,site_tolerance_cents) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+        "INSERT INTO vendor_po_policies (id, org_id, vendor_id, version, status, over_period, quantity_matching, paid_outside, matching, period_rule, funding_counts, reason, created_by, created_at, site_expectation, site_grace_days, site_tolerance_cents) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
     )
-    .bind(id).bind(org).bind(vendor_id).bind(version).bind(over_period).bind(quantity_matching).bind(paid_outside).bind(matching).bind(period_rule).bind(reason).bind(by).bind(now).bind(site_expectation).bind(site_grace_days).bind(site_tolerance_cents)
+    .bind(id)
+    .bind(org)
+    .bind(vendor_id)
+    .bind(version)
+    .bind(over_period)
+    .bind(quantity_matching)
+    .bind(paid_outside)
+    .bind(matching)
+    .bind(period_rule)
+    .bind(funding_counts)
+    .bind(reason)
+    .bind(by)
+    .bind(now)
+    .bind(site_expectation)
+    .bind(site_grace_days)
+    .bind(site_tolerance_cents)
     .execute(&mut **tx)
     .await?;
     policy_by_id(tx, id)

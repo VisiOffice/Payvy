@@ -97,7 +97,7 @@ export interface PurchaseOrder extends Record<string, unknown> {
   outside_payments: OutsidePayment[];
   funding: {
     funded: boolean;
-    state: 'funded' | 'partial' | 'none';
+    state: 'funded' | 'held' | 'partial' | 'none';
     live_keys: string[];
     rows: FundingRow[];
   };
@@ -106,7 +106,7 @@ export interface PurchaseOrder extends Record<string, unknown> {
 export interface FundingRow {
   id: string;
   event_key: string;
-  status: 'full' | 'partial';
+  status: 'full' | 'held' | 'partial';
   received_cents: number;
   due_cents: number | null;
   funded_on: string;
@@ -151,7 +151,9 @@ const columns: TableColumn<PurchaseOrder>[] = [
     renderCell: (r) => (
       <HStack gap={2} vAlign="center">
         <Badge label={STATUS_BADGE[r.status].label} variant={STATUS_BADGE[r.status].variant} />
-        {r.funding.funded && <Badge label="Funded" variant="success" />}
+        {r.funding.state === 'funded' && <Badge label="Funded" variant="success" />}
+        {r.funding.state === 'held' && <Badge label="Held" variant="info" />}
+        {r.funding.state === 'partial' && <Badge label="Part funded" variant="warning" />}
         <Text type="supporting">{r.amounts.progress.replaceAll('_', ' ')}</Text>
       </HStack>
     ),
@@ -544,8 +546,24 @@ function PurchaseOrderList({ detailId }: { detailId?: string }) {
               <Text weight="semibold">Customer funding</Text>
               <HStack gap={2} vAlign="center">
                 <Badge
-                  label={selected.funding.state === 'funded' ? 'Funded' : selected.funding.state === 'partial' ? 'Part funded' : 'Not funded'}
-                  variant={selected.funding.state === 'funded' ? 'success' : selected.funding.state === 'partial' ? 'warning' : 'neutral'}
+                  label={
+                    selected.funding.state === 'funded'
+                      ? 'Funded'
+                      : selected.funding.state === 'held'
+                        ? 'Held'
+                        : selected.funding.state === 'partial'
+                          ? 'Part funded'
+                          : 'Not funded'
+                  }
+                  variant={
+                    selected.funding.state === 'funded'
+                      ? 'success'
+                      : selected.funding.state === 'held'
+                        ? 'info'
+                        : selected.funding.state === 'partial'
+                          ? 'warning'
+                          : 'neutral'
+                  }
                 />
                 {selected.status !== 'canceled' && can('po.declare_funded') && (
                   <Button label="Record customer payment…" variant="secondary" size="sm" onClick={() => setFundingOpen(true)} />
@@ -567,8 +585,24 @@ function PurchaseOrderList({ detailId }: { detailId?: string }) {
                         {r.due_cents != null && <Text type="supporting">of {money(r.due_cents)} due</Text>}
                         <Text>{r.funded_on}</Text>
                         <Badge
-                          label={r.withdrawn_at ? 'Withdrawn' : r.status === 'full' ? 'Paid in full' : 'Part paid'}
-                          variant={r.withdrawn_at ? 'neutral' : r.status === 'full' ? 'success' : 'info'}
+                          label={
+                            r.withdrawn_at
+                              ? 'Withdrawn'
+                              : r.status === 'full'
+                                ? 'Paid in full'
+                                : r.status === 'held'
+                                  ? 'Held'
+                                  : 'Part paid'
+                          }
+                          variant={
+                            r.withdrawn_at
+                              ? 'neutral'
+                              : r.status === 'full'
+                                ? 'success'
+                                : r.status === 'held'
+                                  ? 'info'
+                                  : 'warning'
+                          }
                         />
                       </HStack>
                       {!r.withdrawn_at && can('po.withdraw_funded') && (
@@ -606,7 +640,7 @@ function PurchaseOrderList({ detailId }: { detailId?: string }) {
       {withdrawingFunding && selected && (
         <ReasonDialog
           title={`Withdraw customer payment ${withdrawingFunding.event_key} on ${selected.po_number}`}
-          subtitle="Bills waiting on this funding go back to waiting. A payment already sent is not reversed."
+          subtitle="Bills waiting on this funding go back to waiting. For a per-bill card not yet charged, its room is lowered and the bill waits for a person. A bank payment or charge already made is not reversed."
           actionLabel="Withdraw"
           isRequired
           onClose={() => setWithdrawingFunding(null)}
@@ -884,7 +918,7 @@ function RecordFundingDialog({
   onSaved: (po: PurchaseOrder) => void;
 }) {
   const [eventKey, setEventKey] = useState('');
-  const [status, setStatus] = useState<'full' | 'partial'>('full');
+  const [status, setStatus] = useState<'full' | 'held' | 'partial'>('full');
   const [received, setReceived] = useState('');
   const [due, setDue] = useState('');
   const { today, date: fundedOn, setDate: setFundedOn } = useCompanyDateInput();
@@ -933,12 +967,13 @@ function RecordFundingDialog({
         </Text>
         <TextInput label="Payment id (event key)" value={eventKey} onChange={setEventKey} placeholder="The paying system's id for this payment" isRequired isDisabled={busy} />
         <Selector
-          label="Paid in full?"
+          label="Funding level"
           value={status}
-          onChange={(v) => setStatus(v as 'full' | 'partial')}
+          onChange={(v) => setStatus(v as 'full' | 'held' | 'partial')}
           options={[
-            { value: 'full', label: 'Paid in full' },
-            { value: 'partial', label: 'Part paid' },
+            { value: 'full', label: 'Paid in full', description: 'Customer funds are settled.' },
+            { value: 'held', label: 'Held', description: 'Secured (card hold, pending ACH, escrow) but not yet settled.' },
+            { value: 'partial', label: 'Part paid', description: 'Customer paid in part.' },
           ]}
         />
         <TextInput label="Received ($)" value={received} onChange={setReceived} isRequired isDisabled={busy} />

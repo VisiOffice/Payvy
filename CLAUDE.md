@@ -351,19 +351,33 @@ Conventions follow Visirent (`~/Code/visirent`).
   the pinned `paid_outside: accept_from_source` policy. `po.withdraw_paid` (person-only) withdraws
   before settlement. See `docs/purchase-orders.md`.
 - **Customer funding is recorded on the PO, never worked out from amounts** (`po_funding`,
-  migration 0052, `po.declare_funded`/`po.withdraw_funded`). A PO is funded when a live row says
-  `full`; a bill is funded by its `customer_funded` signal or when every PO it is allocated on is
-  funded — one pure rule per level (`payvy_domain::purchase_orders::{po_funded, bill_funded}`) and
-  one server helper (`bill_customer_funded`) behind the exception, the `wait_for` fact, reads and
-  the payment gate. `received_cents`/`due_cents` are the customer's money and are never compared
-  with PO or bill amounts. The source key records and withdraws for its own POs (withdrawing only
-  ever stops a payment); a withdrawn `event_key` is never revived, and an exact repeat answers
+  migrations 0052 and 0091, `po.declare_funded`/`po.withdraw_funded`). Status is `full` (settled),
+  `held` (secured, not yet settled: card authorization, pending ACH, escrow, payment hold), or
+  `partial`; `held -> full` is an upgrade, and `full -> held` or `full/held -> partial` is a
+  downgrade (`downgraded_at`). The pinned PO policy `funding_counts` (`vendor_po_policies`,
+  company default or per vendor, person-only Admin, versioned and pinned on bills like the rest)
+  decides what counts: `settled` (default, and what unpinned bills read) requires a live `full`
+  row, while `held` accepts a live `held` or `full` row (`require_funding` still decides whether
+  funding is required). A bill is funded by its `customer_funded` signal or when every PO it is
+  allocated on satisfies its pinned `funding_counts` policy — one pure rule per level
+  (`payvy_domain::purchase_orders::{po_funded, bill_funded}`) and one server helper
+  (`bill_customer_funded`) behind the exception, the `wait_for` fact, reads and the payment gate.
+  `received_cents`/`due_cents` are the customer's money and are never compared with PO or bill
+  amounts. The source key records and withdraws for its own POs (withdrawing only ever stops a
+  payment); a withdrawn `event_key` is never revived, and an exact repeat answers
   `po_funding_unchanged:`. Funding commands take the payment gate's advisory lock before the PO
-  row, and `payments::submit` re-checks the helper under it (an override-permitted funding
-  exception was released knowingly and is honoured). Withdrawal after release/paid reverses
-  nothing: a derived notice shows while the bill stands released/paid, requires funding, is
-  unfunded, was not override-permitted, and funding was taken away after the release (switching
-  the requirement on later is not a withdrawal). See `docs/purchase-orders.md`.
+  row, and `payments::submit` and per-bill card release re-check the helper under it (an
+  override-permitted funding exception was released knowingly and is honoured). For a bill
+  released to a per-bill card on file whose PO funding drops below its pinned policy before the
+  vendor charges it (no paired non-reversed charge), Payvy recalls the release under the payment
+  gate lock, records an append-only `card_funding_recalls` fact (`card.funding_recalled`), and
+  lowers the card limit via the unknown-instruction-first path; where the bill stands stays
+  derived (`workflow::evaluate` puts it in `awaiting_release` with a reason naming the lost
+  funding, and auto-pay never retries). After a paired charge, or for bank payments, withdrawal
+  reverses nothing: the derived `funding_withdrawn` notice shows while the bill stands
+  released/paid, requires funding, is unfunded under its pinned policy, was not override-permitted,
+  and funding was taken away after the release (switching the requirement on later is not a
+  withdrawal). See `docs/purchase-orders.md` and `docs/cards.md`.
 - **Quantity matching is cumulative, exact, and policy-gated** (`payvy-domain/src/quantity.rs`).
   Bill lines carry quantity/unit/unit-price as printed (extraction details, invoice review,
   or `bill.create`); a bill line maps to a PO line by normalized description (+unit when

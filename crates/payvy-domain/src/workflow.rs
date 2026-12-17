@@ -357,6 +357,11 @@ pub struct Facts<'a> {
     /// A payment for this bill didn't go or came back, so even an automatic
     /// pay step waits for a person to release it.
     pub release_by_person: bool,
+    /// This bill was released to a per-bill card on file, then PO customer
+    /// funding dropped below its pinned policy before the vendor charged, so
+    /// the card room was withdrawn. Even an automatic pay step — and a manual
+    /// pay step — waits for a person with this reason naming the lost funding.
+    pub card_funding_withdrawn: Option<String>,
     /// The bill is payable only because a person permitted a PO exception
     /// (an override). Even an automatic pay step then waits for a person —
     /// someone other than the overrider must release it — so the bill is
@@ -777,6 +782,16 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                         Release::Auto if facts.credited.is_some() => Status::AwaitingRelease {
                             by: by.clone(), reason: facts.credited.clone(),
                         },
+                        Release::Auto if facts.disputed.is_some() => Status::AwaitingRelease {
+                            by: by.clone(),
+                            reason: facts.disputed.clone(),
+                        },
+                        Release::Auto if facts.card_funding_withdrawn.is_some() => {
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: facts.card_funding_withdrawn.clone(),
+                            }
+                        }
                         Release::Auto if facts.release_by_person => Status::AwaitingRelease {
                             by: by.clone(),
                             reason: None,
@@ -800,12 +815,6 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 reason: facts.card_conflict.clone(),
                             }
                         }
-                        Release::Auto if facts.disputed.is_some() => {
-                            Status::AwaitingRelease {
-                                by: by.clone(),
-                                reason: facts.disputed.clone(),
-                            }
-                        }
                         Release::Auto if facts.auto_pay_bank.is_some() => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
@@ -821,7 +830,7 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                         Release::Auto => Status::ReadyToPay,
                         Release::Manual => Status::AwaitingRelease {
                             by: by.clone(),
-                            reason: None,
+                            reason: facts.card_funding_withdrawn.clone(),
                         },
                     });
                     steps.push(progress(StepState::Active));
@@ -873,6 +882,7 @@ mod tests {
             signals,
             released_at: None,
             release_by_person: false,
+            card_funding_withdrawn: None,
             payable_by_override: false,
             declared_paid_outside: None,
             card_conflict: None,
@@ -955,6 +965,37 @@ mod tests {
             Status::AwaitingRelease {
                 by: vec![],
                 reason: None
+            }
+        );
+        // After a per-bill card release had its room withdrawn because PO
+        // funding was lost, both auto and manual pay steps wait for a person
+        // with the lost-funding reason.
+        let lost = Facts {
+            release_by_person: true,
+            card_funding_withdrawn: Some(
+                "Card room withdrawn: customer funding on PO PO-1 was withdrawn (card declined)"
+                    .into(),
+            ),
+            ..facts(10_000, &[], &signals, 8)
+        };
+        assert_eq!(
+            evaluate(&quarry(), &lost).status,
+            Status::AwaitingRelease {
+                by: vec![],
+                reason: Some(
+                    "Card room withdrawn: customer funding on PO PO-1 was withdrawn (card declined)"
+                        .into()
+                )
+            }
+        );
+        assert_eq!(
+            evaluate(&Workflow::builtin_default(), &lost).status,
+            Status::AwaitingRelease {
+                by: vec![],
+                reason: Some(
+                    "Card room withdrawn: customer funding on PO PO-1 was withdrawn (card declined)"
+                        .into()
+                )
             }
         );
         // The vendor's payee is only at a bank auto-pay may not use: a
@@ -1172,6 +1213,7 @@ mod tests {
                 signals: &[],
                 released_at: None,
                 release_by_person: false,
+                card_funding_withdrawn: None,
                 payable_by_override: false,
                 declared_paid_outside: None,
                 card_conflict: None,
