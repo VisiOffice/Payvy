@@ -19,7 +19,7 @@ Each bank connection is one provider (`commands/provider.rs`): `Provider` is bui
 | Pay | `bill.release`, `bill.release_together`, `bill.auto_pay` | ✓ | ✓ | | | |
 | Payment status | `payment.refresh`, `payment.recheck`, the payment checker | ✓ | ✓ | | | |
 | Webhooks | registered on `bank.connect` | ✓ | | | | |
-| Cards | `vendor.link_card`, `vendor.issue_card`, `card.*` | ✓ | | | | |
+| Cards | `vendor.link_card`, `vendor.issue_card`, `card.*` | ✓ | ✓ | | | |
 | Replace token | `bank.replace_token` | ✓ | ✓ | | | |
 | Export files | `nacha.*` | | | | | ✓ |
 
@@ -578,7 +578,10 @@ Payvy never holds the money; it creates a transfer through Airwallex's API and w
 1. In Airwallex: Settings → Developer → API keys → create a restricted key with
    **Balances: Read**, **Financial Transactions: Read**, **Beneficiaries: Read** and
    **Transfers: Write**. **Beneficiaries: Write** is optional: it lets a person enter a vendor's
-   bank details in Payvy (below). If
+   bank details in Payvy (below). For cards on file (Issuing), also enable
+   **Issuing → Cardholders: Read / Write**, **Cards: Read / Write**, and
+   **Authorizations & Transactions: Read** (**PAN Tokens** and **Digital Wallet Tokens** are not
+   needed). If
    you give the key an IP allowlist, add the address Settings → Bank shows (`PAYVY_OUTBOUND_IP`).
 2. A person connects it (`bank.connect` is person-only):
    `bank.connect { "provider": "airwallex", "client_id": "…", "api_key": "…",
@@ -726,7 +729,8 @@ approval rules.
 A scoped API key can't register its own webhook, so a person sets one up in Airwallex:
 Settings → Bank shows this connection's address, `/webhooks/airwallex/{connection}`, with a
 Copy button. In Airwallex (Developer → Webhooks) the person adds that address, chooses the
-events `payout.transfer.*`, and pastes the endpoint secret it shows into the field beside it
+events `payout.transfer.*` (and `issuing.card_transaction.*` if using Airwallex cards on file),
+and pastes the endpoint secret it shows into the field beside it
 (`bank.airwallex_webhook_secret`, person-only). The secret is sealed like the API key and
 never appears in a result, event, error or log; `bank.get` shows only whether one is set and
 when the last verified event arrived (`airwallex.webhook_status`), so a broken setup can be
@@ -742,10 +746,12 @@ and out-of-order deliveries are harmless.
 Like Mercury's, a webhook is only a nudge: for a `payout.transfer.*` event Payvy runs the
 same `payment.refresh` the checker runs, as the agent `bank`, for the payment whose
 `transaction_id` (or `request_id`) matches — it asks Airwallex where the transfer stands and
-never takes a state from the event body. An event for a transfer Payvy doesn't know is
-accepted and ignored. Polling stays and remains correct without webhooks: the payment checker
-still asks every minute, and webhooks for connections made through Airwallex's sign-in come
-with that work, not this.
+never takes a state from the event body. For an `issuing.card_transaction.*` event Payvy runs
+`card.sync` for that card as agent `bank`, asking Airwallex's `card_transactions` endpoint
+directly and never taking amounts from the event body. An event for a transfer or card Payvy
+doesn't know is accepted and ignored. Polling stays and remains correct without webhooks: the
+payment checker still asks every minute (and syncs cards every five minutes), and webhooks for
+connections made through Airwallex's sign-in come with that work, not this.
 
 Not yet: paying several currencies, beneficiaries outside the US, and FedNow's per-state restrictions.
 
@@ -766,4 +772,4 @@ A disputed bill pays its payable amount (the invoiced amount less what a dispute
 
 ## Automatic funding of a card on file
 
-When a bill resolves to a Mercury card with per-bill funding, an automatic pay step can authorize the vendor’s card charge. The workflow must put the bill at `ready_to_pay`. The same auto-pay limit, outside-payment, customer-funding and dispute checks apply under the payment lock. A bill payable by override, a revised bill or an ambiguous card waits for a person. A refused automatic instruction sends the bill back for a person to release. A lost response is checked against the bank before another decision. Hosted companies need the payments entitlement to fund a bill. Lowering the limit after an invoice charge or cancellation continues after a lapse. [Card limits and reconciliation](cards.md)
+When a bill resolves to a Mercury or Airwallex card with per-bill funding, an automatic pay step can authorize the vendor’s card charge. The workflow must put the bill at `ready_to_pay`. The same auto-pay limit, outside-payment, customer-funding and dispute checks apply under the payment lock. A bill payable by override, a revised bill or an ambiguous card waits for a person. A refused automatic instruction sends the bill back for a person to release. A lost response is checked against the bank before another decision. Hosted companies need the payments entitlement to fund a bill. Lowering the limit after an invoice charge or cancellation continues after a lapse. [Card limits and reconciliation](cards.md)

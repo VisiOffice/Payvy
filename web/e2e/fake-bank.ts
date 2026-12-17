@@ -71,6 +71,50 @@ export function startFakeBank(port: number): Promise<http.Server> {
   const transfers: Record<string, unknown>[] = [];
   let approved = false;
 
+  // Fake Airwallex Issuing state (sandbox only).
+  const awxCardholders: Record<string, unknown>[] = [
+    { cardholder_id: 'chld-awx-ready', type: 'DELEGATE', status: 'READY', email: 'cards@timberline.test' },
+  ];
+  const awxCards = new Map<string, Record<string, unknown>>([
+    ['awx-card-bins', {
+      card_id: 'awx-card-bins',
+      card_number: '************6142',
+      card_status: 'ACTIVE',
+      cardholder_id: 'chld-awx-ready',
+      form_factor: 'VIRTUAL',
+      is_personalized: false,
+      nick_name: 'Ridgeway Bins',
+      name_on_card: 'Timberline Operations',
+      program: { purpose: 'COMMERCIAL', type: 'DEBIT' },
+      authorization_controls: {
+        allowed_transaction_count: 'MULTIPLE',
+        transaction_limits: { currency: 'USD', limits: [{ amount: 1000, interval: 'ALL_TIME' }] },
+      },
+    }],
+  ]);
+  const awxLimits = new Map<string, { amountCents: number; interval: string }>([
+    ['awx-card-bins', { amountCents: 100_000, interval: 'ALL_TIME' }],
+  ]);
+  const awxRequestIds = new Map<string, string>();
+  const awxTxns: Record<string, unknown>[] = [];
+  let awxIssuedCount = 0;
+
+  function awxNetSpendCents(cardId: string): number {
+    let debits = 0;
+    let credits = 0;
+    for (const t of awxTxns) {
+      if (t.card_id !== cardId) continue;
+      const ba = (t.billing_amounts ?? {}) as Record<string, number>;
+      if (t.fund_direction === 'DEBIT' && (t.status === 'AUTHORIZED' || t.status === 'CLEARED')) {
+        const amt = t.status === 'CLEARED' ? (ba.total_cleared ?? 0) : (ba.total_pending ?? ba.total_authorized ?? 0);
+        debits += Math.round(amt * 100);
+      } else if (t.fund_direction === 'CREDIT' && t.status === 'CLEARED') {
+        credits += Math.round((ba.total_cleared ?? 0) * 100);
+      }
+    }
+    return Math.max(0, debits - credits);
+  }
+
   const server = http.createServer(async (req, res) => {
     const path = new URL(req.url ?? '/', 'http://bank').pathname;
 
@@ -255,6 +299,155 @@ export function startFakeBank(port: number): Promise<http.Server> {
     if (path === '/rho/transactions') {
       return send(res, 200, { transactions: RHO_TRANSACTIONS, page: { next_page_token: null } });
     }
+
+    // ── Fake Airwallex Issuing API ──────────────────────────────────────────
+    if (path === '/airwallex/test/charge' && req.method === 'POST') {
+      const body = await json(req);
+      const cardId = String(body.cardId);
+      const cents = Math.round(Number(body.amount) * 100);
+      const status = String(body.status ?? 'CLEARED');
+      const direction = String(body.direction ?? 'DEBIT');
+      const at = String(body.at ?? new Date().toISOString());
+      const lifecycleId = String(body.lifecycleId ?? body.id);
+      const limit = awxLimits.get(cardId);
+      if (direction === 'DEBIT' && (status === 'AUTHORIZED' || status === 'CLEARED') && limit) {
+        const existingIdx = awxTxns.findIndex(t => t.lifecycle_id === lifecycleId && t.fund_direction === 'DEBIT');
+        if (existingIdx < 0) {
+          const remaining = Math.max(0, limit.amountCents - awxNetSpendCents(cardId));
+          if (cents > remaining) return send(res, 422, { declined: true });
+        } else {
+          awxTxns.splice(existingIdx, 1);
+        }
+      }
+      const dollars = cents / 100;
+      const ba = status === 'CLEARED'
+        ? { total_authorized: dollars, total_cleared: dollars }
+        : status === 'REVERSED'
+          ? { total_authorized: dollars, total_reversed: dollars }
+          : { total_authorized: dollars, total_pending: dollars };
+      awxTxns.push({
+        id: String(body.id),
+        lifecycle_id: lifecycleId,
+        card_id: cardId,
+        status,
+        fund_direction: direction,
+        billing_currency: 'USD',
+        billing_amounts: ba,
+        merchant: { name: 'RIDGEWAY VENDOR', category_code: '4214' },
+        created_at: at,
+        updated_at: at,
+      });
+      return send(res, 200, {});
+    }
+    if (path === '/airwallex/authentication/login' && req.method === 'POST') {
+      if (req.headers['x-api-key'] === 'bad') {
+        return send(res, 401, { code: 'unauthorized', message: 'bad key' });
+      }
+      return send(res, 201, { token: 'fake-awx-token', expires_at: '2099-01-01T00:00:00+0000' });
+    }
+    if (path.startsWith('/airwallex/')) {
+      if (req.headers.authorization !== 'Bearer fake-awx-token') {
+        return send(res, 401, { code: 'unauthorized', message: 'bad token' });
+      }
+      if (path === '/airwallex/balances/current') {
+        return send(res, 200, [{ currency: 'USD', available_amount: 50_000, pending_amount: 0, reserved_amount: 0 }]);
+      }
+      if (path === '/airwallex/financial_transactions') {
+        return send(res, 200, { items: [], has_more: false });
+      }
+      if (path === '/airwallex/beneficiaries') {
+        return send(res, 200, { items: [], has_more: false });
+      }
+      if (path === '/airwallex/issuing/cardholders' && req.method === 'GET') {
+        return send(res, 200, { items: awxCardholders, has_more: false });
+      }
+      if (path === '/airwallex/issuing/cardholders/create' && req.method === 'POST') {
+        const body = await json(req);
+        const holder = {
+          cardholder_id: `chld-awx-${awxCardholders.length + 1}`,
+          type: 'DELEGATE',
+          status: 'READY',
+          email: body.email,
+        };
+        awxCardholders.push(holder);
+        return send(res, 201, holder);
+      }
+      if (path.startsWith('/airwallex/issuing/cardholders/') && req.method === 'GET') {
+        const id = path.slice('/airwallex/issuing/cardholders/'.length);
+        const found = awxCardholders.find(h => h.cardholder_id === id);
+        return send(res, found ? 200 : 404, found ?? { code: 'not_found' });
+      }
+      if (path === '/airwallex/issuing/cards' && req.method === 'GET') {
+        return send(res, 200, { items: [...awxCards.values()], has_more: false });
+      }
+      if (path === '/airwallex/issuing/cards/create' && req.method === 'POST') {
+        const body = await json(req);
+        const reqId = String(body.request_id ?? '');
+        const existingId = awxRequestIds.get(reqId);
+        if (existingId && awxCards.has(existingId)) {
+          return send(res, 202, awxCards.get(existingId));
+        }
+        awxIssuedCount++;
+        const id = `awx-issued-${awxIssuedCount}`;
+        const last4 = String(8500 + awxIssuedCount);
+        const card: Record<string, unknown> = {
+          card_id: id,
+          card_number: `************${last4}`,
+          card_status: 'ACTIVE',
+          cardholder_id: body.cardholder_id,
+          created_by: body.created_by,
+          form_factor: 'VIRTUAL',
+          is_personalized: false,
+          nick_name: body.nick_name,
+          name_on_card: 'Timberline Operations',
+          program: { purpose: 'COMMERCIAL', type: 'DEBIT' },
+          authorization_controls: body.authorization_controls,
+          metadata: body.metadata,
+          request_id: reqId,
+        };
+        awxCards.set(id, card);
+        awxLimits.set(id, { amountCents: 0, interval: 'ALL_TIME' });
+        if (reqId) awxRequestIds.set(reqId, id);
+        return send(res, 202, card);
+      }
+      if (path.startsWith('/airwallex/issuing/cards/') && path.endsWith('/limits') && req.method === 'GET') {
+        const id = path.slice('/airwallex/issuing/cards/'.length, -'/limits'.length);
+        const lim = awxLimits.get(id);
+        if (!lim) return send(res, 404, { code: 'not_found' });
+        const rem = Math.max(0, lim.amountCents - awxNetSpendCents(id));
+        return send(res, 200, {
+          currency: 'USD',
+          limits: [{ amount: lim.amountCents / 100, interval: lim.interval, remaining: rem / 100 }],
+        });
+      }
+      if (path.startsWith('/airwallex/issuing/cards/') && path.endsWith('/update') && req.method === 'POST') {
+        const id = path.slice('/airwallex/issuing/cards/'.length, -'/update'.length);
+        const card = awxCards.get(id);
+        if (!card) return send(res, 404, { code: 'not_found' });
+        const body = await json(req);
+        const controls = body.authorization_controls as { transaction_limits?: { limits?: { amount: number; interval: string }[] } };
+        const lim = controls?.transaction_limits?.limits?.[0];
+        if (!lim || lim.amount < 0) return send(res, 400, { code: 'invalid_argument' });
+        card.authorization_controls = controls;
+        awxLimits.set(id, { amountCents: Math.round(lim.amount * 100), interval: lim.interval });
+        return send(res, 200, card);
+      }
+      if (path.startsWith('/airwallex/issuing/cards/') && req.method === 'GET') {
+        const id = path.slice('/airwallex/issuing/cards/'.length);
+        const card = awxCards.get(id);
+        return send(res, card ? 200 : 404, card ?? { code: 'not_found' });
+      }
+      if (path === '/airwallex/issuing/card_transactions' && req.method === 'GET') {
+        const params = new URL(req.url ?? '/', 'http://bank').searchParams;
+        const cardId = params.get('card_id');
+        const from = params.get('from_created_at');
+        const items = awxTxns.filter(t =>
+          (!cardId || t.card_id === cardId) && (!from || String(t.created_at) >= from),
+        );
+        return send(res, 200, { items, page_after: null });
+      }
+    }
+
     send(res, 404, { title: 'Not found' });
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));

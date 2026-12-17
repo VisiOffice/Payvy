@@ -12,23 +12,39 @@ person the rest. Commands are `bank.cards`, `vendor.link_card`,
 `payvy_domain::cards::plain_matches`, `payvy_domain::cards::plain_set_matches`,
 and `payvy_domain::cards::plain_receipt_charge`.
 
-Mercury is the first bank. Its API lists the company's cards and reports each
-card charge with the card's id ([cards](https://docs.mercury.com/reference/listcards),
-[transactions](https://docs.mercury.com/reference/listtransactions), checked
-2026-11-24).
+Mercury and Airwallex Issuing are supported (`payvy-pay`'s `CardClient`,
+`commands/cards.rs`). Each card stays tied to the bank connection that issued or
+linked it (`live_paying_connection_by_id`), so a company with both Mercury and
+Airwallex connected can hold cards on either bank at the same time.
+
+- **Mercury:** lists the company's cards and reports each card charge with the
+  card's id ([cards](https://docs.mercury.com/reference/listcards),
+  [transactions](https://docs.mercury.com/reference/listtransactions), checked
+  2026-11-24).
+- **Airwallex Issuing:** issues non-personalized virtual commercial cards under
+  a `READY` `DELEGATE` cardholder (`POST /api/v1/issuing/cardholders/create`,
+  `POST /api/v1/issuing/cards/create`), updates `authorization_controls`
+  (`POST /api/v1/issuing/cards/{id}/update`), reads live limit balances
+  (`GET /api/v1/issuing/cards/{id}/limits`), and reads charges from
+  `GET /api/v1/issuing/card_transactions` (checked 2026-12-17).
 
 ## Setup
 
-1. The connected Mercury token must be allowed to **read cards** (and, as
-   always, transactions). Mercury can't add a permission to an existing
-   token: make a new one with it and reconnect. Without it, `bank.cards`
-   says so.
-2. On the vendor's page, **Card on file → Link a card…**: choose the card the
-   vendor keeps and, optionally, the day its charges count from (default:
-   30 days back; earlier charges are history Payvy leaves alone). Only a
-   person links, changes or removes a card (`vendor.link_card`,
-   `vendor.unlink_card`), and each change is an event naming the card it
-   replaced.
+1. Give the connected bank key permission to read (and, to issue or fund cards,
+   write) cards:
+   - **Mercury:** the token must be allowed to **read cards** (and, as always,
+     transactions). Mercury can't add a permission to an existing token: make a
+     new one with it and reconnect. Without it, `bank.cards` says so.
+   - **Airwallex:** the API key needs **Issuing → Cardholders: Read / Write**,
+     **Cards: Read / Write**, and **Authorizations & Transactions: Read**.
+     **PAN Tokens** and **Digital Wallet Tokens** are not needed.
+2. On the vendor's page, **Card on file → Link a card…** (or **Issue a virtual
+   card…**): choose the bank when more than one card-capable bank is connected,
+   choose the card the vendor keeps and, optionally, the day its charges count
+   from (default: 30 days back; earlier charges are history Payvy leaves alone).
+   Only a person links, issues, changes or removes a card (`vendor.link_card`,
+   `vendor.issue_card`, `vendor.unlink_card`), and each change is an event
+   naming the card it replaced.
 
 The Payment tab shows up to five cards, each with its scope and funding mode.
 Choose **Change** in the Funding column to review how a card’s limit works.
@@ -39,16 +55,18 @@ changing scope or removing a card.
 
 When linking a card for a vendor with live sites or multiple active PO addresses, choose its scope explicitly. The general card takes every bill no other card claims. If the dialog cannot load the cards, sites or purchase orders, choose **Retry** to reload the choices.
 
-Payvy keeps Mercury's card id and the last four digits, never a card number;
-Mercury's API doesn't return one. A card is on file with one vendor at a
+Payvy keeps only the bank's card id and the last four digits, never a card
+number, CVV, or PAN token: Mercury's API doesn't return one, and Payvy never
+calls Airwallex's `GET /api/v1/issuing/cards/{id}/details` endpoint (enforced
+by a source guard test in `crates/payvy-pay/tests/airwallex_cards.rs`). A card is on file with one vendor at a
 time: a card shared by several vendors can't say which vendor a charge paid.
 A card stays tied to the bank connection that issued or linked it (#242):
 it counts while that connection is live, whichever bank is the default, and
 the card checker reads each card-holding connection's charges against its
 own cards. A card under a connection that has been disconnected, or replaced
 by connecting the same account again, doesn't count; other banks' cards are
-untouched. Issuing or linking uses the default bank when it holds cards, else
-the first that does.
+untouched. Issuing or linking uses the chosen `connection_id`, else the default
+bank when it holds cards, else the oldest that does.
 
 ## Several cards, scoped to purchase orders
 
@@ -160,18 +178,29 @@ charge paid.
 ## When it runs
 
 The payment worker runs `card.sync` every five minutes, as the agent `bank`,
-for companies with a card on file. Anyone may run it to check now. Each run
-asks Mercury for the cards' transactions since the earliest "charges from"
-day, records new and changed charges (`card.charge_pending`,
-`card.charge_posted`, `card.charge_reversed`), pairs the plain ones
-(`card.charge_matched`, rule `amount` or `set`), files plain receipts on their
-charges, and marks cleared bills paid (`bill.paid`, `via: card`). A charge is recorded once per bank transaction,
-so running it again changes nothing.
+for companies with a card on file. Anyone may run it to check now (passing
+`vendor_card_id` to sync a single card). Each run asks each card's own bank
+connection for transactions since the sync window (earliest "charges from" day
+for Mercury; cursor-paged `card_transactions` since the last sync with a
+lookback for Airwallex, reaching back to any earliest pending charge), records
+new and changed charges (`card.charge_pending`, `card.charge_posted`,
+`card.charge_reversed`), pairs the plain ones (`card.charge_matched`, rule
+`amount` or `set`), files plain receipts on their charges, and marks cleared
+bills paid (`bill.paid`, `via: card`). A charge is recorded once per bank
+transaction (for Airwallex, one debit charge per `lifecycle_id` and each
+`CREDIT` refund recorded separately), so running it again changes nothing.
+
+For Airwallex connections with a webhook secret configured,
+`issuing.card_transaction.*` events on `/webhooks/airwallex/{connection}` act
+as a nudge: after verifying the signature, 5-minute timestamp window, and
+stored event id, Payvy runs `card.sync` for that card as agent `bank`, never
+reading amounts or statuses from the webhook payload.
 
 ## Not yet
 
 - Cards at Ramp, Brex or Rho.
-- Mercury webhooks nudging `card.sync` (today it polls).
+- Mercury webhooks nudging `card.sync` (today Mercury polls; Airwallex
+  `issuing.card_transaction.*` webhooks nudge `card.sync`).
 
 A charge pairs on the payable amount: a charge for the full invoiced amount on a disputed bill is not paired automatically and waits for a person. See `docs/disputes.md`.
 
@@ -249,4 +278,83 @@ When a card has waiting releases, Payvy sets its bank limit to **waiting payable
 
 A correct charge can decline while an earlier stray charge uses part of the release. The bill continues to show when it was funded. After 14 days it appears in **Waiting on you**. An admin can change the number of days in **Settings → Auto-pay limit**.
 
-Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 365-day boundaries (a charge leaving the window changes the target). It also repairs a bank limit that someone changed and records the observed and expected amounts in a `card.limit_drift` event; a limit left on a daily interval with the expected amount is the planned move to yearly, so it records `card.limit_converted` instead and is not shown as a bank limit that differed. Bank-side authorization uses the limit Mercury has received. What remains true while Payvy is offline: Mercury enforces the last limit it received, so a delayed limit update leaves the previous limit active, and a charge Payvy has never seen (a late feed) is not in its target. A paid amount stays counted for a year at Mercury, and an offset leaving the window is lowered by Payvy's boundary sync; if that sync is late, that amount can become chargeable.
+Payvy records the intended absolute limit before sending an update. An unclear response stays pending until a fresh bank read settles it. The worker syncs charges periodically and wakes for observed 365-day boundaries on Mercury cards (a charge leaving the window changes the target). It also repairs a bank limit that someone changed and records the observed and expected amounts in a `card.limit_drift` event; a Mercury limit left on a daily interval with the expected amount is the planned move to yearly, so it records `card.limit_converted` instead and is not shown as a bank limit that differed. Bank-side authorization uses the limit the bank has received. What remains true while Payvy is offline: the bank enforces the last limit it received, so a delayed limit update leaves the previous limit active, and a charge Payvy has never seen (a late feed) is not in its target. A paid amount stays counted for a year at Mercury, and an offset leaving the window is lowered by Payvy's boundary sync; if that sync is late, that amount can become chargeable.
+
+## Airwallex Issuing controls for funded cards
+
+What we confirmed against Airwallex's Issuing API reference (checked 2026-12-17):
+
+- **Cardholders (`DELEGATE`):** `POST /api/v1/issuing/cardholders/create` with
+  `type: "DELEGATE"` issues non-personalized virtual cards in the business's
+  name (no named individual). A cardholder can issue cards once its `status` is
+  `READY`. Payvy's person-only `bank.create_cardholder` creates a `DELEGATE`
+  cardholder (storing only its `delegate_cardholder_id` on
+  `airwallex_connections`), or a person selects an existing `READY` `DELEGATE`
+  cardholder from `bank.card_holders`. Agents never create cardholders.
+- **Issuing (`vendor.issue_card`):** `POST /api/v1/issuing/cards/create`
+  (`form_factor: "VIRTUAL"`, `is_personalized: false`,
+  `program: { purpose: "COMMERCIAL" }`,
+  `authorization_controls: { allowed_transaction_count: "MULTIPLE", transaction_limits: { currency: "USD", limits: [{ amount: 0, interval: "ALL_TIME" }] } }`).
+  `request_id` is idempotent: Payvy commits an `unknown` issuance attempt and
+  consumes the confirmation token before the POST, sends the attempt UUID as
+  `request_id`, and on recovery looks up the existing card (by `request_id` or
+  the person's selection) and adopts it without posting create again.
+  Virtual cards are active once created; give the vendor its card details from
+  Airwallex. Payvy never calls `GET /api/v1/issuing/cards/{id}/details`.
+- **Reading cards & limits:** `GET /api/v1/issuing/cards` does not include
+  `authorization_controls`, so Payvy calls `GET /api/v1/issuing/cards/{id}`
+  when inspecting or funding a card and `GET /api/v1/issuing/cards/{id}/limits`
+  to read each limit's configured `amount` and live `remaining` room. Updates
+  go to `POST /api/v1/issuing/cards/{id}/update` (omitted fields stay
+  unchanged).
+- **Confirmed `ALL_TIME` limit behavior:** An `ALL_TIME` limit tracks
+  cumulative lifetime net spend across the card's active life (it never rolls
+  off on a calendar or 365-day boundary). Pending authorizations (`AUTHORIZED`)
+  and settled purchases (`CLEARED`) decrease `remaining`; reversals
+  (`REVERSED`), expirations (`EXPIRED`), and merchant refunds (`CREDIT`)
+  restore `remaining` (Airwallex's card-limits docs confirm refunds restore the
+  limit balance).
+- **Transactions (`card_transactions`):** Payvy uses
+  `GET /api/v1/issuing/card_transactions` (cursor-paginated with `page` /
+  `page_after`, never the deprecated `/issuing/authorizations` or
+  `/issuing/transactions` endpoints). Each purchase lifecycle shares a
+  `lifecycle_id`: `AUTHORIZED` maps to pending, `CLEARED` to posted, and
+  `REVERSED` / `EXPIRED` to reversed (`DECLINED` and `VERIFIED` are ignored).
+  `CREDIT` transactions (refunds) are recorded under their own transaction key
+  so they never overwrite the debit they refunded.
+
+### Per-bill funding on an `ALL_TIME` limit
+
+Per-bill-funded Airwallex cards carry a single `ALL_TIME` limit in USD,
+computed by `payvy_domain::cards::airwallex_funding_target`:
+
+- With no waiting releases, the limit is set to the current lifetime net spend
+  that Airwallex counts (every non-reversed pending or posted debit minus
+  posted `CREDIT` refunds, floored at zero) — so `remaining` becomes **$0.00**
+  instead of failing or shrinking below lifetime spend.
+- With waiting releases, the target is **waiting payable amounts + lifetime
+  offset debits − posted refunds** (floored at zero), where offset debits are
+  paired charges, posted person-resolved charges, and posted prior-history
+  charges from before `per_bill_since`. Equivalently, once a card has started
+  following bills from $0 with no unresolved strays, the `ALL_TIME` limit
+  equals **everything ever released to the card (that paid or is waiting) −
+  posted refunds Airwallex already restored**:
+  - Releasing a bill raises the `ALL_TIME` limit by its payable amount.
+  - A vendor charging and clearing that released bill leaves the `ALL_TIME`
+    limit unchanged (it moves from waiting to paired offset) and brings
+    `remaining` down by the charge.
+  - A merchant refund restores Airwallex's `remaining`, so Payvy subtracts the
+    posted refund from the `ALL_TIME` limit — preventing the refund from
+    creating unapproved extra room (no double-counting).
+  - An unresolved stray charge (pending or posted) is not offset, so it eats
+    `remaining` dollar-for-dollar until a person pairs or dismisses it (and
+    dismissing restores room only once posted).
+  - A reversed or expired hold leaves the calculation cleanly and reopens any
+    bill it had paid.
+- **Re-reading `remaining` from `/limits`:** After every limit change (and
+  during reconciliation under the payment gate), Payvy calls
+  `GET /api/v1/issuing/cards/{id}/limits` and compares Airwallex's reported
+  `remaining` against `chargeable_cents`. If they differ, Payvy does **not**
+  guess or silently bump the limit: it records a `card.limit_mismatch` event
+  with both amounts and surfaces the mismatch for a person on the vendor's
+  card-on-file page.

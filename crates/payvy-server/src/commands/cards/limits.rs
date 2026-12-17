@@ -1,13 +1,13 @@
 //! A release authorizes an absolute limit. Commit the authorization and its unknown
 //! attempt before HTTP. Reacquire both payment locks and derive it again before writing.
-use super::{VendorCard, funded};
-use crate::commands::provider::Capability;
-use crate::commands::{CommandError, Cx, bank, bills, payments, purchase_orders};
+use super::{VendorCard, card_client, funded};
+use crate::commands::provider::{Capability, Provider};
+use crate::commands::{CommandError, Cx, bills, payments, purchase_orders};
 use crate::entitlements::Need;
-use payvy_domain::cards::{FundingTarget, funding_target};
+use payvy_domain::cards::{FundingTarget, airwallex_funding_target, funding_target};
 use payvy_pay::{
     BankError,
-    mercury_cards::{Interval, SpendLimit},
+    cards::{CardClient, CardLimit, CardRoom, LimitInterval},
 };
 use payvy_store::{self as store, cards::funding as db};
 use serde::Deserialize;
@@ -18,13 +18,14 @@ use uuid::Uuid;
 pub(crate) enum Change {
     #[default]
     Reconcile,
-    Sync(Result<SpendLimit, BankError>),
-    Convert(SpendLimit),
+    Sync(Result<CardRoom, BankError>),
+    Convert(CardRoom),
     Release {
         bill_id: Uuid,
         automatic: bool,
     },
 }
+
 /// Why a per-bill card with no recorded start cannot have its limit
 /// changed. Shared so `flush` can tell this one-card failure from a
 /// failure that must stop the whole command, and so the reason shown
@@ -35,28 +36,62 @@ pub(crate) async fn target(cx: &mut Cx<'_>, card: Uuid) -> Result<FundingTarget,
     Ok(target_with_count(cx, card).await?.0)
 }
 
+async fn provider_of_card(cx: &mut Cx<'_>, k: &VendorCard) -> Result<Provider, CommandError> {
+    let c = store::get_connection(&mut cx.tx, k.connection_id)
+        .await?
+        .ok_or_else(|| CommandError::Conflict("The card's bank connection was not found".into()))?;
+    Provider::of(&c)
+}
+
+fn expected_limit(provider: Provider, cents: i64) -> Result<CardLimit, CommandError> {
+    let interval = match provider {
+        Provider::Mercury => LimitInterval::Yearly,
+        Provider::Airwallex => LimitInterval::AllTime,
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(Capability::Cards));
+        }
+    };
+    Ok(CardLimit {
+        amount_cents: cents,
+        interval,
+    })
+}
+
 async fn target_with_count(
     cx: &mut Cx<'_>,
     card: Uuid,
-) -> Result<(FundingTarget, usize), CommandError> {
+) -> Result<(FundingTarget, usize, Provider), CommandError> {
     let amounts = db::waiting(&mut cx.tx, card).await?;
     let count = amounts.len();
+    let k = store::cards::vendor_card(&mut cx.tx, card)
+        .await?
+        .ok_or(CommandError::NotFound("vendor card"))?;
+    let provider = provider_of_card(cx, &k).await?;
     // A per-bill card should always carry when it started following
     // bills (migration 0087 backfilled the ones that predate the
     // column, and its CHECK keeps new per-bill cards from lacking
     // one). If it does not, Payvy cannot tell prior spend from a
     // stray since it followed bills, so it will not change this
     // card's limit rather than guessing a start.
-    let following_since = store::cards::vendor_card(&mut cx.tx, card)
-        .await?
-        .and_then(|k| k.per_bill_since)
+    let following_since = k
+        .per_bill_since
         .ok_or_else(|| CommandError::Conflict(MISSING_PER_BILL_SINCE.into()))?;
     let (charges, refunds) = db::charges(&mut cx.tx, card).await?;
-    let target = funding_target(amounts, charges, refunds, (cx.clock)(), following_since)
-        .ok_or_else(|| {
-            CommandError::Conflict("Card funding amounts exceed the supported range".into())
-        })?;
-    Ok((target, count))
+    let computed = match provider {
+        Provider::Mercury => {
+            funding_target(amounts, charges, refunds, (cx.clock)(), following_since)
+        }
+        Provider::Airwallex => {
+            airwallex_funding_target(amounts, charges, refunds, (cx.clock)(), following_since)
+        }
+        p @ (Provider::Rho | Provider::Ramp | Provider::Nacha) => {
+            return Err(p.unsupported(Capability::Cards));
+        }
+    };
+    let target = computed.ok_or_else(|| {
+        CommandError::Conflict("Card funding amounts exceed the supported range".into())
+    })?;
+    Ok((target, count, provider))
 }
 
 pub(crate) async fn release_checks(
@@ -142,13 +177,6 @@ async fn managed(cx: &mut Cx<'_>, id: Uuid) -> Result<VendorCard, CommandError> 
         .ok_or(CommandError::NotFound("active per-bill card"))
 }
 
-fn yearly(cents: i64) -> SpendLimit {
-    SpendLimit {
-        amount_cents: cents,
-        interval: Interval::Yearly,
-    }
-}
-
 /// Resolve an old attempt from a fresh observation. A release whose instruction
 /// failed goes back to a person. Reconciliation cannot retry that automatic release.
 async fn finish(cx: &mut Cx<'_>, a: &db::Attempt, applied: bool) -> Result<(), CommandError> {
@@ -186,14 +214,59 @@ async fn finish(cx: &mut Cx<'_>, a: &db::Attempt, applied: bool) -> Result<(), C
     Ok(())
 }
 
-/// The card's own connection, while it is live (#242).
-async fn client(cx: &mut Cx<'_>, k: &VendorCard) -> Result<payvy_pay::Mercury, CommandError> {
+/// The card's own live connection and provider client (#242).
+async fn client(cx: &mut Cx<'_>, k: &VendorCard) -> Result<(CardClient, Provider), CommandError> {
     let Some(c) = store::live_paying_connection_by_id(&mut cx.tx, k.connection_id).await? else {
         return Err(CommandError::Conflict(
-            "The card's Mercury connection changed".into(),
+            "The card's bank connection changed".into(),
         ));
     };
-    bank::mercury(cx, &c, Capability::Cards)
+    let provider = Provider::of(&c)?;
+    let client = card_client(cx, &c).await?;
+    Ok((client, provider))
+}
+
+/// Records a `card.limit_mismatch` event for a person when the bank's reported
+/// remaining room (`/limits`) differs from Payvy's derived `chargeable_cents`,
+/// rather than guessing or silently rewriting the limit.
+async fn check_remaining_mismatch(
+    cx: &mut Cx<'_>,
+    card_id: Uuid,
+    limit_cents: i64,
+    expected_remaining_cents: i64,
+    observed_remaining_cents: i64,
+    always_emit: bool,
+) -> Result<(), CommandError> {
+    if observed_remaining_cents == expected_remaining_cents {
+        return Ok(());
+    }
+    if !always_emit
+        && let Some(prev) = store::list_events_filtered(
+            &mut cx.tx,
+            Some(card_id),
+            &["card.limit_mismatch".into()],
+            1,
+        )
+        .await?
+        .first()
+        && prev.payload["limit_cents"].as_i64() == Some(limit_cents)
+        && prev.payload["expected_remaining_cents"].as_i64() == Some(expected_remaining_cents)
+        && prev.payload["observed_remaining_cents"].as_i64() == Some(observed_remaining_cents)
+    {
+        return Ok(());
+    }
+    cx.emit(
+        "card.limit_mismatch",
+        card_id,
+        json!({
+            "vendor_card_id": card_id,
+            "limit_cents": limit_cents,
+            "expected_remaining_cents": expected_remaining_cents,
+            "observed_remaining_cents": observed_remaining_cents,
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Inspect the bank and reconcile earlier unknown results. An observed no-op
@@ -217,7 +290,7 @@ async fn prepare(
         Change::Reconcile | Change::Sync(_) => (None, "reconcile"),
     };
     let k = managed(cx, id).await?;
-    let bank = client(cx, &k).await?;
+    let (bank, provider) = client(cx, &k).await?;
     let converting = matches!(change, Change::Convert(_));
     let pending = db::pending(&mut cx.tx, id).await?;
     for a in &pending {
@@ -241,24 +314,44 @@ async fn prepare(
         // A pre-lock read can confirm a no-op. Never use it to settle an
         // uncertain POST or authorize a change that raced the feed.
         Change::Sync(Err(e)) => Err(e),
-        Change::Sync(Ok(limit))
+        Change::Sync(Ok(room))
             if pending.is_empty()
-                && last == Some(limit.amount_cents)
-                && limit == yearly(target(cx, id).await?.limit_cents)
+                && last == Some(room.limit.amount_cents)
+                && room.limit == expected_limit(provider, target(cx, id).await?.limit_cents)?
                 && db::latest_state(&mut cx.tx, id).await?.as_deref() == Some("applied") =>
         {
+            if let Some(observed_remaining) = room.remaining_cents {
+                let derived = target(cx, id).await?;
+                check_remaining_mismatch(
+                    cx,
+                    id,
+                    room.limit.amount_cents,
+                    derived.chargeable_cents,
+                    observed_remaining,
+                    false,
+                )
+                .await?;
+            }
             return Ok(None);
         }
         Change::Convert(before) => Ok(before),
-        _ => bank.get_card(&k.card_id).await.map(|c| c.limit),
+        _ => bank.read_room(&k.card_id).await,
     };
     let observed = match snapshot {
-        Ok(limit) => limit,
+        Ok(room) => room,
         Err(e) if bill_id.is_some() => {
             let id = bill_id.expect("release attempt");
             if purpose == "auto_release" {
                 store::unrelease_bill(&mut cx.tx, id).await?;
-                cx.emit("card.funding_failed",id,json!({"vendor_card_id":k.id,"reason":"Mercury could not confirm the current limit"})).await?;
+                cx.emit(
+                    "card.funding_failed",
+                    id,
+                    json!({
+                        "vendor_card_id": k.id,
+                        "reason": format!("{} could not confirm the current limit", provider.name()),
+                    }),
+                )
+                .await?;
                 return Ok(None);
             }
             return Err(e.into());
@@ -279,48 +372,70 @@ async fn prepare(
                         purpose: "reconcile".into(),
                         created_at: cx.now,
                     };
-                    db::record(&mut cx.tx, cx.org, &a, "yearly", &cx.actor.name).await?;
+                    let interval = expected_limit(provider, wanted)?.interval.as_str();
+                    db::record(&mut cx.tx, cx.org, &a, interval, &cx.actor.name).await?;
                 }
             }
             result["card_reconcile_pending"] = json!(true);
             return Ok(None);
         }
     };
-    if pending.is_empty() && last.is_some_and(|v| observed != yearly(v)) {
+    if pending.is_empty()
+        && last.is_some_and(|v| {
+            observed.limit != expected_limit(provider, v).unwrap_or(observed.limit)
+        })
+    {
         let expected_cents = target(cx, id).await?.limit_cents;
-        // Only the interval differs, at the expected amount, on a daily
-        // limit: that is the planned move to yearly, not drift.
-        if observed.interval == Interval::Daily && observed.amount_cents == expected_cents {
+        // Mercury-only: only the interval differs, at the expected amount, on
+        // a daily limit: that is the planned move to yearly, not drift.
+        if provider == Provider::Mercury
+            && observed.limit.interval == LimitInterval::Daily
+            && observed.limit.amount_cents == expected_cents
+        {
             cx.emit(
                 "card.limit_converted",
                 id,
-                json!({"observed":observed,"previous_target_cents":last,"target_cents":expected_cents,"from_interval":"daily","to_interval":"yearly"}),
+                json!({"observed":observed.limit,"previous_target_cents":last,"target_cents":expected_cents,"from_interval":"daily","to_interval":"yearly"}),
             )
             .await?;
         } else {
             cx.emit(
                 "card.limit_drift",
                 id,
-                json!({"observed":observed,"previous_target_cents":last,"target_cents":expected_cents}),
+                json!({"observed":observed.limit,"previous_target_cents":last,"target_cents":expected_cents}),
             )
             .await?;
         }
     }
     for a in pending {
-        finish(cx, &a, observed == yearly(a.new_target)).await?;
+        let ok = observed.limit == expected_limit(provider, a.new_target)?;
+        finish(cx, &a, ok).await?;
     }
-    let wanted = target(cx, id).await?.limit_cents;
+    let derived = target(cx, id).await?;
+    let wanted = derived.limit_cents;
+    let desired = expected_limit(provider, wanted)?;
     if bill_id.is_none()
         && !converting
         && last == Some(wanted)
-        && observed == yearly(wanted)
+        && observed.limit == desired
         && db::latest_state(&mut cx.tx, id).await?.as_deref() == Some("applied")
     {
+        if let Some(observed_remaining) = observed.remaining_cents {
+            check_remaining_mismatch(
+                cx,
+                id,
+                observed.limit.amount_cents,
+                derived.chargeable_cents,
+                observed_remaining,
+                false,
+            )
+            .await?;
+        }
         return Ok(None);
     }
     // An entitlement lapse never stops lowering. Reconciliation preserves
     // the bank's lower limit until the company can fund again.
-    if wanted > observed.amount_cents && cx.require(Need::Payments).await.is_err() {
+    if wanted > observed.limit.amount_cents && cx.require(Need::Payments).await.is_err() {
         if bill_id.is_some() {
             return Err(CommandError::NotEntitled(Need::Payments.refusal()));
         }
@@ -331,22 +446,32 @@ async fn prepare(
         vendor_card_id: id,
         bill_id,
         purpose: purpose.into(),
-        old_target: observed.amount_cents,
+        old_target: observed.limit.amount_cents,
         new_target: wanted,
         state: "unknown".into(),
         created_at: cx.now,
     };
-    let interval = serde_json::to_value(observed.interval).map_err(anyhow::Error::from)?;
     db::record(
         &mut cx.tx,
         cx.org,
         &a,
-        interval.as_str().unwrap_or("yearly"),
+        observed.limit.interval.as_str(),
         &cx.actor.name,
     )
     .await?;
-    if observed == yearly(wanted) {
+    if observed.limit == desired {
         finish(cx, &a, true).await?;
+        if let Some(observed_remaining) = observed.remaining_cents {
+            check_remaining_mismatch(
+                cx,
+                id,
+                observed.limit.amount_cents,
+                derived.chargeable_cents,
+                observed_remaining,
+                true,
+            )
+            .await?;
+        }
         Ok(None)
     } else {
         Ok(Some(a))
@@ -363,11 +488,12 @@ async fn apply(cx: &mut Cx<'_>, a: &db::Attempt) -> Result<(), CommandError> {
         return Ok(());
     }
     let k = managed(cx, a.vendor_card_id).await?;
-    let bank = client(cx, &k).await?;
-    let Ok(current) = bank.get_card(&k.card_id).await else {
+    let (bank, provider) = client(cx, &k).await?;
+    let Ok(current) = bank.read_room(&k.card_id).await else {
         return Ok(());
     };
-    if target(cx, k.id).await?.limit_cents != a.new_target {
+    let derived = target(cx, k.id).await?;
+    if derived.limit_cents != a.new_target {
         finish(cx, a, false).await?;
         return Ok(());
     }
@@ -381,9 +507,20 @@ async fn apply(cx: &mut Cx<'_>, a: &db::Attempt) -> Result<(), CommandError> {
         finish(cx, a, false).await?;
         return Ok(());
     }
-    let desired = yearly(a.new_target);
+    let desired = expected_limit(provider, a.new_target)?;
     if current.limit == desired {
         finish(cx, a, true).await?;
+        if let Some(observed_remaining) = current.remaining_cents {
+            check_remaining_mismatch(
+                cx,
+                k.id,
+                current.limit.amount_cents,
+                derived.chargeable_cents,
+                observed_remaining,
+                true,
+            )
+            .await?;
+        }
         return Ok(());
     }
     if desired.amount_cents > current.limit.amount_cents
@@ -393,7 +530,20 @@ async fn apply(cx: &mut Cx<'_>, a: &db::Attempt) -> Result<(), CommandError> {
         return Ok(());
     }
     match bank.set_card_limit(&k.card_id, desired).await {
-        Ok(_) => finish(cx, a, true).await?,
+        Ok(updated) => {
+            finish(cx, a, true).await?;
+            if let Some(observed_remaining) = updated.remaining_cents {
+                check_remaining_mismatch(
+                    cx,
+                    k.id,
+                    updated.limit.amount_cents,
+                    derived.chargeable_cents,
+                    observed_remaining,
+                    true,
+                )
+                .await?;
+            }
+        }
         Err(BankError::Unclear(_)) => (),
         Err(_) => finish(cx, a, false).await?,
     }
@@ -493,6 +643,7 @@ pub struct SetFunding {
     vendor_card_id: Uuid,
     funding: String,
 }
+
 async fn card_to_change(cx: &mut Cx<'_>, input: &SetFunding) -> Result<VendorCard, CommandError> {
     let k = store::cards::vendor_card(&mut cx.tx, input.vendor_card_id)
         .await?
@@ -520,8 +671,12 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
     };
     funded::lock(cx).await?;
     let k = card_to_change(cx, &input).await?;
-    let bank = client(cx, &k).await?;
+    let (bank, provider) = client(cx, &k).await?;
     let old = bank.get_card(&k.card_id).await?;
+    let old_room = CardRoom {
+        limit: old.limit,
+        remaining_cents: old.remaining_cents,
+    };
     let mut after = old.limit;
     let mut released_bill_count = None;
     let mut released_waiting_cents = None;
@@ -547,8 +702,8 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
                 db::released_to(&mut cx.tx, id, k.id).await?;
             }
         }
-        let (target, count) = target_with_count(cx, k.id).await?;
-        after = yearly(target.limit_cents);
+        let (target, count, _) = target_with_count(cx, k.id).await?;
+        after = expected_limit(provider, target.limit_cents)?;
         released_bill_count = Some(count);
         released_waiting_cents = Some(target.waiting_cents);
         chargeable_cents = Some(target.chargeable_cents);
@@ -556,7 +711,7 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
         if after.amount_cents > 0 {
             cx.require(Need::Payments).await?
         }
-        cx.card_updates.insert(k.id, Change::Convert(old.limit));
+        cx.card_updates.insert(k.id, Change::Convert(old_room));
     } else if !db::pending(&mut cx.tx, k.id).await?.is_empty() {
         return Err(CommandError::Conflict(
             "Reconcile the uncertain card limit before changing its funding mode".into(),
@@ -574,12 +729,16 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
     if input.funding == "per_bill" {
         card["per_bill_since"] = json!(cx.now);
     }
-    Ok(
-        json!({"card":card,"funding":input.funding,"before":old.limit,"after":after,
-              "released_bill_count":released_bill_count,
-              "released_waiting_cents":released_waiting_cents,
-              "chargeable_cents": chargeable_cents, "target": funding_target}),
-    )
+    Ok(json!({
+        "card": card,
+        "funding": input.funding,
+        "before": old.limit,
+        "after": after,
+        "released_bill_count": released_bill_count,
+        "released_waiting_cents": released_waiting_cents,
+        "chargeable_cents": chargeable_cents,
+        "target": funding_target,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -587,9 +746,11 @@ pub async fn set_funding(cx: &mut Cx<'_>, input: SetFunding) -> Result<Value, Co
 pub struct WaitDays {
     days: i32,
 }
+
 pub async fn wait_settings(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     Ok(json!({"days":db::wait_days(&mut cx.tx,cx.org).await?}))
 }
+
 pub async fn set_wait_days(cx: &mut Cx<'_>, input: WaitDays) -> Result<Value, CommandError> {
     if input.days < 1 {
         return Err(CommandError::Invalid(

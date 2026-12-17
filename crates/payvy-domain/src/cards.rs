@@ -29,6 +29,21 @@ impl ChargeStatus {
         }
     }
 
+    /// Airwallex Issuing `card_transactions` status.
+    ///
+    /// `DECLINED` and `VERIFIED` are not charges (`None`). `AUTHORIZED` is
+    /// pending, `CLEARED` is posted, and `REVERSED` / `EXPIRED` (or anything
+    /// unrecognized) are reversed so Payvy never assumes money moved.
+    pub fn from_airwallex(s: &str) -> Option<Self> {
+        match s {
+            "AUTHORIZED" => Some(ChargeStatus::Pending),
+            "CLEARED" => Some(ChargeStatus::Posted),
+            "DECLINED" | "VERIFIED" => None,
+            "REVERSED" | "EXPIRED" => Some(ChargeStatus::Reversed),
+            _ => Some(ChargeStatus::Reversed),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ChargeStatus::Pending => "pending",
@@ -379,6 +394,27 @@ mod tests {
         OpenBill {
             amount_cents: cents,
             invoice_date: d(on),
+        }
+    }
+
+    #[test]
+    fn airwallex_statuses_map_conservatively_and_skip_non_charges() {
+        assert_eq!(
+            ChargeStatus::from_airwallex("AUTHORIZED"),
+            Some(ChargeStatus::Pending)
+        );
+        assert_eq!(
+            ChargeStatus::from_airwallex("CLEARED"),
+            Some(ChargeStatus::Posted)
+        );
+        assert_eq!(ChargeStatus::from_airwallex("DECLINED"), None);
+        assert_eq!(ChargeStatus::from_airwallex("VERIFIED"), None);
+        for s in ["REVERSED", "EXPIRED", "UNKNOWN_FUTURE_STATUS"] {
+            assert_eq!(
+                ChargeStatus::from_airwallex(s),
+                Some(ChargeStatus::Reversed),
+                "{s}"
+            );
         }
     }
 
@@ -875,6 +911,92 @@ pub fn funding_target(
     })
 }
 
+/// Calculate the absolute `ALL_TIME` limit for an Airwallex card that follows
+/// released bills, and what the vendor can charge under it.
+///
+/// Airwallex's `ALL_TIME` limit caps cumulative lifetime net spend on the card:
+/// authorizations (`AUTHORIZED`) and cleared purchases (`CLEARED`) consume room,
+/// while reversals (`REVERSED`), expirations (`EXPIRED`) and cleared refunds
+/// (`CREDIT`) restore it. Charges never roll off a window.
+///
+/// ```text
+/// effective_offset = max(0, lifetime_offsets − posted_refunds)
+/// limit            = waiting + effective_offset
+/// net_spend        = max(0, counted_debits − posted_refunds)
+/// chargeable       = max(0, limit − net_spend)
+/// ```
+///
+/// Releasing a bill raises `limit`; a paired charge moves from `waiting` into
+/// `lifetime_offsets` without changing `limit`; a posted refund lowers `limit`
+/// so restored room is not double-counted; an unresolved stray charge since
+/// `following_since` is counted by Airwallex without being offset, eating room
+/// dollar for dollar until a person pairs or dismisses it (once posted).
+pub fn airwallex_funding_target(
+    waiting: impl IntoIterator<Item = Cents>,
+    charges: impl IntoIterator<Item = WindowCharge>,
+    refunds: impl IntoIterator<Item = WindowRefund>,
+    now: chrono::DateTime<chrono::Utc>,
+    following_since: chrono::DateTime<chrono::Utc>,
+) -> Option<FundingTarget> {
+    let waiting_cents = waiting.into_iter().try_fold(0_i64, |sum, cents| {
+        sum.checked_add(cents).filter(|_| cents >= 0)
+    })?;
+    let mut offset_cents: Cents = 0;
+    let mut counted_debits: Cents = 0;
+    for charge in charges {
+        if charge.cents < 0 {
+            return None;
+        }
+        if charge.status == ChargeStatus::Reversed || charge.authorized_at > now {
+            continue;
+        }
+        counted_debits = counted_debits.checked_add(charge.cents)?;
+        if charge.authorized_at < following_since {
+            // Prior spend on an existing card: offset once posted (or if
+            // paired to a release) so earlier history does not eat room.
+            if charge.status == ChargeStatus::Posted
+                || charge.resolution == ChargeResolution::PairedToRelease
+            {
+                offset_cents = offset_cents.checked_add(charge.cents)?;
+            }
+            continue;
+        }
+        match charge.resolution {
+            ChargeResolution::PairedToRelease => {
+                offset_cents = offset_cents.checked_add(charge.cents)?;
+            }
+            ChargeResolution::ResolvedByPerson => {
+                if charge.status == ChargeStatus::Posted {
+                    offset_cents = offset_cents.checked_add(charge.cents)?;
+                }
+            }
+            ChargeResolution::Unresolved => {}
+        }
+    }
+    let mut posted_refunds: Cents = 0;
+    for refund in refunds {
+        if refund.cents < 0 {
+            return None;
+        }
+        if refund.status != ChargeStatus::Posted || refund.authorized_at > now {
+            continue;
+        }
+        posted_refunds = posted_refunds.checked_add(refund.cents)?;
+    }
+    let effective_offset = offset_cents.saturating_sub(posted_refunds).max(0);
+    let limit_cents = waiting_cents.checked_add(effective_offset)?;
+    let net_spend = counted_debits.saturating_sub(posted_refunds).max(0);
+    let chargeable_cents = limit_cents.saturating_sub(net_spend).max(0);
+    Some(FundingTarget {
+        waiting_cents,
+        offset_window_cents: effective_offset,
+        expired_unresolved_cents: 0,
+        refund_window_cents: posted_refunds,
+        limit_cents,
+        chargeable_cents,
+    })
+}
+
 #[cfg(test)]
 mod funding_tests {
     use super::*;
@@ -1240,5 +1362,205 @@ mod funding_tests {
         // Room never goes below zero.
         let t = funding_target([2000], [prior_hold], [], now, since).unwrap();
         assert_eq!(t.chargeable_cents, 0);
+    }
+
+    #[test]
+    fn airwallex_release_raises_limit_and_charge_does_not_change_it() {
+        let now = at("2026-12-04T12:34:00Z");
+        let since = now - Duration::days(1);
+
+        // Fresh card: $0 limit, $0 chargeable.
+        let t = airwallex_funding_target([], [], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (0, 0));
+
+        // Release Bill 1 ($100): limit rises to $100, chargeable $100.
+        let t = airwallex_funding_target([10_000], [], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 10_000));
+
+        // Pending authorization for $100 lands before pairing: limit stays $100,
+        // chargeable drops to $0 because Airwallex holds the $100 immediately.
+        let pending = WindowCharge {
+            cents: 10_000,
+            resolution: ChargeResolution::Unresolved,
+            authorized_at: now,
+            status: ChargeStatus::Pending,
+        };
+        let t = airwallex_funding_target([10_000], [pending], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 0));
+
+        // Charge posts and pairs to Bill 1: Bill 1 leaves waiting and enters offset,
+        // so limit stays $100 (unchanged!) and chargeable stays $0.
+        let paired = WindowCharge {
+            resolution: ChargeResolution::PairedToRelease,
+            status: ChargeStatus::Posted,
+            ..pending
+        };
+        let t = airwallex_funding_target([], [paired], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 0));
+
+        // Release Bill 2 ($250): limit rises to $350, chargeable $250.
+        let t = airwallex_funding_target([25_000], [paired], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (35_000, 25_000));
+
+        // Even 500 days later (past any yearly window), ALL_TIME never rolls off.
+        let far_future = now + Duration::days(500);
+        let t = airwallex_funding_target([25_000], [paired], [], far_future, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (35_000, 25_000));
+    }
+
+    #[test]
+    fn airwallex_refund_restores_limit_without_double_counting() {
+        let now = at("2026-12-04T12:34:00Z");
+        let since = now - Duration::days(10);
+        let paired = WindowCharge {
+            cents: 10_000,
+            resolution: ChargeResolution::PairedToRelease,
+            authorized_at: now - Duration::days(2),
+            status: ChargeStatus::Posted,
+        };
+        let refund = |cents, status| WindowRefund {
+            cents,
+            authorized_at: now,
+            status,
+        };
+
+        // $100 paid, then $30 refunded: Airwallex restores $30 of net spend (now $70).
+        // Payvy lowers the ALL_TIME limit to $70 so the $30 is not double-counted as room.
+        let t = airwallex_funding_target(
+            [],
+            [paired],
+            [refund(3_000, ChargeStatus::Posted)],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!(
+            (t.limit_cents, t.chargeable_cents, t.refund_window_cents),
+            (7_000, 0, 3_000)
+        );
+
+        // With a $250 bill waiting alongside the $100 paid and $30 refunded:
+        // limit = $250 + ($100 - $30) = $320; Airwallex net spend = $70; room = $250.
+        let t = airwallex_funding_target(
+            [25_000],
+            [paired],
+            [refund(3_000, ChargeStatus::Posted)],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (32_000, 25_000));
+
+        // Full $100 refund with nothing waiting brings limit back to $0, room $0.
+        let t = airwallex_funding_target(
+            [],
+            [paired],
+            [refund(10_000, ChargeStatus::Posted)],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (0, 0));
+
+        // Refund larger than offsets floors offset and net spend at 0; waiting stays exact.
+        let t = airwallex_funding_target(
+            [10_000],
+            [paired],
+            [refund(15_000, ChargeStatus::Posted)],
+            now,
+            since,
+        )
+        .unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 10_000));
+
+        // Pending or reversed refund does not change limit.
+        for status in [ChargeStatus::Pending, ChargeStatus::Reversed] {
+            let t = airwallex_funding_target([], [paired], [refund(3_000, status)], now, since)
+                .unwrap();
+            assert_eq!((t.limit_cents, t.refund_window_cents), (10_000, 0));
+        }
+    }
+
+    #[test]
+    fn airwallex_unresolved_stray_eats_room_and_reversal_restores_it() {
+        let now = at("2026-12-04T12:34:00Z");
+        let since = now - Duration::days(10);
+        let stray = WindowCharge {
+            cents: 3_000,
+            resolution: ChargeResolution::Unresolved,
+            authorized_at: now - Duration::hours(1),
+            status: ChargeStatus::Pending,
+        };
+
+        // $100 released, $30 pending stray: limit $100, Airwallex counts $30, room $70.
+        let t = airwallex_funding_target([10_000], [stray], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 7_000));
+
+        // Reversed/expired stray stops counting: full $100 room is back.
+        let reversed = WindowCharge {
+            status: ChargeStatus::Reversed,
+            ..stray
+        };
+        let t = airwallex_funding_target([10_000], [reversed], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 10_000));
+
+        // Dismissed while still pending: not offset yet, room stays $70.
+        let dismissed_pending = WindowCharge {
+            resolution: ChargeResolution::ResolvedByPerson,
+            status: ChargeStatus::Pending,
+            ..stray
+        };
+        let t = airwallex_funding_target([10_000], [dismissed_pending], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 7_000));
+
+        // Once the dismissed stray posts, it joins the offset: limit $130, room $100.
+        let dismissed_posted = WindowCharge {
+            status: ChargeStatus::Posted,
+            ..dismissed_pending
+        };
+        let t = airwallex_funding_target([10_000], [dismissed_posted], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (13_000, 10_000));
+
+        // Prior posted spend on an existing card is offset regardless of age.
+        let prior_old = WindowCharge {
+            cents: 50_000,
+            resolution: ChargeResolution::Unresolved,
+            authorized_at: since - Duration::days(500),
+            status: ChargeStatus::Posted,
+        };
+        let t = airwallex_funding_target([10_000], [prior_old], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (60_000, 10_000));
+
+        // Prior pending hold is not offset until posted.
+        let prior_pending = WindowCharge {
+            status: ChargeStatus::Pending,
+            ..prior_old
+        };
+        let t = airwallex_funding_target([10_000], [prior_pending], [], now, since).unwrap();
+        assert_eq!((t.limit_cents, t.chargeable_cents), (10_000, 0));
+
+        // Negative amounts or overflow return None.
+        assert!(airwallex_funding_target([-1], [], [], now, since).is_none());
+        assert!(
+            airwallex_funding_target([100], [WindowCharge { cents: -1, ..stray }], [], now, since)
+                .is_none()
+        );
+        assert!(
+            airwallex_funding_target(
+                [100],
+                [],
+                [WindowRefund {
+                    cents: -1,
+                    authorized_at: now,
+                    status: ChargeStatus::Posted,
+                }],
+                now,
+                since,
+            )
+            .is_none()
+        );
+        assert!(
+            airwallex_funding_target([Cents::MAX], [dismissed_posted], [], now, since).is_none()
+        );
     }
 }

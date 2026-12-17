@@ -43,6 +43,7 @@ export interface State {
   /** An agent key (claude-ap) for setting up data the way an agent would. */
   agentKey: string;
   mercuryUrl: string;
+  airwallexUrl: string;
   /** The fake OIDC provider + DNS TXT stub URL for `sso.spec.ts`. */
   oidcUrl: string;
   /** Dedicated second company used by `sso.spec.ts` so requiring SSO never

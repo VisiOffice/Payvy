@@ -26,6 +26,9 @@ pub use beneficiaries::{
     BeneficiaryError, BeneficiaryForm, BeneficiarySchemaQuery, EntityType, FIXED_PATHS, FieldError,
     FormField, FormOption, NewBeneficiary,
 };
+#[path = "airwallex_cards.rs"]
+mod cards;
+pub use cards::AirwallexCardholder;
 
 pub const AIRWALLEX_PRODUCTION: &str = "https://api.airwallex.com/api/v1";
 pub const AIRWALLEX_SANDBOX: &str = "https://api.sandbox.airwallex.com/api/v1";

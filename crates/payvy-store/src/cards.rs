@@ -26,6 +26,8 @@ pub struct VendorCard {
     pub funding: String,
     /// When this card started following released bills, if it ever has.
     pub per_bill_since: Option<DateTime<Utc>>,
+    /// Cursor timestamp of the last successful `card.sync` for this card.
+    pub last_synced_at: Option<DateTime<Utc>>,
     pub status: String,
     pub reason: Option<String>,
     pub linked_by: String,
@@ -36,7 +38,7 @@ pub struct VendorCard {
 
 macro_rules! card_cols {
     () => {
-        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, funding, per_bill_since, status, reason, linked_by, linked_at, removed_by, removed_at"
+        "id, vendor_id, connection_id, card_id, last_four, nickname, kind, charges_from, general, funding, per_bill_since, last_synced_at, status, reason, linked_by, linked_at, removed_by, removed_at"
     };
 }
 
@@ -53,6 +55,7 @@ fn card(r: &PgRow) -> VendorCard {
         general: r.get("general"),
         funding: r.get("funding"),
         per_bill_since: r.get("per_bill_since"),
+        last_synced_at: r.get("last_synced_at"),
         status: r.get("status"),
         reason: r.get("reason"),
         linked_by: r.get("linked_by"),
@@ -450,10 +453,19 @@ pub async fn charge_versions(
     cards: &[String],
     since: DateTime<Utc>,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    charge_versions_opt(tx, connection, cards, Some(since)).await
+}
+
+pub async fn charge_versions_opt(
+    tx: &mut Tx,
+    connection: Uuid,
+    cards: &[String],
+    since: Option<DateTime<Utc>>,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT c.transaction_id, c.xmin::text FROM card_charges c
          JOIN vendor_cards k ON k.id=c.vendor_card_id
-         WHERE c.connection_id=$1 AND k.card_id=ANY($2) AND c.charged_at >= $3",
+         WHERE c.connection_id=$1 AND k.card_id=ANY($2) AND ($3::timestamptz IS NULL OR c.charged_at >= $3)",
     )
     .bind(connection)
     .bind(cards)
@@ -461,6 +473,36 @@ pub async fn charge_versions(
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.into_iter().collect())
+}
+
+/// Earliest still-pending charge timestamp for a linked card, so cursor-based
+/// syncs still pick up clearing/reversal transitions on older authorizations.
+pub async fn earliest_pending_charge_at(
+    tx: &mut Tx,
+    vendor_card_id: Uuid,
+) -> anyhow::Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT min(charged_at) FROM card_charges WHERE vendor_card_id = $1 AND status = 'pending'",
+    )
+    .bind(vendor_card_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Advances the `last_synced_at` cursor on a linked card.
+pub async fn set_last_synced_at(
+    tx: &mut Tx,
+    vendor_card_id: Uuid,
+    at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE vendor_cards SET last_synced_at = GREATEST(COALESCE(last_synced_at, $2), $2) WHERE id = $1",
+    )
+    .bind(vendor_card_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Skips a charge changed by another transaction during the bank read.
@@ -867,6 +909,21 @@ pub async fn pending_issue(
     connection: Uuid,
 ) -> anyhow::Result<Option<(Uuid, serde_json::Value)>> {
     Ok(sqlx::query_as("SELECT id,requested_scope FROM card_issue_attempts WHERE vendor_id=$1 AND connection_id=$2 AND state='unknown'").bind(vendor).bind(connection).fetch_optional(&mut **tx).await?)
+}
+
+/// Looks up an uncertain issue attempt by id and vendor, returning its connection id and requested scope.
+pub async fn pending_issue_by_id(
+    tx: &mut Tx,
+    id: Uuid,
+    vendor: Uuid,
+) -> anyhow::Result<Option<(Uuid, serde_json::Value)>> {
+    Ok(sqlx::query_as(
+        "SELECT connection_id, requested_scope FROM card_issue_attempts WHERE id=$1 AND vendor_id=$2 AND state='unknown'",
+    )
+    .bind(id)
+    .bind(vendor)
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 #[allow(clippy::too_many_arguments)]

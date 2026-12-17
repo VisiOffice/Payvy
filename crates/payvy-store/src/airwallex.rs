@@ -12,6 +12,10 @@ pub struct Details {
     pub can_balances: bool,
     pub can_transactions: bool,
     pub can_beneficiaries: bool,
+    pub can_cards: bool,
+    /// The Airwallex `DELEGATE` cardholder id used when issuing virtual cards.
+    /// Only the opaque id is stored.
+    pub delegate_cardholder_id: Option<String>,
     /// `unknown` until Airwallex first answers a transfer, then `allowed`
     /// or `refused`.
     pub transfers: String,
@@ -33,7 +37,7 @@ pub struct Details {
 
 macro_rules! details_cols {
     () => {
-        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at, webhook_secret_sealed, webhook_last_event_at"
+        "connection_id, login_as, can_balances, can_transactions, can_beneficiaries, can_cards, delegate_cardholder_id, transfers, beneficiaries_write, approval, unknown_status, unknown_status_at, checked_at, webhook_secret_sealed, webhook_last_event_at"
     };
 }
 
@@ -43,6 +47,7 @@ pub struct Abilities {
     pub balances: bool,
     pub transactions: bool,
     pub beneficiaries: bool,
+    pub cards: bool,
 }
 
 pub async fn insert(
@@ -54,8 +59,8 @@ pub async fn insert(
     at: DateTime<Utc>,
 ) -> anyhow::Result<Details> {
     let row = sqlx::query_as::<_, Details>(concat!(
-        "INSERT INTO airwallex_connections (connection_id, org_id, login_as, can_balances, can_transactions, can_beneficiaries, checked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+        "INSERT INTO airwallex_connections (connection_id, org_id, login_as, can_balances, can_transactions, can_beneficiaries, can_cards, checked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
         details_cols!()
     ))
     .bind(connection)
@@ -64,6 +69,7 @@ pub async fn insert(
     .bind(can.balances)
     .bind(can.transactions)
     .bind(can.beneficiaries)
+    .bind(can.cards)
     .bind(at)
     .fetch_one(&mut **tx)
     .await?;
@@ -99,13 +105,30 @@ pub async fn set_abilities(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE airwallex_connections SET can_balances = $2, can_transactions = $3, can_beneficiaries = $4,
-             transfers = 'unknown', beneficiaries_write = 'unknown', checked_at = $5 WHERE connection_id = $1",
+             can_cards = $5, transfers = 'unknown', beneficiaries_write = 'unknown', checked_at = $6 WHERE connection_id = $1",
     )
     .bind(connection)
     .bind(can.balances)
     .bind(can.transactions)
     .bind(can.beneficiaries)
+    .bind(can.cards)
     .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Stores only the Airwallex `DELEGATE` cardholder id on this connection.
+pub async fn set_delegate_cardholder(
+    tx: &mut Tx,
+    connection: Uuid,
+    cardholder_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE airwallex_connections SET delegate_cardholder_id = $2 WHERE connection_id = $1",
+    )
+    .bind(connection)
+    .bind(cardholder_id)
     .execute(&mut **tx)
     .await?;
     Ok(())

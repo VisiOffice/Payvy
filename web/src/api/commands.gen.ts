@@ -2215,12 +2215,32 @@ export interface PaymentRecheckInput {
 
 export interface BankCardHoldersInput {
   /**
-   * Include active checking accounts for a virtual debit card
+   * Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)
+   */
+  connection_id?: string;
+  /**
+   * Include active checking accounts for a Mercury virtual debit card
    */
   include_accounts?: boolean;
 }
 
-export interface BankCardsInput {}
+export interface BankCreateCardholderInput {
+  /**
+   * Which Airwallex connection (defaults to the default bank when it is Airwallex, else the first live Airwallex connection)
+   */
+  connection_id?: string;
+  /**
+   * Contact email for the DELEGATE cardholder
+   */
+  email: string;
+}
+
+export interface BankCardsInput {
+  /**
+   * Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)
+   */
+  connection_id?: string;
+}
 
 export interface VendorCardSetFundingInput {
   vendor_card_id: string;
@@ -2239,15 +2259,36 @@ export interface CardReconcileInput {
 
 export interface VendorIssueCardInput {
   vendor_id: string;
-  user_id: string;
-  kind: "debit" | "credit";
+  /**
+   * Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)
+   */
+  connection_id?: string;
+  /**
+   * Mercury cardholder user id (required for Mercury)
+   */
+  user_id?: string;
+  /**
+   * Card kind (required for Mercury)
+   */
+  kind?: "debit" | "credit";
+  /**
+   * Mercury checking account id (required for Mercury debit cards)
+   */
   account_id?: string;
+  /**
+   * Airwallex READY DELEGATE cardholder id (optional on Airwallex when one is already configured or present)
+   */
+  cardholder_id?: string;
   po_ids?: string[];
   site_ids?: string[];
 }
 
 export interface VendorLinkCardInput {
   vendor_id: string;
+  /**
+   * Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)
+   */
+  connection_id?: string;
   /**
    * The card's id at the bank, from bank.cards
    */
@@ -2350,7 +2391,12 @@ export interface VendorCardSetPosInput {
   po_ids: string[];
 }
 
-export interface CardSyncInput {}
+export interface CardSyncInput {
+  /**
+   * Optional: sync only this linked card
+   */
+  vendor_card_id?: string;
+}
 
 export interface CardChargesInput {
   vendor_id?: string;
@@ -3972,6 +4018,7 @@ export interface CommandInputs {
   "payment.refresh": PaymentRefreshInput;
   "payment.recheck": PaymentRecheckInput;
   "bank.card_holders": BankCardHoldersInput;
+  "bank.create_cardholder": BankCreateCardholderInput;
   "bank.cards": BankCardsInput;
   "vendor.card_set_funding": VendorCardSetFundingInput;
   "card.wait_settings": CardWaitSettingsInput;
@@ -4286,13 +4333,14 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "payment.list": { tier: "read", personOnly: false, summary: "Payments sent through the bank, newest first, or only those still waiting on the bank." },
   "payment.refresh": { tier: "routine", personOnly: false, summary: "Ask the bank where a payment stands now and record it: sent marks the bill paid; failed, cancelled or rejected sends the bill back for release; returned reopens a paid bill. Payvy does this on its own every minute or two." },
   "payment.recheck": { tier: "routine", personOnly: true, summary: "Ask the bank again about a payment recorded as failed, cancelled or rejected, and correct the record if the bank says otherwise: sent marks the bill paid, still in progress makes the payment live again so the bill can't be paid twice. Changes nothing when the bank agrees or can't be read. A person runs it." },
-  "bank.card_holders": { tier: "read", personOnly: false, summary: "List the people on the connected Mercury account who can be chosen when issuing a virtual card." },
-  "bank.cards": { tier: "read", personOnly: false, summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards." },
-  "vendor.card_set_funding": { tier: "confirmed", personOnly: true, summary: "Set this Mercury card to per-bill funding, applying its yearly limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine." },
+  "bank.card_holders": { tier: "read", personOnly: false, summary: "List the cardholders on a connected card-issuing bank (Mercury users, or Airwallex READY DELEGATE cardholders) who can be chosen when issuing a virtual card." },
+  "bank.create_cardholder": { tier: "routine", personOnly: true, summary: "Create a non-personalized DELEGATE cardholder on a connected Airwallex account for issuing virtual vendor cards, or adopt an existing READY DELEGATE cardholder. Person-only; stores only the cardholder id." },
+  "bank.cards": { tier: "read", personOnly: false, summary: "The company's cards at a connected card-issuing bank (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token or key allowed to read cards." },
+  "vendor.card_set_funding": { tier: "confirmed", personOnly: true, summary: "Set this card to per-bill funding, applying its limit immediately (yearly on Mercury, all-time on Airwallex), or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine." },
   "card.wait_settings": { tier: "read", personOnly: false, summary: "Read the company waiting period for funded bills without a card charge." },
   "card.set_wait_days": { tier: "routine", personOnly: true, summary: "Set the number of days before an uncharged funded bill appears in Waiting on you." },
-  "card.reconcile": { tier: "routine", personOnly: false, summary: "Refresh Mercury charges and reconcile the yearly spending limit of a per-bill card against outstanding releases and unresolved charges." },
-  "vendor.issue_card": { tier: "confirmed", personOnly: true, summary: "Issue a reusable virtual Mercury card for this vendor at a zero yearly limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury." },
+  "card.reconcile": { tier: "routine", personOnly: false, summary: "Refresh card charges and reconcile the spending limit of a per-bill card against outstanding releases and unresolved charges." },
+  "vendor.issue_card": { tier: "confirmed", personOnly: true, summary: "Issue a reusable virtual card for this vendor at a zero limit (yearly on Mercury, all-time on Airwallex). A person confirms the bank options and optional site or purchase order scope. An uncertain creation must be recovered from the bank." },
   "vendor.link_card": { tier: "routine", personOnly: true, summary: "Record that this vendor keeps one of the company's cards on file and charges it (see bank.cards). Without po_ids it is the vendor's general card and replaces the previous general card; with po_ids it is scoped to those purchase orders (one active card per purchase order). From then on releasing a bill that resolves to a card sends no payment: the vendor charges the card, and Payvy reads the card's charges and marks a bill paid when one plainly pays it. A vendor may have several cards; a card is on file with one vendor at a time." },
   "vendor.unlink_card": { tier: "routine", personOnly: true, summary: "Stop treating a card as this vendor's card on file. Charges already seen stay; releasing its bills pays its payee again, if it has one." },
   "site.create": { tier: "routine", personOnly: false, summary: "Record a recurring service site for a vendor." },
@@ -4306,7 +4354,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "po.set_site": { tier: "routine", personOnly: false, summary: "Assign or clear a purchase order’s service site with a reason." },
   "vendor.card_set_sites": { tier: "routine", personOnly: true, summary: "Scope a card to the vendor’s sites. An empty list makes it general." },
   "vendor.card_set_pos": { tier: "routine", personOnly: true, summary: "Change which purchase orders a card on file is scoped to. An empty list makes it the vendor's general card (refused when another general card is active); a non-empty list scopes it to those of the vendor's purchase orders (one active card per purchase order). Refused while an open bill that resolves to this card is released and unpaid." },
-  "card.sync": { tier: "routine", personOnly: false, summary: "Read the charges on every card on file from the bank, record them, pair each with a bill (or unique set of released bills) when the answer is plain, auto-file plain receipts, and mark cleared bills paid. Payvy does this on its own every few minutes." },
+  "card.sync": { tier: "routine", personOnly: false, summary: "Read the charges on every card on file (or one named card) from the bank, record them, pair each with a bill (or unique set of released bills) when the answer is plain, auto-file plain receipts, and mark cleared bills paid. Payvy does this on its own every few minutes." },
   "card.charges": { tier: "read", personOnly: false, summary: "Charges seen on cards on file, newest first, with every bill each pays and any attached receipt. open: only those a person still has to look at (paying no bill, or paying one charged before it was released)." },
   "card.match_charge": { tier: "routine", personOnly: true, summary: "Say which bill or bills a card charge paid, when Payvy couldn't tell. Pass either bill_id or bill_ids (same vendor, exact payable sum). Each bill is marked paid once it is released and the charge has posted." },
   "card.dismiss_charge": { tier: "routine", personOnly: true, summary: "Set aside a card charge that pays no bill (a fee, a mistake the vendor refunded), with the reason." },

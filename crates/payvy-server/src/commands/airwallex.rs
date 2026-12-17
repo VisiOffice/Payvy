@@ -101,7 +101,15 @@ pub(super) async fn client(
 }
 
 /// The scopes the key needs, as Airwallex names them when making it.
-const SCOPES: &str = "Balances Read, Financial Transactions Read, Beneficiaries Read and Transfers Write (Beneficiaries Write is optional: it lets a person enter a vendor's bank details in Payvy)";
+const SCOPES: &str = "Balances Read, Financial Transactions Read, Beneficiaries Read and Transfers Write (Beneficiaries Write is optional: it lets a person enter a vendor's bank details in Payvy). For cards on file, also add Issuing: Cardholders Read/Write, Cards Read/Write, and Authorizations and Transactions Read (PAN Tokens and Digital Wallet Tokens are not needed)";
+
+const CARD_SCOPES: [&str; 3] = [
+    "Issuing: Cardholders Read/Write",
+    "Issuing: Cards Read/Write",
+    "Issuing: Authorizations and Transactions Read",
+];
+
+const CARD_SCOPES_NOT_NEEDED: &str = "PAN Tokens and Digital Wallet Tokens are not needed.";
 
 fn read_credentials(
     client_id: Option<&str>,
@@ -142,10 +150,12 @@ async fn probe(client: &Airwallex) -> Result<store::airwallex::Abilities, Comman
         .await
         .map(|_| ()))?;
     let beneficiaries = can(client.beneficiaries().await.map(|_| ()))?;
+    let cards = can(client.probe_cards().await)?;
     Ok(store::airwallex::Abilities {
         balances: true,
         transactions,
         beneficiaries,
+        cards,
     })
 }
 
@@ -311,14 +321,18 @@ fn abilities_view(d: &store::airwallex::Details) -> Value {
             "balances": d.can_balances,
             "transactions": d.can_transactions,
             "beneficiaries": d.can_beneficiaries,
+            "cards": d.can_cards,
             "transfers": d.transfers,
             "beneficiaries_write": d.beneficiaries_write,
         },
+        "delegate_cardholder_id": d.delegate_cardholder_id,
         "approval": d.approval,
         "unknown_status": d.unknown_status,
         "unknown_status_at": d.unknown_status_at,
         "checked_at": d.checked_at,
         "scopes": SCOPES,
+        "card_scopes": CARD_SCOPES,
+        "card_scopes_not_needed": CARD_SCOPES_NOT_NEEDED,
     })
 }
 

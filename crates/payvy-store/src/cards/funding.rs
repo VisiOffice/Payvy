@@ -252,7 +252,8 @@ pub async fn next_boundaries(
         "SELECT min(c.charged_at) + make_interval(days => $2),k.id FROM card_charges c
         JOIN vendor_cards history ON history.id=c.vendor_card_id
         JOIN vendor_cards k ON k.connection_id=history.connection_id AND k.card_id=history.card_id
-        WHERE k.status='active' AND k.funding='per_bill' AND c.status<>'reversed'
+        JOIN bank_connections bc ON bc.id=k.connection_id
+        WHERE k.status='active' AND k.funding='per_bill' AND bc.provider='mercury' AND c.status<>'reversed'
         AND c.charged_at > $1::timestamptz - make_interval(days => $2) AND c.charged_at <= $1
         GROUP BY k.id ORDER BY min(c.charged_at),k.id",
     )
@@ -272,14 +273,37 @@ pub async fn latest_state(tx: &mut Tx, card: Uuid) -> anyhow::Result<Option<Stri
 }
 
 /// A retired connection cannot reduce a live spending limit or settle an uncertain write.
-pub async fn needs_connection(tx: &mut Tx, connection: Uuid) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM vendor_cards k WHERE k.connection_id=$1
-        AND k.funding='per_bill' AND k.status='active' AND (
-          EXISTS(SELECT FROM bills b WHERE b.released_vendor_card_id=k.id AND b.released_at IS NOT NULL AND b.state='open')
-          OR EXISTS(SELECT FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='unknown')
-          OR COALESCE((SELECT new_target FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='applied' ORDER BY seq DESC LIMIT 1),0)>0
-          OR (SELECT state FROM card_fundings f WHERE f.vendor_card_id=k.id ORDER BY seq DESC LIMIT 1)='failed'))")
-        .bind(connection).fetch_one(&mut **tx).await?)
+/// For rolling-window limits (`rolling_window = true`, Mercury), any positive limit
+/// still needs the connection because spend rolls off after 365 days. For lifetime
+/// `ALL_TIME` limits (`rolling_window = false`, Airwallex), spend never rolls off, so
+/// a card with no pending charges and `latest_applied <= posted_net_spend` has $0
+/// remaining permanently.
+pub async fn needs_connection(
+    tx: &mut Tx,
+    connection: Uuid,
+    rolling_window: bool,
+) -> anyhow::Result<bool> {
+    if rolling_window {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM vendor_cards k WHERE k.connection_id=$1
+            AND k.funding='per_bill' AND k.status='active' AND (
+              EXISTS(SELECT FROM bills b WHERE b.released_vendor_card_id=k.id AND b.released_at IS NOT NULL AND b.state='open')
+              OR EXISTS(SELECT FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='unknown')
+              OR COALESCE((SELECT new_target FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='applied' ORDER BY seq DESC LIMIT 1),0)>0
+              OR (SELECT state FROM card_fundings f WHERE f.vendor_card_id=k.id ORDER BY seq DESC LIMIT 1)='failed'))")
+            .bind(connection).fetch_one(&mut **tx).await?)
+    } else {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM vendor_cards k WHERE k.connection_id=$1
+            AND k.funding='per_bill' AND k.status='active' AND (
+              EXISTS(SELECT FROM bills b WHERE b.released_vendor_card_id=k.id AND b.released_at IS NOT NULL AND b.state='open')
+              OR EXISTS(SELECT FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='unknown')
+              OR (SELECT state FROM card_fundings f WHERE f.vendor_card_id=k.id ORDER BY seq DESC LIMIT 1)='failed'
+              OR EXISTS(SELECT FROM vendor_cards h JOIN card_charges c ON c.vendor_card_id=h.id
+                WHERE h.connection_id=k.connection_id AND h.card_id=k.card_id AND c.status='pending')
+              OR COALESCE((SELECT new_target FROM card_fundings f WHERE f.vendor_card_id=k.id AND f.state='applied' ORDER BY seq DESC LIMIT 1),0)
+                 > GREATEST(0, COALESCE((SELECT SUM(c.amount_cents) FROM vendor_cards h JOIN card_charges c ON c.vendor_card_id=h.id
+                   WHERE h.connection_id=k.connection_id AND h.card_id=k.card_id AND c.status='posted'), 0))))")
+            .bind(connection).fetch_one(&mut **tx).await?)
+    }
 }
 
 pub async fn reopen_dismissal(tx: &mut Tx, id: Uuid) -> anyhow::Result<()> {

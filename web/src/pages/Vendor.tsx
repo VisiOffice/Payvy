@@ -88,6 +88,7 @@ interface VendorDetail {
   cards: CardOnFile[];
   card_charges: CardCharge[];
   pending_card_issue?: string | null;
+  pending_card_issue_bank?: { connection_id: string; provider: string; provider_name: string } | null;
   field_examples?: FieldExample[];
   page_rules?: VendorPageRule[];
   custom?: Record<string, unknown>;
@@ -117,11 +118,13 @@ interface VendorDetail {
 
 interface VendorBank {
   connection_id: string;
+  provider?: string;
   provider_name: string;
   account_name: string;
   is_default: boolean;
   is_preferred: boolean;
   can_pay: boolean;
+  can_cards?: boolean;
   payee: { recipient_name: string; method: string; destination: string; decided_by: string | null } | null;
 }
 
@@ -613,8 +616,17 @@ function CompanyVendorPage() {
                   <VendorCardOnFile
                     vendorId={vendor.id}
                     vendorName={vendor.name}
+                    cardBanks={(detail.banks ?? [])
+                      .filter((b) => b.can_cards)
+                      .map((b) => ({
+                        connection_id: b.connection_id,
+                        provider: b.provider ?? 'mercury',
+                        provider_name: b.provider_name,
+                        account_name: b.account_name,
+                      }))}
                     cardsOnFile={detail.cards ?? []}
                     pendingIssue={detail.pending_card_issue}
+                    pendingIssueBank={detail.pending_card_issue_bank}
                     charges={detail.card_charges}
                     bills={bills}
                     onChanged={async () => {

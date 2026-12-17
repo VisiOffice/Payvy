@@ -1749,23 +1749,31 @@ pub const COMMANDS: &[CommandSpec] = &[
     // ── Cards on file ───────────────────────────────────────────────────────
     CommandSpec {
         name: "bank.card_holders",
-        summary: "List the people on the connected Mercury account who can be chosen when issuing a virtual card.",
+        summary: "List the cardholders on a connected card-issuing bank (Mercury users, or Airwallex READY DELEGATE cardholders) who can be chosen when issuing a virtual card.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","properties":{"include_accounts":{"type":"boolean","description":"Include active checking accounts for a virtual debit card"}}}"#,
+        input_schema: r#"{"type":"object","properties":{"connection_id":{"type":"string","format":"uuid","description":"Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)"},"include_accounts":{"type":"boolean","description":"Include active checking accounts for a Mercury virtual debit card"}}}"#,
+    },
+    CommandSpec {
+        name: "bank.create_cardholder",
+        summary: "Create a non-personalized DELEGATE cardholder on a connected Airwallex account for issuing virtual vendor cards, or adopt an existing READY DELEGATE cardholder. Person-only; stores only the cardholder id.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Pay,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["email"],"properties":{"connection_id":{"type":"string","format":"uuid","description":"Which Airwallex connection (defaults to the default bank when it is Airwallex, else the first live Airwallex connection)"},"email":{"type":"string","description":"Contact email for the DELEGATE cardholder"}}}"#,
     },
     CommandSpec {
         name: "bank.cards",
-        summary: "The company's cards at the connected Mercury account (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token allowed to read cards.",
+        summary: "The company's cards at a connected card-issuing bank (last four, nickname, debit or credit, status) and which vendor each is on file with. Never a card number. Needs a token or key allowed to read cards.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","properties":{}}"#,
+        input_schema: r#"{"type":"object","properties":{"connection_id":{"type":"string","format":"uuid","description":"Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)"}}}"#,
     },
     CommandSpec {
         name: "vendor.card_set_funding",
-        summary: "Set this Mercury card to per-bill funding, applying its yearly limit immediately, or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
+        summary: "Set this card to per-bill funding, applying its limit immediately (yearly on Mercury, all-time on Airwallex), or confirm a return to bank-managed open funding. Preview shows the old and new limits and intervals. Switching to per_bill is routine.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Pay,
@@ -1789,7 +1797,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "card.reconcile",
-        summary: "Refresh Mercury charges and reconcile the yearly spending limit of a per-bill card against outstanding releases and unresolved charges.",
+        summary: "Refresh card charges and reconcile the spending limit of a per-bill card against outstanding releases and unresolved charges.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Pay,
@@ -1797,11 +1805,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "vendor.issue_card",
-        summary: "Issue a reusable virtual Mercury card for this vendor at a zero yearly limit. A person confirms the cardholder, debit or credit account and optional site or purchase order scope. An uncertain creation must be recovered in Mercury.",
+        summary: "Issue a reusable virtual card for this vendor at a zero limit (yearly on Mercury, all-time on Airwallex). A person confirms the bank options and optional site or purchase order scope. An uncertain creation must be recovered from the bank.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_id","user_id","kind"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"user_id":{"type":"string","format":"uuid"},"kind":{"enum":["debit","credit"]},"account_id":{"type":"string","format":"uuid"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"connection_id":{"type":"string","format":"uuid","description":"Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)"},"user_id":{"type":"string","format":"uuid","description":"Mercury cardholder user id (required for Mercury)"},"kind":{"enum":["debit","credit"],"description":"Card kind (required for Mercury)"},"account_id":{"type":"string","format":"uuid","description":"Mercury checking account id (required for Mercury debit cards)"},"cardholder_id":{"type":"string","description":"Airwallex READY DELEGATE cardholder id (optional on Airwallex when one is already configured or present)"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
     },
     CommandSpec {
         name: "vendor.link_card",
@@ -1809,7 +1817,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"issue_attempt_id":{"type":"string","format":"uuid","description":"Recover an uncertain issuance using the selected card and the original scope"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+        input_schema: r#"{"type":"object","required":["vendor_id","card_id"],"properties":{"vendor_id":{"type":"string","format":"uuid"},"connection_id":{"type":"string","format":"uuid","description":"Which card-issuing bank connection (defaults to the default bank when it holds cards, else the first that does)"},"card_id":{"type":"string","description":"The card's id at the bank, from bank.cards"},"issue_attempt_id":{"type":"string","format":"uuid","description":"Recover an uncertain issuance using the selected card and the original scope"},"charges_from":{"type":"string","format":"date","description":"Match charges from this day on; default 30 days ago"},"reason":{"type":"string"},"po_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Purchase orders of this vendor this card is scoped to; omit for the general card"},"site_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
     },
     CommandSpec {
         name: "vendor.unlink_card",
@@ -1909,11 +1917,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "card.sync",
-        summary: "Read the charges on every card on file from the bank, record them, pair each with a bill (or unique set of released bills) when the answer is plain, auto-file plain receipts, and mark cleared bills paid. Payvy does this on its own every few minutes.",
+        summary: "Read the charges on every card on file (or one named card) from the bank, record them, pair each with a bill (or unique set of released bills) when the answer is plain, auto-file plain receipts, and mark cleared bills paid. Payvy does this on its own every few minutes.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Pay,
-        input_schema: r#"{"type":"object","properties":{}}"#,
+        input_schema: r#"{"type":"object","properties":{"vendor_card_id":{"type":"string","format":"uuid","description":"Optional: sync only this linked card"}}}"#,
     },
     CommandSpec {
         name: "card.charges",

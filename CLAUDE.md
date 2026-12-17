@@ -305,36 +305,53 @@ Conventions follow Visirent (`~/Code/visirent`).
   vendor's waiting bills. Cards resolve by PO scope,
   then site scope, then general. Site expectations flag by default. Only a person sets card
   scopes or enforces site findings through the pinned PO policy. See `docs/sites.md`.
-- **A card on file is charged by the vendor, never paid by Payvy** (`commands/cards.rs`,
-  `payvy_domain::cards`). A person links the company's cards to a vendor (`vendor.link_card`,
-  `vendor.card_set_pos`; the bank's card id and last four only; several cards per vendor,
-  one vendor per card, each general or scoped to its POs). A bill resolves to one card by
-  its POs (`cards::resolve`); ambiguous bills wait for a person and never transfer. Releasing
-  a resolved bill sends no transfer. `card.sync` pairs per card; one charge may pay several
-  bills only by an exact, unique set of released bills (`plain_set_matches`, 2–12 bills,
-  ≤20 candidates) or a person's choice (`card.match_charge` with `bill_ids`), and a receipt
-  files with its charge (`card.attach_receipt`, `documents.receipt_charge_id`) only on a
-  plain answer (`plain_receipt_charge`, within 3 days). Issuing a virtual card
-  (`vendor.issue_card`) is person-only and confirmed: record an unknown attempt and consume
-  the token before the Mercury POST. Recovery selects the existing card. A reversed charge
-  reopens every bill it paid. A person decides the rest. See `docs/cards.md`.
-- **Per-bill card room belongs to released bills.** Use `cards::funding_target` with payable amounts.
-  Per-bill limits are yearly (`Interval::Yearly`, a 365-day rolling window): a paid amount stays counted
-  for a year at Mercury, and an offset leaving the window is lowered by Payvy's boundary sync; if that
-  sync is late, that amount can become chargeable. Charges paired to a release, charges resolved by a person once
-  posted, or charges authorized before the card started following bills (`per_bill_since`) once posted offset
-  spend in the window (a charge paired to a release keeps its offset while pending); an unresolved
-  charge made since then reduces room until a person resolves it, even after it leaves the window.
-  The limit is waiting + offsets in the window − expired unresolved, and `chargeable_cents` is that
-  limit minus the spend the bank counts in the window (every pending or posted charge there), floored
-  at zero. A pending charge from before following bills, or a pending dismissed charge, uses room
-  until it posts, because it is counted but not offset, so dismissing does not restore room at once
-  while pending. Posted refunds reduce the offsets (floored at zero) without reducing the counted
-  spend, so they reduce the chargeable room too. Payvy assumes Mercury's window spend never goes
-  below zero.
-  Stopping and restarting bill-following resets `per_bill_since`, so unresolved strays from the earlier
-  period count as prior history. Persist the unknown absolute-limit instruction before calling the bank,
-  and reconcile its answer under the payment gate. Card authorizations in tests use the local fake.
+- **A card on file is charged by the vendor, never paid by Payvy** (`payvy-pay`'s `CardClient`,
+  `commands/cards.rs`, `payvy_domain::cards`). Both Mercury and Airwallex Issuing hold
+  `Capability::Cards`; every card command picks its client from the card's own connection
+  (`live_paying_connection_by_id`) and matches on `Provider` naming every variant. A person links
+  the company's cards to a vendor (`vendor.link_card`, `vendor.card_set_pos`; the bank's card id
+  and last four only — never call Airwallex `/details` or request card numbers, CVVs or PAN tokens,
+  guarded by test; several cards per vendor, one vendor per card, each general or scoped to its
+  POs/sites). A bill resolves to one card by its POs, then site, then general (`cards::resolve`);
+  ambiguous bills wait for a person and never transfer. Releasing a resolved bill sends no
+  transfer. `card.sync` pairs per card (Mercury transactions; Airwallex `card_transactions` keyed
+  by `lifecycle_id` for debits and separately for `CREDIT` refunds); one charge may pay several
+  bills only by an exact, unique set of released bills (`plain_set_matches`, 2–12 bills, ≤20
+  candidates) or a person's choice (`card.match_charge` with `bill_ids`), and a receipt files with
+  its charge (`card.attach_receipt`, `documents.receipt_charge_id`) only on a plain answer
+  (`plain_receipt_charge`, within 3 days). Issuing a virtual card (`vendor.issue_card`) is
+  person-only and confirmed: record an unknown attempt and consume the token before the bank POST
+  (sending the attempt key as Airwallex `request_id`). Recovery selects or looks up the existing
+  card without creating again. Airwallex delegate cardholders (`bank.create_cardholder`) are
+  person-only and store only their id. A reversed charge reopens every bill it paid. A person
+  decides the rest. See `docs/cards.md`.
+- **Per-bill card room belongs to released bills.** Each provider computes its absolute limit with
+  its own pure rule over payable amounts:
+  - **Mercury** (`cards::funding_target`, yearly `Interval::Yearly` 365-day rolling window): a paid
+    amount stays counted for a year at Mercury, and an offset leaving the window is lowered by
+    Payvy's boundary sync; if that sync is late, that amount can become chargeable. Charges paired
+    to a release, charges resolved by a person once posted, or charges authorized before
+    `per_bill_since` once posted offset spend in the window (a charge paired to a release keeps its
+    offset while pending); an unresolved charge made since then reduces room until a person resolves
+    it, even after it leaves the window. The limit is waiting + offsets in the window − expired
+    unresolved, and `chargeable_cents` is that limit minus the spend the bank counts in the window
+    (every pending or posted charge there), floored at zero. A pending charge from before following
+    bills, or a pending dismissed charge, uses room until it posts, because it is counted but not
+    offset, so dismissing does not restore room at once while pending. Posted refunds reduce the
+    offsets (floored at zero) without reducing the counted spend, so they reduce the chargeable room
+    too. Payvy assumes Mercury's window spend never goes below zero.
+  - **Airwallex** (`cards::airwallex_funding_target`, lifetime `Interval::AllTime` limit): no
+    rolling window; pending holds and cleared debits decrease `remaining`, while reversals,
+    expirations and `CREDIT` refunds restore `remaining`. The limit is waiting payable amounts +
+    lifetime offsets − posted refunds (floored at zero, or current net spend when nothing is
+    waiting), so a release raises it, a paired charge leaves it unchanged, a refund does not create
+    extra room, and an unresolved stray eats room dollar-for-dollar. After every limit change and
+    reconciliation, Payvy re-reads `remaining` from `/limits` and records `card.limit_mismatch` for
+    a person if it differs from `chargeable_cents` rather than guessing.
+  Stopping and restarting bill-following resets `per_bill_since`, so unresolved strays from the
+  earlier period count as prior history. Persist the unknown absolute-limit instruction before
+  calling the bank, and reconcile its answer under the payment gate. Card authorizations in tests
+  use the local fakes.
 - **A payment declared outside Payvy blocks the bill, and a person's release settles it.**
   `po.declare_paid` records an outside payment on an active or suspended PO (`po_outside_payments`;
   a person passes `po_id`, the standing-authorization source key passes `external_source` +
@@ -406,9 +423,10 @@ Conventions follow Visirent (`~/Code/visirent`).
   and unknown connection get the same refusal and change nothing. Verified event ids are
   stored once (`airwallex_webhook_events`), so repeats and out-of-order deliveries are
   harmless; a `payout.transfer.*` event only runs `payment.refresh` as agent `bank` for the
-  payment whose `transaction_id` or `request_id` matches, and an unknown transfer is accepted
-  and ignored. `bank.get` shows only when the last verified event arrived. Polling remains
-  and stays correct without webhooks.
+  payment whose `transaction_id` or `request_id` matches, an `issuing.card_transaction.*` event
+  only runs `card.sync` as agent `bank` for that card (never taking amounts or statuses from the
+  payload), and an unknown transfer or card is accepted and ignored. `bank.get` shows only when
+  the last verified event arrived. Polling remains and stays correct without webhooks.
 - **Ramp is setup-only** (`mode: setup`): no payment submission or auto-pay. Its
   independent checker runs `bank.maintain` for an already-authorized grant.
   Renewals serialize per grant, then recheck under the bank lock after HTTP. Never
