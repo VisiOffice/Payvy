@@ -12,6 +12,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { Spinner } from '@astryxdesign/core/Spinner';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Table, pixel, proportional, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
@@ -243,6 +244,47 @@ function RuleCards({ rules, readings }: { rules: RuleDef[]; readings: RuleReadin
   );
 }
 
+/** A proposal's rules, vendor group changes and 90-day replay as tabs; the replay summary stays visible. */
+function ProposalBody({ proposal: p, rulesUnchanged }: { proposal: RuleVersion; rulesUnchanged: boolean }) {
+  const groupCount = (p.groups?.define.length ?? 0) + (p.groups?.add.length ?? 0);
+  const [tab, setTab] = useState<string>(rulesUnchanged && groupCount > 0 ? 'groups' : 'rules');
+  const id = p.proposal_id ?? p.id;
+  return (
+    <VStack gap={3}>
+      {p.replay && (
+        <Banner
+          status={p.replay.changed_count > 0 ? 'warning' : 'info'}
+          title={p.replay.summary}
+          description="Replay evaluates bills from the last 90 days without writing anything. Accepting applies only to bills created from now on."
+        />
+      )}
+      <TabList value={tab} onChange={setTab} hasDivider role="tablist">
+        <Tab value="rules" label={rulesUnchanged ? 'Rules (unchanged)' : `Rules (${p.rules.length})`} panelId={`proposal-${id}-rules`} />
+        {groupCount > 0 && <Tab value="groups" label={`Vendor groups (${groupCount})`} panelId={`proposal-${id}-groups`} />}
+        {p.replay && <Tab value="replay" label={`Replay (${p.replay.changed_count})`} panelId={`proposal-${id}-replay`} />}
+      </TabList>
+      <div role="tabpanel" id={`proposal-${id}-${tab}`}>
+        {tab === 'rules' &&
+          (rulesUnchanged ? (
+            <Text type="supporting">
+              Rules unchanged — accepting applies these vendor group changes without creating a new rule version.
+            </Text>
+          ) : (
+            <RuleCards rules={p.rules} readings={p.readings} />
+          ))}
+        {tab === 'groups' && <ProposedGroupsSection groups={p.groups} />}
+        {tab === 'replay' && p.replay && (
+          p.replay.changes.length > 0 ? (
+            <Table data={p.replay.changes} columns={replayColumns} idKey="bill_id" density="compact" />
+          ) : (
+            <Text type="supporting">No bill from the last 90 days would have been treated differently.</Text>
+          )
+        )}
+      </div>
+    </VStack>
+  );
+}
+
 function ProposedGroupsSection({ groups }: { groups?: ProposedGroups | null }) {
   if (!groups || (groups.define.length === 0 && groups.add.length === 0)) {
     return null;
@@ -452,34 +494,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
 
                     {p.reason && <Text type="supporting">Reason: {p.reason}</Text>}
 
-                    <ProposedGroupsSection groups={p.groups} />
-
-                    {rulesUnchanged ? (
-                      <Text type="supporting">
-                        Rules unchanged — accepting applies these vendor group changes without creating a new rule version.
-                      </Text>
-                    ) : (
-                      <RuleCards rules={p.rules} readings={p.readings} />
-                    )}
-
-                    {p.replay && (
-                      <VStack gap={2}>
-                        <Heading level={4}>90-day replay</Heading>
-                        <Banner
-                          status={p.replay.changed_count > 0 ? 'warning' : 'info'}
-                          title={p.replay.summary}
-                          description="Replay evaluates bills from the last 90 days without writing anything. Accepting applies only to bills created from now on."
-                        />
-                        {p.replay.changes.length > 0 && (
-                          <Table
-                            data={p.replay.changes}
-                            columns={replayColumns}
-                            idKey="bill_id"
-                            density="compact"
-                          />
-                        )}
-                      </VStack>
-                    )}
+                    <ProposalBody proposal={p} rulesUnchanged={rulesUnchanged} />
                   </VStack>
                 </Card>
               );
