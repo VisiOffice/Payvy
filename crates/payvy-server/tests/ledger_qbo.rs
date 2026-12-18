@@ -1,7 +1,10 @@
-//! QuickBooks Online end-to-end integration tests (#276):
+//! QuickBooks Online end-to-end integration tests (#276 + #277):
 //! - Staged OAuth connect against a loopback fake Intuit + QBO v3 server
 //! - `ledger.sync` catalog sync (accounts, vendors, classes, departments, closing date)
-//! - Vendor matching, linking, account configuration, and `not_supported` write guard
+//! - Vendor matching, linking, and account configuration
+//! - Pre-write refusals: closing date (`period_closed`) and currency mismatch (`currency`) with zero QBO writes
+//! - Bill posting with deterministic `requestid`, unclear-answer lookup recovery (no duplicates),
+//!   payments (`Check` + `CreditCard`), bank reference updates, vendor credit adjustments, and voids/deletes
 //! - Just-in-time OAuth token refresh during `ledger.sync`
 //! - Carry-over #1: `ledger_oauth_tokens.needs_reauth` is authoritative even when
 //!   `ledger_connections.status` mirror was skipped under lock contention
@@ -13,7 +16,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
@@ -35,6 +38,33 @@ struct FakeQboServerState {
     revoke_attempts: usize,
     fail_revoke: bool,
     seen_auth_headers: Vec<String>,
+    next_id: u64,
+    bills: HashMap<String, Value>,
+    payments: HashMap<String, Value>,
+    vendor_credits: HashMap<String, Value>,
+    post_bill_calls: usize,
+    post_payment_calls: usize,
+    post_vc_calls: usize,
+    fail_after_bill_create: bool,
+    write_log: Vec<String>,
+}
+
+impl FakeQboServerState {
+    fn alloc_id(&mut self) -> String {
+        self.next_id += 1;
+        (5000 + self.next_id).to_string()
+    }
+}
+
+fn qbo_fault_610() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "Fault": {
+                "Error": [{ "code": "610", "Message": "Object Not Found" }]
+            }
+        })),
+    )
 }
 
 async fn start_fake_qbo(
@@ -247,10 +277,216 @@ async fn start_fake_qbo(
                             "Department",
                             vec![json!({ "Id": "d1", "Name": "Austin Yard", "Active": true })],
                         )
+                    } else if sql.contains("FROM Bill ") {
+                        let rows: Vec<Value> = s.bills.values().cloned().collect();
+                        if rows.is_empty() {
+                            json!({ "QueryResponse": {} })
+                        } else {
+                            json!({ "QueryResponse": { "Bill": rows } })
+                        }
+                    } else if sql.contains("FROM BillPayment ") {
+                        let rows: Vec<Value> = s.payments.values().cloned().collect();
+                        if rows.is_empty() {
+                            json!({ "QueryResponse": {} })
+                        } else {
+                            json!({ "QueryResponse": { "BillPayment": rows } })
+                        }
+                    } else if sql.contains("FROM VendorCredit ") {
+                        let rows: Vec<Value> = s.vendor_credits.values().cloned().collect();
+                        if rows.is_empty() {
+                            json!({ "QueryResponse": {} })
+                        } else {
+                            json!({ "QueryResponse": { "VendorCredit": rows } })
+                        }
                     } else {
                         json!({ "QueryResponse": {} })
                     };
                     (StatusCode::OK, Json(body))
+                },
+            ),
+        )
+        .route(
+            "/v3/company/{realm}/bill/{id}",
+            get(
+                |State(st): State<Arc<Mutex<FakeQboServerState>>>,
+                 Path((_realm, id)): Path<(String, String)>| async move {
+                    let s = st.lock().unwrap();
+                    match s.bills.get(&id) {
+                        Some(b) => (StatusCode::OK, Json(json!({ "Bill": b }))),
+                        None => qbo_fault_610(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v3/company/{realm}/bill",
+            post(
+                |State(st): State<Arc<Mutex<FakeQboServerState>>>,
+                 Query(params): Query<HashMap<String, String>>,
+                 Json(mut body): Json<Value>| async move {
+                    let mut s = st.lock().unwrap();
+                    if params.get("operation").map(String::as_str) == Some("delete") {
+                        let id = body["Id"].as_str().unwrap_or("").to_owned();
+                        s.write_log.push(format!("delete_bill:{id}"));
+                        if s.bills.remove(&id).is_none() {
+                            return qbo_fault_610();
+                        }
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "Bill": { "Id": id, "status": "Deleted" } })),
+                        );
+                    }
+                    s.post_bill_calls += 1;
+                    let id = s.alloc_id();
+                    let req_id = params.get("requestid").cloned().unwrap_or_default();
+                    s.write_log.push(format!("create_bill:{id}:{req_id}"));
+                    let total: f64 = body
+                        .get("Line")
+                        .and_then(Value::as_array)
+                        .map(|lines| {
+                            lines
+                                .iter()
+                                .filter_map(|l| l.get("Amount").and_then(Value::as_f64))
+                                .sum()
+                        })
+                        .unwrap_or(0.0);
+                    body["Id"] = json!(id);
+                    body["SyncToken"] = json!("0");
+                    body["TotalAmt"] = json!((total * 100.0).round() / 100.0);
+                    s.bills.insert(id.clone(), body.clone());
+                    if s.fail_after_bill_create {
+                        s.fail_after_bill_create = false;
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "dropped" })),
+                        );
+                    }
+                    (StatusCode::OK, Json(json!({ "Bill": body })))
+                },
+            ),
+        )
+        .route(
+            "/v3/company/{realm}/billpayment/{id}",
+            get(
+                |State(st): State<Arc<Mutex<FakeQboServerState>>>,
+                 Path((_realm, id)): Path<(String, String)>| async move {
+                    let s = st.lock().unwrap();
+                    match s.payments.get(&id) {
+                        Some(p) => (StatusCode::OK, Json(json!({ "BillPayment": p }))),
+                        None => qbo_fault_610(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v3/company/{realm}/billpayment",
+            post(
+                |State(st): State<Arc<Mutex<FakeQboServerState>>>,
+                 Query(params): Query<HashMap<String, String>>,
+                 Json(mut body): Json<Value>| async move {
+                    let mut s = st.lock().unwrap();
+                    let op = params.get("operation").map(String::as_str);
+                    let include = params.get("include").map(String::as_str);
+                    if op == Some("delete") {
+                        let id = body["Id"].as_str().unwrap_or("").to_owned();
+                        s.write_log.push(format!("delete_billpayment:{id}"));
+                        if s.payments.remove(&id).is_none() {
+                            return qbo_fault_610();
+                        }
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "BillPayment": { "Id": id, "status": "Deleted" } })),
+                        );
+                    }
+                    if op == Some("update") {
+                        let id = body["Id"].as_str().unwrap_or("").to_owned();
+                        let updated = {
+                            let Some(existing) = s.payments.get_mut(&id) else {
+                                return qbo_fault_610();
+                            };
+                            if include == Some("void") {
+                                existing["TotalAmt"] = json!(0);
+                                existing["Line"] = json!([]);
+                                let note = existing["PrivateNote"].as_str().unwrap_or("");
+                                existing["PrivateNote"] = json!(format!("{note} Voided"));
+                            } else {
+                                if let Some(doc) = body.get("DocNumber") {
+                                    existing["DocNumber"] = doc.clone();
+                                }
+                                if let Some(note) = body.get("PrivateNote") {
+                                    existing["PrivateNote"] = note.clone();
+                                }
+                            }
+                            existing["SyncToken"] = json!("1");
+                            existing.clone()
+                        };
+                        if include == Some("void") {
+                            s.write_log.push(format!("void_billpayment:{id}"));
+                        } else {
+                            s.write_log.push(format!("update_billpayment:{id}"));
+                        }
+                        return (StatusCode::OK, Json(json!({ "BillPayment": updated })));
+                    }
+                    s.post_payment_calls += 1;
+                    let id = s.alloc_id();
+                    let pay_type = body["PayType"].as_str().unwrap_or("").to_owned();
+                    s.write_log.push(format!("create_billpayment:{id}:{pay_type}"));
+                    body["Id"] = json!(id);
+                    body["SyncToken"] = json!("0");
+                    s.payments.insert(id.clone(), body.clone());
+                    (StatusCode::OK, Json(json!({ "BillPayment": body })))
+                },
+            ),
+        )
+        .route(
+            "/v3/company/{realm}/vendorcredit/{id}",
+            get(
+                |State(st): State<Arc<Mutex<FakeQboServerState>>>,
+                 Path((_realm, id)): Path<(String, String)>| async move {
+                    let s = st.lock().unwrap();
+                    match s.vendor_credits.get(&id) {
+                        Some(vc) => (StatusCode::OK, Json(json!({ "VendorCredit": vc }))),
+                        None => qbo_fault_610(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v3/company/{realm}/vendorcredit",
+            post(
+                |State(st): State<Arc<Mutex<FakeQboServerState>>>,
+                 Query(params): Query<HashMap<String, String>>,
+                 Json(mut body): Json<Value>| async move {
+                    let mut s = st.lock().unwrap();
+                    if params.get("operation").map(String::as_str) == Some("delete") {
+                        let id = body["Id"].as_str().unwrap_or("").to_owned();
+                        s.write_log.push(format!("delete_vendorcredit:{id}"));
+                        if s.vendor_credits.remove(&id).is_none() {
+                            return qbo_fault_610();
+                        }
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "VendorCredit": { "Id": id, "status": "Deleted" } })),
+                        );
+                    }
+                    s.post_vc_calls += 1;
+                    let id = s.alloc_id();
+                    s.write_log.push(format!("create_vendorcredit:{id}"));
+                    let total: f64 = body
+                        .get("Line")
+                        .and_then(Value::as_array)
+                        .map(|lines| {
+                            lines
+                                .iter()
+                                .filter_map(|l| l.get("Amount").and_then(Value::as_f64))
+                                .sum()
+                        })
+                        .unwrap_or(0.0);
+                    body["Id"] = json!(id);
+                    body["SyncToken"] = json!("0");
+                    body["TotalAmt"] = json!((total * 100.0).round() / 100.0);
+                    s.vendor_credits.insert(id.clone(), body.clone());
+                    (StatusCode::OK, Json(json!({ "VendorCredit": body })))
                 },
             ),
         )
@@ -460,7 +696,84 @@ async fn qbo_connect_sync_link_configure_and_disconnect_deletes_tokens_on_revoke
     .await
     .unwrap();
 
-    // 5. Posting a bill returns `not_supported` cleanly until #277 lands.
+    // 5a. Pre-write guards: closing date (2026-12-31) and currency mismatch (CAD vs USD)
+    // must be refused locally with ZERO QBO write calls.
+    let closed_bill = commit(
+        &state,
+        &claude,
+        "bill.create",
+        json!({
+            "vendor_id": vendor_id,
+            "invoice_number": "INV-CLOSED-1",
+            "amount_cents": 15_000,
+            "invoice_date": "2026-12-31",
+            "due_date": "2027-01-30",
+            "lines": [{ "description": "Closed period", "amount_cents": 15_000, "account": "40" }],
+        }),
+    )
+    .await
+    .unwrap();
+    let closed_bill_id =
+        Uuid::parse_str(closed_bill["result"]["bill"]["id"].as_str().unwrap()).unwrap();
+    let closed_err = commit(
+        &state,
+        &ada,
+        "ledger.post_bill",
+        json!({ "bill_id": closed_bill_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            closed_err,
+            CommandError::Ledger {
+                code: "period_closed",
+                ..
+            }
+        ),
+        "expected period_closed before any QBO write, got {closed_err:?}"
+    );
+    assert_eq!(fake_state.lock().unwrap().post_bill_calls, 0);
+
+    let cad_bill = commit(
+        &state,
+        &claude,
+        "bill.create",
+        json!({
+            "vendor_id": vendor_id,
+            "invoice_number": "INV-CAD-1",
+            "amount_cents": 15_000,
+            "currency": "CAD",
+            "invoice_date": "2027-01-15",
+            "due_date": "2027-02-15",
+            "lines": [{ "description": "Foreign", "amount_cents": 15_000, "account": "40" }],
+        }),
+    )
+    .await
+    .unwrap();
+    let cad_bill_id = Uuid::parse_str(cad_bill["result"]["bill"]["id"].as_str().unwrap()).unwrap();
+    let cur_err = commit(
+        &state,
+        &ada,
+        "ledger.post_bill",
+        json!({ "bill_id": cad_bill_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            cur_err,
+            CommandError::Ledger {
+                code: "currency",
+                ..
+            }
+        ),
+        "expected currency refusal before any QBO write, got {cur_err:?}"
+    );
+    assert_eq!(fake_state.lock().unwrap().post_bill_calls, 0);
+
+    // 5b. Full QBO posting lifecycle: post_bill (with unclear-answer recovery!),
+    // replay, outside ACH payment + bank reference, and void (payment void -> bill delete).
     let bill = commit(
         &state,
         &claude,
@@ -469,32 +782,186 @@ async fn qbo_connect_sync_link_configure_and_disconnect_deletes_tokens_on_revoke
             "vendor_id": vendor_id,
             "invoice_number": "INV-QBO-1",
             "amount_cents": 25_000,
-            "invoice_date": "2027-02-01",
-            "due_date": "2027-03-01",
+            "invoice_date": "2027-01-15",
+            "due_date": "2027-02-15",
             "lines": [{ "description": "Repair", "amount_cents": 25_000, "account": "40" }],
         }),
     )
     .await
     .unwrap();
     let bill_id = Uuid::parse_str(bill["result"]["bill"]["id"].as_str().unwrap()).unwrap();
-    let post_err = commit(
+
+    // Script QBO to persist the Bill then return 503: Qbo recovers via lookup without duplicating.
+    fake_state.lock().unwrap().fail_after_bill_create = true;
+    let posted = commit(
         &state,
         &ada,
         "ledger.post_bill",
         json!({ "bill_id": bill_id }),
     )
     .await
-    .unwrap_err();
-    assert!(
-        matches!(
-            post_err,
-            CommandError::Ledger {
-                code: "not_supported",
-                ..
-            }
-        ),
-        "expected not_supported for QBO bill post before #277, got {post_err:?}"
-    );
+    .unwrap();
+    assert_eq!(posted["result"]["status"], "posted");
+    let qbo_bill_id = posted["result"]["external_id"].as_str().unwrap().to_owned();
+    assert_eq!(fake_state.lock().unwrap().post_bill_calls, 1);
+    assert_eq!(fake_state.lock().unwrap().bills.len(), 1);
+
+    // Replay returns the stored QBO bill id with zero extra writes.
+    let replayed = commit(
+        &state,
+        &ada,
+        "ledger.post_bill",
+        json!({ "bill_id": bill_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed["result"]["replay"], true);
+    assert_eq!(replayed["result"]["external_id"], qbo_bill_id);
+    assert_eq!(fake_state.lock().unwrap().post_bill_calls, 1);
+
+    // Release and mark paid outside Payvy via ACH with a bank reference, then drain the ledger worker.
+    confirm(&state, &ada, "bill.release", json!({ "bill_id": bill_id }))
+        .await
+        .unwrap();
+    confirm(
+        &state,
+        &ada,
+        "bill.mark_paid",
+        json!({
+            "bill_id": bill_id,
+            "method": "ach",
+            "paid_on": "2027-01-18",
+            "reference": "ACH-TRACE-9911",
+        }),
+    )
+    .await
+    .unwrap();
+    for _ in 0..5 {
+        if payvy_server::ledger_worker::tick(&state).await.unwrap() == 0 {
+            break;
+        }
+    }
+    {
+        let s = fake_state.lock().unwrap();
+        assert_eq!(s.post_payment_calls, 1);
+        let bp = s.payments.values().next().unwrap();
+        assert_eq!(bp["PayType"], "Check");
+        assert_eq!(bp["CheckPayment"]["BankAccountRef"]["value"], "10");
+        assert_eq!(bp["DocNumber"], "ACH-TRACE-9911");
+        assert!(
+            bp["PrivateNote"]
+                .as_str()
+                .unwrap()
+                .contains("Bank ref: ACH-TRACE-9911")
+        );
+    }
+
+    // Void via ledger.void: voids the BillPayment FIRST, then deletes the Bill.
+    let voided = confirm(&state, &ada, "ledger.void", json!({ "bill_id": bill_id }))
+        .await
+        .unwrap();
+    assert_eq!(voided["result"]["status"], "voided");
+    assert_eq!(voided["result"]["payments_voided"], 1);
+    {
+        let s = fake_state.lock().unwrap();
+        assert!(s.bills.is_empty(), "QBO bill must be deleted on void");
+        let void_idx = s
+            .write_log
+            .iter()
+            .position(|l| l.starts_with("void_billpayment:"))
+            .expect("expected BillPayment void");
+        let del_idx = s
+            .write_log
+            .iter()
+            .position(|l| l.starts_with("delete_bill:"))
+            .expect("expected Bill delete");
+        assert!(
+            void_idx < del_idx,
+            "BillPayment must be voided before Bill is deleted: {:?}",
+            s.write_log
+        );
+    }
+
+    // 5c. Credit card payment + VendorCredit adjustment + full void cleanup.
+    let credit = commit(
+        &state,
+        &claude,
+        "credit.create",
+        json!({
+            "vendor_id": vendor_id,
+            "credit_number": "CM-QBO-1",
+            "amount_cents": 5_000,
+            "credit_date": "2027-01-15",
+            "memo": "Damaged gravel",
+        }),
+    )
+    .await
+    .unwrap();
+    let credit_id = Uuid::parse_str(credit["result"]["credit"]["id"].as_str().unwrap()).unwrap();
+    let bill2 = commit(
+        &state,
+        &claude,
+        "bill.create",
+        json!({
+            "vendor_id": vendor_id,
+            "invoice_number": "INV-QBO-2",
+            "amount_cents": 20_000,
+            "invoice_date": "2027-01-16",
+            "due_date": "2027-02-16",
+            "lines": [{ "description": "Gravel", "amount_cents": 20_000, "account": "40" }],
+        }),
+    )
+    .await
+    .unwrap();
+    let bill2_id = Uuid::parse_str(bill2["result"]["bill"]["id"].as_str().unwrap()).unwrap();
+    commit(
+        &state,
+        &ada,
+        "credit.apply",
+        json!({ "bill_id": bill2_id, "credit_id": credit_id, "amount_cents": 5_000 }),
+    )
+    .await
+    .unwrap();
+    confirm(&state, &ada, "bill.release", json!({ "bill_id": bill2_id }))
+        .await
+        .unwrap();
+    confirm(
+        &state,
+        &ada,
+        "bill.mark_paid",
+        json!({
+            "bill_id": bill2_id,
+            "method": "card",
+            "paid_on": "2027-01-20",
+        }),
+    )
+    .await
+    .unwrap();
+    for _ in 0..8 {
+        if payvy_server::ledger_worker::tick(&state).await.unwrap() == 0 {
+            break;
+        }
+    }
+    {
+        let s = fake_state.lock().unwrap();
+        assert_eq!(s.post_vc_calls, 1, "expected 1 VendorCredit posted");
+        assert!(
+            s.write_log.iter().any(|l| l.ends_with(":CreditCard")),
+            "expected CreditCard BillPayment: {:?}",
+            s.write_log
+        );
+    }
+    confirm(&state, &ada, "ledger.void", json!({ "bill_id": bill2_id }))
+        .await
+        .unwrap();
+    {
+        let s = fake_state.lock().unwrap();
+        assert!(s.bills.is_empty(), "bill2 deleted");
+        assert!(
+            s.vendor_credits.is_empty(),
+            "VendorCredit deleted when voiding credited QBO bill"
+        );
+    }
 
     // 6. Carry-over #2: even if best-effort post-commit revoke returns HTTP 500,
     // `ledger.disconnect` succeeds AND deletes the `ledger_oauth_tokens` row.
@@ -650,8 +1117,8 @@ async fn needs_reauth_on_oauth_tokens_is_truth_even_when_connection_mirror_skipp
             "vendor_id": vendor_id,
             "invoice_number": "INV-PAUSE-1",
             "amount_cents": 10_000,
-            "invoice_date": "2027-02-01",
-            "due_date": "2027-03-01",
+            "invoice_date": "2027-01-15",
+            "due_date": "2027-02-15",
             "lines": [{ "description": "Hauling", "amount_cents": 10_000 }],
         }),
     )

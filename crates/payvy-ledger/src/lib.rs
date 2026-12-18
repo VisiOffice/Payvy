@@ -818,9 +818,12 @@ pub trait Ledger: Send + Sync {
     /// Tell the ledger the bank's reference for a payment (learned after
     /// posting, often by polling the bank). Idempotent; not part of the
     /// payment body or its hash, so a late reference never replays a post.
+    /// Providers keyed by Payvy's external key use `payment_external_key`;
+    /// providers that sparse-update by native id (e.g. QBO) use `payment_external_id`.
     fn set_bank_reference<'a>(
         &'a self,
         payment_external_key: &'a str,
+        payment_external_id: Option<&'a str>,
         reference: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), LedgerError>> + Send + 'a>>;
 
@@ -1226,13 +1229,11 @@ fn validate_bill(books: &Books, draft: &BillDraft, body: &BillBody) -> Result<()
             draft.amount_cents
         )));
     }
-    if period_closed(&books.periods, draft.invoice_date) {
+    let posting_date = draft.post_date.unwrap_or(draft.invoice_date);
+    if period_closed(&books.periods, posting_date) {
         return Err(ledger(
             Code::PeriodClosed,
-            format!(
-                "the bill date {} is in a closed accounting period",
-                draft.invoice_date
-            ),
+            format!("the bill date {posting_date} is in a closed accounting period"),
         ));
     }
     for line in &body.lines {
@@ -1333,6 +1334,12 @@ fn validate_payment(books: &Books, draft: &PaymentDraft) -> Result<(), PrepareEr
         ));
     }
     Ok(())
+}
+
+/// Whether `date` falls in any closed or locked accounting period (including a
+/// ledger closing date or pre-start-date span).
+pub fn is_period_closed(books: &Books, date: NaiveDate) -> bool {
+    period_closed(&books.periods, date)
 }
 
 fn period_closed(periods: &[PeriodRec], date: NaiveDate) -> bool {

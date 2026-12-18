@@ -166,6 +166,51 @@ async fn post_bill_at(
             None => "skipped",
         }
     };
+    let file_attachment = if !adapter.get().capabilities().supports_file_attachment {
+        "skipped"
+    } else if store::get_ledger_file(&mut cx.tx, connection.id, bill.id)
+        .await?
+        .is_some()
+    {
+        "replay"
+    } else if let Ok(storage) = cx.storage() {
+        let docs = store::bill_documents(&mut cx.tx, bill.id).await?;
+        if let Some(doc) = docs.first() {
+            const MAX_ATTACH_BYTES: usize = 20 * 1024 * 1024;
+            match storage.get_capped(&doc.storage_key, MAX_ATTACH_BYTES).await {
+                Ok(bytes) => match adapter
+                    .get()
+                    .attach_file(&outcome.posted.external_id, &doc.filename, &bytes)
+                    .await
+                {
+                    Ok(external_file_id) => {
+                        store::put_ledger_file(
+                            &mut cx.tx,
+                            cx.org,
+                            connection.id,
+                            bill.id,
+                            &external_file_id,
+                            &doc.filename,
+                        )
+                        .await?;
+                        "attached"
+                    }
+                    Err(e) => {
+                        tracing::warn!(bill = %bill.id, "ledger file attachment failed: {e}");
+                        "failed"
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(bill = %bill.id, "ledger attachment storage read failed: {e}");
+                    "failed"
+                }
+            }
+        } else {
+            "skipped"
+        }
+    } else {
+        "skipped"
+    };
     if !outcome.replay {
         store::put_ledger_link(
             &mut cx.tx,
@@ -194,6 +239,7 @@ async fn post_bill_at(
             "external_key": outcome.posted.external_key,
             "replay": outcome.replay,
             "document_link": document_link,
+            "file_attachment": file_attachment,
             "ledger_connection_id": connection.id,
             "post_date": post_date,
         }),
@@ -201,6 +247,7 @@ async fn post_bill_at(
     .await?;
     let mut out = posted_json(&outcome);
     out["document_link"] = json!(document_link);
+    out["file_attachment"] = json!(file_attachment);
     if bill.state == State::Paid
         && !unsupported_adjustment(adjustment.as_ref())
         && !store::credits::live_application_ids(&mut cx.tx, bill.id)
@@ -276,6 +323,55 @@ async fn post_credit_adjustment(
         .filter(|link| link.external_key == body.external_key)
         .map(view_of)
         .transpose()?;
+    // Enforce currency equality and closing date locally before any outbound write
+    // when this is not a replay of an already-posted adjustment.
+    let is_replay = view.as_ref().is_some_and(|v| {
+        v.status == LinkStatus::Posted
+            && v.request_hash.as_deref() == Some(payvy_ledger::body_hash(&body).as_str())
+    });
+    if !is_replay && let Some(bill) = store::get_bill_read(&mut cx.tx, bill_id).await? {
+        if bill.currency != connection.currency {
+            let err = LedgerError::new(
+                payvy_ledger::Code::Currency,
+                format!(
+                    "this bill is in {} and the books are in {}; Payvy does not convert currencies",
+                    bill.currency, connection.currency
+                ),
+            );
+            return record_failure(
+                cx,
+                connection.id,
+                "credit_adjustment",
+                bill_id,
+                &body.external_key,
+                PrepareError::Ledger(err),
+            )
+            .await;
+        }
+        let vendor = vendor_external(
+            store::ledger_link_read(&mut cx.tx, connection.id, "vendor", bill.vendor_id).await?,
+        );
+        let records = store::ledger_records(&mut cx.tx, connection.id).await?;
+        let books = books_for(&connection, &records, &vendor);
+        if payvy_ledger::is_period_closed(&books, body.paid_on) {
+            let err = LedgerError::new(
+                payvy_ledger::Code::PeriodClosed,
+                format!(
+                    "the credit adjustment date {} is in a closed accounting period",
+                    body.paid_on
+                ),
+            );
+            return record_failure(
+                cx,
+                connection.id,
+                "credit_adjustment",
+                bill_id,
+                &body.external_key,
+                PrepareError::Ledger(err),
+            )
+            .await;
+        }
+    }
     let adapter = adapter_for(cx, &connection).await?;
     let outcome =
         match payvy_ledger::submit_credit_adjustment(adapter.get(), &body, view.as_ref()).await {
@@ -425,12 +521,22 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
     let bill_link = store::ledger_link_read(&mut cx.tx, connection.id, "bill", bill.id).await?;
     let bill_view = bill_link.as_ref().map(view_of).transpose()?;
     let payments = store::bill_payments(&mut cx.tx, bill.id).await?;
-    // Include every still-posted payment, even a bank return whose
-    // reversal has not reached these books. bill_payments is newest first.
+    // Include every still-posted payment: bank payments (oldest first),
+    // outside `bill.mark_paid` legs (keyed by `bill.id`), and credited outside
+    // card settlements.
+    let mut payment_candidates: Vec<Uuid> = payments.iter().rev().map(|p| p.id).collect();
+    if !payment_candidates.contains(&bill.id) {
+        payment_candidates.push(bill.id);
+    }
+    if let Some(settled) = store::credit_settlement(&mut cx.tx, bill.id).await?
+        && !payment_candidates.contains(&settled.payment_id)
+    {
+        payment_candidates.push(settled.payment_id);
+    }
     let mut posted_payments: Vec<(Uuid, String)> = Vec::new();
-    for payment in payments.iter().rev() {
+    for payment_id in payment_candidates {
         let Some(link) =
-            store::ledger_link_read(&mut cx.tx, connection.id, "payment", payment.id).await?
+            store::ledger_link_read(&mut cx.tx, connection.id, "payment", payment_id).await?
         else {
             continue;
         };
@@ -444,7 +550,7 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
                 code: "conflict",
                 detail: "the posted payment has no ledger id".into(),
             })?;
-        posted_payments.push((payment.id, external));
+        posted_payments.push((payment_id, external));
     }
     match bill_view.as_ref().map(|link| link.status) {
         Some(LinkStatus::Voided) => Err(CommandError::Ledger {
@@ -469,7 +575,56 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
             }
             let payment_ids: Vec<&str> =
                 posted_payments.iter().map(|(_, id)| id.as_str()).collect();
-            let voided = {
+            // Providers that delete bills (like QBO) require unlinking and
+            // removing any posted credit adjustment before the bill can be deleted.
+            let posted_credit_external = if adapter.get().capabilities().supports_void_bill
+                == payvy_ledger::VoidMode::Delete
+            {
+                store::ledger_link_read(&mut cx.tx, connection.id, "credit_adjustment", bill.id)
+                    .await?
+                    .filter(|link| link.status == "posted")
+                    .and_then(|link| link.external_id)
+                    .filter(|id| !id.is_empty())
+            } else {
+                None
+            };
+            let voided = if let Some(credit_ext) = posted_credit_external.as_deref() {
+                let ledger = adapter.get();
+                match payvy_ledger::reverse_credit_settlement(ledger, credit_ext, None).await {
+                    Ok(_) => {}
+                    Err(failure) => {
+                        store::note_ledger_link_error(
+                            &mut cx.tx,
+                            connection.id,
+                            "credit_adjustment",
+                            bill.id,
+                            failure.error.code.as_str(),
+                            &failure.error.detail,
+                        )
+                        .await?;
+                        cx.emit(
+                            "ledger.void_failed",
+                            bill.id,
+                            json!({
+                                "bill_id": bill.id,
+                                "error_code": failure.error.code.as_str(),
+                                "error_detail": failure.error.detail,
+                                "payments_voided": 0,
+                            }),
+                        )
+                        .await?;
+                        return Err(ledger_error(failure.error));
+                    }
+                }
+                store::mark_ledger_link_voided(
+                    &mut cx.tx,
+                    connection.id,
+                    "credit_adjustment",
+                    bill.id,
+                )
+                .await?;
+                payvy_ledger::void_posted(ledger, &bill_external, &payment_ids).await
+            } else {
                 let ledger = adapter.get();
                 payvy_ledger::void_posted(ledger, &bill_external, &payment_ids).await
             };
@@ -1663,10 +1818,19 @@ async fn set_bank_reference_now(
     payment_id: Uuid,
     reference: &str,
 ) -> Result<(), CommandError> {
+    let link = store::ledger_link_read(&mut cx.tx, connection.id, "payment", payment_id).await?;
+    let payment_external_id = link
+        .as_ref()
+        .filter(|l| l.status == "posted")
+        .and_then(|l| l.external_id.as_deref());
     let adapter = adapter_for(cx, connection).await?;
     adapter
         .get()
-        .set_bank_reference(&payvy_ledger::payment_key(payment_id), reference)
+        .set_bank_reference(
+            &payvy_ledger::payment_key(payment_id),
+            payment_external_id,
+            reference,
+        )
         .await
         .map_err(|e| CommandError::Ledger {
             code: e.code.as_str(),
