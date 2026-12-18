@@ -6,6 +6,7 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { CodeBlock } from '@astryxdesign/core/CodeBlock';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -18,6 +19,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
+import { celLanguage, formatRule } from '../cel';
 import { date, moneyIn } from '../money';
 import { Allowed } from '../permissions';
 import { billStatus } from '../status';
@@ -225,11 +227,13 @@ function RuleCards({ rules, readings }: { rules: RuleDef[]; readings: RuleReadin
               </div>
               <VStack gap={1}>
                 <Text type="supporting" weight="semibold">CEL</Text>
-                <pre style={{ margin: 0, padding: '8px 10px', borderRadius: 6, background: 'var(--ax-color-bg-subtle, rgba(128,128,128,0.08))', overflowX: 'auto', fontSize: 12 }}>
-                  <code>
-                    {`when: ${rule.when}\nthen: ${rule.then.map(formatActionCel).join('; ')}`}
-                  </code>
-                </pre>
+<CodeBlock
+                  code={formatRule(rule.when, rule.then.map(formatActionCel))}
+                  language={celLanguage}
+                  hasLanguageLabel={false}
+                  width="100%"
+                  isWrapped
+                />
               </VStack>
             </VStack>
           </Card>
