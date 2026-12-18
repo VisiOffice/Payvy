@@ -369,7 +369,7 @@ export function Inbox() {
                   </Text>
                   {rp.reason && <Text type="supporting">{rp.reason}</Text>}
                 </VStack>
-                <Button label="Review replay & decide" variant="secondary" href="/settings/rules" />
+                <Button label="Review replay & decide" variant="secondary" href="/settings/workflows#rules" />
               </HStack>
             </Card>
           ))}

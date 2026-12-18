@@ -1,4 +1,4 @@
-// Settings › Rules: company-wide CEL workflow rules, proposals with side-by-side
+// Settings › Workflows › Bill workflows › Rules: company-wide CEL workflow rules, proposals with side-by-side
 // human + mechanical readings and 90-day replay before Accept, version history,
 // "Describe a rule" MCP instructions, and person-only vendor groups.
 import { useCallback, useEffect, useState } from 'react';
@@ -19,7 +19,6 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
 import { date, moneyIn } from '../money';
-import { Page } from '../Page';
 import { Allowed } from '../permissions';
 import { billStatus } from '../status';
 
@@ -222,7 +221,7 @@ const STATUS_BADGE: Record<RuleVersion['status'], { label: string; variant: 'suc
   declined: { label: 'Declined', variant: 'error' },
 };
 
-export function RulesSettings() {
+export function RulesPanel() {
   const toast = useToast();
   const [data, setData] = useState<RuleListResult | null>(null);
   const [history, setHistory] = useState<RuleVersion[] | null>(null);
@@ -259,6 +258,12 @@ export function RulesSettings() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Links to /settings/workflows#rules land here once the rules have loaded.
+  const loaded = data !== null;
+  useEffect(() => {
+    if (loaded && window.location.hash === '#rules') document.getElementById('rules')?.scrollIntoView();
+  }, [loaded]);
 
   async function decide(proposalId: string, accept: boolean) {
     setBusyId(proposalId);
@@ -312,24 +317,20 @@ export function RulesSettings() {
 
   const mcpUrl = `${window.location.origin}/mcp`;
   const mcpPrompt = draftWords.trim()
-    ? `Connect to Payvy MCP (${mcpUrl}), inspect the current rules with rule.list and vendor groups with vendor_group.list, then propose an updated rule set via rule.propose for:\n\n"${draftWords.trim()}"\n\nKeep all existing rules I didn't ask to change, include a clear human description, and show me the 90-day replay so I can review and accept it in Settings › Rules.`
+    ? `Connect to Payvy MCP (${mcpUrl}), inspect the current rules with rule.list and vendor groups with vendor_group.list, then propose an updated rule set via rule.propose for:\n\n"${draftWords.trim()}"\n\nKeep all existing rules I didn't ask to change, include a clear human description, and show me the 90-day replay so I can review and accept it in Settings › Workflows.`
     : '';
 
   const liveGroups = (groups ?? []).filter((g) => !g.retired_at);
   const retiredGroups = (groups ?? []).filter((g) => !!g.retired_at);
 
   return (
-    <Page
-      title="Rules"
-      description="Company-wide CEL rules that add approvals, waits, holds, no-transfer handling, or flags on top of your workflows. Rules only add requirements and never weaken person sign-off or limits. Every bill pins the rule version active when it arrived."
-    >
       <VStack gap={6}>
         {error && <Banner status="error" title="Couldn't load workflow rules" description={error} />}
         {!error && (!data || !history || !groups) && <Spinner label="Loading" />}
 
         {data && data.proposals.length > 0 && (
           <VStack gap={3}>
-            <Heading level={2}>Proposed changes</Heading>
+            <Heading level={3}>Proposed changes</Heading>
             {data.proposals.map((p) => {
               const pid = p.proposal_id ?? p.id;
               return (
@@ -368,7 +369,7 @@ export function RulesSettings() {
 
                     {p.replay && (
                       <VStack gap={2}>
-                        <Heading level={3}>90-day replay</Heading>
+                        <Heading level={4}>90-day replay</Heading>
                         <Banner
                           status={p.replay.changed_count > 0 ? 'warning' : 'info'}
                           title={p.replay.summary}
@@ -394,7 +395,7 @@ export function RulesSettings() {
         {data && (
           <VStack gap={3}>
             <HStack gap={2} vAlign="center" wrap="wrap">
-              <Heading level={2}>Active rules</Heading>
+              <Heading level={3}>Active rules</Heading>
               {data.active && (
                 <Badge
                   label={`Version ${data.active.version}`}
@@ -420,7 +421,7 @@ export function RulesSettings() {
         )}
 
         <VStack gap={3} maxWidth={760}>
-          <Heading level={2}>Describe a rule</Heading>
+          <Heading level={3}>Describe a rule</Heading>
           <Card>
             <VStack gap={3}>
               <Text type="supporting">
@@ -469,7 +470,7 @@ export function RulesSettings() {
 
         {groups && (
           <VStack gap={3} maxWidth={760}>
-            <Heading level={2}>Vendor groups</Heading>
+            <Heading level={3}>Vendor groups</Heading>
             <Card>
               <VStack gap={4}>
                 <Text type="supporting">
@@ -550,7 +551,7 @@ export function RulesSettings() {
 
         {history && history.length > 0 && (
           <VStack gap={3}>
-            <Heading level={2}>Version history</Heading>
+            <Heading level={3}>Version history</Heading>
             <VStack gap={2}>
               {history.map((v) => {
                 const sb = STATUS_BADGE[v.status];
@@ -586,6 +587,5 @@ export function RulesSettings() {
           </VStack>
         )}
       </VStack>
-    </Page>
   );
 }

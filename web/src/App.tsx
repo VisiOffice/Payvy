@@ -24,7 +24,6 @@ function MovedDocument() {
 
 const BillPage = lazy(() => import('./pages/Bill').then((m) => ({ default: m.BillPage })));
 const Workflows = lazy(() => import('./pages/Workflows').then((m) => ({ default: m.Workflows })));
-const RulesSettings = lazy(() => import('./pages/RulesSettings').then((m) => ({ default: m.RulesSettings })));
 const Preferences = lazy(() => import('./pages/Preferences').then((m) => ({ default: m.Preferences })));
 const Bank = lazy(() => import('./pages/Bank').then((m) => ({ default: m.Bank })));
 const EmailSettings = lazy(() => import('./pages/EmailSettings').then((m) => ({ default: m.EmailSettings })));
@@ -194,14 +193,7 @@ export function App() {
               </Suspense>
             }
           />
-          <Route
-            path="/settings/rules"
-            element={
-              <Suspense fallback={<Spinner label="Loading" />}>
-                <Access command="rule.list"><RulesSettings /></Access>
-              </Suspense>
-            }
-          />
+          <Route path="/settings/rules" element={<Navigate to="/settings/workflows#rules" replace />} />
           <Route path="/workflows/:key" element={<OldWorkflowLink />} />
           <Route path="/vendors/:id/sites/:siteId" element={<Suspense fallback={<Spinner label="Loading site"/>}><SitePage/></Suspense>} />
           <Route path="/vendors" element={<Vendors />} />
