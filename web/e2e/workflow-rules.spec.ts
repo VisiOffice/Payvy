@@ -126,3 +126,60 @@ test('an agent proposes a new vendor group and members with a rule, a person acc
   await expect(page.getByRole('heading', { name: 'Groups' })).toBeVisible();
   await expect(page.getByText('rental', { exact: true }).first()).toBeVisible();
 });
+
+test('a stale proposal shows rules unchanged against its base, a warning banner, and a disabled Accept button', async ({
+  page,
+}) => {
+  const vendorId = await vendor('Cedar Supply');
+
+  // Inspect the currently active rule version and rules (Version 2 from the previous test).
+  const current = await agent<{
+    version: number;
+    rules: Record<string, unknown>[];
+  }>('rule.list', {});
+  const baseVersion = current.version;
+
+  // 1. Agent proposes P1: add Cedar Supply to `rental` with the current rules unchanged.
+  await agent('rule.propose', {
+    reason: 'Add Cedar Supply to rental',
+    rules: current.rules,
+    groups: {
+      add: [{ group: 'rental', vendor_ids: [vendorId] }],
+    },
+  });
+
+  // 2. Agent proposes P2: add a new rule on top of the current rules.
+  await agent('rule.propose', {
+    reason: 'Hold bills over $5,000 for a person',
+    rules: [
+      ...current.rules,
+      {
+        name: 'over_5k_hold',
+        description: 'Hold bills over $5,000 for a person',
+        when: 'bill.payable > usd(5000)',
+        then: [{ action: 'hold_for_person', reason: 'over $5,000' }],
+      },
+    ],
+  });
+
+  // 3. Person accepts P2 (newest proposal, listed first), advancing the active version.
+  await page.goto('/settings/workflows#rules');
+  await expect(page.getByText('Hold bills over $5,000 for a person').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Accept', exact: true }).first().click();
+  await expect(toast(page, /Rule set accepted/)).toBeVisible();
+
+  // 4. P1 remains open, still shows "Rules unchanged" (computed against its base version),
+  //    displays an out-of-date warning banner, disables Accept, and lets a person decline it.
+  await expect(page.getByText('This proposal is out of date')).toBeVisible();
+  await expect(
+    page.getByText(
+      `This proposal was made against version ${baseVersion}; version ${baseVersion + 1} is now active. Decline it and ask for a new proposal.`,
+    ),
+  ).toBeVisible();
+  await expect(page.getByText(/Rules unchanged/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Accept', exact: true })).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Decline', exact: true }).click();
+  await expect(toast(page, /Rule proposal declined/)).toBeVisible();
+  await expect(page.getByText('This proposal is out of date')).not.toBeVisible();
+});

@@ -163,10 +163,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   statically type-check against the fact schema, may carry optional additive group changes
   (`groups: { define, add }` only; removing members and retiring groups stay person-only commands),
   validate group slugs, the 50-live limit including proposed groups, vendor existence/visibility, and
-  that every group a rule names exists live or is defined in the proposal, generate a mechanical
+  that every group a rule names exists live or is defined in the proposal, records `base_version_id`
+  (the active version at propose time, `null` when none), generate a mechanical
   plain-English reading alongside the proposer's description (plus proposed groups with vendor names),
   and run a read-only 90-day replay with proposed groups applied in memory; `rule.accept`/`rule.decline`
-  are person-only Admin, re-validate, and on accept apply group definitions, idempotent member additions
+  are person-only Admin; under the rule lock `rule.accept` refuses stale proposals whose `base_version_id`
+  differs from the active version (leaving them open to decline), re-validates, and on accept applies
+  group definitions, idempotent member additions
   (emitting `vendor_group.defined`/`vendor.group_added` with the accepting person and `proposal_id`),
   and the new rule version in one transaction (group-only proposals with unchanged rules record
   `status = 'accepted'` without creating a new rule version; declining changes no groups). Bills pin

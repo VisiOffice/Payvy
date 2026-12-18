@@ -112,6 +112,14 @@ read (`"subcontractor" in vendor.groups`):
   person as actor and `proposal_id`. Declining changes no groups. A proposal may
   carry group changes with an unchanged rule set; accepting it records the
   acceptance (`status = "accepted"`) without creating a new rule version.
+- **Retired groups and rules:** Retiring a group does not edit the currently
+  active rule version, so bills pinned to it keep evaluating as written.
+  However, because `rule.propose` and `rule.accept` require every group named by
+  any rule to exist live (or be defined in the same proposal), a rule naming a
+  retired group blocks any proposal that keeps that rule (including group-only
+  proposals) until the rule is updated or removed, or the group is re-defined.
+  If a referenced group is retired between `rule.propose` and `rule.accept`,
+  accepting the proposal is refused.
 
 ## Versioning, replay, and pinning
 
@@ -122,15 +130,23 @@ managed with `rule.propose` (Prepare, agents and people), `rule.accept` /
 
 1. **Static check & readings:** `rule.propose` parses and type-checks every CEL
    expression against the fact schema, checks budgets, named approvers, group
-   slugs/limits, vendor visibility, and referenced groups, and returns both the
-   proposer's description and a mechanical plain-English rendering side by side
-   (plus any proposed group changes with vendor names).
+   slugs/limits, vendor visibility, and referenced groups, records the active
+   rule-set version (`base_version_id`, `null` when no version is active yet),
+   and returns both the proposer's description and a mechanical plain-English
+   rendering side by side (plus any proposed group changes with vendor names).
 2. **90-day read-only replay:** `rule.propose` and `rule.list` replay the
    proposed rule set with any proposed groups and memberships applied in memory
    over the company's bills from the last 90 days, comparing each bill's
    evaluated status with and without the proposal ("would have waited 14 bills:
    …"). Replay never writes to the database.
-3. **Accept & pin:** `rule.accept` re-validates the proposal, applies any
+3. **Accept & pin:** `rule.accept` checks under the rule lock that the currently
+   active rule-set version still matches the proposal's `base_version_id`. If
+   another proposal became active in the meantime, `rule.accept` refuses
+   (`This proposal was made against version N; version M is now active. Ask for
+   a new proposal.`) without changing rules or groups, and leaves the proposal
+   open so a person Admin can decline it. This applies to every proposal (not
+   only group-only ones), preventing a stale proposal from silently rolling back
+   newer rules. Otherwise, `rule.accept` re-validates the proposal, applies any
    proposed group definitions and member additions in the same transaction, and
    — when rules changed — assigns the next version number and supersedes the
    prior active version (group-only proposals leave the active version in place

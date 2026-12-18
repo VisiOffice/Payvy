@@ -99,6 +99,9 @@ interface RuleVersion {
   id: string;
   proposal_id?: string;
   version: number | null;
+  base_version_id?: string | null;
+  base_version?: number | null;
+  base_rules?: RuleDef[];
   status: 'proposed' | 'active' | 'superseded' | 'accepted' | 'declined';
   reason: string | null;
   proposed_by: string;
@@ -398,7 +401,13 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
             <Heading level={3}>Proposed changes</Heading>
             {data.proposals.map((p) => {
               const pid = p.proposal_id ?? p.id;
-              const rulesUnchanged = JSON.stringify(p.rules) === JSON.stringify(data.rules);
+              const baseRules = p.base_rules ?? data.rules;
+              const rulesUnchanged = JSON.stringify(p.rules) === JSON.stringify(baseRules);
+              const isStale = (p.base_version_id ?? null) !== (data.rule_set_version_id ?? null);
+              const staleDescription =
+                p.base_version != null
+                  ? `This proposal was made against version ${p.base_version}; ${data.version != null ? `version ${data.version}` : 'a different version'} is now active. Decline it and ask for a new proposal.`
+                  : `This proposal was made against no active version; ${data.version != null ? `version ${data.version}` : 'a newer version'} is now active. Decline it and ask for a new proposal.`;
               return (
                 <Card key={pid}>
                   <VStack gap={4}>
@@ -414,7 +423,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
                           <Button
                             label="Accept"
                             variant="primary"
-                            isDisabled={busyId === pid}
+                            isDisabled={busyId === pid || isStale}
                             clickAction={() => decide(pid, true, rulesUnchanged)}
                           />
                         </Allowed>
@@ -428,6 +437,14 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
                         </Allowed>
                       </HStack>
                     </HStack>
+
+                    {isStale && (
+                      <Banner
+                        status="warning"
+                        title="This proposal is out of date"
+                        description={staleDescription}
+                      />
+                    )}
 
                     {p.reason && <Text type="supporting">Reason: {p.reason}</Text>}
 

@@ -884,7 +884,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "rule.accept",
-        summary: "Accept a proposed rule set (person-only Admin). Re-validates the proposal, applies any proposed vendor groups and members in the same transaction, supersedes the active version when rules changed (group-only proposals create no new rule version), and applies new rules only to bills created from now on.",
+        summary: "Accept a proposed rule set (person-only Admin). Re-validates the proposal, refuses if the active rule version has changed since propose time, applies any proposed vendor groups and members in the same transaction, supersedes the active version when rules changed (group-only proposals create no new rule version), and applies new rules only to bills created from now on.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,

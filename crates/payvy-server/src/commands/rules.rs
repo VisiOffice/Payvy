@@ -22,7 +22,9 @@ use payvy_domain::workflow_rules::{
 };
 use payvy_store::{
     self as store, Bill,
-    workflow_rules::{self as db, ProposalDecision, RuleSetVersionRow, VendorRuleStats},
+    workflow_rules::{
+        self as db, NewRuleProposal, ProposalDecision, RuleSetVersionRow, VendorRuleStats,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -262,9 +264,11 @@ pub(super) async fn open_proposals_for_inbox(cx: &mut Cx<'_>) -> Result<Vec<Valu
     let rows = db::open_proposals(&mut cx.tx).await?;
     let refs: Vec<&RuleSetVersionRow> = rows.iter().collect();
     let vendor_names = vendor_names_for_rows(cx, &refs).await?;
+    let base_versions = base_versions_for_rows(cx, &refs).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(proposal_view_summary(&row, &vendor_names));
+        let base = row.base_version_id.and_then(|id| base_versions.get(&id));
+        out.push(proposal_view_summary(&row, &vendor_names, base));
     }
     Ok(out)
 }
@@ -685,6 +689,16 @@ async fn vendor_names_for_rows(
     Ok(store::vendor_groups::vendor_names_by_id(&mut cx.tx, &ids).await?)
 }
 
+async fn base_versions_for_rows(
+    cx: &mut Cx<'_>,
+    rows: &[&RuleSetVersionRow],
+) -> Result<HashMap<Uuid, RuleSetVersionRow>, CommandError> {
+    let mut ids: Vec<Uuid> = rows.iter().filter_map(|r| r.base_version_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(db::rule_set_versions_by_id(&mut cx.tx, &ids).await?)
+}
+
 fn groups_view(groups: &ProposedGroups, vendor_names: &HashMap<Uuid, String>) -> Option<Value> {
     if groups.is_empty() {
         return None;
@@ -731,6 +745,7 @@ fn version_view(row: &RuleSetVersionRow, vendor_names: &HashMap<Uuid, String>) -
     let mut v = json!({
         "id": row.id,
         "version": row.version,
+        "base_version_id": row.base_version_id,
         "status": row.status,
         "reason": row.reason,
         "proposed_by": row.proposed_by,
@@ -746,9 +761,18 @@ fn version_view(row: &RuleSetVersionRow, vendor_names: &HashMap<Uuid, String>) -
     v
 }
 
-fn proposal_view_summary(row: &RuleSetVersionRow, vendor_names: &HashMap<Uuid, String>) -> Value {
+fn proposal_view_summary(
+    row: &RuleSetVersionRow,
+    vendor_names: &HashMap<Uuid, String>,
+    base: Option<&RuleSetVersionRow>,
+) -> Value {
     let mut v = version_view(row, vendor_names);
     v["proposal_id"] = json!(row.id);
+    v["base_version"] = json!(base.and_then(|b| b.version));
+    v["base_rules"] = match base {
+        Some(b) => json!(b.rule_set.rules),
+        None => json!([]),
+    };
     v
 }
 
@@ -857,9 +881,12 @@ async fn current_view(cx: &mut Cx<'_>, include_replay: bool) -> Result<Value, Co
     }
     let vendor_names = vendor_names_for_rows(cx, &all_rows).await?;
 
+    let proposal_refs: Vec<&RuleSetVersionRow> = proposals.iter().collect();
+    let base_versions = base_versions_for_rows(cx, &proposal_refs).await?;
     let mut proposal_views = Vec::with_capacity(proposals.len());
     for p in &proposals {
-        let mut view = proposal_view_summary(p, &vendor_names);
+        let base = p.base_version_id.and_then(|id| base_versions.get(&id));
+        let mut view = proposal_view_summary(p, &vendor_names, base);
         if include_replay {
             view["replay"] = replay_proposal(cx, &p.rule_set, &p.group_changes).await?;
         }
@@ -912,11 +939,17 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         return current_view(cx, true).await;
     };
     let vendor_names = vendor_names_for_rows(cx, &[&row]).await?;
-    let mut out = version_view(&row, &vendor_names);
-    if row.status == "proposed" {
-        out["proposal_id"] = json!(row.id);
-        out["replay"] = replay_proposal(cx, &row.rule_set, &row.group_changes).await?;
-    }
+    let out = if row.status == "proposed" {
+        let base = match row.base_version_id {
+            Some(id) => db::get_rule_set(&mut cx.tx, id).await?,
+            None => None,
+        };
+        let mut v = proposal_view_summary(&row, &vendor_names, base.as_ref());
+        v["replay"] = replay_proposal(cx, &row.rule_set, &row.group_changes).await?;
+        v
+    } else {
+        version_view(&row, &vendor_names)
+    };
     Ok(out)
 }
 
@@ -960,6 +993,7 @@ pub async fn propose(cx: &mut Cx<'_>, input: Propose) -> Result<Value, CommandEr
     validate_groups_and_references(cx, &rule_set, &proposed_groups).await?;
 
     let active = db::active_rule_set(&mut cx.tx).await?;
+    let base_version_id = active.as_ref().map(|r| r.id);
     let baseline_set = active
         .as_ref()
         .map(|r| r.rule_set.clone())
@@ -995,12 +1029,15 @@ pub async fn propose(cx: &mut Cx<'_>, input: Propose) -> Result<Value, CommandEr
     let replay = replay_proposal(cx, &rule_set, &proposed_groups).await?;
     let row = db::insert_proposal(
         &mut cx.tx,
-        cx.org,
-        &rule_set,
-        &proposed_groups,
-        reason.as_deref(),
-        &cx.actor.name,
-        cx.now,
+        NewRuleProposal {
+            org_id: cx.org,
+            base_version_id,
+            rule_set: &rule_set,
+            group_changes: &proposed_groups,
+            reason: reason.as_deref(),
+            proposed_by: &cx.actor.name,
+            created_at: cx.now,
+        },
     )
     .await?;
 
@@ -1022,7 +1059,7 @@ pub async fn propose(cx: &mut Cx<'_>, input: Propose) -> Result<Value, CommandEr
     cx.emit("rule.proposed", row.id, proposed_payload).await?;
 
     let vendor_names = vendor_names_for_rows(cx, &[&row]).await?;
-    let mut out = proposal_view_summary(&row, &vendor_names);
+    let mut out = proposal_view_summary(&row, &vendor_names, active.as_ref());
     out["replay"] = replay;
     out["next"] = json!(
         "A person Admin reviews the reading and 90-day replay, then runs rule.accept or rule.decline."
@@ -1049,9 +1086,33 @@ pub async fn decide(cx: &mut Cx<'_>, input: Decide, accept: bool) -> Result<Valu
         )));
     }
     if accept {
-        if !row.group_changes.is_empty() {
-            store::vendor_groups::lock_groups(&mut cx.tx, cx.org).await?;
+        let active = db::active_rule_set(&mut cx.tx).await?;
+        let active_id = active.as_ref().map(|r| r.id);
+        if active_id != row.base_version_id {
+            let base_ver = match row.base_version_id {
+                Some(id) => db::get_rule_set(&mut cx.tx, id)
+                    .await?
+                    .and_then(|r| r.version),
+                None => None,
+            };
+            let active_ver = active.as_ref().and_then(|r| r.version);
+            let base_label = match base_ver {
+                Some(n) => format!("version {n}"),
+                None => "no active version".to_string(),
+            };
+            let active_label = match active_ver {
+                Some(m) => format!("version {m}"),
+                None => "no version".to_string(),
+            };
+            return Err(CommandError::Conflict(format!(
+                "This proposal was made against {base_label}; {active_label} is now active. Ask for a new proposal."
+            )));
         }
+
+        // Lock vendor groups (strictly after lock_rule_sets) so live-group count,
+        // group definitions, and referenced-group checks stay atomic against
+        // concurrent vendor_group.define / vendor_group.retire.
+        store::vendor_groups::lock_groups(&mut cx.tx, cx.org).await?;
         // Accepting re-validates rules, named approvers, proposed groups, and group references.
         domain::validate_rule_set(&row.rule_set).map_err(CommandError::Invalid)?;
         approver_refusal(cx, &row.rule_set).await?;
@@ -1130,7 +1191,6 @@ pub async fn decide(cx: &mut Cx<'_>, input: Decide, accept: bool) -> Result<Valu
             }
         }
 
-        let active = db::active_rule_set(&mut cx.tx).await?;
         let baseline_set = active
             .as_ref()
             .map(|r| r.rule_set.clone())
