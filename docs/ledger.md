@@ -74,9 +74,13 @@ reads `CompanyInfo`, `Preferences` (home currency, closing date, and
 department terminology), and paginated `Account`, `Vendor`, `Class`, and
 `Department` lists from QuickBooks Online (`minorversion=75`) into
 `ledger_records`, where `ledger.vendor_matches`, `ledger.link_vendor`, and
-`ledger.configure` work identically to VisiBooks. QuickBooks Online bill,
-payment, attachment, credit, and void posting are added in `#277` (write calls
-return `not_supported` until then).
+`ledger.configure` work identically to VisiBooks.
+
+Posting to QuickBooks Online records:
+
+- **Bills** (`POST /bill`), **Payments** (`POST /billpayment`, `PayType: "Check"` for Bank accounts or `"CreditCard"` for Credit Card accounts), **Vendor credits** (`POST /vendorcredit` linked via a `$0` `BillPayment`), **PDF attachments** (`POST /upload` as `Attachable`, tracked in `ledger_files`), **Bank references** (sparse `BillPayment` update with `SyncToken` retry), and **Voids** (voiding `BillPayment`s via `operation=update&include=void` before deleting the `Bill` via `operation=delete`).
+- Every mutating call sends a deterministic `requestid` derived from Payvy's external key and body hash, and every create queries QBO for an existing `[payvy:...]` record first (and again after any timeout/5xx unclear answer) so crashes or retries never create duplicate bills, payments, credits, or attachments.
+- Bill/payment/credit currency must match the books' home currency, and dates on or before QBO's synced closing date are refused locally before any write call.
 
 ## The catalog and vendor links (`ledger.sync`, `ledger.link_vendor`)
 

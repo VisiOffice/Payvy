@@ -1025,3 +1025,70 @@ pub async fn vendor_names(tx: &mut Tx) -> anyhow::Result<Vec<(Uuid, String)>> {
         .await?;
     Ok(rows.iter().map(|r| (r.get("id"), r.get("name"))).collect())
 }
+
+#[derive(Debug, Clone)]
+pub struct LedgerFile {
+    pub id: Uuid,
+    pub connection_id: Uuid,
+    pub bill_id: Uuid,
+    pub external_id: String,
+    pub name: String,
+}
+
+/// Recorded attachment upload for `(connection_id, bill_id)` so retries never
+/// upload duplicate PDFs to the ledger.
+pub async fn get_ledger_file(
+    tx: &mut Tx,
+    connection_id: Uuid,
+    bill_id: Uuid,
+) -> anyhow::Result<Option<LedgerFile>> {
+    let row = sqlx::query(
+        "SELECT id, connection_id, bill_id, external_id, name
+         FROM ledger_files
+         WHERE connection_id = $1 AND bill_id = $2",
+    )
+    .bind(connection_id)
+    .bind(bill_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|r| LedgerFile {
+        id: r.get("id"),
+        connection_id: r.get("connection_id"),
+        bill_id: r.get("bill_id"),
+        external_id: r.get("external_id"),
+        name: r.get("name"),
+    }))
+}
+
+pub async fn put_ledger_file(
+    tx: &mut Tx,
+    org_id: Uuid,
+    connection_id: Uuid,
+    bill_id: Uuid,
+    external_id: &str,
+    name: &str,
+) -> anyhow::Result<LedgerFile> {
+    let row = sqlx::query(
+        "INSERT INTO ledger_files (id, org_id, connection_id, bill_id, external_id, name)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (connection_id, bill_id) DO UPDATE SET
+            external_id = EXCLUDED.external_id,
+            name = EXCLUDED.name
+         RETURNING id, connection_id, bill_id, external_id, name",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(connection_id)
+    .bind(bill_id)
+    .bind(external_id)
+    .bind(name)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(LedgerFile {
+        id: row.get("id"),
+        connection_id: row.get("connection_id"),
+        bill_id: row.get("bill_id"),
+        external_id: row.get("external_id"),
+        name: row.get("name"),
+    })
+}

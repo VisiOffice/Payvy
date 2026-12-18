@@ -340,6 +340,7 @@ impl Ledger for FakeLedger {
     fn set_bank_reference<'a>(
         &'a self,
         payment_external_key: &'a str,
+        _payment_external_id: Option<&'a str>,
         reference: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), LedgerError>> + Send + 'a>> {
         Box::pin(async move {

@@ -357,6 +357,7 @@ impl Ledger for VisiBooks {
     fn set_bank_reference<'a>(
         &'a self,
         payment_external_key: &'a str,
+        _payment_external_id: Option<&'a str>,
         reference: &'a str,
     ) -> Call<'a, ()> {
         Box::pin(async move {
@@ -934,7 +935,7 @@ mod tests {
             .await
             .unwrap();
         books
-            .set_bank_reference("payvy:payment:example", "ach-123")
+            .set_bank_reference("payvy:payment:example", None, "ach-123")
             .await
             .unwrap();
         task.abort();
