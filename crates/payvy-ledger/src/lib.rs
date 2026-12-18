@@ -10,10 +10,13 @@
 //! [`VisiBooks`] records over HTTPS, and unit tests supply [`FakeLedger`].
 
 mod fake;
+mod http_transport;
 pub mod oauth;
+pub mod open_http;
 pub mod qbo;
 mod visibooks;
 pub mod xero;
+pub use open_http::{OpenHttp, OpenHttpFeatures, RemoteCapabilities};
 pub use qbo::{Qbo, QboEnvironment, QboOAuth};
 pub use visibooks::VisiBooks;
 pub use xero::{Xero, XeroOAuth};
@@ -24,7 +27,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -50,7 +53,7 @@ pub enum AuthKind {
     OAuth2AuthorizationCode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoidMode {
     Void,
@@ -328,16 +331,21 @@ pub fn payment_key(id: Uuid) -> String {
     format!("payvy:payment:{id}")
 }
 
-/// Minor units to a decimal string for `currency`, by its exponent.
-/// Never a binary float.
-pub fn minor_to_amount(minor: i64, currency: &str) -> String {
-    // Exponent without depending on payvy-domain: USD/EUR/etc 2, JPY 0, KWD 3.
-    let exp: u32 = match currency {
+/// ISO 4217 minor-unit exponent for a currency code (0 for JPY/KRW/etc.,
+/// 3 for KWD/BHD/etc., 2 for USD/EUR/GBP/CAD/etc.).
+pub(crate) fn currency_exponent(currency: &str) -> u32 {
+    match currency {
         "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "BIF" | "DJF" | "GNF" | "KMF" | "PYG" | "RWF"
         | "UGX" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
         "KWD" | "BHD" | "OMR" | "JOD" | "TND" | "IQD" | "LYD" => 3,
         _ => 2,
-    };
+    }
+}
+
+/// Minor units to a decimal string for `currency`, by its exponent.
+/// Never a binary float.
+pub fn minor_to_amount(minor: i64, currency: &str) -> String {
+    let exp = currency_exponent(currency);
     let value = i128::from(minor);
     let negative = value < 0;
     let value = value.unsigned_abs();
@@ -640,6 +648,9 @@ pub struct Catalog {
     pub segments: Vec<CatalogSegment>,
     /// Whether accounts' required segment types are enforced.
     pub segmentation_enabled: bool,
+    /// Optional server-advertised features for `open_http` connections
+    /// probed from `GET /v1/capabilities`.
+    pub open_http_features: Option<OpenHttpFeatures>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

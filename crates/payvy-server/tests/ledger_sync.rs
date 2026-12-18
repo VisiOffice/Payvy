@@ -161,6 +161,7 @@ fn catalog() -> Catalog {
             type_name: "Location".into(),
         }],
         segmentation_enabled: false,
+        open_http_features: None,
     }
 }
 

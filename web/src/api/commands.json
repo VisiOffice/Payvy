@@ -2121,11 +2121,11 @@
       "tier": "read"
     },
     {
-      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"origin\",\"entity\",\"api_key\"],\"properties\":{\"origin\":{\"type\":\"string\"},\"entity\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\"},\"post_when\":{\"type\":\"string\",\"enum\":[\"approval\",\"payment\"]}}}",
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"origin\",\"entity\",\"api_key\"],\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"visibooks\",\"open_http\"],\"description\":\"Ledger provider (defaults to visibooks)\"},\"origin\":{\"type\":\"string\"},\"entity\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\"},\"post_when\":{\"type\":\"string\",\"enum\":[\"approval\",\"payment\"]},\"replacing_connection_id\":{\"type\":[\"string\",\"null\"],\"format\":\"uuid\",\"description\":\"Optional live ledger connection ID being replaced; required when replacing a different provider\"}}}",
       "name": "ledger.connect",
       "permission": "admin",
       "person_only": true,
-      "summary": "Connect VisiBooks for this company (person only): its HTTPS origin, entity id and API key. The key is sealed at once and never read back; reconnecting updates the same connection, so its links stand. Confirmed, because it carries a credential.",
+      "summary": "Connect an API-key ledger (VisiBooks or an Open HTTP Ledger implementing the Open Accounting HTTP Protocol v1) for this company (person only): its HTTPS origin, entity id, and API key. The key is sealed at once and never read back; reconnecting the same provider, origin, and entity rotates the key in place so its links stand. Pass replacing_connection_id to explicitly replace a live connection of another provider. Confirmed, because it carries a credential.",
       "tier": "confirmed"
     },
     {
