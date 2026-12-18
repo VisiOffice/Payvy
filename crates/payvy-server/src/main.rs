@@ -88,6 +88,11 @@ enum Command {
         /// person can add it to a Mercury token's IP allowlist (direct mode).
         #[arg(long, env = "PAYVY_OUTBOUND_IP")]
         outbound_ip: Option<String>,
+        /// Optional scheduled background catalog refresh interval in seconds
+        /// for active ledger connections (minimum 300; unset or 0 disables
+        /// scheduled sync, keeping manual `ledger.sync` / Sync now).
+        #[arg(long, env = "PAYVY_LEDGER_SYNC_INTERVAL_SECS")]
+        ledger_sync_interval_secs: Option<u64>,
         #[command(flatten)]
         web: WebArgs,
         #[command(flatten)]
@@ -552,6 +557,7 @@ async fn main() -> anyhow::Result<()> {
             ref sso_test_dns_url,
             ref webhook_url,
             ref outbound_ip,
+            ledger_sync_interval_secs,
             ref web,
             ref suite,
         } => {
@@ -571,6 +577,8 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             // Settings mistakes fail now, before anything connects.
+            let ledger_sync_interval =
+                payvy_server::ledger_sync_worker::parse_interval(ledger_sync_interval_secs)?;
             let mailer = web.mailer()?;
             let mut state = payvy_server::AppState::connect(&database_url()?, &api_key).await?;
             // Browser integration tests move the same injected clock as command tests.
@@ -882,6 +890,16 @@ async fn main() -> anyhow::Result<()> {
             // in; without this they would pile up silently.
             tokio::spawn(payvy_server::ledger_worker::run(state.clone()));
             tokio::spawn(payvy_server::ledger_oauth_worker::run(state.clone()));
+            if let Some(interval) = ledger_sync_interval {
+                tracing::info!(
+                    interval_secs = interval.as_secs(),
+                    "scheduled ledger catalog sync enabled"
+                );
+                tokio::spawn(payvy_server::ledger_sync_worker::run(
+                    state.clone(),
+                    interval,
+                ));
+            }
             if suite_enabled {
                 tokio::spawn(payvy_server::directory_worker::run(state.clone()));
             }

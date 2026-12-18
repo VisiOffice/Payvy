@@ -221,12 +221,7 @@ receipts.
   changed body under that key, and reverse the adjustment on a payment return or bill void. Until then, settle the credit in the remote books manually.
 
 
-- The catalog is read when someone syncs, not on a schedule; sync again
-  after adding vendors or accounts in VisiBooks. Confirming bank-feed
-  clearing for voids of settled payments is a later phase of the Allied
-  cutover. See `docs/visibooks-adapter.md` for the wire contract and
-  the Allied brief for the rollout gates (statement reconciliation
-  before any live Allied payment).
+See [ledger-self-hosted-setup.md](ledger-self-hosted-setup.md) for step-by-step Intuit Developer (QBO) and Xero Developer app setup, redirect URIs, scopes, scheduled catalog sync (`PAYVY_LEDGER_SYNC_INTERVAL_SECS`), and a minimal reference bridge for `open_http`.
 
 ## Currency
 

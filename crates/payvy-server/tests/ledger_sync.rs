@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod common;
-use common::{TestDb, agent, commit, person};
+use common::{TestDb, agent, commit, confirm, person};
 
 fn with_fake(db: &TestDb) -> (payvy_server::AppState, FakeLedger) {
     let fake = FakeLedger::new();
@@ -448,4 +448,184 @@ async fn posting_checks_bills_against_the_synced_books() {
         .unwrap();
     let b = bill(&state, acme, "C-6", "2027-02-10").await;
     post(&state, b).await.unwrap();
+}
+
+#[tokio::test]
+async fn drift_warnings_flag_archived_accounts_segments_bank_map_and_linked_vendors() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, fake) = with_fake(&db);
+    connect(&db, &state).await;
+
+    // Before the first sync, no drift warnings are emitted.
+    let pre = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(pre["result"]["drift_warnings"], json!([]));
+
+    let mut books = catalog();
+    books.accounts.push(account("25", "liability", true));
+    fake.set_catalog(books.clone());
+    commit(&state, &agent("claude-ap"), "ledger.sync", json!({}))
+        .await
+        .unwrap();
+
+    let acme = new_vendor(&state, "Acme Supply").await;
+    commit(
+        &state,
+        &person("ada"),
+        "ledger.link_vendor",
+        json!({ "vendor_id": acme, "external_id": "40" }),
+    )
+    .await
+    .unwrap();
+    confirm(
+        &state,
+        &person("ada"),
+        "ledger.configure",
+        json!({
+            "ap_account_id": "25",
+            "defaults": { "expense_account_id": "65", "location_id": "5" },
+            "bank_account_map": { "ach": "10" }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Everything active → zero drift warnings.
+    let clean = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(clean["result"]["drift_warnings"], json!([]));
+
+    // Archive/deactivate the AP account, expense account, bank account,
+    // default segment, and linked vendor in the remote books and re-sync.
+    let mut drifted = books;
+    for acct in &mut drifted.accounts {
+        if matches!(acct.id.as_str(), "25" | "65" | "10") {
+            acct.active = false;
+        }
+    }
+    drifted.segments[0].active = false;
+    drifted
+        .vendors
+        .iter_mut()
+        .find(|v| v.id == "40")
+        .unwrap()
+        .archived = true;
+    fake.set_catalog(drifted);
+    commit(&state, &agent("claude-ap"), "ledger.sync", json!({}))
+        .await
+        .unwrap();
+
+    let after = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    let warnings = after["result"]["drift_warnings"].as_array().unwrap();
+    let kinds: Vec<&str> = warnings
+        .iter()
+        .map(|w| w["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "ap_account",
+            "default_expense_account",
+            "default_segment",
+            "bank_account_map",
+            "linked_vendor",
+        ],
+        "{warnings:?}"
+    );
+    assert_eq!(warnings[0]["external_id"], "25");
+    assert_eq!(warnings[0]["reason"], "inactive");
+    assert_eq!(warnings[1]["external_id"], "65");
+    assert_eq!(warnings[2]["field"], "location_id");
+    assert_eq!(warnings[3]["bank_key"], "ach");
+    assert_eq!(warnings[3]["external_id"], "10");
+    assert_eq!(warnings[4]["vendor_id"], acme.to_string());
+    assert_eq!(warnings[4]["reason"], "archived");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn scheduled_catalog_sync_refreshes_due_connections_and_backs_off_failures() {
+    use payvy_server::ledger_sync_worker::{LedgerSyncScheduler, parse_interval};
+    use std::time::Duration;
+
+    assert!(parse_interval(None).unwrap().is_none());
+    assert!(parse_interval(Some(0)).unwrap().is_none());
+    assert!(parse_interval(Some(60)).is_err());
+    assert_eq!(
+        parse_interval(Some(300)).unwrap(),
+        Some(Duration::from_secs(300))
+    );
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, fake) = with_fake(&db);
+    connect(&db, &state).await;
+    fake.set_catalog(catalog());
+
+    let scheduler = LedgerSyncScheduler::new(Duration::from_secs(3600));
+
+    // Tick 1: unsynced active connection is synced immediately.
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 1);
+    let settings = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    let first_sync = settings["result"]["catalog_synced_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Tick 2 right away: fresh, so skipped.
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 0);
+
+    // Advance clock 1 hour: due again and refreshes catalog_synced_at.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(1);
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 1);
+    let settings = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    let second_sync = settings["result"]["catalog_synced_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(first_sync, second_sync);
+
+    // Advance 1 hour and script a failure: tick returns 0 and enters cooldown.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(1);
+    fake.script_err(payvy_ledger::LedgerError::new(
+        payvy_ledger::Code::Timeout,
+        "transient outage",
+    ));
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 0);
+
+    // 5 minutes later: still in 15-minute cooldown, so skipped without calling.
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(5);
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 0);
+
+    // 11 more minutes later (16 total): cooldown expired, retries and succeeds.
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(11);
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 1);
+
+    // A connection in needs_auth is never synced on schedule.
+    {
+        let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+        let conn = store::live_ledger_connection(&mut tx)
+            .await
+            .unwrap()
+            .unwrap();
+        store::set_ledger_connection_needs_auth(&mut tx, conn.id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    *db.clock.lock().unwrap() += chrono::Duration::hours(2);
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 0);
+
+    db.drop().await;
 }

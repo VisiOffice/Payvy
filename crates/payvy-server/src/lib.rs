@@ -15,6 +15,7 @@ pub mod eval;
 pub mod extract_worker;
 pub mod inbound;
 pub mod ledger_oauth_worker;
+pub mod ledger_sync_worker;
 pub mod ledger_worker;
 pub mod mailer;
 pub mod mcp;
