@@ -21,7 +21,8 @@ servers:
       add-host: trading-scanner.tail118899.ts.net:100.88.43.15
 
 ssh:
-  proxy: root@100.95.75.126
+  # Straight to the host as root. The old jump host is offline.
+  user: root
 
 # kamal-proxy is shared with unicorn-phonics and visistaff: keep `run`
 # identical in all three repos. nginx on the host terminates TLS.
