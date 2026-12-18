@@ -20,6 +20,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     if !super::requests::company_wide(cx) {
         return Ok(json!({
             "bills": [], "payee_changes": [], "workflow_proposals": [],
+            "rule_proposals": [], "pay_by_notices": [],
             "request_workflow_proposals": [],
             "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
             "stale_nacha_batches": [], "bank_notices": [], "portal_payment_details": [],
@@ -181,11 +182,15 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let site_notices = super::sites::waiting(cx).await?;
     let portal_payment_details = super::portal_payee::waiting(cx).await?;
     let vendor_payee_changes = super::portal_payee::changes_to_see(cx).await?;
+    let rule_proposals = super::rules::open_proposals_for_inbox(cx).await?;
+    let pay_by_notices = super::rules::pay_by_notices(cx).await?;
     Ok(
         json!({"uncharged_bills":uncharged_bills,"site_notices":site_notices,
             "bills": bills,
             "payee_changes": payees,
             "workflow_proposals": workflows,
+            "rule_proposals": rule_proposals,
+            "pay_by_notices": pay_by_notices,
             "request_workflow_proposals": request_workflow_proposals,
             "funding_withdrawn": funding_withdrawn,
             "stale_nacha_batches": stale_nacha_batches,
@@ -194,7 +199,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "vendor_payee_changes": vendor_payee_changes,
             "requests": requests,
             "requests_sent_back": requests_sent_back,
-            "count": yours + actionable_payees + workflows.len()
+            "count": yours + actionable_payees + workflows.len() + rule_proposals.len() + pay_by_notices.len()
                 + request_workflow_proposals.len() + funding_withdrawn.len()
                 + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + vendor_payee_changes.len() + request_count,
         }),

@@ -87,10 +87,13 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
             &slots,
         )
         .await?;
+        let mine_ids: Vec<Uuid> = mine.iter().map(|v| v.id).collect();
+        let groups_map = store::vendor_groups::groups_for_vendors(&mut cx.tx, &mine_ids).await?;
         let mut out = Vec::new();
         for v in mine {
             let setup = payment_setup(cx, v.id).await?;
             let mut row = owner_summary(&v, setup);
+            row["groups"] = json!(groups_map.get(&v.id).cloned().unwrap_or_default());
             super::custom_fields::attach_read_fields(
                 &mut row,
                 &cf_defs,
@@ -103,11 +106,15 @@ pub async fn list(cx: &mut Cx<'_>, input: List) -> Result<Value, CommandError> {
         return Ok(json!({ "vendors": out, "scope": "owned" }));
     }
     let rows = store::list_vendors_filtered(&mut cx.tx, q.as_deref(), &text_keys, &slots).await?;
+    let vendor_ids: Vec<Uuid> = rows.iter().map(|s| s.vendor.id).collect();
+    let groups_map = store::vendor_groups::groups_for_vendors(&mut cx.tx, &vendor_ids).await?;
     let vendors: Vec<Value> = rows
         .into_iter()
         .map(|s| {
+            let vid = s.vendor.id;
             let raw_custom = s.vendor.custom.clone();
             let mut row = json!(s);
+            row["groups"] = json!(groups_map.get(&vid).cloned().unwrap_or_default());
             super::custom_fields::attach_read_fields(
                 &mut row,
                 &cf_defs,
@@ -178,11 +185,13 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let v = requests::visible_vendor(cx, input.vendor_id).await?;
     let unapplied = store::credits::unapplied_total(&mut cx.tx, v.id).await?;
     let cf_defs = super::custom_fields::load_defs(cx).await?;
+    let vendor_groups = store::vendor_groups::groups_for_vendor(&mut cx.tx, v.id).await?;
     if !requests::company_wide(cx) {
         let setup = payment_setup(cx, v.id).await?;
         let extras = requests::vendor_extras(cx, v.id).await?;
         let doc_summary = super::vendor_documents::vendor_summary(cx, v.id, false).await?;
         let mut summary = owner_summary(&v, setup);
+        summary["groups"] = json!(vendor_groups);
         super::custom_fields::attach_read_fields(
             &mut summary,
             &cf_defs,
@@ -190,7 +199,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
             &v.custom,
             false,
         );
-        let mut out = json!({ "vendor": summary, "unapplied_credit_cents": unapplied, "documents": doc_summary["documents"],
+        let mut out = json!({ "vendor": summary, "groups": vendor_groups, "unapplied_credit_cents": unapplied, "documents": doc_summary["documents"],
                               "document_requests": doc_summary["document_requests"],
                               "document_expiry": doc_summary["document_expiry"],
                               "requests": extras["requests"], "scope": "owned" });
@@ -279,6 +288,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
     let page_rules = store::active_vendor_page_rules(&mut cx.tx, v.id).await?;
     let markers = store::list_vendor_markers(&mut cx.tx, Some(v.id), false).await?;
     let mut vendor_json = json!(v);
+    vendor_json["groups"] = json!(vendor_groups);
     super::custom_fields::attach_read_fields(
         &mut vendor_json,
         &cf_defs,
@@ -286,7 +296,7 @@ pub async fn get(cx: &mut Cx<'_>, input: Get) -> Result<Value, CommandError> {
         &v.custom,
         false,
     );
-    let mut out = json!({ "vendor": vendor_json, "accounts": accounts, "markers": markers, "workflow": workflow, "payees": payees,
+    let mut out = json!({ "vendor": vendor_json, "groups": vendor_groups, "accounts": accounts, "markers": markers, "workflow": workflow, "payees": payees,
                "banks": banks, "preferred_connection_id": preferred, "payee_invites": store::vendor_payee_invites(&mut cx.tx, v.id).await?, "auto_pay_limit": auto_pay_limit,
                "card": card.as_ref().map(super::cards::shown), "cards": cards_list, "pending_card_issue":pending_card_issue, "pending_card_issue_bank": pending_card_issue_bank, "card_charges": card_charges,
                "open_disputes": open_disputes, "unapplied_credit_cents": unapplied, "field_examples": field_examples, "page_rules": page_rules,

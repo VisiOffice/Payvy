@@ -15,6 +15,9 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::Cents;
+use crate::workflow_rules::{
+    RuleApproval, RuleApprovalKind, RuleCause, RuleEffects, RuleFlag, RuleNoTransfer, RulePayBy,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workflow {
@@ -404,6 +407,9 @@ pub struct Facts<'a> {
     pub today: NaiveDate,
     pub time_zone: crate::calendar::Tz,
     pub now: DateTime<Utc>,
+    /// Additive duties, waits, holds, and notices from the bill's pinned
+    /// workflow rule set (None when unpinned or no rules matched).
+    pub rule_effects: Option<&'a RuleEffects>,
 }
 
 // ── Auto-pay ceiling ────────────────────────────────────────────────────────
@@ -507,6 +513,8 @@ pub enum Status {
     AwaitingApproval {
         step_id: String,
         waiting_on: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_cause: Option<RuleCause>,
     },
     Held {
         step_id: String,
@@ -520,12 +528,14 @@ pub enum Status {
         step_id: String,
         what: String,
         /// Company calendar date on which this step becomes satisfied, when
-        /// known (i.e. every allocated PO has a `period_end`).
+        /// known (i.e. every allocated PO has a `period_end`, or from a rule).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<NaiveDate>,
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         days_after: u32,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_cause: Option<RuleCause>,
     },
     AwaitingRelease {
         by: Vec<String>,
@@ -533,6 +543,8 @@ pub enum Status {
         /// "Over the $5,000.00 auto-pay limit".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_cause: Option<RuleCause>,
     },
     ReadyToPay,
     Released {
@@ -560,6 +572,8 @@ pub struct StepProgress {
     pub describe: String,
     #[serde(flatten)]
     pub state: StepState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_cause: Option<RuleCause>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -567,6 +581,14 @@ pub struct Progress {
     #[serde(flatten)]
     pub status: Status,
     pub steps: Vec<StepProgress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<RuleFlag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pay_by: Vec<RulePayBy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_transfers: Vec<RuleNoTransfer>,
+    #[serde(skip)]
+    pub rule_approvals: Vec<RuleApproval>,
 }
 
 impl Progress {
@@ -586,18 +608,179 @@ impl Progress {
 /// Approvals recorded on a later step don't count until the bill gets there,
 /// but they aren't lost (the dispatcher refuses them anyway).
 pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
-    let mut steps = Vec::with_capacity(workflow.steps.len());
+    let mut steps = Vec::with_capacity(
+        workflow.steps.len()
+            + facts
+                .rule_effects
+                .map_or(0, |r| r.approvals.len() + r.waits.len()),
+    );
     let mut cursor = facts.received_at;
     let mut status = None;
 
     for step in &workflow.steps {
-        let progress = |state| StepProgress {
+        let progress = |state, rule_cause| StepProgress {
             id: step.id.clone(),
             describe: step.describe(),
             state,
+            rule_cause,
         };
+        if matches!(step.kind, StepKind::Pay { .. })
+            && let Some(effects) = facts.rule_effects
+        {
+            // Rule-added approvals run before the final pay step.
+            for ra in &effects.approvals {
+                let cause = RuleCause {
+                    rule: ra.rule.clone(),
+                    action: "require_approval".into(),
+                };
+                let desc = match &ra.kind {
+                    RuleApprovalKind::Person { actor } => {
+                        format!("Approve (rule {}): {actor}", ra.rule)
+                    }
+                    RuleApprovalKind::Role { role, count } if *count == 1 => {
+                        format!("Approve (rule {}): 1 {role}", ra.rule)
+                    }
+                    RuleApprovalKind::Role { role, count } => {
+                        format!("Approve (rule {}): {count} {role}s", ra.rule)
+                    }
+                };
+                if status.is_some() {
+                    steps.push(StepProgress {
+                        id: ra.step_id.clone(),
+                        describe: desc,
+                        state: StepState::Pending,
+                        rule_cause: Some(cause),
+                    });
+                    continue;
+                }
+                match &ra.kind {
+                    RuleApprovalKind::Person { actor } => {
+                        let done_at = facts
+                            .approvals
+                            .iter()
+                            .filter(|a| a.step_id == ra.step_id && a.actor == *actor)
+                            .map(|a| a.at)
+                            .min();
+                        match done_at {
+                            Some(at) => {
+                                cursor = cursor.max(at);
+                                steps.push(StepProgress {
+                                    id: ra.step_id.clone(),
+                                    describe: desc,
+                                    state: StepState::Done { at: cursor },
+                                    rule_cause: Some(cause),
+                                });
+                            }
+                            None => {
+                                status = Some(Status::AwaitingApproval {
+                                    step_id: ra.step_id.clone(),
+                                    waiting_on: vec![actor.clone()],
+                                    rule_cause: Some(cause.clone()),
+                                });
+                                steps.push(StepProgress {
+                                    id: ra.step_id.clone(),
+                                    describe: desc,
+                                    state: StepState::Active,
+                                    rule_cause: Some(cause),
+                                });
+                            }
+                        }
+                    }
+                    RuleApprovalKind::Role { count, .. } => {
+                        let mut by_actor: std::collections::HashMap<&str, DateTime<Utc>> =
+                            std::collections::HashMap::new();
+                        for a in facts.approvals.iter().filter(|a| a.step_id == ra.step_id) {
+                            by_actor
+                                .entry(a.actor.as_str())
+                                .and_modify(|prev| {
+                                    if a.at < *prev {
+                                        *prev = a.at;
+                                    }
+                                })
+                                .or_insert(a.at);
+                        }
+                        let mut times: Vec<DateTime<Utc>> = by_actor.values().copied().collect();
+                        times.sort_unstable();
+                        let needed = (*count).max(1) as usize;
+                        if times.len() >= needed {
+                            cursor = cursor.max(times[needed - 1]);
+                            steps.push(StepProgress {
+                                id: ra.step_id.clone(),
+                                describe: desc,
+                                state: StepState::Done { at: cursor },
+                                rule_cause: Some(cause),
+                            });
+                        } else {
+                            let waiting_on = if ra.role_actors.is_empty() {
+                                Vec::new()
+                            } else {
+                                ra.role_actors
+                                    .iter()
+                                    .filter(|a| !by_actor.contains_key(a.as_str()))
+                                    .cloned()
+                                    .collect()
+                            };
+                            status = Some(Status::AwaitingApproval {
+                                step_id: ra.step_id.clone(),
+                                waiting_on,
+                                rule_cause: Some(cause.clone()),
+                            });
+                            steps.push(StepProgress {
+                                id: ra.step_id.clone(),
+                                describe: desc,
+                                state: StepState::Active,
+                                rule_cause: Some(cause),
+                            });
+                        }
+                    }
+                }
+            }
+            // Rule-added wait_until dates run before the final pay step.
+            for rw in &effects.waits {
+                let cause = RuleCause {
+                    rule: rw.rule.clone(),
+                    action: "wait_until".into(),
+                };
+                let desc = format!("Wait until {} (rule {})", rw.until, rw.rule);
+                if status.is_some() {
+                    steps.push(StepProgress {
+                        id: rw.step_id.clone(),
+                        describe: desc,
+                        state: StepState::Pending,
+                        rule_cause: Some(cause),
+                    });
+                    continue;
+                }
+                if facts.today >= rw.until {
+                    let ready_at =
+                        crate::calendar::start_of_day(rw.until, facts.time_zone).unwrap_or(cursor);
+                    cursor = cursor.max(ready_at);
+                    steps.push(StepProgress {
+                        id: rw.step_id.clone(),
+                        describe: desc,
+                        state: StepState::Done { at: cursor },
+                        rule_cause: Some(cause),
+                    });
+                } else {
+                    status = Some(Status::WaitingUntil {
+                        step_id: rw.step_id.clone(),
+                        what: "rule".into(),
+                        until: Some(rw.until),
+                        days_after: 0,
+                        reason: format!("rule {}: waiting until {}", rw.rule, rw.until),
+                        rule_cause: Some(cause.clone()),
+                    });
+                    steps.push(StepProgress {
+                        id: rw.step_id.clone(),
+                        describe: desc,
+                        state: StepState::Active,
+                        rule_cause: Some(cause),
+                    });
+                }
+            }
+        }
         if status.is_some() {
-            steps.push(progress(StepState::Pending));
+            steps.push(progress(StepState::Pending, None));
             continue;
         }
         match &step.kind {
@@ -611,9 +794,12 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                     && let Some(min) = min_amount_cents
                     && facts.amount_cents < *min
                 {
-                    steps.push(progress(StepState::Skipped {
-                        reason: format!("under {}", dollars(*min)),
-                    }));
+                    steps.push(progress(
+                        StepState::Skipped {
+                            reason: format!("under {}", dollars(*min)),
+                        },
+                        None,
+                    ));
                     continue;
                 }
                 let mine: Vec<&Approval> = facts
@@ -637,7 +823,7 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                 match done_at {
                     Some(at) => {
                         cursor = cursor.max(at);
-                        steps.push(progress(StepState::Done { at: cursor }));
+                        steps.push(progress(StepState::Done { at: cursor }, None));
                     }
                     None => {
                         let waiting_on = match require {
@@ -651,8 +837,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                         status = Some(Status::AwaitingApproval {
                             step_id: step.id.clone(),
                             waiting_on,
+                            rule_cause: None,
                         });
-                        steps.push(progress(StepState::Active));
+                        steps.push(progress(StepState::Active, None));
                     }
                 }
             }
@@ -660,13 +847,13 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                 let until = cursor + Duration::days(i64::from(*days));
                 if facts.now >= until {
                     cursor = until;
-                    steps.push(progress(StepState::Done { at: until }));
+                    steps.push(progress(StepState::Done { at: until }, None));
                 } else {
                     status = Some(Status::Held {
                         step_id: step.id.clone(),
                         until,
                     });
-                    steps.push(progress(StepState::Active));
+                    steps.push(progress(StepState::Active, None));
                 }
             }
             StepKind::WaitFor { signal, .. } => {
@@ -685,14 +872,14 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                     }) {
                     Some(at) => {
                         cursor = cursor.max(at);
-                        steps.push(progress(StepState::Done { at: cursor }));
+                        steps.push(progress(StepState::Done { at: cursor }, None));
                     }
                     None => {
                         status = Some(Status::WaitingFor {
                             step_id: step.id.clone(),
                             signal: signal.clone(),
                         });
-                        steps.push(progress(StepState::Active));
+                        steps.push(progress(StepState::Active, None));
                     }
                 }
             }
@@ -704,8 +891,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                         until: None,
                         days_after: *days_after,
                         reason: "not matched to a purchase order".into(),
+                        rule_cause: None,
                     });
-                    steps.push(progress(StepState::Active));
+                    steps.push(progress(StepState::Active, None));
                 } else {
                     let missing: Vec<&str> = facts
                         .po_period_ends
@@ -725,8 +913,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                             until: None,
                             days_after: *days_after,
                             reason,
+                            rule_cause: None,
                         });
-                        steps.push(progress(StepState::Active));
+                        steps.push(progress(StepState::Active, None));
                     } else {
                         let latest_end = facts
                             .po_period_ends
@@ -740,7 +929,7 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                             let ready_at = crate::calendar::start_of_day(ready_on, facts.time_zone)
                                 .expect("a past company date has a start");
                             cursor = cursor.max(ready_at);
-                            steps.push(progress(StepState::Done { at: cursor }));
+                            steps.push(progress(StepState::Done { at: cursor }, None));
                         } else {
                             let reason = match *days_after {
                                 0 => format!("waiting until {ready_on}, after the period ends"),
@@ -757,8 +946,9 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 until: Some(ready_on),
                                 days_after: *days_after,
                                 reason,
+                                rule_cause: None,
                             });
-                            steps.push(progress(StepState::Active));
+                            steps.push(progress(StepState::Active, None));
                         }
                     }
                 }
@@ -766,9 +956,36 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
             StepKind::Pay { release, by } => match facts.released_at {
                 Some(at) => {
                     status = Some(Status::Released { at });
-                    steps.push(progress(StepState::Done { at: cursor.max(at) }));
+                    steps.push(progress(StepState::Done { at: cursor.max(at) }, None));
                 }
                 None => {
+                    let rule_hold = facts.rule_effects.and_then(|e| e.holds.first()).map(|h| {
+                        let msg = if h.is_error {
+                            h.reason.clone()
+                        } else {
+                            format!("rule {}: {}", h.rule, h.reason)
+                        };
+                        (
+                            msg,
+                            RuleCause {
+                                rule: h.rule.clone(),
+                                action: "hold_for_person".into(),
+                            },
+                        )
+                    });
+                    let rule_no_transfer = facts
+                        .rule_effects
+                        .and_then(|e| e.no_transfers.first())
+                        .map(|nt| {
+                            (
+                                format!("rule {}: no transfer ({})", nt.rule, nt.reason),
+                                RuleCause {
+                                    rule: nt.rule.clone(),
+                                    action: "no_transfer".into(),
+                                },
+                            )
+                        });
+                    let mut pay_rule_cause = None;
                     status = Some(match release {
                         Release::Auto if facts.currency != crate::currency::USD => {
                             Status::AwaitingRelease {
@@ -777,24 +994,30 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                     "Paying in {} is not supported yet; a person releases it to pay outside Payvy",
                                     facts.currency
                                 )),
+                                rule_cause: None,
                             }
                         }
                         Release::Auto if facts.credited.is_some() => Status::AwaitingRelease {
-                            by: by.clone(), reason: facts.credited.clone(),
+                            by: by.clone(),
+                            reason: facts.credited.clone(),
+                            rule_cause: None,
                         },
                         Release::Auto if facts.disputed.is_some() => Status::AwaitingRelease {
                             by: by.clone(),
                             reason: facts.disputed.clone(),
+                            rule_cause: None,
                         },
                         Release::Auto if facts.card_funding_withdrawn.is_some() => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
                                 reason: facts.card_funding_withdrawn.clone(),
+                                rule_cause: None,
                             }
                         }
                         Release::Auto if facts.release_by_person => Status::AwaitingRelease {
                             by: by.clone(),
                             reason: None,
+                            rule_cause: None,
                         },
                         Release::Auto if facts.payable_by_override => Status::AwaitingRelease {
                             by: by.clone(),
@@ -802,38 +1025,86 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
                                 "a PO exception was overridden; someone other than the overrider releases it"
                                     .into(),
                             ),
+                            rule_cause: None,
                         },
                         Release::Auto if facts.declared_paid_outside.is_some() => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
                                 reason: facts.declared_paid_outside.clone(),
+                                rule_cause: None,
                             }
                         }
                         Release::Auto if facts.card_conflict.is_some() => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
                                 reason: facts.card_conflict.clone(),
+                                rule_cause: None,
                             }
                         }
                         Release::Auto if facts.auto_pay_bank.is_some() => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
                                 reason: facts.auto_pay_bank.clone(),
+                                rule_cause: None,
+                            }
+                        }
+                        Release::Auto if rule_hold.is_some() => {
+                            let (reason, cause) = rule_hold.unwrap();
+                            pay_rule_cause = Some(cause.clone());
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: Some(reason),
+                                rule_cause: Some(cause),
+                            }
+                        }
+                        Release::Auto if rule_no_transfer.is_some() => {
+                            let (reason, cause) = rule_no_transfer.unwrap();
+                            pay_rule_cause = Some(cause.clone());
+                            Status::AwaitingRelease {
+                                by: by.clone(),
+                                reason: Some(reason),
+                                rule_cause: Some(cause),
                             }
                         }
                         Release::Auto if !facts.auto_pay_limit.allows(facts.payable_cents) => {
                             Status::AwaitingRelease {
                                 by: by.clone(),
                                 reason: Some(facts.auto_pay_limit.reason()),
+                                rule_cause: None,
                             }
                         }
                         Release::Auto => Status::ReadyToPay,
-                        Release::Manual => Status::AwaitingRelease {
-                            by: by.clone(),
-                            reason: facts.card_funding_withdrawn.clone(),
-                        },
+                        Release::Manual => {
+                            if facts.card_funding_withdrawn.is_some() {
+                                Status::AwaitingRelease {
+                                    by: by.clone(),
+                                    reason: facts.card_funding_withdrawn.clone(),
+                                    rule_cause: None,
+                                }
+                            } else if let Some((reason, cause)) = rule_hold {
+                                pay_rule_cause = Some(cause.clone());
+                                Status::AwaitingRelease {
+                                    by: by.clone(),
+                                    reason: Some(reason),
+                                    rule_cause: Some(cause),
+                                }
+                            } else if let Some((reason, cause)) = rule_no_transfer {
+                                pay_rule_cause = Some(cause.clone());
+                                Status::AwaitingRelease {
+                                    by: by.clone(),
+                                    reason: Some(reason),
+                                    rule_cause: Some(cause),
+                                }
+                            } else {
+                                Status::AwaitingRelease {
+                                    by: by.clone(),
+                                    reason: None,
+                                    rule_cause: None,
+                                }
+                            }
+                        }
                     });
-                    steps.push(progress(StepState::Active));
+                    steps.push(progress(StepState::Active, pay_rule_cause));
                 }
             },
         }
@@ -841,6 +1112,22 @@ pub fn evaluate(workflow: &Workflow, facts: &Facts) -> Progress {
     Progress {
         status: status.expect("a valid workflow ends in a pay step"),
         steps,
+        flags: facts
+            .rule_effects
+            .map(|e| e.flags.clone())
+            .unwrap_or_default(),
+        pay_by: facts
+            .rule_effects
+            .map(|e| e.pay_by.clone())
+            .unwrap_or_default(),
+        no_transfers: facts
+            .rule_effects
+            .map(|e| e.no_transfers.clone())
+            .unwrap_or_default(),
+        rule_approvals: facts
+            .rule_effects
+            .map(|e| e.approvals.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -895,6 +1182,7 @@ mod tests {
             today: crate::calendar::local_date(t(now), chrono_tz::UTC),
             time_zone: chrono_tz::UTC,
             now: t(now),
+            rule_effects: None,
         }
     }
 
@@ -952,7 +1240,8 @@ mod tests {
                 reason: Some(
                     "a PO exception was overridden; someone other than the overrider releases it"
                         .into()
-                )
+                ),
+                rule_cause: None,
             }
         );
         // After a payment that didn't go, a person releases it instead.
@@ -964,7 +1253,8 @@ mod tests {
             evaluate(&quarry(), &failed).status,
             Status::AwaitingRelease {
                 by: vec![],
-                reason: None
+                reason: None,
+                rule_cause: None,
             }
         );
         // After a per-bill card release had its room withdrawn because PO
@@ -985,7 +1275,8 @@ mod tests {
                 reason: Some(
                     "Card room withdrawn: customer funding on PO PO-1 was withdrawn (card declined)"
                         .into()
-                )
+                ),
+                rule_cause: None,
             }
         );
         assert_eq!(
@@ -995,7 +1286,8 @@ mod tests {
                 reason: Some(
                     "Card room withdrawn: customer funding on PO PO-1 was withdrawn (card declined)"
                         .into()
-                )
+                ),
+                rule_cause: None,
             }
         );
         // The vendor's payee is only at a bank auto-pay may not use: a
@@ -1008,7 +1300,8 @@ mod tests {
             evaluate(&quarry(), &elsewhere).status,
             Status::AwaitingRelease {
                 by: vec![],
-                reason: Some("payee only at Airwallex".into())
+                reason: Some("payee only at Airwallex".into()),
+                rule_cause: None,
             }
         );
     }
@@ -1021,7 +1314,8 @@ mod tests {
             p.status,
             Status::AwaitingApproval {
                 step_id: "controller".into(),
-                waiting_on: vec!["robert".into()]
+                waiting_on: vec!["robert".into()],
+                rule_cause: None,
             }
         );
         let ok = [approval("controller", "robert", 1)];
@@ -1042,7 +1336,8 @@ mod tests {
             p.status,
             Status::AwaitingApproval {
                 step_id: "two".into(),
-                waiting_on: vec!["bob".into()]
+                waiting_on: vec!["bob".into()],
+                rule_cause: None,
             }
         );
         let both = [approval("two", "ann", 1), approval("two", "bob", 4)];
@@ -1057,7 +1352,8 @@ mod tests {
             evaluate(&w, &facts(100, &both, &[], 6)).status,
             Status::AwaitingRelease {
                 by: vec![],
-                reason: None
+                reason: None,
+                rule_cause: None,
             }
         );
     }
@@ -1135,7 +1431,8 @@ mod tests {
             evaluate(&w, &over).status,
             Status::AwaitingRelease {
                 by: vec![],
-                reason: Some("Over the company's $5,000.00 auto-pay limit".into())
+                reason: Some("Over the company's $5,000.00 auto-pay limit".into()),
+                rule_cause: None,
             }
         );
         // A vendor's own limit overrides the company's, lower or higher.
@@ -1147,7 +1444,8 @@ mod tests {
             evaluate(&w, &vendor).status,
             Status::AwaitingRelease {
                 by: vec![],
-                reason: Some("Over this vendor's $100.00 auto-pay limit".into())
+                reason: Some("Over this vendor's $100.00 auto-pay limit".into()),
+                rule_cause: None,
             }
         );
         let higher = Facts {
@@ -1180,7 +1478,8 @@ mod tests {
             evaluate(&manual, &over).status,
             Status::AwaitingRelease {
                 by: vec![],
-                reason: None
+                reason: None,
+                rule_cause: None,
             }
         );
         assert!(check_auto_pay_limit(-1).is_err());
@@ -1226,6 +1525,7 @@ mod tests {
                 today: crate::calendar::local_date(now, chrono_tz::UTC),
                 time_zone: chrono_tz::UTC,
                 now,
+                rule_effects: None,
             }
         }
 
@@ -1240,6 +1540,7 @@ mod tests {
                 until: None,
                 days_after: 0,
                 reason: "not matched to a purchase order".into(),
+                rule_cause: None,
             }
         );
 
@@ -1257,6 +1558,7 @@ mod tests {
                 until: None,
                 days_after: 0,
                 reason: "PO PO-404 has no period end".into(),
+                rule_cause: None,
             }
         );
 
@@ -1275,6 +1577,7 @@ mod tests {
                     until: NaiveDate::from_ymd_opt(2026, 12, 28),
                     days_after: 0,
                     reason: "waiting until 2026-12-28, after the period ends".into(),
+                    rule_cause: None,
                 }
             );
         }
@@ -1314,6 +1617,7 @@ mod tests {
                 until: NaiveDate::from_ymd_opt(2027, 1, 2),
                 days_after: 5,
                 reason: "waiting until 2027-01-02 (5 days after the period ends)".into(),
+                rule_cause: None,
             }
         );
         assert_eq!(
@@ -1362,6 +1666,7 @@ mod tests {
                 until: None,
                 days_after: 0,
                 reason: "PO PO-OPEN has no period end".into(),
+                rule_cause: None,
             }
         );
 

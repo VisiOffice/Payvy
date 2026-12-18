@@ -99,6 +99,20 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Bills pin their workflow version.** Workflow rows are never edited, only moved
   proposed → active → superseded (or declined). Editing a vendor's workflow never changes a bill
   already in flight.
+- **Workflow rules only add requirements** (`payvy_domain::workflow_rules`, `payvy_domain::vendor_groups`,
+  `commands/rules.rs`, `commands/vendor_groups.rs`, migration 0093). Company-wide CEL rules (via the
+  `cel` crate, bounded by AST size/depth and iteration budgets, deterministic, no I/O, no clock
+  beyond `today`) evaluate over read-only bill/vendor/PO facts and person-only vendor groups (max 50
+  live, never deleted/renamed; custom fields stay off-limits, enforced by
+  `custom_fields_never_drive_behavior`). The action set (`require_approval`, `wait_until`, `pay_by`,
+  `hold_for_person`, `no_transfer`, `flag`) has no allow/skip/bypass; evaluation errors become
+  `hold_for_person`, so a broken rule never lets a bill through. Proposals (`rule.propose`, Prepare)
+  statically type-check against the fact schema, generate a mechanical plain-English reading alongside
+  the proposer's description, and run a read-only 90-day replay; `rule.accept`/`rule.decline` are
+  person-only Admin and re-validate. Bills pin `bills.rule_set_version_id` at creation (unpinned bills
+  have no rules), `workflow::evaluate` surfaces `rule_cause` on derived statuses, and `payments::submit`
+  / `bill.auto_pay` re-check `wait_until`, `hold_for_person`, and `no_transfer` under the advisory lock.
+  See `docs/workflow-rules.md`.
 - **Writes return the new state and append an event in the same transaction** (`Cx::emit`).
   A write that changes nothing is an error, never a bare success.
 - **Money is integer cents.**

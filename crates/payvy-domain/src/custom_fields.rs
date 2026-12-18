@@ -989,6 +989,8 @@ mod tests {
     fn custom_fields_never_drive_behavior() {
         let forbidden_modules = [
             ("workflow.rs", include_str!("workflow.rs")),
+            ("workflow_rules.rs", include_str!("workflow_rules.rs")),
+            ("vendor_groups.rs", include_str!("vendor_groups.rs")),
             ("purchase_orders.rs", include_str!("purchase_orders.rs")),
             ("cards.rs", include_str!("cards.rs")),
             ("duties.rs", include_str!("duties.rs")),

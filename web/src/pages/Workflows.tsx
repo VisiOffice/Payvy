@@ -12,6 +12,8 @@ import { Table, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { Page } from '../Page';
+import { Allowed } from '../permissions';
+import { RulesPanel } from './RulesSettings';
 import { run } from '../api/client';
 import type { Current } from '../workflow';
 import { Builder, loadPeople } from '../workflows/Builder';
@@ -94,6 +96,18 @@ function BillWorkflows() {
           )}
         </VStack>
       )}
+
+      <Allowed command="rule.list">
+        <VStack gap={3} id="rules">
+          <Heading level={2}>Rules</Heading>
+          <Text type="supporting">
+            Company-wide rules that add approvals, waits, holds, no-transfer handling or flags to
+            every workflow above. A rule only adds requirements: it never skips a step, a person's
+            sign-off or a limit. A bill keeps the rules in force when it arrived.
+          </Text>
+          <RulesPanel />
+        </VStack>
+      </Allowed>
     </VStack>
   );
 }

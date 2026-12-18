@@ -753,6 +753,94 @@
       "tier": "routine"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"include_retired\":{\"type\":\"boolean\"}}}",
+      "name": "vendor_group.list",
+      "permission": "read",
+      "person_only": false,
+      "summary": "List company-defined vendor groups and how many vendors belong to each.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":60,\"description\":\"Lowercase slug (a-z, 0-9, _ or -)\"},\"description\":{\"type\":\"string\",\"maxLength\":300}}}",
+      "name": "vendor_group.define",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Define a new vendor group by name (person-only Admin; never deleted, never renamed, max 50 live). Rules may read vendor.groups.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":60}}}",
+      "name": "vendor_group.retire",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Retire a vendor group so it can no longer be assigned or matched by active rules. Never deleted.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\",\"group\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"group\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":60}}}",
+      "name": "vendor.group_add",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Add a vendor to a live vendor group (person-only Prepare). Agents may only read groups.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"vendor_id\",\"group\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"group\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":60}}}",
+      "name": "vendor.group_remove",
+      "permission": "prepare",
+      "person_only": true,
+      "summary": "Remove a vendor from a vendor group (person-only Prepare).",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}",
+      "name": "rule.list",
+      "permission": "read",
+      "person_only": false,
+      "summary": "List the company's active workflow rules with their plain-English readings, open proposals (with 90-day replay), and the documented CEL fact schema.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"id\":{\"type\":\"string\",\"format\":\"uuid\"},\"version\":{\"type\":\"integer\",\"minimum\":1}}}",
+      "name": "rule.get",
+      "permission": "read",
+      "person_only": false,
+      "summary": "Get the active rule set or a specific rule set version by id or version number, with plain-English readings (and replay for open proposals).",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}",
+      "name": "rule.history",
+      "permission": "read",
+      "person_only": false,
+      "summary": "List the version history of company workflow rule sets (active, proposed, superseded, declined).",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"rules\"],\"properties\":{\"reason\":{\"type\":\"string\",\"maxLength\":500,\"description\":\"Why this change is proposed\"},\"rules\":{\"type\":\"array\",\"maxItems\":50,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\",\"description\",\"when\",\"then\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"description\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":500,\"description\":\"Human plain-English description of the rule\"},\"when\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":2000,\"description\":\"CEL boolean condition over bill, vendor, pos, today\"},\"then\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":10,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"require_approval\",\"wait_until\",\"pay_by\",\"hold_for_person\",\"no_transfer\",\"flag\"]},\"person\":{\"type\":\"string\",\"description\":\"require_approval: actor name\"},\"role\":{\"type\":\"string\",\"enum\":[\"approver\",\"admin\"],\"description\":\"require_approval: company role\"},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10,\"description\":\"require_approval (role): distinct approvers required\"},\"date\":{\"type\":\"string\",\"description\":\"wait_until / pay_by: CEL expression evaluating to a date\"},\"reason\":{\"type\":\"string\",\"maxLength\":300,\"description\":\"hold_for_person / no_transfer / flag: explanation shown to people\"}}}}}}}}}",
+      "name": "rule.propose",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Propose a company-wide set of workflow rules written in CEL over fixed additive actions. Validates syntax and types against the fact schema and replays over the last 90 days of bills without writing anything. Nothing takes effect until a person Admin runs rule.accept.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"proposal_id\"],\"properties\":{\"proposal_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\",\"maxLength\":500}}}",
+      "name": "rule.accept",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Accept a proposed rule set (person-only Admin). Re-validates the proposal, supersedes the active version, and applies only to bills created from now on.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"proposal_id\"],\"properties\":{\"proposal_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"reason\":{\"type\":\"string\",\"maxLength\":500}}}",
+      "name": "rule.decline",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Decline a proposed rule set (person-only Admin).",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"required\":[\"vendor_id\",\"credit_number\",\"credit_date\",\"amount_cents\"],\"properties\":{\"vendor_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"credit_number\":{\"type\":\"string\"},\"credit_date\":{\"type\":\"string\",\"format\":\"date\"},\"amount_cents\":{\"type\":\"integer\",\"minimum\":1},\"currency\":{\"type\":\"string\",\"description\":\"ISO 4217 currency of amount_cents (minor units for that currency); defaults to USD\"},\"names_invoice_number\":{\"type\":\"string\"},\"document_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"Source memo. Files an inbox document when its reading shows no visible invoice and every listed memo has a live credit from the document.\"},\"memo\":{\"type\":\"string\"}}}",
       "name": "credit.create",
       "permission": "prepare",

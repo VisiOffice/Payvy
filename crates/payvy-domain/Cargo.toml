@@ -13,6 +13,7 @@ thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+cel.workspace = true
 icu_time.workspace = true
 mail-parser.workspace = true
 zip.workspace = true

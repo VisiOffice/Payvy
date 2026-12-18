@@ -1010,6 +1010,1364 @@ export interface WorkflowDeclineInput {
   reason?: string;
 }
 
+export interface VendorGroupListInput {
+  include_retired?: boolean;
+}
+
+export interface VendorGroupDefineInput {
+  /**
+   * Lowercase slug (a-z, 0-9, _ or -)
+   */
+  name: string;
+  description?: string;
+}
+
+export interface VendorGroupRetireInput {
+  name: string;
+}
+
+export interface VendorGroupAddInput {
+  vendor_id: string;
+  group: string;
+}
+
+export interface VendorGroupRemoveInput {
+  vendor_id: string;
+  group: string;
+}
+
+export interface RuleListInput {}
+
+export interface RuleGetInput {
+  id?: string;
+  version?: number;
+}
+
+export interface RuleHistoryInput {
+  limit?: number;
+}
+
+export interface RuleProposeInput {
+  /**
+   * Why this change is proposed
+   */
+  reason?: string;
+  /**
+   * @maxItems 50
+   */
+  rules: {
+    name: string;
+    /**
+     * Human plain-English description of the rule
+     */
+    description: string;
+    /**
+     * CEL boolean condition over bill, vendor, pos, today
+     */
+    when: string;
+    /**
+     * @minItems 1
+     * @maxItems 10
+     */
+    then:
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ]
+      | [
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          },
+          {
+            action: "require_approval" | "wait_until" | "pay_by" | "hold_for_person" | "no_transfer" | "flag";
+            /**
+             * require_approval: actor name
+             */
+            person?: string;
+            /**
+             * require_approval: company role
+             */
+            role?: "approver" | "admin";
+            /**
+             * require_approval (role): distinct approvers required
+             */
+            count?: number;
+            /**
+             * wait_until / pay_by: CEL expression evaluating to a date
+             */
+            date?: string;
+            /**
+             * hold_for_person / no_transfer / flag: explanation shown to people
+             */
+            reason?: string;
+          }
+        ];
+  }[];
+}
+
+export interface RuleAcceptInput {
+  proposal_id: string;
+  reason?: string;
+}
+
+export interface RuleDeclineInput {
+  proposal_id: string;
+  reason?: string;
+}
+
 export interface CreditCreateInput {
   vendor_id: string;
   credit_number: string;
@@ -3911,6 +5269,17 @@ export interface CommandInputs {
   "workflow.propose": WorkflowProposeInput;
   "workflow.accept": WorkflowAcceptInput;
   "workflow.decline": WorkflowDeclineInput;
+  "vendor_group.list": VendorGroupListInput;
+  "vendor_group.define": VendorGroupDefineInput;
+  "vendor_group.retire": VendorGroupRetireInput;
+  "vendor.group_add": VendorGroupAddInput;
+  "vendor.group_remove": VendorGroupRemoveInput;
+  "rule.list": RuleListInput;
+  "rule.get": RuleGetInput;
+  "rule.history": RuleHistoryInput;
+  "rule.propose": RuleProposeInput;
+  "rule.accept": RuleAcceptInput;
+  "rule.decline": RuleDeclineInput;
   "credit.create": CreditCreateInput;
   "credit.get": CreditGetInput;
   "credit.list": CreditListInput;
@@ -4227,6 +5596,17 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "workflow.propose": { tier: "routine", personOnly: false, summary: "Propose a workflow for a vendor, or without vendor_id for the organization default. Nothing changes until a person accepts it with workflow.accept. Steps run in order and the last is the only pay step. Bills already received keep the workflow they arrived under." },
   "workflow.accept": { tier: "routine", personOnly: true, summary: "Accept a workflow proposal. It applies to bills received from now on." },
   "workflow.decline": { tier: "routine", personOnly: true, summary: "Decline a workflow proposal." },
+  "vendor_group.list": { tier: "read", personOnly: false, summary: "List company-defined vendor groups and how many vendors belong to each." },
+  "vendor_group.define": { tier: "routine", personOnly: true, summary: "Define a new vendor group by name (person-only Admin; never deleted, never renamed, max 50 live). Rules may read vendor.groups." },
+  "vendor_group.retire": { tier: "routine", personOnly: true, summary: "Retire a vendor group so it can no longer be assigned or matched by active rules. Never deleted." },
+  "vendor.group_add": { tier: "routine", personOnly: true, summary: "Add a vendor to a live vendor group (person-only Prepare). Agents may only read groups." },
+  "vendor.group_remove": { tier: "routine", personOnly: true, summary: "Remove a vendor from a vendor group (person-only Prepare)." },
+  "rule.list": { tier: "read", personOnly: false, summary: "List the company's active workflow rules with their plain-English readings, open proposals (with 90-day replay), and the documented CEL fact schema." },
+  "rule.get": { tier: "read", personOnly: false, summary: "Get the active rule set or a specific rule set version by id or version number, with plain-English readings (and replay for open proposals)." },
+  "rule.history": { tier: "read", personOnly: false, summary: "List the version history of company workflow rule sets (active, proposed, superseded, declined)." },
+  "rule.propose": { tier: "routine", personOnly: false, summary: "Propose a company-wide set of workflow rules written in CEL over fixed additive actions. Validates syntax and types against the fact schema and replays over the last 90 days of bills without writing anything. Nothing takes effect until a person Admin runs rule.accept." },
+  "rule.accept": { tier: "routine", personOnly: true, summary: "Accept a proposed rule set (person-only Admin). Re-validates the proposal, supersedes the active version, and applies only to bills created from now on." },
+  "rule.decline": { tier: "routine", personOnly: true, summary: "Decline a proposed rule set (person-only Admin)." },
   "credit.create": { tier: "routine", personOnly: false, summary: "Record a vendor credit memo. A live credit with the same normalized number is refused." },
   "credit.get": { tier: "read", personOnly: false, summary: "Read a credit with its live applications and remaining balance." },
   "credit.list": { tier: "read", personOnly: false, summary: "List visible vendor credits. Open credits have a remaining balance and have not been voided." },

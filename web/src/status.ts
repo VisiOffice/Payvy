@@ -29,7 +29,10 @@ export interface ReleaseContext {
 }
 export function billStatus(s: string, context?: ReleaseContext): { label: string; variant: Variant } {
   if (s === 'waiting_until' && context && typeof context.progress === 'object' && context.progress !== null) {
-    const p = context.progress as { until?: string; days_after?: number; reason?: string };
+    const p = context.progress as { until?: string; days_after?: number; reason?: string; what?: string; rule_cause?: { rule: string; action: string } | null };
+    if (p.rule_cause && typeof p.until === 'string') {
+      return { label: `Waiting until ${shortCalendarDate(p.until)} (rule ${p.rule_cause.rule})`, variant: 'neutral' };
+    }
     if (typeof p.until === 'string') {
       const when = shortCalendarDate(p.until);
       const extra = typeof p.days_after === 'number' ? p.days_after : 0;
@@ -98,6 +101,13 @@ const EVENT: Record<string, string> = {
   'bill.message_delivery': 'Message email updated',
   'card.receipt_attached': 'Receipt attached',
   'card.receipt_detached': 'Receipt detached',
+  'rule.proposed': 'Workflow rules proposed',
+  'rule.accepted': 'Workflow rules accepted',
+  'rule.declined': 'Workflow rules declined',
+  'vendor_group.defined': 'Vendor group defined',
+  'vendor_group.retired': 'Vendor group retired',
+  'vendor.group_added': 'Added to vendor group',
+  'vendor.group_removed': 'Removed from vendor group',
 };
 
 /** An event kind like `bill.created` as words. */

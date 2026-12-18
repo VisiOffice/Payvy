@@ -340,6 +340,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
         let Status::AwaitingApproval {
             step_id,
             waiting_on,
+            ..
         } = &progress.status
         else {
             continue;
@@ -370,6 +371,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 uploaded_by: &uploaded_by,
                 people: &approver_people,
                 rules,
+                rule_approvals: &progress.rule_approvals,
             },
             actor,
             true,

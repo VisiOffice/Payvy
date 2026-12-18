@@ -416,6 +416,7 @@ mod tests {
         let status = workflow::Status::AwaitingApproval {
             step_id: "cooling-step".into(),
             waiting_on: vec!["Ada Approver".into()],
+            rule_cause: None,
         };
         assert_eq!(
             WorkflowStage::from(&status),
@@ -437,6 +438,7 @@ mod tests {
             until: None,
             days_after: 14,
             reason: "the customer has not paid".into(),
+            rule_cause: None,
         };
         assert_eq!(WorkflowStage::from(&waiting), WorkflowStage::WaitingUntil);
     }

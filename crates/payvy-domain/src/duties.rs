@@ -25,6 +25,7 @@ use serde::Serialize;
 
 use crate::Cents;
 use crate::workflow::{Approval, Require, Status, StepKind, Workflow};
+use crate::workflow_rules::{RuleApproval, RuleApprovalKind};
 
 /// The organization's approval rules. Default: everything off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -48,6 +49,8 @@ pub struct Context<'a> {
     /// Everyone who signs in, for steps any person may approve.
     pub people: &'a [String],
     pub rules: Rules,
+    /// Rule-added approvals active on this bill (empty when unpinned or none triggered).
+    pub rule_approvals: &'a [RuleApproval],
 }
 
 /// Why someone can't approve the step a bill is on.
@@ -168,22 +171,14 @@ pub fn turn(cx: &Context, who: &str, is_person: bool) -> Option<Turn> {
     let Status::AwaitingApproval {
         step_id,
         waiting_on,
+        ..
     } = cx.status
     else {
         return None;
     };
-    let index = cx.workflow.steps.iter().position(|s| &s.id == step_id)?;
-    let StepKind::Approve {
-        approvers, require, ..
-    } = &cx.workflow.steps[index].kind
-    else {
-        return None;
-    };
 
-    // Left out for everyone: people who already approved this bill, and,
-    // with the rule on, whoever entered it or uploaded its document. (On an
-    // "all of" step, approving this same step doesn't leave someone out;
-    // they are simply no longer waited on.)
+    // Left out for everyone: people who already approved this bill on another
+    // step, and, with the rule on, whoever entered it or uploaded its document.
     let mut excluded: HashSet<&str> = cx
         .approvals
         .iter()
@@ -195,19 +190,72 @@ pub fn turn(cx: &Context, who: &str, is_person: bool) -> Option<Turn> {
         excluded.extend(cx.uploaded_by.iter().map(String::as_str));
     }
 
-    let anyone = approvers.is_empty();
-    let pool: Vec<&str> = match (anyone, require) {
-        (true, _) => cx.people.iter().map(String::as_str).collect(),
-        (false, Require::Any) => approvers.iter().map(String::as_str).collect(),
-        (false, Require::All) => waiting_on.iter().map(String::as_str).collect(),
+    // Check workflow steps first, then rule-added approval steps.
+    if let Some(index) = cx.workflow.steps.iter().position(|s| &s.id == step_id) {
+        let StepKind::Approve {
+            approvers, require, ..
+        } = &cx.workflow.steps[index].kind
+        else {
+            return None;
+        };
+        let anyone = approvers.is_empty();
+        let pool: Vec<&str> = match (anyone, require) {
+            (true, _) => cx.people.iter().map(String::as_str).collect(),
+            (false, Require::Any) => approvers.iter().map(String::as_str).collect(),
+            (false, Require::All) => waiting_on.iter().map(String::as_str).collect(),
+        };
+        let others: Vec<String> = pool
+            .into_iter()
+            .filter(|p| *p != who && !excluded.contains(p))
+            .map(str::to_owned)
+            .collect();
+
+        let refusal = refusal(cx, who, is_person, index, &excluded);
+        let message = refusal
+            .as_ref()
+            .map(|r| format!("{}. {}", reason(r, step_id), who_else(&others, anyone)));
+        return Some(Turn {
+            step_id: step_id.clone(),
+            can_approve: refusal.is_none(),
+            refusal,
+            message,
+            others,
+            anyone,
+        });
+    }
+
+    let rule_idx = cx
+        .rule_approvals
+        .iter()
+        .position(|ra| &ra.step_id == step_id)?;
+    let ra = &cx.rule_approvals[rule_idx];
+    let already_on_step: HashSet<&str> = cx
+        .approvals
+        .iter()
+        .filter(|a| &a.step_id == step_id)
+        .map(|a| a.actor.as_str())
+        .collect();
+    let (approvers_owned, anyone): (Vec<String>, bool) = match &ra.kind {
+        RuleApprovalKind::Person { actor } => (vec![actor.clone()], false),
+        RuleApprovalKind::Role { .. } => {
+            if ra.role_actors.is_empty() {
+                (Vec::new(), true)
+            } else {
+                (ra.role_actors.clone(), false)
+            }
+        }
+    };
+    let pool: Vec<&str> = if anyone {
+        cx.people.iter().map(String::as_str).collect()
+    } else {
+        approvers_owned.iter().map(String::as_str).collect()
     };
     let others: Vec<String> = pool
         .into_iter()
-        .filter(|p| *p != who && !excluded.contains(p))
+        .filter(|p| *p != who && !excluded.contains(p) && !already_on_step.contains(p))
         .map(str::to_owned)
         .collect();
-
-    let refusal = refusal(cx, who, is_person, index, &excluded);
+    let refusal = rule_refusal(cx, who, is_person, rule_idx, &approvers_owned, &excluded);
     let message = refusal
         .as_ref()
         .map(|r| format!("{}. {}", reason(r, step_id), who_else(&others, anyone)));
@@ -218,6 +266,78 @@ pub fn turn(cx: &Context, who: &str, is_person: bool) -> Option<Turn> {
         message,
         others,
         anyone,
+    })
+}
+
+fn rule_approval_slots<'a>(ra: &'a RuleApproval) -> Vec<Slot<'a>> {
+    match &ra.kind {
+        RuleApprovalKind::Person { actor } => vec![Slot {
+            step_id: &ra.step_id,
+            candidates: vec![actor.as_str()],
+        }],
+        RuleApprovalKind::Role { count, .. } => {
+            if ra.role_actors.is_empty() {
+                Vec::new()
+            } else {
+                let cands: Vec<&str> = ra.role_actors.iter().map(String::as_str).collect();
+                (0..(*count).max(1))
+                    .map(|_| Slot {
+                        step_id: &ra.step_id,
+                        candidates: cands.clone(),
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+fn rule_refusal(
+    cx: &Context,
+    who: &str,
+    is_person: bool,
+    rule_idx: usize,
+    approvers: &[String],
+    excluded: &HashSet<&str>,
+) -> Option<Refusal> {
+    let ra = &cx.rule_approvals[rule_idx];
+    if !is_person {
+        return Some(Refusal::NotAPerson);
+    }
+    if !approvers.is_empty() && !approvers.iter().any(|a| a == who) {
+        return Some(Refusal::NotAnApprover {
+            approvers: approvers.to_vec(),
+        });
+    }
+    if let Some(a) = cx.approvals.iter().find(|a| a.actor == who) {
+        return Some(if a.step_id == ra.step_id {
+            Refusal::AlreadyApprovedStep
+        } else {
+            Refusal::AlreadyApprovedBill {
+                step_id: a.step_id.clone(),
+            }
+        });
+    }
+    if cx.rules.submitter_cannot_approve {
+        if cx.entered_by == who {
+            return Some(Refusal::Entered);
+        }
+        if cx.uploaded_by.iter().any(|u| u == who) {
+            return Some(Refusal::Uploaded);
+        }
+    }
+    // Look ahead to later rule approvals so one person doesn't burn the only
+    // slot for a later named rule approval.
+    let mut slots = Vec::new();
+    for later in &cx.rule_approvals[rule_idx + 1..] {
+        slots.extend(rule_approval_slots(later));
+    }
+    if first_unfilled(&slots, excluded).is_some() {
+        return None;
+    }
+    let mut without_me = excluded.clone();
+    without_me.insert(who);
+    first_unfilled(&slots, &without_me).map(|s| Refusal::LastApprover {
+        later_step_id: s.to_owned(),
     })
 }
 
@@ -287,6 +407,9 @@ fn refusal(
         {
             slots.extend(slots_of(&later.id, approvers, *require));
         }
+    }
+    for ra in cx.rule_approvals {
+        slots.extend(rule_approval_slots(ra));
     }
     if first_unfilled(&slots, excluded).is_some() {
         return None;
@@ -529,6 +652,7 @@ mod tests {
                     time_zone: chrono_tz::UTC,
                     now: at(),
                     auto_pay_limit: crate::workflow::AutoPayLimit::effective(None, None),
+                    rule_effects: None,
                 },
             )
             .status;
@@ -543,6 +667,7 @@ mod tests {
                     uploaded_by: &self.uploaded_by,
                     people: &self.people,
                     rules: self.rules,
+                    rule_approvals: &[],
                 },
                 who,
                 true,
@@ -677,6 +802,7 @@ mod tests {
         let status = Status::AwaitingApproval {
             step_id: "first".into(),
             waiting_on: vec![],
+            rule_cause: None,
         };
         let t = turn(
             &Context {
@@ -689,6 +815,7 @@ mod tests {
                 uploaded_by: &[],
                 people: &b.people,
                 rules: Rules::default(),
+                rule_approvals: &[],
             },
             "claude-ap",
             false,
