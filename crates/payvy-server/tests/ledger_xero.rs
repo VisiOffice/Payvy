@@ -223,6 +223,12 @@ async fn start_fake_xero(
                     }
                     s.post_invoice_calls += 1;
                     let mut inv = body["Invoices"][0].clone();
+                    // Real Xero drops Reference on ACCPAY bills (ACCREC-only per OpenAPI spec).
+                    if inv.get("Type").and_then(Value::as_str) == Some("ACCPAY")
+                        && let Some(obj) = inv.as_object_mut()
+                    {
+                        obj.remove("Reference");
+                    }
                     let id = s.next_uuid();
                     let total: f64 = inv["LineItems"]
                         .as_array()
@@ -343,6 +349,12 @@ async fn start_fake_xero(
                     let mut s = st.lock().unwrap();
                     s.post_cn_calls += 1;
                     let mut cn = body["CreditNotes"][0].clone();
+                    // Real Xero drops Reference on ACCPAYCREDIT credit notes (ACCRECCREDIT-only).
+                    if cn.get("Type").and_then(Value::as_str) == Some("ACCPAYCREDIT")
+                        && let Some(obj) = cn.as_object_mut()
+                    {
+                        obj.remove("Reference");
+                    }
                     let id = s.next_uuid();
                     let total: f64 = cn["LineItems"]
                         .as_array()
@@ -354,6 +366,7 @@ async fn start_fake_xero(
                         .unwrap_or(0.0);
                     cn["CreditNoteID"] = json!(id);
                     cn["Total"] = json!((total * 100.0).round() / 100.0);
+                    cn["DateString"] = cn["Date"].clone();
                     cn["Allocations"] = json!([]);
                     s.write_log.push(format!("create_creditnote:{id}"));
                     s.credit_notes.insert(id, cn.clone());

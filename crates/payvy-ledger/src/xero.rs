@@ -4,9 +4,13 @@
 //! Credentials are installed as sensitive HTTP headers and neither `XeroOAuth`
 //! nor `Xero` implements `Debug` or `Serialize`. Raw Xero error prose never
 //! enters Payvy errors or history. Every mutating call sends a deterministic
-//! `Idempotency-Key` UUID header, and creates look up existing `[payvy:...]`
-//! records first (and again on any unclear timeout/5xx answer) so crashes or
-//! retries never create duplicate bills, payments, credit notes, or attachments.
+//! `Idempotency-Key` UUID header. Because Xero restricts `Reference` to
+//! `ACCREC`/`ACCRECCREDIT` on invoices and credit notes, Payvy embeds its
+//! `[payvy:...]` marker in the first line's `Description` on `ACCPAY` bills and
+//! `ACCPAYCREDIT` credit notes (and in `Reference` on `Payments`), and lookups
+//! match both that marker and the natural key (`Contact` + invoice/credit
+//! number + `Date` + `Currency` + `Total`) before creating or after any
+//! unclear timeout/5xx answer.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -754,6 +758,7 @@ impl Xero {
         &self,
         vendor_id: &str,
         txn_date: NaiveDate,
+        invoice_number: &str,
         currency: &str,
         external_key: &str,
         expected_total_scaled: i128,
@@ -783,15 +788,28 @@ impl Xero {
                 .cloned()
                 .unwrap_or_default();
             let count = rows.len();
-            for row in rows {
+            for mut row in rows {
                 let status = row.get("Status").and_then(Value::as_str).unwrap_or("");
                 if matches!(status, "VOIDED" | "DELETED") {
                     continue;
                 }
-                if !ref_has_marker(&row, "Reference", &marker) {
-                    continue;
-                }
                 let id = required_id(&row, "InvoiceID", "Invoice")?;
+                // List responses without LineItems (summary mode) must fetch the full
+                // invoice so we can inspect LineItems[0].Description for Payvy's marker.
+                let has_lines = row
+                    .get("LineItems")
+                    .and_then(Value::as_array)
+                    .is_some_and(|l| !l.is_empty());
+                if !has_lines
+                    && let Ok(full_resp) = self.get_json(&format!("Invoices/{id}"), &[]).await
+                    && let Some(full) = full_resp
+                        .get("Invoices")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                {
+                    row = full.clone();
+                }
+
                 let found_vendor = row.pointer("/Contact/ContactID").and_then(Value::as_str);
                 let found_date = row
                     .get("DateString")
@@ -803,21 +821,45 @@ impl Xero {
                     .and_then(Value::as_str)
                     .map(str::to_ascii_uppercase);
                 let found_total = row.get("Total").and_then(|v| value_to_scaled(v, 3));
-                if found_vendor.is_some_and(|v| v.eq_ignore_ascii_case(vendor_id))
+                let found_inv_num = row
+                    .get("InvoiceNumber")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+
+                let fields_match = found_vendor.is_some_and(|v| v.eq_ignore_ascii_case(vendor_id))
                     && found_date == Some(txn_date)
                     && found_currency.as_deref() == Some(currency)
-                    && found_total == Some(expected_total_scaled)
-                {
-                    return Ok(Some(Posted {
-                        external_id: id,
-                        external_key: external_key.to_owned(),
-                    }));
+                    && found_total == Some(expected_total_scaled);
+
+                match line_items_marker_state(&row, &marker, "[payvy:bill:") {
+                    MarkerState::MatchesExpected => {
+                        if fields_match {
+                            return Ok(Some(Posted {
+                                external_id: id,
+                                external_key: external_key.to_owned(),
+                            }));
+                        }
+                        return Err(LedgerError::new(
+                            Code::Conflict,
+                            "Xero already has a different bill for this Payvy key",
+                        )
+                        .keep_link());
+                    }
+                    MarkerState::BelongsToOther => continue,
+                    MarkerState::None => {
+                        // Natural-key fallback: Contact + InvoiceNumber + Date + Currency + Total.
+                        if !invoice_number.is_empty()
+                            && found_inv_num == invoice_number
+                            && fields_match
+                        {
+                            return Ok(Some(Posted {
+                                external_id: id,
+                                external_key: external_key.to_owned(),
+                            }));
+                        }
+                    }
                 }
-                return Err(LedgerError::new(
-                    Code::Conflict,
-                    "Xero already has a different bill for this Payvy key",
-                )
-                .keep_link());
             }
             if count < self.page_size {
                 return Ok(None);
@@ -876,6 +918,8 @@ impl Xero {
         &self,
         vendor_id: &str,
         paid_on: NaiveDate,
+        credit_number: &str,
+        currency: &str,
         external_key: &str,
         expected_total_scaled: i128,
     ) -> Result<Option<Value>, LedgerError> {
@@ -895,23 +939,65 @@ impl Xero {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for row in rows {
+        for mut row in rows {
             let status = row.get("Status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "VOIDED" | "DELETED") {
                 continue;
             }
-            if !ref_has_marker(&row, "Reference", &marker) {
-                continue;
+            let id = required_id(&row, "CreditNoteID", "CreditNote")?;
+            let has_lines = row
+                .get("LineItems")
+                .and_then(Value::as_array)
+                .is_some_and(|l| !l.is_empty());
+            if !has_lines
+                && let Ok(full_resp) = self.get_json(&format!("CreditNotes/{id}"), &[]).await
+                && let Some(full) = full_resp
+                    .get("CreditNotes")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+            {
+                row = full.clone();
             }
+
+            let found_vendor = row.pointer("/Contact/ContactID").and_then(Value::as_str);
+            let found_date = row
+                .get("DateString")
+                .or_else(|| row.get("Date"))
+                .and_then(Value::as_str)
+                .and_then(parse_xero_date);
+            let found_currency = row
+                .get("CurrencyCode")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_uppercase);
             let found_total = row.get("Total").and_then(|v| value_to_scaled(v, 3));
-            if found_total == Some(expected_total_scaled) {
-                return Ok(Some(row));
+            let found_cn_num = row
+                .get("CreditNoteNumber")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let fields_match = found_vendor.is_some_and(|v| v.eq_ignore_ascii_case(vendor_id))
+                && found_date == Some(paid_on)
+                && found_currency.as_deref() == Some(currency)
+                && found_total == Some(expected_total_scaled);
+
+            match line_items_marker_state(&row, &marker, "[payvy:bill-credit:") {
+                MarkerState::MatchesExpected => {
+                    if fields_match {
+                        return Ok(Some(row));
+                    }
+                    return Err(LedgerError::new(
+                        Code::Conflict,
+                        "Xero already has a different credit note for this Payvy key",
+                    )
+                    .keep_link());
+                }
+                MarkerState::BelongsToOther => continue,
+                MarkerState::None => {
+                    if !credit_number.is_empty() && found_cn_num == credit_number && fields_match {
+                        return Ok(Some(row));
+                    }
+                }
             }
-            return Err(LedgerError::new(
-                Code::Conflict,
-                "Xero already has a different credit note for this Payvy key",
-            )
-            .keep_link());
         }
         Ok(None)
     }
@@ -1060,7 +1146,7 @@ impl Ledger for Xero {
             }
             let mut xero_lines = Vec::with_capacity(body.lines.len());
             let mut total_scaled: i128 = 0;
-            for line in &body.lines {
+            for (idx, line) in body.lines.iter().enumerate() {
                 let account_code = validate_account_code(&line.account_id)?;
                 let scaled = parse_decimal_to_scaled(&line.amount, 3)?;
                 total_scaled = total_scaled.checked_add(scaled).ok_or_else(|| {
@@ -1075,11 +1161,23 @@ impl Ledger for Xero {
                         "Xero supports at most two tracking categories per bill line",
                     ));
                 }
-                let desc = truncate_chars(line.memo.trim(), XERO_DESC_MAX);
-                let description = if desc.is_empty() {
-                    "Bill line".to_owned()
+                // Xero's OpenAPI spec restricts `Reference` to ACCREC invoices, so
+                // ACCPAY bills embed Payvy's `[payvy:bill:<uuid>]` marker in the
+                // first line's Description, which Xero always persists and returns.
+                let description = if idx == 0 {
+                    let text = if line.memo.trim().is_empty() {
+                        body.memo.as_str()
+                    } else {
+                        line.memo.as_str()
+                    };
+                    build_marked_description(&body.external_key, text)
                 } else {
-                    desc
+                    let desc = truncate_chars(line.memo.trim(), XERO_DESC_MAX);
+                    if desc.is_empty() {
+                        "Bill line".to_owned()
+                    } else {
+                        desc
+                    }
                 };
                 xero_lines.push(json!({
                     "Description": description,
@@ -1096,11 +1194,15 @@ impl Ledger for Xero {
                 ));
             }
 
-            // Lookup before create: never create a duplicate ACCPAY bill.
+            let inv_num = truncate_chars(&body.invoice_number, XERO_INVOICE_NUM_MAX);
+
+            // Lookup before create: match on line-description marker or natural key
+            // (Contact + InvoiceNumber + Date + Currency + Total) so we never create a second bill.
             if let Some(existing) = self
                 .find_bill_by_key(
                     &vendor_id,
                     txn_date,
+                    &inv_num,
                     &body.currency,
                     &body.external_key,
                     total_scaled,
@@ -1117,11 +1219,9 @@ impl Ledger for Xero {
                 "Date": txn_date.to_string(),
                 "DueDate": due_date.to_string(),
                 "CurrencyCode": body.currency,
-                "Reference": build_reference(&body.external_key, &body.memo),
                 "LineAmountTypes": "NoTax",
                 "LineItems": xero_lines,
             });
-            let inv_num = truncate_chars(&body.invoice_number, XERO_INVOICE_NUM_MAX);
             if !inv_num.is_empty() {
                 invoice["InvoiceNumber"] = json!(inv_num);
             }
@@ -1148,6 +1248,7 @@ impl Ledger for Xero {
                             .find_bill_by_key(
                                 &vendor_id,
                                 txn_date,
+                                &inv_num,
                                 &body.currency,
                                 &body.external_key,
                                 total_scaled,
@@ -1332,10 +1433,24 @@ impl Ledger for Xero {
                 })?;
             let account_code = validate_account_code(account_code)?.to_owned();
 
-            // Step 1: Lookup or create ACCPAYCREDIT CreditNote carrying `[external_key]`.
+            let credit_num = body
+                .credits
+                .first()
+                .map(|first| truncate_chars(&first.credit_number, XERO_INVOICE_NUM_MAX))
+                .unwrap_or_default();
+
+            // Step 1: Lookup or create ACCPAYCREDIT CreditNote carrying `[external_key]`
+            // in the first line's Description (Xero drops `Reference` on ACCPAYCREDIT).
             let hash = body_hash(body);
             let existing_cn = self
-                .find_credit_note_by_key(&vendor_id, body.paid_on, &body.external_key, total_scaled)
+                .find_credit_note_by_key(
+                    &vendor_id,
+                    body.paid_on,
+                    &credit_num,
+                    &currency,
+                    &body.external_key,
+                    total_scaled,
+                )
                 .await?;
             let (cn_id, existing_alloc) = match existing_cn {
                 Some(row) => {
@@ -1345,10 +1460,20 @@ impl Ledger for Xero {
                 }
                 None => {
                     let mut lines = Vec::with_capacity(body.credits.len());
-                    for credit in &body.credits {
+                    for (idx, credit) in body.credits.iter().enumerate() {
                         let amt = cents_to_amount(credit.amount_cents);
+                        let desc = if idx == 0 {
+                            build_marked_description(&body.external_key, &credit.credit_number)
+                        } else {
+                            let d = truncate_chars(&credit.credit_number, XERO_DESC_MAX);
+                            if d.is_empty() {
+                                "Vendor credit".to_owned()
+                            } else {
+                                d
+                            }
+                        };
                         lines.push(json!({
-                            "Description": truncate_chars(&credit.credit_number, XERO_DESC_MAX),
+                            "Description": desc,
                             "Quantity": 1,
                             "UnitAmount": decimal_json_value(&amt)?,
                             "AccountCode": account_code,
@@ -1361,15 +1486,11 @@ impl Ledger for Xero {
                         "Contact": { "ContactID": vendor_id },
                         "Date": body.paid_on.to_string(),
                         "CurrencyCode": currency,
-                        "Reference": build_reference(&body.external_key, "Payvy vendor credit"),
                         "LineAmountTypes": "NoTax",
                         "LineItems": lines,
                     });
-                    if let Some(first) = body.credits.first() {
-                        let num = truncate_chars(&first.credit_number, XERO_INVOICE_NUM_MAX);
-                        if !num.is_empty() {
-                            cn_payload["CreditNoteNumber"] = json!(num);
-                        }
+                    if !credit_num.is_empty() {
+                        cn_payload["CreditNoteNumber"] = json!(credit_num);
                     }
                     let idem = xero_idempotency_key(
                         "creditnote",
@@ -1393,6 +1514,8 @@ impl Ledger for Xero {
                                     .find_credit_note_by_key(
                                         &vendor_id,
                                         body.paid_on,
+                                        &credit_num,
+                                        &currency,
                                         &body.external_key,
                                         total_scaled,
                                     )
@@ -2073,6 +2196,46 @@ fn build_reference(marker: &str, memo: &str) -> String {
     }
 }
 
+fn build_marked_description(marker: &str, memo: &str) -> String {
+    let prefix = format!("[{marker}]");
+    let memo = truncate_chars(memo, XERO_DESC_MAX);
+    if memo.is_empty() {
+        prefix
+    } else {
+        truncate_chars(&format!("{prefix} {memo}"), XERO_DESC_MAX)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerState {
+    MatchesExpected,
+    BelongsToOther,
+    None,
+}
+
+fn line_items_marker_state(row: &Value, expected_marker: &str, marker_prefix: &str) -> MarkerState {
+    let Some(lines) = row.get("LineItems").and_then(Value::as_array) else {
+        return MarkerState::None;
+    };
+    let mut saw_other = false;
+    for line in lines {
+        let Some(desc) = line.get("Description").and_then(Value::as_str) else {
+            continue;
+        };
+        if desc.contains(expected_marker) {
+            return MarkerState::MatchesExpected;
+        }
+        if desc.contains(marker_prefix) {
+            saw_other = true;
+        }
+    }
+    if saw_other {
+        MarkerState::BelongsToOther
+    } else {
+        MarkerState::None
+    }
+}
+
 fn ref_has_marker(row: &Value, field: &str, marker: &str) -> bool {
     row.get(field)
         .and_then(Value::as_str)
@@ -2255,6 +2418,8 @@ mod tests {
         post_cn_calls: usize,
         upload_calls: usize,
         seen_idem_keys: Vec<(String, String)>,
+        idem_cache: HashMap<String, Value>,
+        omit_list_line_items: bool,
         seen_contact_queries: Vec<String>,
         fail_after_invoice_create: bool,
         fail_after_payment_create: bool,
@@ -2473,7 +2638,19 @@ mod tests {
                 "/api.xro/2.0/Invoices",
                 get(|State(st): State<Arc<Mutex<FakeXeroState>>>| async move {
                     let s = st.lock().unwrap();
-                    let list: Vec<Value> = s.invoices.values().cloned().collect();
+                    let list: Vec<Value> = s
+                        .invoices
+                        .values()
+                        .cloned()
+                        .map(|mut inv| {
+                            if s.omit_list_line_items
+                                && let Some(obj) = inv.as_object_mut()
+                            {
+                                obj.insert("LineItems".into(), json!([]));
+                            }
+                            inv
+                        })
+                        .collect();
                     (StatusCode::OK, Json(json!({ "Invoices": list })))
                 })
                 .post(
@@ -2481,15 +2658,28 @@ mod tests {
                      headers: HeaderMap,
                      Json(body): Json<Value>| async move {
                         let mut s = st.lock().unwrap();
-                        if let Some(k) = headers.get("idempotency-key").and_then(|v| v.to_str().ok())
-                        {
-                            s.seen_idem_keys.push(("invoice".into(), k.to_owned()));
+                        let idem = headers
+                            .get("idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        if let Some(k) = &idem {
+                            s.seen_idem_keys.push(("invoice".into(), k.clone()));
+                            if let Some(cached) = s.idem_cache.get(k).cloned() {
+                                return (StatusCode::OK, Json(cached));
+                            }
                         }
                         if let Some((code, val, _)) = s.api_status.take() {
                             return (code, Json(val));
                         }
                         s.post_invoice_calls += 1;
                         let mut inv = body["Invoices"][0].clone();
+                        // Real Xero behavior (xero_accounting.yaml): Reference is ACCREC-only
+                        // and is never stored on ACCPAY bills.
+                        if inv.get("Type").and_then(Value::as_str) == Some("ACCPAY")
+                            && let Some(obj) = inv.as_object_mut()
+                        {
+                            obj.remove("Reference");
+                        }
                         let id = s.next_uuid();
                         let total: f64 = inv["LineItems"]
                             .as_array()
@@ -2503,6 +2693,10 @@ mod tests {
                         inv["Total"] = json!((total * 100.0).round() / 100.0);
                         inv["DateString"] = inv["Date"].clone();
                         s.invoices.insert(id, inv.clone());
+                        let resp = json!({ "Invoices": [inv] });
+                        if let Some(k) = idem {
+                            s.idem_cache.insert(k, resp.clone());
+                        }
                         if s.fail_after_invoice_create {
                             s.fail_after_invoice_create = false;
                             return (
@@ -2510,7 +2704,7 @@ mod tests {
                                 Json(json!({ "Message": "transient" })),
                             );
                         }
-                        (StatusCode::OK, Json(json!({ "Invoices": [inv] })))
+                        (StatusCode::OK, Json(resp))
                     },
                 ),
             )
@@ -2633,15 +2827,45 @@ mod tests {
                 "/api.xro/2.0/CreditNotes",
                 get(|State(st): State<Arc<Mutex<FakeXeroState>>>| async move {
                     let s = st.lock().unwrap();
-                    let list: Vec<Value> = s.credit_notes.values().cloned().collect();
+                    let list: Vec<Value> = s
+                        .credit_notes
+                        .values()
+                        .cloned()
+                        .map(|mut cn| {
+                            if s.omit_list_line_items
+                                && let Some(obj) = cn.as_object_mut()
+                            {
+                                obj.insert("LineItems".into(), json!([]));
+                            }
+                            cn
+                        })
+                        .collect();
                     (StatusCode::OK, Json(json!({ "CreditNotes": list })))
                 })
                 .post(
                     |State(st): State<Arc<Mutex<FakeXeroState>>>,
+                     headers: HeaderMap,
                      Json(body): Json<Value>| async move {
                         let mut s = st.lock().unwrap();
+                        let idem = headers
+                            .get("idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        if let Some(k) = &idem {
+                            s.seen_idem_keys.push(("creditnote".into(), k.clone()));
+                            if let Some(cached) = s.idem_cache.get(k).cloned() {
+                                return (StatusCode::OK, Json(cached));
+                            }
+                        }
                         s.post_cn_calls += 1;
                         let mut cn = body["CreditNotes"][0].clone();
+                        // Real Xero behavior (xero_accounting.yaml): Reference is ACCRECCREDIT-only
+                        // and is never stored on ACCPAYCREDIT vendor credits.
+                        if cn.get("Type").and_then(Value::as_str) == Some("ACCPAYCREDIT")
+                            && let Some(obj) = cn.as_object_mut()
+                        {
+                            obj.remove("Reference");
+                        }
                         let id = s.next_uuid();
                         let total: f64 = cn["LineItems"]
                             .as_array()
@@ -2653,13 +2877,18 @@ mod tests {
                             .unwrap_or(0.0);
                         cn["CreditNoteID"] = json!(id);
                         cn["Total"] = json!((total * 100.0).round() / 100.0);
+                        cn["DateString"] = cn["Date"].clone();
                         cn["Allocations"] = json!([]);
                         s.credit_notes.insert(id, cn.clone());
+                        let resp = json!({ "CreditNotes": [cn] });
+                        if let Some(k) = idem {
+                            s.idem_cache.insert(k, resp.clone());
+                        }
                         if s.fail_after_cn_create {
                             s.fail_after_cn_create = false;
                             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
                         }
-                        (StatusCode::OK, Json(json!({ "CreditNotes": [cn] })))
+                        (StatusCode::OK, Json(resp))
                     },
                 ),
             )
@@ -3006,6 +3235,125 @@ mod tests {
         xero.void_payment(&posted_pay.external_id).await.unwrap();
         xero.void_bill(&posted_bill.external_id).await.unwrap();
         xero.void_bill(&posted_bill.external_id).await.unwrap();
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn retry_after_idempotency_window_expires_adopts_existing_bill_and_credit_without_reference()
+     {
+        let state = Arc::new(Mutex::new(FakeXeroState::default()));
+        let (origin, handle) = spawn_fake(state.clone()).await;
+        let xero = Xero::sandbox_at(&origin, TENANT_A, "xero-access-1").unwrap();
+
+        let bill_body = BillBody {
+            external_key: "payvy:bill:55555555-5555-5555-5555-555555555555".into(),
+            post_date: None,
+            ap_account_id: None,
+            service_period: None,
+            vendor_external_id: SUPPLIER_1.into(),
+            subsidiary_id: TENANT_A.into(),
+            invoice_number: "INV-POST-WINDOW-1".into(),
+            invoice_date: "2027-01-15".into(),
+            due_date: Some("2027-02-15".into()),
+            memo: "Crusher parts".into(),
+            currency: "AUD".into(),
+            lines: vec![crate::BillLineBody {
+                segment_ids: vec![],
+                account_id: "400".into(),
+                amount: "320.00".into(),
+                memo: "Crusher parts".into(),
+                department_id: None,
+                class_id: None,
+                location_id: None,
+            }],
+        };
+
+        // 1. Initial post succeeds; verify Xero stored NO Reference and DID store marker in LineItems[0].Description.
+        let posted = xero.post_bill(&bill_body).await.unwrap();
+        {
+            let s = state.lock().unwrap();
+            let stored = &s.invoices[&posted.external_id];
+            assert!(
+                stored.get("Reference").is_none(),
+                "ACCPAY invoice must not rely on Reference"
+            );
+            assert!(
+                stored["LineItems"][0]["Description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[payvy:bill:55555555-5555-5555-5555-555555555555]")
+            );
+        }
+
+        // 2. Expire Xero's Idempotency-Key cache AND simulate summary list rows without LineItems:
+        // retry must fetch full invoice, match line-description marker, and NOT issue a second POST.
+        {
+            let mut s = state.lock().unwrap();
+            s.idem_cache.clear();
+            s.omit_list_line_items = true;
+        }
+        let after_window = xero.post_bill(&bill_body).await.unwrap();
+        assert_eq!(after_window.external_id, posted.external_id);
+        assert_eq!(state.lock().unwrap().post_invoice_calls, 1);
+
+        // 3. Even if someone stripped the [payvy:...] marker from LineItems[0].Description after
+        // the idempotency window expired, the natural key (Contact + InvoiceNumber + Date + Currency + Total)
+        // still finds and adopts the existing bill without creating a duplicate.
+        {
+            let mut s = state.lock().unwrap();
+            s.idem_cache.clear();
+            let stored = s.invoices.get_mut(&posted.external_id).unwrap();
+            stored["LineItems"][0]["Description"] = json!("Crusher parts (edited by bookkeeper)");
+        }
+        let natural_adopted = xero.post_bill(&bill_body).await.unwrap();
+        assert_eq!(natural_adopted.external_id, posted.external_id);
+        assert_eq!(state.lock().unwrap().post_invoice_calls, 1);
+
+        // 4. Same post-idempotency-window check for ACCPAYCREDIT credit notes (Reference dropped).
+        let adj = CreditAdjustment {
+            external_key: "payvy:bill-credit:55555555-5555-5555-5555-555555555555:1".into(),
+            bill_external_id: posted.external_id.clone(),
+            paid_on: NaiveDate::from_ymd_opt(2027, 1, 18).unwrap(),
+            credits: vec![crate::CreditLine {
+                credit_id: Uuid::nil(),
+                credit_number: "CN-POST-WINDOW-1".into(),
+                amount_cents: 4_000,
+            }],
+        };
+        let posted_cn = xero.post_credit_adjustment(&adj).await.unwrap();
+        assert_eq!(state.lock().unwrap().post_cn_calls, 1);
+        {
+            let s = state.lock().unwrap();
+            let cn = s.credit_notes.values().next().unwrap();
+            assert!(
+                cn.get("Reference").is_none(),
+                "ACCPAYCREDIT must not rely on Reference"
+            );
+            assert!(
+                cn["LineItems"][0]["Description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[payvy:bill-credit:55555555-5555-5555-5555-555555555555:1]")
+            );
+        }
+
+        // Expire idempotency cache and retry: adopts existing CreditNote + Allocation with zero second POST.
+        state.lock().unwrap().idem_cache.clear();
+        let after_window_cn = xero.post_credit_adjustment(&adj).await.unwrap();
+        assert_eq!(after_window_cn.external_id, posted_cn.external_id);
+        assert_eq!(state.lock().unwrap().post_cn_calls, 1);
+
+        // Strip marker from CreditNote line description: natural key (Contact + CreditNoteNumber + Date + Total) still adopts!
+        {
+            let mut s = state.lock().unwrap();
+            s.idem_cache.clear();
+            let cn = s.credit_notes.values_mut().next().unwrap();
+            cn["LineItems"][0]["Description"] = json!("CN-POST-WINDOW-1");
+        }
+        let natural_cn = xero.post_credit_adjustment(&adj).await.unwrap();
+        assert_eq!(natural_cn.external_id, posted_cn.external_id);
+        assert_eq!(state.lock().unwrap().post_cn_calls, 1);
 
         handle.abort();
     }
