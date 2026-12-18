@@ -100,7 +100,7 @@ impl VisiBooks {
     }
 
     /// One page of a read. Pages are larger than post answers (up to 100
-    /// rows), so the cap is 1 MiB; it is still a cap.
+    /// rows), so the cap is 128 KiB; it is still a cap.
     async fn read(&self, path: &str) -> Result<Value, LedgerError> {
         http_transport::send_json(
             &self.client,

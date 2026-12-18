@@ -4,7 +4,7 @@ Branch `feat/visibooks-ledger`, based on PR #41 (`feat/ledger`) and current main
 This is the first transport slice of the Allied cutover brief, not a deployable
 connection or an authorization to pay Allied.
 
-`payvy_ledger::VisiBooks::new(origin, entity_id, api_key)` implements `Ledger`:
+`payvy_ledger::VisiBooks::new_pinned(origin, entity_id, api_key, addr)` (and `VisiBooks::new` for direct library callers) implements `Ledger`:
 
 - Posts bills and records already-sent payments through the matching VisiAPI
   branch `feat/payvy-allied-api` (`docs/payvy-ledger-api.md`).
@@ -74,9 +74,11 @@ The adapter is now hooked into the app, per company:
   `ledger.settings` reads the connection without the credential;
   `ledger.configure` (Admin) changes `post_when`, the AP account, coding
   defaults and the bank account map, refusing a no-change request.
-- **Adapter per connection**: a VisiBooks connection builds
-  `VisiBooks::new(origin, entity, unsealed key)` at post time; other
-  providers keep the server-configured adapter (tests use the fake).
+- **Adapter per connection**: a VisiBooks connection resolves and SSRF-checks
+  the origin once per build and constructs
+  `VisiBooks::new_pinned(origin, entity, unsealed key, addr)` (with
+  `.resolve(host, addr)` and `.no_proxy()`) at post/sync time; other providers
+  use their dedicated adapters (or the server-configured fake in tests).
 - **post_when**: at `approval`, `bill.approve` posts the bill when its
   last approval lands; at `payment`, `payments::apply` (bank sent) posts
   the bill first, then the payment. Failures are recorded on the bill's

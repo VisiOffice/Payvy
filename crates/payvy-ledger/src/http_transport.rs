@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub const MAX_WRITE_BYTES: usize = 65_536;
-pub const MAX_CATALOG_PAGE_BYTES: usize = 1_048_576;
+pub const MAX_CATALOG_PAGE_BYTES: usize = 131_072;
 pub const CATALOG_PAGE_LIMIT: usize = 100;
 pub const MAX_CATALOG_PAGES: usize = 200;
 pub const MAX_CATALOG_ROWS_PER_LIST: usize = 20_000;

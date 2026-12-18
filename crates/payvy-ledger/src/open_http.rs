@@ -1767,7 +1767,7 @@ mod tests {
         );
         task.abort();
 
-        // 4. Oversized (> 1 MiB) catalog page is refused as Timeout.
+        // 4. Oversized (> 128 KiB) catalog page is refused as Timeout.
         let big = "x".repeat(MAX_CATALOG_PAGE_BYTES + 1024);
         let app = Router::new().fallback(any(move |req: Request| {
             let big = big.clone();

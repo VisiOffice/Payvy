@@ -16,7 +16,7 @@ Payvy enforces these rules on every outbound call:
 - **Timeouts:** Every single request has a 10-second connect timeout and a 30-second request timeout; a full catalog sync (`GET /v1/capabilities` plus all four catalog lists) has a 2-minute overall deadline.
 - **Response & catalog size caps:**
   - `64 KiB` (`65,536` bytes) for capability probes, writes (`PUT`/`POST`), follow-ups, and attachment receipts.
-  - `1 MiB` (`1,048,576` bytes) per catalog page.
+  - `128 KiB` (`131,072` bytes) per catalog page.
   - At most `100` rows per catalog page (servers returning more rows than the requested `limit` are refused), at most `200` pages per list, and at most `20,000` total rows per list.
   - Oversized, slow-drip, or unreadable responses fail as `timeout` so the caller can retry with the same idempotency key.
 - **Headers sent on every request:**
@@ -98,7 +98,7 @@ Reports the target entity's display name, home currency, protocol version, and w
 - `features` (all fields optional):
   - `ap_account` (bool, default `true`): whether the server accepts a configured Accounts Payable account (`ap_account_id`).
   - `credit_adjustments` (bool, default `false`): whether `PUT /v1/credit-adjustments/{external_key}` and `POST /v1/credit-adjustments/{id}/void` are implemented.
-  - `attachments` (bool, default `false`): whether `PUT /v1/bills/{id}/attachments/{name}` is implemented.
+  - `attachments` (bool, default `false`): whether `PUT /v1/bills/{id}/attachments/{sha256}` (with `X-Attachment-Filename`) is implemented.
   - `document_link` (bool, default `false`): whether `PUT /v1/bills/{external_key}/document-link` is implemented.
   - `bank_reference` (bool, default `false`): whether `PUT /v1/payments/{external_key}/bank-reference` is implemented.
   - `void_bill` (`"void" | "unsupported"`, default `"void"`). Protocol `v1` only defines `POST .../void`; `"delete"` is refused as `not_supported`.
@@ -134,7 +134,7 @@ Every catalog endpoint uses cursor pagination:
    - If IDs are JSON integers, they MUST strictly increase numerically (`id > prev`).
    - If IDs are JSON strings, they MUST strictly increase in UTF-8/byte lexicographical order (`id > prev`).
    - Mixed integer and string IDs within the same list are rejected.
-3. Payvy enforces strict bounds per catalog endpoint: every page MUST contain at most `100` rows (no more than the requested `limit`), at most `1 MiB` per page, at most **200 pages** per list, at most **20,000 total rows** per list, and a **2-minute overall deadline** across the entire catalog sync. A server that repeats a page, returns more rows than asked, or drips data slowly fails the sync cleanly rather than looping or holding resources open.
+3. Payvy enforces strict bounds per catalog endpoint: every page MUST contain at most `100` rows (no more than the requested `limit`), at most `128 KiB` per page, at most **200 pages** per list, at most **20,000 total rows** per list, and a **2-minute overall deadline** across the entire catalog sync. A server that repeats a page, returns more rows than asked, or drips data slowly fails the sync cleanly rather than looping or holding resources open.
 4. Inactive/archived records SHOULD be returned with `active: false` (or `archived: true` for vendors) so Payvy marks them inactive while keeping historical links intact.
 
 #### `GET /v1/catalog/accounts`
