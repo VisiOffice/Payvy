@@ -624,6 +624,14 @@ async fn main() -> anyhow::Result<()> {
                 state = state.with_ledger_oauth(qbo.oauth()?);
                 tracing::info!(environment = env_label, "QuickBooks Online OAuth enabled");
             }
+            if let Some(xero) = payvy_server::xero::Config::from_env()? {
+                anyhow::ensure!(
+                    paying,
+                    "PAYVY_XERO_CLIENT_ID requires PAYVY_SECRETS_KEY to seal Xero OAuth credentials"
+                );
+                state = state.with_ledger_oauth(xero.oauth()?);
+                tracing::info!("Xero OAuth enabled");
+            }
             if let Some(key) = nacha_key {
                 if let Some(sec) = secrets_key {
                     // Compared as keys, not as text: the same key in

@@ -575,10 +575,13 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
             }
             let payment_ids: Vec<&str> =
                 posted_payments.iter().map(|(_, id)| id.as_str()).collect();
-            // Providers that delete bills (like QBO) require unlinking and
-            // removing any posted credit adjustment before the bill can be deleted.
-            let posted_credit_external = if adapter.get().capabilities().supports_void_bill
+            // Providers whose bill delete or payment delete requires unlinking
+            // credits first (QBO, Xero) must reverse any posted credit
+            // adjustment before voiding/deleting the bill.
+            let caps = adapter.get().capabilities();
+            let posted_credit_external = if caps.supports_void_bill
                 == payvy_ledger::VoidMode::Delete
+                || caps.supports_void_payment == payvy_ledger::VoidMode::Delete
             {
                 store::ledger_link_read(&mut cx.tx, connection.id, "credit_adjustment", bill.id)
                     .await?
@@ -1818,12 +1821,15 @@ async fn set_bank_reference_now(
     payment_id: Uuid,
     reference: &str,
 ) -> Result<(), CommandError> {
+    let adapter = adapter_for(cx, connection).await?;
+    if !adapter.get().capabilities().supports_bank_reference {
+        return Ok(());
+    }
     let link = store::ledger_link_read(&mut cx.tx, connection.id, "payment", payment_id).await?;
     let payment_external_id = link
         .as_ref()
         .filter(|l| l.status == "posted")
         .and_then(|l| l.external_id.as_deref());
-    let adapter = adapter_for(cx, connection).await?;
     adapter
         .get()
         .set_bank_reference(
@@ -1838,6 +1844,40 @@ async fn set_bank_reference_now(
         })?;
     store::set_ledger_link_bank_reference(&mut cx.tx, connection.id, payment_id, reference).await?;
     Ok(())
+}
+
+/// Bills whose ledger post collided with an existing invoice number / DocNumber
+/// in the customer's books, surfaced clearly in Waiting on you so a person can
+/// reconcile them instead of seeing a generic failure.
+pub async fn duplicate_invoice_notices(cx: &mut Cx<'_>) -> Result<Vec<Value>, CommandError> {
+    let rows = store::ledger_duplicate_invoice_notices(&mut cx.tx).await?;
+    Ok(rows
+        .into_iter()
+        .map(|n| {
+            let provider_name = Provider::parse(&n.provider)
+                .map(Provider::display_name)
+                .unwrap_or(n.provider.as_str());
+            let message = n.error_detail.unwrap_or_else(|| {
+                format!(
+                    "{provider_name} already has a bill with invoice number {} for {}",
+                    n.invoice_number, n.vendor_name
+                )
+            });
+            json!({
+                "kind": "duplicate_invoice",
+                "bill_id": n.bill_id,
+                "vendor_id": n.vendor_id,
+                "vendor_name": n.vendor_name,
+                "invoice_number": n.invoice_number,
+                "amount_cents": n.amount_cents,
+                "currency": n.currency,
+                "provider": n.provider,
+                "provider_name": provider_name,
+                "error_code": "duplicate_invoice",
+                "message": message,
+            })
+        })
+        .collect())
 }
 
 /// A credited card leg has its own settlement key and can be returned while

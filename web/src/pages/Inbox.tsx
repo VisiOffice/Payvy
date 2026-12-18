@@ -168,6 +168,31 @@ export function Inbox() {
           </Card>)}
         </VStack>
       )}
+      {data && (view === 'all' || view === 'release') && !!data.ledger_notices?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Ledger invoice collisions</Heading>
+          {data.ledger_notices.map((n) => (
+            <Card key={n.bill_id}>
+              <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                <VStack gap={1}>
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Link href={`/bills/${n.bill_id}`}>
+                      {n.vendor_name} · {n.invoice_number}
+                    </Link>
+                    <Badge label="Duplicate invoice" variant="warning" />
+                  </HStack>
+                  <Text type="supporting">
+                    {n.message} Open the bill to check whether it is already in {n.provider_name} or needs a different invoice number.
+                  </Text>
+                </VStack>
+                <Text hasTabularNumbers weight="semibold">
+                  {moneyIn(n.amount_cents, n.currency)}
+                </Text>
+              </HStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
       {data && (view === 'all' || view === 'release') && !!data.bank_notices?.length && (
         <VStack gap={3}>
           <Heading level={2}>Check Airwallex</Heading>
