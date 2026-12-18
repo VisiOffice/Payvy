@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use payvy_domain::Cents;
+use payvy_domain::vendor_groups::ProposedGroups;
 use payvy_domain::workflow_rules::{PoFact, PoFundingLevel, RuleSet, VendorPaymentFact};
 use serde::Serialize;
 use sqlx::Row;
@@ -17,7 +18,9 @@ use crate::{Bill, Tx};
 pub struct RuleSetVersionRow {
     pub id: Uuid,
     pub version: Option<i32>,
+    pub base_version_id: Option<Uuid>,
     pub rule_set: RuleSet,
+    pub group_changes: ProposedGroups,
     pub status: String,
     pub reason: Option<String>,
     pub proposed_by: String,
@@ -26,17 +29,35 @@ pub struct RuleSetVersionRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// How an open proposal transitions when a person Admin decides on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalDecision {
+    /// Rules changed: supersede any active rule set and assign the next version number.
+    Activate,
+    /// Rules are unchanged (group-only proposal): record acceptance without creating a new rule version.
+    AcceptGroupsOnly,
+    /// Declined: no rules and no groups change.
+    Decline,
+}
+
 macro_rules! rule_set_cols {
     () => {
-        "id, version, definition, status, reason, proposed_by, decided_by, decided_at, created_at"
+        "id, version, base_version_id, definition, group_changes, status, reason, proposed_by, decided_by, decided_at, created_at"
     };
 }
 
 fn row_from(r: &PgRow) -> anyhow::Result<RuleSetVersionRow> {
+    let raw_groups: Option<serde_json::Value> = r.get("group_changes");
+    let group_changes = match raw_groups {
+        Some(v) => serde_json::from_value(v)?,
+        None => ProposedGroups::default(),
+    };
     Ok(RuleSetVersionRow {
         id: r.get("id"),
         version: r.get("version"),
+        base_version_id: r.get("base_version_id"),
         rule_set: serde_json::from_value(r.get("definition"))?,
+        group_changes,
         status: r.get("status"),
         reason: r.get("reason"),
         proposed_by: r.get("proposed_by"),
@@ -112,6 +133,29 @@ pub async fn rule_sets_by_id(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<HashMa
     Ok(out)
 }
 
+pub async fn rule_set_versions_by_id(
+    tx: &mut Tx,
+    ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, RuleSetVersionRow>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        rule_set_cols!(),
+        " FROM rule_set_versions WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    for r in &rows {
+        let row = row_from(r)?;
+        out.insert(row.id, row);
+    }
+    Ok(out)
+}
+
 pub async fn open_proposals(tx: &mut Tx) -> anyhow::Result<Vec<RuleSetVersionRow>> {
     let rows = sqlx::query(concat!(
         "SELECT ",
@@ -135,26 +179,37 @@ pub async fn history(tx: &mut Tx, limit: i64) -> anyhow::Result<Vec<RuleSetVersi
     rows.iter().map(row_from).collect()
 }
 
+pub struct NewRuleProposal<'a> {
+    pub org_id: Uuid,
+    pub base_version_id: Option<Uuid>,
+    pub rule_set: &'a RuleSet,
+    pub group_changes: &'a ProposedGroups,
+    pub reason: Option<&'a str>,
+    pub proposed_by: &'a str,
+    pub created_at: DateTime<Utc>,
+}
+
 pub async fn insert_proposal(
     tx: &mut Tx,
-    org_id: Uuid,
-    rule_set: &RuleSet,
-    reason: Option<&str>,
-    proposed_by: &str,
-    created_at: DateTime<Utc>,
+    proposal: NewRuleProposal<'_>,
 ) -> anyhow::Result<RuleSetVersionRow> {
+    let groups_json = (!proposal.group_changes.is_empty())
+        .then(|| serde_json::to_value(proposal.group_changes))
+        .transpose()?;
     let row = sqlx::query(concat!(
-        "INSERT INTO rule_set_versions (id, org_id, definition, status, reason, proposed_by, created_at)
-         VALUES ($1, $2, $3, 'proposed', $4, $5, $6)
+        "INSERT INTO rule_set_versions (id, org_id, base_version_id, definition, group_changes, status, reason, proposed_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'proposed', $6, $7, $8)
          RETURNING ",
         rule_set_cols!()
     ))
     .bind(Uuid::new_v4())
-    .bind(org_id)
-    .bind(serde_json::to_value(rule_set)?)
-    .bind(reason)
-    .bind(proposed_by)
-    .bind(created_at)
+    .bind(proposal.org_id)
+    .bind(proposal.base_version_id)
+    .bind(serde_json::to_value(proposal.rule_set)?)
+    .bind(groups_json)
+    .bind(proposal.reason)
+    .bind(proposal.proposed_by)
+    .bind(proposal.created_at)
     .fetch_one(&mut **tx)
     .await?;
     row_from(&row)
@@ -163,44 +218,63 @@ pub async fn insert_proposal(
 pub async fn decide_proposal(
     tx: &mut Tx,
     id: Uuid,
-    accept: bool,
+    decision: ProposalDecision,
     decided_by: &str,
     decided_at: DateTime<Utc>,
 ) -> anyhow::Result<RuleSetVersionRow> {
-    let row = if accept {
-        sqlx::query("UPDATE rule_set_versions SET status = 'superseded' WHERE status = 'active'")
+    let row = match decision {
+        ProposalDecision::Activate => {
+            sqlx::query(
+                "UPDATE rule_set_versions SET status = 'superseded' WHERE status = 'active'",
+            )
             .execute(&mut **tx)
             .await?;
-        let next_version: i32 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM rule_set_versions")
-                .fetch_one(&mut **tx)
-                .await?;
-        sqlx::query(concat!(
-            "UPDATE rule_set_versions
-             SET status = 'active', version = $2, decided_by = $3, decided_at = $4
-             WHERE id = $1
-             RETURNING ",
-            rule_set_cols!()
-        ))
-        .bind(id)
-        .bind(next_version)
-        .bind(decided_by)
-        .bind(decided_at)
-        .fetch_one(&mut **tx)
-        .await?
-    } else {
-        sqlx::query(concat!(
-            "UPDATE rule_set_versions
-             SET status = 'declined', decided_by = $2, decided_at = $3
-             WHERE id = $1
-             RETURNING ",
-            rule_set_cols!()
-        ))
-        .bind(id)
-        .bind(decided_by)
-        .bind(decided_at)
-        .fetch_one(&mut **tx)
-        .await?
+            let next_version: i32 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM rule_set_versions")
+                    .fetch_one(&mut **tx)
+                    .await?;
+            sqlx::query(concat!(
+                "UPDATE rule_set_versions
+                 SET status = 'active', version = $2, decided_by = $3, decided_at = $4
+                 WHERE id = $1
+                 RETURNING ",
+                rule_set_cols!()
+            ))
+            .bind(id)
+            .bind(next_version)
+            .bind(decided_by)
+            .bind(decided_at)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        ProposalDecision::AcceptGroupsOnly => {
+            sqlx::query(concat!(
+                "UPDATE rule_set_versions
+                 SET status = 'accepted', decided_by = $2, decided_at = $3
+                 WHERE id = $1
+                 RETURNING ",
+                rule_set_cols!()
+            ))
+            .bind(id)
+            .bind(decided_by)
+            .bind(decided_at)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        ProposalDecision::Decline => {
+            sqlx::query(concat!(
+                "UPDATE rule_set_versions
+                 SET status = 'declined', decided_by = $2, decided_at = $3
+                 WHERE id = $1
+                 RETURNING ",
+                rule_set_cols!()
+            ))
+            .bind(id)
+            .bind(decided_by)
+            .bind(decided_at)
+            .fetch_one(&mut **tx)
+            .await?
+        }
     };
     row_from(&row)
 }

@@ -153,19 +153,29 @@ Conventions follow Visirent (`~/Code/visirent`).
   proposed → active → superseded (or declined). Editing a vendor's workflow never changes a bill
   already in flight.
 - **Workflow rules only add requirements** (`payvy_domain::workflow_rules`, `payvy_domain::vendor_groups`,
-  `commands/rules.rs`, `commands/vendor_groups.rs`, migration 0093). Company-wide CEL rules (via the
+  `commands/rules.rs`, `commands/vendor_groups.rs`, migrations 0093 and 0098). Company-wide CEL rules (via the
   `cel` crate, bounded by AST size/depth and iteration budgets, deterministic, no I/O, no clock
   beyond `today`) evaluate over read-only bill/vendor/PO facts and person-only vendor groups (max 50
   live, never deleted/renamed; custom fields stay off-limits, enforced by
   `custom_fields_never_drive_behavior`). The action set (`require_approval`, `wait_until`, `pay_by`,
   `hold_for_person`, `no_transfer`, `flag`) has no allow/skip/bypass; evaluation errors become
   `hold_for_person`, so a broken rule never lets a bill through. Proposals (`rule.propose`, Prepare)
-  statically type-check against the fact schema, generate a mechanical plain-English reading alongside
-  the proposer's description, and run a read-only 90-day replay; `rule.accept`/`rule.decline` are
-  person-only Admin and re-validate. Bills pin `bills.rule_set_version_id` at creation (unpinned bills
-  have no rules), `workflow::evaluate` surfaces `rule_cause` on derived statuses, and `payments::submit`
-  / `bill.auto_pay` re-check `wait_until`, `hold_for_person`, and `no_transfer` under the advisory lock.
-  See `docs/workflow-rules.md`.
+  statically type-check against the fact schema, may carry optional additive group changes
+  (`groups: { define, add }` only; removing members and retiring groups stay person-only commands),
+  validate group slugs, the 50-live limit including proposed groups, vendor existence/visibility, and
+  that every group a rule names exists live or is defined in the proposal, records `base_version_id`
+  (the active version at propose time, `null` when none), generate a mechanical
+  plain-English reading alongside the proposer's description (plus proposed groups with vendor names),
+  and run a read-only 90-day replay with proposed groups applied in memory; `rule.accept`/`rule.decline`
+  are person-only Admin; under the rule lock `rule.accept` refuses stale proposals whose `base_version_id`
+  differs from the active version (leaving them open to decline), re-validates, and on accept applies
+  group definitions, idempotent member additions
+  (emitting `vendor_group.defined`/`vendor.group_added` with the accepting person and `proposal_id`),
+  and the new rule version in one transaction (group-only proposals with unchanged rules record
+  `status = 'accepted'` without creating a new rule version; declining changes no groups). Bills pin
+  `bills.rule_set_version_id` at creation (unpinned bills have no rules), `workflow::evaluate` surfaces
+  `rule_cause` on derived statuses, and `payments::submit` / `bill.auto_pay` re-check `wait_until`,
+  `hold_for_person`, and `no_transfer` under the advisory lock. See `docs/workflow-rules.md`.
 - **Writes return the new state and append an event in the same transaction** (`Cx::emit`).
   A write that changes nothing is an error, never a bare success.
 - **Money is integer cents.**

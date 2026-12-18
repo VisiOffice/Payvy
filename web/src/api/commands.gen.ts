@@ -2356,6 +2356,39 @@ export interface RuleProposeInput {
           }
         ];
   }[];
+  /**
+   * Optional additive vendor group changes applied atomically on rule.accept (define new groups and/or add vendors to live or proposed groups). Removing members and retiring groups are person-only commands and not allowed here.
+   */
+  groups?: {
+    /**
+     * New vendor groups to define (slug rules: a-z, 0-9, _ or -; counts toward the 50 live group limit).
+     *
+     * @maxItems 50
+     */
+    define?: {
+      /**
+       * Lowercase slug (a-z, 0-9, _ or -)
+       */
+      name: string;
+      description?: string;
+    }[];
+    /**
+     * Vendors to add to existing live groups or groups defined in groups.define.
+     *
+     * @maxItems 50
+     */
+    add?: {
+      /**
+       * Live group name or a group defined in groups.define
+       */
+      group: string;
+      /**
+       * @minItems 1
+       * @maxItems 500
+       */
+      vendor_ids: [string, ...string[]];
+    }[];
+  };
 }
 
 export interface RuleAcceptInput {
@@ -5685,9 +5718,9 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "rule.list": { tier: "read", personOnly: false, summary: "List the company's active workflow rules with their plain-English readings, open proposals (with 90-day replay), and the documented CEL fact schema." },
   "rule.get": { tier: "read", personOnly: false, summary: "Get the active rule set or a specific rule set version by id or version number, with plain-English readings (and replay for open proposals)." },
   "rule.history": { tier: "read", personOnly: false, summary: "List the version history of company workflow rule sets (active, proposed, superseded, declined)." },
-  "rule.propose": { tier: "routine", personOnly: false, summary: "Propose a company-wide set of workflow rules written in CEL over fixed additive actions. Validates syntax and types against the fact schema and replays over the last 90 days of bills without writing anything. Nothing takes effect until a person Admin runs rule.accept." },
-  "rule.accept": { tier: "routine", personOnly: true, summary: "Accept a proposed rule set (person-only Admin). Re-validates the proposal, supersedes the active version, and applies only to bills created from now on." },
-  "rule.decline": { tier: "routine", personOnly: true, summary: "Decline a proposed rule set (person-only Admin)." },
+  "rule.propose": { tier: "routine", personOnly: false, summary: "Propose a company-wide set of workflow rules written in CEL over fixed additive actions, optionally defining new vendor groups and adding vendors to groups in the same proposal via `groups: { define, add }` (removing members and retiring groups remain person-only commands). Validates syntax, types, group slugs, the 50-live group limit, vendor visibility, and that every referenced group exists or is defined in the proposal; replays over the last 90 days of bills with proposed groups applied without writing anything. May also carry group changes with an unchanged rule set. Nothing takes effect until a person Admin runs rule.accept." },
+  "rule.accept": { tier: "routine", personOnly: true, summary: "Accept a proposed rule set (person-only Admin). Re-validates the proposal, refuses if the active rule version has changed since propose time, applies any proposed vendor groups and members in the same transaction, supersedes the active version when rules changed (group-only proposals create no new rule version), and applies new rules only to bills created from now on." },
+  "rule.decline": { tier: "routine", personOnly: true, summary: "Decline a proposed rule set (person-only Admin). Changes no rules and no vendor groups." },
   "credit.create": { tier: "routine", personOnly: false, summary: "Record a vendor credit memo. A live credit with the same normalized number is refused." },
   "credit.get": { tier: "read", personOnly: false, summary: "Read a credit with its live applications and remaining balance." },
   "credit.list": { tier: "read", personOnly: false, summary: "List visible vendor credits. Open credits have a remaining balance and have not been voided." },
