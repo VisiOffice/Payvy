@@ -220,14 +220,29 @@ async fn staged_oauth_flow_seals_tokens_and_activates_connection() {
     assert_eq!(activated["result"]["post_when"], "payment");
     assert_eq!(activated["result"]["health"]["status"], "connected");
 
-    // Raw tokens are never stored in plaintext in Postgres.
+    // Raw tokens are never stored in plaintext in Postgres (`ledger_oauth_tokens`).
     let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
     let conn = store::active_ledger_connection(&mut tx)
         .await
         .unwrap()
         .unwrap();
-    assert!(!conn.token_sealed.windows(11).any(|w| w == b"fake-access"));
-    assert!(!conn.token_sealed.windows(12).any(|w| w == b"fake-refresh"));
+    let tokens = store::ledger_oauth::get_oauth_tokens(&mut tx, conn.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(conn.token_sealed.is_empty());
+    assert!(
+        !tokens
+            .credentials_sealed
+            .windows(11)
+            .any(|w| w == b"fake-access")
+    );
+    assert!(
+        !tokens
+            .credentials_sealed
+            .windows(12)
+            .any(|w| w == b"fake-refresh")
+    );
     tx.rollback().await.unwrap();
 
     // Disconnect preview does NOT revoke; confirmed disconnect revokes once.
@@ -304,6 +319,17 @@ async fn state_guards_reject_agents_replay_expiry_and_cross_person() {
     .unwrap();
     assert_eq!(failed["result"]["status"], "failed");
     assert_eq!(qbo.calls().len(), 1);
+    let failed_auth_id =
+        Uuid::parse_str(failed["result"]["authorization_id"].as_str().unwrap()).unwrap();
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let db_status: String =
+        sqlx::query_scalar("SELECT status FROM ledger_authorizations WHERE id = $1")
+            .bind(failed_auth_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(db_status, "failed");
+    tx.rollback().await.unwrap();
 
     let replayed = commit(
         &state,
@@ -692,6 +718,199 @@ async fn concurrent_refresh_serializes_and_preserves_or_rotates_refresh_tokens()
             "refresh fake-refresh-1".to_string(),
             "refresh fake-refresh-1".to_string(),
         ]
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn token_refresh_while_outer_tx_locks_connection_never_deadlocks() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let qbo = FakeLedgerOAuth::new(
+        Provider::Qbo,
+        "sandbox",
+        "qbo-client-1",
+        "https://app.payvy.example/settings/ledger",
+        false,
+    );
+    let xero = FakeLedgerOAuth::new(
+        Provider::Xero,
+        "production",
+        "xero-client-1",
+        "https://app.payvy.example/settings/ledger",
+        true,
+    );
+    let state = with_oauth(&db, qbo.clone(), xero);
+    let ada = person("ada");
+
+    let auth = authorize_and_stage(&state, &ada, "qbo", "c1", Some("realm-1")).await;
+    let act = confirm(
+        &state,
+        &ada,
+        "ledger.activate",
+        json!({
+            "authorization_id": auth,
+            "entity_id": "realm-1",
+            "replacing_connection_id": null,
+        }),
+    )
+    .await
+    .unwrap();
+    let conn_id = Uuid::parse_str(act["result"]["connection_id"].as_str().unwrap()).unwrap();
+
+    // Advance into the JIT refresh window (expires in 1 minute).
+    *db.clock.lock().unwrap() += Duration::minutes(59);
+
+    // Hold SELECT ... FOR UPDATE on `ledger_connections` in an outer transaction
+    // while requesting a fresh token (simulating a command that already locked
+    // the connection row). Must complete promptly without self-deadlocking, and
+    // must keep the rotated token even if the outer transaction rolls back.
+    let mut outer_tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let locked = store::live_ledger_connection(&mut outer_tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(locked.id, conn_id);
+
+    let fresh = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        payvy_server::commands::access_token_for_connection(
+            &state,
+            DEFAULT_ORG,
+            conn_id,
+            Provider::Qbo,
+            "ada",
+        ),
+    )
+    .await
+    .expect("refresh must not deadlock against outer ledger_connections lock")
+    .unwrap();
+    assert!(fresh.renewed);
+    assert!(fresh.access_token.starts_with("fake-access-refreshed-"));
+    // Roll back the outer transaction: rotated credentials stay committed.
+    outer_tx.rollback().await.unwrap();
+
+    // Calling again immediately returns the already-committed fresh token with
+    // zero extra refresh calls.
+    let second = payvy_server::commands::access_token_for_connection(
+        &state,
+        DEFAULT_ORG,
+        conn_id,
+        Provider::Qbo,
+        "ada",
+    )
+    .await
+    .unwrap();
+    assert!(!second.renewed);
+    assert_eq!(second.access_token, fresh.access_token);
+
+    // Even when `InvalidGrant` occurs while an outer tx holds FOR UPDATE on
+    // `ledger_connections`, marking needs_reauth must not deadlock either.
+    *db.clock.lock().unwrap() += Duration::minutes(59);
+    qbo.script_refresh(Err(OAuthError::InvalidGrant));
+    let mut outer_tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let _locked = store::live_ledger_connection(&mut outer_tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let Err(err) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        payvy_server::commands::access_token_for_connection(
+            &state,
+            DEFAULT_ORG,
+            conn_id,
+            Provider::Qbo,
+            "ada",
+        ),
+    )
+    .await
+    .expect("auth loss must not deadlock against outer ledger_connections lock") else {
+        panic!("expected needs_auth after InvalidGrant");
+    };
+    assert!(matches!(
+        err,
+        CommandError::Ledger {
+            code: "needs_auth",
+            ..
+        }
+    ));
+    outer_tx.rollback().await.unwrap();
+
+    let settings = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(settings["result"]["status"], "needs_auth");
+    assert_eq!(settings["result"]["health"]["status"], "needs_auth");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn sandbox_and_production_same_entity_id_never_rotate_in_place() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let qbo_prod = FakeLedgerOAuth::new(
+        Provider::Qbo,
+        "production",
+        "qbo-prod-client",
+        "https://app.payvy.example/settings/ledger",
+        false,
+    );
+    let xero = FakeLedgerOAuth::new(
+        Provider::Xero,
+        "production",
+        "xero-client-1",
+        "https://app.payvy.example/settings/ledger",
+        true,
+    );
+    let prod_state = with_oauth(&db, qbo_prod, xero.clone());
+    let ada = person("ada");
+
+    // Connect production realm-1 and link a vendor.
+    let auth_prod = authorize_and_stage(&prod_state, &ada, "qbo", "p1", Some("realm-1")).await;
+    let act_prod = confirm(
+        &prod_state,
+        &ada,
+        "ledger.activate",
+        json!({
+            "authorization_id": auth_prod,
+            "entity_id": "realm-1",
+            "replacing_connection_id": null,
+        }),
+    )
+    .await
+    .unwrap();
+    let prod_id = Uuid::parse_str(act_prod["result"]["connection_id"].as_str().unwrap()).unwrap();
+    assert_eq!(act_prod["result"]["environment"], "production");
+
+    // Now authorize sandbox with the EXACT SAME entity_id ("realm-1").
+    let qbo_sandbox = FakeLedgerOAuth::new(
+        Provider::Qbo,
+        "sandbox",
+        "qbo-sandbox-client",
+        "https://app.payvy.example/settings/ledger",
+        false,
+    );
+    let sandbox_state = with_oauth(&db, qbo_sandbox, xero);
+    let auth_sbx = authorize_and_stage(&sandbox_state, &ada, "qbo", "s1", Some("realm-1")).await;
+    let act_sbx = confirm(
+        &sandbox_state,
+        &ada,
+        "ledger.activate",
+        json!({
+            "authorization_id": auth_sbx,
+            "entity_id": "realm-1",
+            "replacing_connection_id": prod_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(act_sbx["result"]["rotated_in_place"], false);
+    assert_eq!(act_sbx["result"]["environment"], "sandbox");
+    assert_ne!(
+        act_sbx["result"]["connection_id"].as_str().unwrap(),
+        prod_id.to_string()
     );
     db.drop().await;
 }

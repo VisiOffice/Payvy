@@ -33,12 +33,6 @@ pub struct LedgerConnection {
     /// When `ledger.sync` last read the whole catalog. None: never.
     pub catalog_synced_at: Option<DateTime<Utc>>,
     pub oauth_client_id: Option<String>,
-    pub token_expires_at: Option<DateTime<Utc>>,
-    pub refresh_expires_at: Option<DateTime<Utc>>,
-    pub last_health_check_at: Option<DateTime<Utc>>,
-    pub next_health_check_at: Option<DateTime<Utc>>,
-    pub last_health_error: Option<String>,
-    pub health_failures: i32,
 }
 
 impl std::fmt::Debug for LedgerConnection {
@@ -64,12 +58,6 @@ impl std::fmt::Debug for LedgerConnection {
             .field("created_by", &self.created_by)
             .field("catalog_synced_at", &self.catalog_synced_at)
             .field("oauth_client_id", &self.oauth_client_id)
-            .field("token_expires_at", &self.token_expires_at)
-            .field("refresh_expires_at", &self.refresh_expires_at)
-            .field("last_health_check_at", &self.last_health_check_at)
-            .field("next_health_check_at", &self.next_health_check_at)
-            .field("last_health_error", &self.last_health_error)
-            .field("health_failures", &self.health_failures)
             .finish()
     }
 }
@@ -117,18 +105,12 @@ fn connection(row: &sqlx::postgres::PgRow) -> LedgerConnection {
         created_by: row.get("created_by"),
         catalog_synced_at: row.get("catalog_synced_at"),
         oauth_client_id: row.get("oauth_client_id"),
-        token_expires_at: row.get("token_expires_at"),
-        refresh_expires_at: row.get("refresh_expires_at"),
-        last_health_check_at: row.get("last_health_check_at"),
-        next_health_check_at: row.get("next_health_check_at"),
-        last_health_error: row.get("last_health_error"),
-        health_failures: row.get("health_failures"),
     }
 }
 
 macro_rules! connection_cols {
     () => {
-"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at, oauth_client_id, token_expires_at, refresh_expires_at, last_health_check_at, next_health_check_at, last_health_error, health_failures"
+"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at, oauth_client_id"
     };
 }
 

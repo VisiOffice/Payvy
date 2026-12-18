@@ -31,21 +31,30 @@ account is configured or changed (changing `ap_account_id` after a bill
 posts is therefore not detected as a changed bill).
 
 `ledger.disconnect` (Admin, person-only, confirmed) retires the active
-(or `needs_auth`) connection, revokes OAuth credentials best-effort, and
-stops queued posting jobs while keeping prior links and audit events intact.
+(or `needs_auth`) connection, stops queued posting jobs, and revokes OAuth
+credentials best-effort *after* the disconnect commits (with no database
+lock held) while keeping prior links and audit events intact.
 
 OAuth 2.0 ledgers (QuickBooks Online, Xero) use a staged person-only Admin
 flow: `ledger.authorize` issues a 10-minute single-use state (plus `S256`
 PKCE where supported), `ledger.complete_authorization` consumes the state
-before outbound HTTP and discovers accessible companies/tenants without
-activating anything, `ledger.authorization` inspects the staged entities,
-and `ledger.activate` (confirmed, explicit `replacing_connection_id`)
-activates the chosen entity. Re-authorizing the same `(provider, entity)`
-rotates credentials in place so links stand and paused jobs resume.
-Background maintenance (`ledger.maintain`, run every 60s by
+before outbound HTTP (`pending` → `exchanging`, then `ready` or `failed`)
+and discovers accessible companies/tenants without activating anything,
+`ledger.authorization` inspects the staged entities, and `ledger.activate`
+(confirmed, explicit `replacing_connection_id`) activates the chosen entity.
+Re-authorizing the same `(provider, environment, entity)` rotates credentials
+in place so links stand and paused jobs resume; a different environment
+(sandbox vs. production) or entity is always treated as a different set of
+books. Background maintenance (`ledger.maintain`, run every 60s by
 `ledger_oauth_worker`) and manual `ledger.renew` renew expiring access
-tokens under a per-connection Postgres advisory lock in a standalone short
-transaction, preserving or atomically committing rotated refresh tokens.
+tokens on `ledger_oauth_tokens` under a per-connection Postgres advisory
+lock in a standalone short transaction (bounded by a 30-second HTTP
+timeout), preserving or atomically committing rotated refresh tokens without
+contending on `ledger_connections` row locks. If Payvy crashes after a
+rotating-token provider issues a new refresh token but before Payvy commits
+it to Postgres, the next refresh is rejected as `invalid_grant`, which moves
+the connection to `needs_auth`, pauses queued jobs, and requires an Admin to
+reconnect in place (all links remain intact).
 
 `ledger.settings` exposes `capabilities` for the connected provider and
 `available_providers` on the server so the UI and callers adapt without

@@ -2,12 +2,15 @@
 //! rotation, and health monitoring for accounting ledgers (#275).
 //!
 //! Credentials are sealed under `PAYVY_SECRETS_KEY` bound to `(org_id, purpose)`
-//! and never appear in command results, events, or logs. Token refreshes commit
-//! in their own short transaction under a per-connection Postgres advisory lock
-//! so concurrent workers never race on rotating refresh tokens and a rolled-back
-//! posting transaction can never discard a newly rotated refresh token.
+//! and never appear in command results, events, or logs. Mutable OAuth runtime
+//! tokens live in `ledger_oauth_tokens` and refresh in a standalone short
+//! transaction under a per-connection Postgres advisory lock with a hard HTTP
+//! timeout, so concurrent workers never race on rotating refresh tokens, a
+//! rolled-back posting transaction cannot discard a rotated token, and outer
+//! row locks on `ledger_connections` never self-deadlock a refresh.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -29,6 +32,10 @@ const JIT_RENEW_EARLY: Duration = Duration::minutes(2);
 const CHECK_EVERY: Duration = Duration::minutes(15);
 const MIN_INTERVAL: Duration = Duration::minutes(1);
 const MAX_FAILURES: i32 = 5;
+/// Hard bound on every outbound OAuth HTTP call so a hung provider can never
+/// hold the per-connection refresh advisory lock or stall a command forever.
+const OAUTH_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const REVOKE_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Configured OAuth 2.0 ledger providers on this server (e.g. QBO, Xero).
 #[derive(Clone, Default)]
@@ -55,6 +62,24 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
+    }
+}
+
+/// Queued during `ledger.disconnect` and executed ONLY after `tx.commit()`
+/// succeeds, with no DB lock held. Deliberately omits `Debug`.
+pub(crate) struct PendingRevoke {
+    provider: Provider,
+    connection_id: Uuid,
+    refresh_token: String,
+}
+
+async fn bounded<T>(
+    limit: std::time::Duration,
+    fut: impl Future<Output = Result<T, OAuthError>>,
+) -> Result<T, OAuthError> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(OAuthError::Unavailable),
     }
 }
 
@@ -295,9 +320,9 @@ pub async fn complete_authorization(
         }));
     }
 
-    // Consume the single-use OAuth state in its own committed transaction
-    // BEFORE outbound HTTP so a failed, timed-out, or crashed exchange can
-    // never replay the state or code.
+    // Consume the single-use OAuth state (`pending` → `exchanging`) in its own
+    // committed transaction BEFORE outbound HTTP so a failed, timed-out, or
+    // crashed exchange can never replay the state or code.
     let (auth, client, pkce_verifier) = {
         let mut consume_tx = cx.store.begin(cx.org).await?;
         let auth = db::authorization_by_state(&mut consume_tx, &state_hash)
@@ -321,18 +346,21 @@ pub async fn complete_authorization(
         (auth, client, pkce_verifier)
     };
 
-    let exchanged = client
-        .exchange_code(
+    let exchanged = bounded(
+        OAUTH_HTTP_TIMEOUT,
+        client.exchange_code(
             input.code.trim(),
             &auth.redirect_uri,
             pkce_verifier.as_deref(),
             input.realm_id.as_deref(),
-        )
-        .await;
+        ),
+    )
+    .await;
 
     match exchanged {
         Ok((tokens, entities)) => {
             if entities.is_empty() {
+                db::mark_authorization_failed(&mut cx.tx, auth.id).await?;
                 cx.emit(
                     "ledger.authorization_failed",
                     auth.id,
@@ -354,6 +382,7 @@ pub async fn complete_authorization(
             let creds = match Credentials::from_tokens(tokens, (cx.clock)()) {
                 Ok(c) => c,
                 Err(err) => {
+                    db::mark_authorization_failed(&mut cx.tx, auth.id).await?;
                     cx.emit(
                         "ledger.authorization_failed",
                         auth.id,
@@ -399,6 +428,7 @@ pub async fn complete_authorization(
             }))
         }
         Err(err) => {
+            db::mark_authorization_failed(&mut cx.tx, auth.id).await?;
             cx.emit(
                 "ledger.authorization_failed",
                 auth.id,
@@ -431,6 +461,7 @@ fn replacing_summary(connection: Option<&store::LedgerConnection>) -> Value {
         Some(c) => json!({
             "id": c.id,
             "provider": c.provider,
+            "environment": c.environment,
             "entity": c.account_id,
             "entity_name": c.entity_name,
             "currency": c.currency,
@@ -498,6 +529,14 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
             "The current ledger connection changed; review the activation again",
         ));
     }
+    // Same books requires provider, environment (sandbox vs production), AND
+    // entity_id to match — a sandbox grant with a colliding ID must never
+    // update a production connection in place or inherit its links.
+    let same_books = existing.as_ref().is_some_and(|c| {
+        c.provider == provider.as_str()
+            && c.environment == auth.environment
+            && c.account_id == selected.entity_id
+    });
     let post_when = match input.post_when.as_deref() {
         Some("approval") => "approval".to_owned(),
         Some("payment") => "payment".to_owned(),
@@ -508,7 +547,7 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
         }
         None => existing
             .as_ref()
-            .filter(|c| c.provider == provider.as_str() && c.account_id == selected.entity_id)
+            .filter(|_| same_books)
             .map(|c| c.post_when.clone())
             .unwrap_or_else(|| "approval".to_owned()),
     };
@@ -525,17 +564,13 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
     )?;
     let check_at = next_check(cx.now, creds.access_expires);
 
-    let same_books = existing
-        .as_ref()
-        .is_some_and(|c| c.provider == provider.as_str() && c.account_id == selected.entity_id);
-
     let (connection_id, resumed_jobs, cancelled_jobs) = if same_books {
         let current = existing.as_ref().expect("same_books implies existing");
         let re_sealed = creds.seal(sealer, cx.org, &connection_purpose(provider, current.id))?;
         db::rotate_oauth_connection_in_place(
             &mut cx.tx,
+            cx.org,
             current.id,
-            &auth.environment,
             &auth.client_id,
             &selected.entity_name,
             &selected.currency,
@@ -570,7 +605,7 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
                 entity_name: &selected.entity_name,
                 currency: &selected.currency,
                 oauth_client_id: &auth.client_id,
-                token_sealed: &re_sealed,
+                credentials_sealed: &re_sealed,
                 token_expires_at: creds.access_expires,
                 refresh_expires_at: creds.refresh_expires,
                 post_when: &post_when,
@@ -602,7 +637,11 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
     )
     .await?;
     let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    let mut out = super::ledger::connection_view(cx, connection.as_ref());
+    let tokens = match &connection {
+        Some(c) => db::get_oauth_tokens(&mut cx.tx, c.id).await?,
+        None => None,
+    };
+    let mut out = super::ledger::connection_view(cx, connection.as_ref(), tokens.as_ref());
     out["rotated_in_place"] = json!(same_books);
     out["resumed_jobs"] = json!(resumed_jobs);
     out["cancelled_jobs"] = json!(cancelled_jobs);
@@ -630,7 +669,7 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
     Ok(out)
 }
 
-// ── Atomic token refresh, maintenance, health & revoke ──────────────────────
+// ── Atomic token refresh, maintenance, health & post-commit revoke ──────────
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -649,42 +688,57 @@ fn oauth_error_code(err: &OAuthError) -> &'static str {
     }
 }
 
-pub(crate) fn health_view(c: &store::LedgerConnection, now: DateTime<Utc>) -> Value {
-    let expired = c
-        .token_expires_at
-        .is_some_and(|exp| exp <= now + Duration::seconds(30));
-    let status = if c.status == "needs_auth" {
+pub(crate) fn health_view(
+    c: &store::LedgerConnection,
+    tokens: Option<&db::OAuthTokenRow>,
+    now: DateTime<Utc>,
+) -> Value {
+    let Some(t) = tokens else {
+        return json!({
+            "status": if c.status == "needs_auth" { "needs_auth" } else { "connected" },
+            "reason": Value::Null,
+            "access_expired": false,
+            "access_expires_at": Value::Null,
+            "refresh_expires_at": Value::Null,
+            "last_checked_at": Value::Null,
+            "next_check_at": Value::Null,
+            "failures": 0,
+        });
+    };
+    let expired = t.token_expires_at <= now + Duration::seconds(30);
+    let status = if c.status == "needs_auth" || t.needs_reauth {
         "needs_auth"
-    } else if c.health_failures >= MAX_FAILURES {
+    } else if t.health_failures >= MAX_FAILURES {
         "paused"
-    } else if c.last_health_error.is_some() || expired {
+    } else if t.last_health_error.is_some() || expired {
         "retrying"
     } else {
         "connected"
     };
     json!({
         "status": status,
-        "reason": c.last_health_error,
+        "reason": t.last_health_error,
         "access_expired": expired,
-        "access_expires_at": c.token_expires_at,
-        "refresh_expires_at": c.refresh_expires_at,
-        "last_checked_at": c.last_health_check_at,
-        "next_check_at": c.next_health_check_at,
-        "failures": c.health_failures,
+        "access_expires_at": t.token_expires_at,
+        "refresh_expires_at": t.refresh_expires_at,
+        "last_checked_at": t.last_health_check_at,
+        "next_check_at": t.next_health_check_at,
+        "failures": t.health_failures,
     })
 }
 
 /// Result of an atomic OAuth token check/refresh on a live connection.
-pub(crate) struct FreshAccess {
-    pub(crate) access_token: String,
-    pub(crate) renewed: bool,
-    pub(crate) token_sealed: Vec<u8>,
+pub struct FreshAccess {
+    pub access_token: String,
+    pub renewed: bool,
+    pub credentials_sealed: Vec<u8>,
 }
 
 /// Atomically obtain a fresh access token for an OAuth ledger connection,
 /// refreshing and committing rotated credentials in a **standalone short
-/// transaction** under a per-connection advisory lock — NEVER inside a posting
-/// command's transaction.
+/// transaction** on `ledger_oauth_tokens` under a per-connection advisory lock
+/// — NEVER touching `ledger_connections` during normal refresh, so an outer
+/// command holding `FOR UPDATE` on `ledger_connections` cannot self-deadlock.
 ///
 /// Concurrent callers serialize on the advisory lock: the second caller sees
 /// the freshly committed credentials and makes zero HTTP calls.
@@ -703,6 +757,7 @@ pub(crate) async fn ensure_fresh_access_token(
     let mut tx = store.begin(org).await?;
     db::lock_oauth_refresh(&mut tx, org, connection_id).await?;
     let now = (clock)();
+    // Non-locking MVCC read of `ledger_connections` + `ledger_oauth_tokens`.
     let conn = store::ledger_connection_by_id(&mut tx, connection_id)
         .await?
         .filter(|c| c.provider == provider.as_str() && c.auth_kind == "authorization_code")
@@ -710,7 +765,10 @@ pub(crate) async fn ensure_fresh_access_token(
     if conn.status == "disabled" {
         return Err(CommandError::NotFound("live OAuth ledger connection"));
     }
-    if conn.status == "needs_auth" {
+    let token_row = db::get_oauth_tokens(&mut tx, conn.id)
+        .await?
+        .ok_or(CommandError::NotFound("OAuth ledger credentials"))?;
+    if conn.status == "needs_auth" || token_row.needs_reauth {
         return Err(CommandError::Ledger {
             code: "needs_auth",
             detail: format!(
@@ -726,6 +784,7 @@ pub(crate) async fn ensure_fresh_access_token(
             &mut tx,
             org,
             &conn,
+            &token_row.credentials_sealed,
             actor_name,
             now,
             "configuration_changed",
@@ -743,7 +802,7 @@ pub(crate) async fn ensure_fresh_access_token(
         sealer,
         org,
         &connection_purpose(provider, conn.id),
-        &conn.token_sealed,
+        &token_row.credentials_sealed,
     ) {
         Ok(c) => c,
         Err(_) => {
@@ -751,6 +810,7 @@ pub(crate) async fn ensure_fresh_access_token(
                 &mut tx,
                 org,
                 &conn,
+                &token_row.credentials_sealed,
                 actor_name,
                 now,
                 "credentials_unreadable",
@@ -770,7 +830,7 @@ pub(crate) async fn ensure_fresh_access_token(
         return Ok(FreshAccess {
             access_token: creds.access,
             renewed: false,
-            token_sealed: conn.token_sealed,
+            credentials_sealed: token_row.credentials_sealed,
         });
     }
     if creds.refresh_expires.is_some_and(|exp| exp <= now) {
@@ -778,6 +838,7 @@ pub(crate) async fn ensure_fresh_access_token(
             &mut tx,
             org,
             &conn,
+            &token_row.credentials_sealed,
             actor_name,
             now,
             "grant_expired",
@@ -795,6 +856,7 @@ pub(crate) async fn ensure_fresh_access_token(
             &mut tx,
             org,
             &conn,
+            &token_row.credentials_sealed,
             actor_name,
             now,
             "no_refresh_grant",
@@ -810,16 +872,24 @@ pub(crate) async fn ensure_fresh_access_token(
     };
 
     // Advisory lock serializes concurrent refreshes for this connection while
-    // leaving `ledger_connections` rows unlocked for disconnect/activate.
-    let refreshed = client.refresh(refresh_token).await;
+    // leaving `ledger_connections` unlocked. Bounded by a hard timeout so a
+    // hung provider cannot hold the advisory lock indefinitely.
+    let refreshed = bounded(OAUTH_HTTP_TIMEOUT, client.refresh(refresh_token)).await;
     let now = (clock)();
     match refreshed {
         Ok(tokens) => {
             let mut next = match Credentials::from_tokens(tokens, now) {
                 Ok(c) => c,
                 Err(_) => {
-                    record_transient_health_tx(&mut tx, &conn, now, "invalid_response", None)
-                        .await?;
+                    record_transient_health_tx(
+                        &mut tx,
+                        conn.id,
+                        &token_row,
+                        now,
+                        "invalid_response",
+                        None,
+                    )
+                    .await?;
                     tx.commit().await.map_err(anyhow::Error::from)?;
                     return Err(CommandError::Ledger {
                         code: "timeout",
@@ -841,7 +911,7 @@ pub(crate) async fn ensure_fresh_access_token(
             let saved = db::update_oauth_credentials(
                 &mut tx,
                 conn.id,
-                &conn.token_sealed,
+                &token_row.credentials_sealed,
                 &new_sealed,
                 next.access_expires,
                 next.refresh_expires,
@@ -873,13 +943,23 @@ pub(crate) async fn ensure_fresh_access_token(
             Ok(FreshAccess {
                 access_token: next.access,
                 renewed: true,
-                token_sealed: new_sealed,
+                credentials_sealed: new_sealed,
             })
         }
         Err(err @ (OAuthError::InvalidGrant | OAuthError::Unauthorized)) => {
             let reason = oauth_error_code(&err);
             let detail = err.to_string();
-            record_auth_loss_tx(&mut tx, org, &conn, actor_name, now, reason, &detail).await?;
+            record_auth_loss_tx(
+                &mut tx,
+                org,
+                &conn,
+                &token_row.credentials_sealed,
+                actor_name,
+                now,
+                reason,
+                &detail,
+            )
+            .await?;
             tx.commit().await.map_err(anyhow::Error::from)?;
             Err(CommandError::Ledger {
                 code: "needs_auth",
@@ -893,8 +973,15 @@ pub(crate) async fn ensure_fresh_access_token(
                 } => retry_after_seconds,
                 _ => None,
             };
-            record_transient_health_tx(&mut tx, &conn, now, oauth_error_code(&err), retry_after)
-                .await?;
+            record_transient_health_tx(
+                &mut tx,
+                conn.id,
+                &token_row,
+                now,
+                oauth_error_code(&err),
+                retry_after,
+            )
+            .await?;
             tx.commit().await.map_err(anyhow::Error::from)?;
             let code = match err {
                 OAuthError::RateLimited { .. } => "concurrency",
@@ -908,16 +995,18 @@ pub(crate) async fn ensure_fresh_access_token(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_auth_loss_tx(
     tx: &mut store::Tx,
     org: Uuid,
     conn: &store::LedgerConnection,
+    expected_credentials_sealed: &[u8],
     actor: &str,
     now: DateTime<Utc>,
     reason: &str,
     detail: &str,
 ) -> anyhow::Result<()> {
-    if db::mark_oauth_needs_auth(tx, conn.id, &conn.token_sealed, now, reason).await? {
+    if db::mark_oauth_needs_auth(tx, conn.id, expected_credentials_sealed, now, reason).await? {
         let paused = store::pause_org_ledger_jobs_for_auth(tx, detail, now).await?;
         store::append_event(
             tx,
@@ -941,12 +1030,13 @@ async fn record_auth_loss_tx(
 
 async fn record_transient_health_tx(
     tx: &mut store::Tx,
-    conn: &store::LedgerConnection,
+    connection_id: Uuid,
+    token_row: &db::OAuthTokenRow,
     now: DateTime<Utc>,
     reason: &str,
     retry_after_seconds: Option<u64>,
 ) -> anyhow::Result<()> {
-    let failures = (conn.health_failures + 1).min(MAX_FAILURES);
+    let failures = (token_row.health_failures + 1).min(MAX_FAILURES);
     let delay_secs = match retry_after_seconds {
         Some(s) => s.clamp(60, 86_400) as i64,
         None => (60i64 << (failures - 1)).min(3600),
@@ -954,8 +1044,8 @@ async fn record_transient_health_tx(
     let next = (failures < MAX_FAILURES).then_some(now + Duration::seconds(delay_secs));
     db::record_oauth_health(
         tx,
-        conn.id,
-        &conn.token_sealed,
+        connection_id,
+        &token_row.credentials_sealed,
         now,
         next,
         Some(reason),
@@ -977,21 +1067,24 @@ pub async fn maintain(
         .filter(|c| c.auth_kind == "authorization_code" && c.status != "disabled")
         .ok_or(CommandError::NotFound("OAuth ledger connection"))?;
     let provider = parse_oauth_provider(&conn.provider)?;
-    if conn.status == "needs_auth" {
+    let token_row = db::get_oauth_tokens(&mut cx.tx, conn.id)
+        .await?
+        .ok_or(CommandError::NotFound("OAuth ledger credentials"))?;
+    if conn.status == "needs_auth" || token_row.needs_reauth {
         return Err(conflict(format!(
             "Reconnect {} in Settings → Ledger to restore access",
             provider.display_name()
         )));
     }
     if !manual
-        && (conn.health_failures >= MAX_FAILURES
-            || conn.next_health_check_at.is_some_and(|at| at > cx.now))
+        && (token_row.health_failures >= MAX_FAILURES
+            || token_row.next_health_check_at.is_some_and(|at| at > cx.now))
     {
         return Err(conflict("Ledger connection is not due for a check yet"));
     }
     if manual
-        && conn.last_health_error.as_deref() == Some("rate_limited")
-        && conn.next_health_check_at.is_some_and(|at| at > cx.now)
+        && token_row.last_health_error.as_deref() == Some("rate_limited")
+        && token_row.next_health_check_at.is_some_and(|at| at > cx.now)
     {
         return Err(conflict(
             "Ledger asked Payvy to wait; try again after the retry window",
@@ -1000,7 +1093,7 @@ pub async fn maintain(
     if cx.preview {
         return Ok(json!({
             "connection_id": conn.id,
-            "health": health_view(&conn, cx.now),
+            "health": health_view(&conn, Some(&token_row), cx.now),
             "note": "Preview does not check or renew credentials",
         }));
     }
@@ -1025,14 +1118,20 @@ pub async fn maintain(
             code: "needs_auth",
             detail,
         }) => {
-            let latest = store::ledger_connection_by_id(&mut cx.tx, conn.id)
+            let latest_conn = store::ledger_connection_by_id(&mut cx.tx, conn.id)
                 .await?
                 .unwrap_or(conn);
+            let latest_tokens = db::get_oauth_tokens(&mut cx.tx, latest_conn.id).await?;
+            let status = if latest_tokens.as_ref().is_some_and(|t| t.needs_reauth) {
+                "needs_auth"
+            } else {
+                latest_conn.status.as_str()
+            };
             return Ok(json!({
-                "connection_id": latest.id,
+                "connection_id": latest_conn.id,
                 "renewed": false,
-                "status": latest.status,
-                "health": health_view(&latest, (cx.clock)()),
+                "status": status,
+                "health": health_view(&latest_conn, latest_tokens.as_ref(), (cx.clock)()),
                 "error": detail,
             }));
         }
@@ -1041,24 +1140,33 @@ pub async fn maintain(
 
     // Probe the remote entity using the fresh access token (already durably
     // committed if renewed) and update health in a short CAS write.
-    let probed = client.probe(&fresh.access_token, &conn.account_id).await;
+    let probed = bounded(
+        OAUTH_HTTP_TIMEOUT,
+        client.probe(&fresh.access_token, &conn.account_id),
+    )
+    .await;
     let now = (cx.clock)();
     let mut tx = cx.store.begin(cx.org).await?;
     let current = store::ledger_connection_by_id(&mut tx, conn.id)
         .await?
-        .filter(|c| c.status == "active" && c.token_sealed == fresh.token_sealed)
+        .filter(|c| c.status == "active")
+        .ok_or_else(|| {
+            conflict("Ledger connection changed during maintenance; result discarded")
+        })?;
+    let current_tokens = db::get_oauth_tokens(&mut tx, current.id)
+        .await?
+        .filter(|t| !t.needs_reauth && t.credentials_sealed == fresh.credentials_sealed)
         .ok_or_else(|| {
             conflict("Ledger connection changed during maintenance; result discarded")
         })?;
 
     match probed {
         Ok(entity) if entity.entity_id == current.account_id => {
-            let access_expires = current.token_expires_at.unwrap_or(now + Duration::hours(1));
-            let next = next_check(now, access_expires);
+            let next = next_check(now, current_tokens.token_expires_at);
             db::record_oauth_health(
                 &mut tx,
                 current.id,
-                &fresh.token_sealed,
+                &fresh.credentials_sealed,
                 now,
                 Some(next),
                 None,
@@ -1086,6 +1194,7 @@ pub async fn maintain(
                 &mut tx,
                 cx.org,
                 &current,
+                &fresh.credentials_sealed,
                 &cx.actor.name,
                 now,
                 "entity_changed",
@@ -1098,6 +1207,7 @@ pub async fn maintain(
                 &mut tx,
                 cx.org,
                 &current,
+                &fresh.credentials_sealed,
                 &cx.actor.name,
                 now,
                 oauth_error_code(&err),
@@ -1112,8 +1222,15 @@ pub async fn maintain(
                 } => retry_after_seconds,
                 _ => None,
             };
-            record_transient_health_tx(&mut tx, &current, now, oauth_error_code(&err), retry_after)
-                .await?;
+            record_transient_health_tx(
+                &mut tx,
+                current.id,
+                &current_tokens,
+                now,
+                oauth_error_code(&err),
+                retry_after,
+            )
+            .await?;
             store::append_event(
                 &mut tx,
                 cx.org,
@@ -1135,12 +1252,18 @@ pub async fn maintain(
     let updated = store::ledger_connection_by_id(&mut tx, current.id)
         .await?
         .unwrap_or(current);
+    let updated_tokens = db::get_oauth_tokens(&mut tx, updated.id).await?;
     tx.commit().await.map_err(anyhow::Error::from)?;
+    let status = if updated_tokens.as_ref().is_some_and(|t| t.needs_reauth) {
+        "needs_auth"
+    } else {
+        updated.status.as_str()
+    };
     Ok(json!({
         "connection_id": updated.id,
         "renewed": fresh.renewed,
-        "status": updated.status,
-        "health": health_view(&updated, now),
+        "status": status,
+        "health": health_view(&updated, updated_tokens.as_ref(), now),
     }))
 }
 
@@ -1149,8 +1272,42 @@ pub async fn renew(cx: &mut Cx<'_>, input: ConnectionId) -> Result<Value, Comman
 }
 
 /// Just-in-time access token helper for OAuth adapters (`qbo`, `xero`) inside
-/// posting/sync/void commands. Refreshes atomically in a standalone transaction
-/// when within 2 minutes of expiry.
+/// posting, sync, and void commands. Refreshes atomically on
+/// `ledger_oauth_tokens` in a standalone short transaction when within 2
+/// minutes of expiry — never contending with `ledger_connections` row locks.
+pub async fn access_token_for_connection(
+    state: &crate::AppState,
+    org: Uuid,
+    connection_id: Uuid,
+    provider: Provider,
+    actor_name: &str,
+) -> Result<FreshAccess, CommandError> {
+    let client = state
+        .ledger_oauth
+        .get(provider)
+        .ok_or(CommandError::NotConfigured(
+            "this ledger's OAuth app is not configured on this server",
+        ))?;
+    let sealer = &state
+        .bank
+        .as_deref()
+        .ok_or(CommandError::NotConfigured(
+            "PAYVY_SECRETS_KEY is not configured",
+        ))?
+        .sealer;
+    ensure_fresh_access_token(
+        &state.store,
+        &state.clock,
+        sealer,
+        client,
+        org,
+        connection_id,
+        actor_name,
+        JIT_RENEW_EARLY,
+    )
+    .await
+}
+
 #[allow(dead_code)]
 pub(crate) async fn access_token_for(
     cx: &Cx<'_>,
@@ -1173,16 +1330,22 @@ pub(crate) async fn access_token_for(
     Ok(fresh.access_token)
 }
 
-/// Best-effort revocation of an OAuth grant on disconnect. Skipped on preview
-/// and never blocks disconnect if the remote provider is unreachable.
-pub(crate) async fn best_effort_revoke(cx: &Cx<'_>, connection: &store::LedgerConnection) {
+/// Stage an OAuth refresh token for best-effort revocation AFTER `tx.commit()`
+/// succeeds, with no DB lock held. Never runs on preview or if commit fails.
+pub(crate) async fn queue_revoke_after_commit(
+    cx: &mut Cx<'_>,
+    connection: &store::LedgerConnection,
+) {
     if cx.preview || connection.auth_kind != "authorization_code" {
         return;
     }
     let Some(provider) = Provider::parse(&connection.provider) else {
         return;
     };
-    let Some(client) = cx.ledger_oauth.get(provider) else {
+    if !cx.ledger_oauth.is_configured(provider) {
+        return;
+    }
+    let Ok(Some(token_row)) = db::get_oauth_tokens(&mut cx.tx, connection.id).await else {
         return;
     };
     let Ok(bank) = cx.bank() else {
@@ -1192,18 +1355,33 @@ pub(crate) async fn best_effort_revoke(cx: &Cx<'_>, connection: &store::LedgerCo
         &bank.sealer,
         cx.org,
         &connection_purpose(provider, connection.id),
-        &connection.token_sealed,
+        &token_row.credentials_sealed,
     ) else {
         return;
     };
-    let Some(refresh) = creds.refresh.as_deref() else {
+    let Some(refresh_token) = creds.refresh else {
         return;
     };
-    if let Err(err) = client.revoke(refresh).await {
-        tracing::warn!(
-            connection = %connection.id,
-            provider = %connection.provider,
-            "best-effort ledger OAuth revoke failed: {err}"
-        );
+    cx.ledger_oauth_revokes_after_commit.push(PendingRevoke {
+        provider,
+        connection_id: connection.id,
+        refresh_token,
+    });
+}
+
+/// Execute queued best-effort OAuth revocations after the disconnect
+/// transaction has committed and all database locks have been released.
+pub(crate) async fn run_post_commit_revokes(registry: &Registry, revokes: Vec<PendingRevoke>) {
+    for revoke in revokes {
+        let Some(client) = registry.get(revoke.provider) else {
+            continue;
+        };
+        if let Err(err) = bounded(REVOKE_HTTP_TIMEOUT, client.revoke(&revoke.refresh_token)).await {
+            tracing::warn!(
+                connection = %revoke.connection_id,
+                provider = %revoke.provider.as_str(),
+                "best-effort ledger OAuth revoke failed: {err}"
+            );
+        }
     }
 }

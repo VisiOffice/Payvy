@@ -38,6 +38,7 @@ interface StagedAuthorization {
   replacing: {
     id: string;
     provider: string;
+    environment?: string;
     entity: string;
     entity_name?: string | null;
     currency: string;
@@ -165,7 +166,9 @@ export function LedgerOAuthPanel({
       const p = await preview('ledger.activate', input);
       if (!p.confirm_token) throw new Error('Could not prepare ledger activation. Try again.');
       const sameBooks =
-        stage.replacing?.provider === stage.provider && stage.replacing?.entity === entity.entity_id;
+        stage.replacing?.provider === stage.provider
+        && stage.replacing?.environment === stage.environment
+        && stage.replacing?.entity === entity.entity_id;
       const replaceNote = sameBooks
         ? `Refreshes credentials in place for ${entity.entity_name}. Existing vendor and bill links stand and paused posts resume.`
         : stage.replacing
