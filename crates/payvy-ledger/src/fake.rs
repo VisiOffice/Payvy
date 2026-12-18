@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use super::{BillBody, Catalog, Code, Ledger, LedgerError, PaymentBody, Posted, body_hash};
+use super::{
+    BillBody, Capabilities, Catalog, Code, Ledger, LedgerError, PaymentBody, Posted, Provider,
+    body_hash,
+};
 
 #[derive(Clone)]
 struct Remembered {
@@ -36,6 +39,8 @@ struct Inner {
     next_payment: u64,
     next_file: u64,
     catalog: Option<Catalog>,
+    last_bill: Option<BillBody>,
+    last_payment: Option<PaymentBody>,
 }
 
 /// Shared by a test and the server. `script_err` queues the next refusal.
@@ -85,6 +90,14 @@ impl FakeLedger {
 
     pub fn calls(&self) -> Vec<String> {
         self.inner.lock().expect("fake ledger").calls.clone()
+    }
+
+    pub fn last_bill(&self) -> Option<BillBody> {
+        self.inner.lock().expect("fake ledger").last_bill.clone()
+    }
+
+    pub fn last_payment(&self) -> Option<PaymentBody> {
+        self.inner.lock().expect("fake ledger").last_payment.clone()
     }
 }
 
@@ -171,14 +184,21 @@ impl FakeLedger {
         Ok(())
     }
 
-    fn cents(amount: &str) -> Result<i128, LedgerError> {
-        let (whole, fraction) = amount
-            .split_once('.')
-            .filter(|(_, f)| f.len() == 2)
-            .ok_or_else(|| LedgerError::new(Code::MissingField, "expected a two-decimal amount"))?;
-        format!("{whole}{fraction}")
-            .parse()
-            .map_err(|_| LedgerError::new(Code::MissingField, "invalid amount"))
+    fn minor_units(amount: &str) -> Result<i128, LedgerError> {
+        match amount.split_once('.') {
+            Some((whole, fraction)) if matches!(fraction.len(), 2 | 3) => {
+                format!("{whole}{fraction}")
+                    .parse()
+                    .map_err(|_| LedgerError::new(Code::MissingField, "invalid amount"))
+            }
+            Some(_) => Err(LedgerError::new(
+                Code::MissingField,
+                "expected a valid decimal amount",
+            )),
+            None => amount
+                .parse()
+                .map_err(|_| LedgerError::new(Code::MissingField, "invalid amount")),
+        }
     }
 
     async fn do_post_bill(&self, body: &BillBody) -> Result<Posted, LedgerError> {
@@ -188,12 +208,13 @@ impl FakeLedger {
         let amount: i128 = body
             .lines
             .iter()
-            .map(|line| Self::cents(&line.amount))
+            .map(|line| Self::minor_units(&line.amount))
             .sum::<Result<_, _>>()?;
         let external_id = self.remember(&key, &hash, None, amount, false, &mut |inner| {
             inner.next_bill += 1;
             format!("fake-bill-{}", inner.next_bill)
         })?;
+        self.inner.lock().expect("fake ledger").last_bill = Some(body.clone());
         Ok(Posted {
             external_id,
             external_key: key,
@@ -204,7 +225,7 @@ impl FakeLedger {
         self.take(format!("post_payment {}", body.external_key))?;
         let hash = body_hash(body);
         let key = body.external_key.clone();
-        let paid = Self::cents(&body.amount)?;
+        let paid = Self::minor_units(&body.amount)?;
         let external_id = self.remember(
             &key,
             &hash,
@@ -216,6 +237,7 @@ impl FakeLedger {
                 format!("fake-payment-{}", inner.next_payment)
             },
         )?;
+        self.inner.lock().expect("fake ledger").last_payment = Some(body.clone());
         Ok(Posted {
             external_id,
             external_key: key,
@@ -259,6 +281,10 @@ impl FakeLedger {
 }
 
 impl Ledger for FakeLedger {
+    fn capabilities(&self) -> Capabilities {
+        Provider::Netsuite.capabilities()
+    }
+
     fn post_bill<'a>(
         &'a self,
         body: &'a BillBody,

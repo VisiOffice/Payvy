@@ -17,6 +17,7 @@ pub struct LedgerConnection {
     pub provider: String,
     pub environment: String,
     pub account_id: String,
+    pub entity_name: Option<String>,
     pub subsidiary_id: Option<String>,
     pub subsidiary_name: Option<String>,
     pub currency: String,
@@ -41,6 +42,7 @@ impl std::fmt::Debug for LedgerConnection {
             .field("provider", &self.provider)
             .field("environment", &self.environment)
             .field("account_id", &self.account_id)
+            .field("entity_name", &self.entity_name)
             .field("subsidiary_id", &self.subsidiary_id)
             .field("subsidiary_name", &self.subsidiary_name)
             .field("currency", &self.currency)
@@ -64,6 +66,7 @@ pub struct NewLedgerConnection<'a> {
     pub provider: &'a str,
     pub environment: &'a str,
     pub account_id: &'a str,
+    pub entity_name: Option<&'a str>,
     pub subsidiary_id: Option<&'a str>,
     pub subsidiary_name: Option<&'a str>,
     pub currency: &'a str,
@@ -85,6 +88,7 @@ fn connection(row: &sqlx::postgres::PgRow) -> LedgerConnection {
         provider: row.get("provider"),
         environment: row.get("environment"),
         account_id: row.get("account_id"),
+        entity_name: row.get("entity_name"),
         subsidiary_id: row.get("subsidiary_id"),
         subsidiary_name: row.get("subsidiary_name"),
         currency: row.get("currency"),
@@ -103,7 +107,7 @@ fn connection(row: &sqlx::postgres::PgRow) -> LedgerConnection {
 
 macro_rules! connection_cols {
     () => {
-"id, origin, provider, environment, account_id, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at"
+"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at"
     };
 }
 
@@ -113,10 +117,10 @@ pub async fn insert_ledger_connection(
     new: &NewLedgerConnection<'_>,
 ) -> anyhow::Result<LedgerConnection> {
     let row = sqlx::query(concat!(
-        "INSERT INTO ledger_connections (id, org_id, origin, provider, environment, account_id, subsidiary_id,
+        "INSERT INTO ledger_connections (id, org_id, origin, provider, environment, account_id, entity_name, subsidiary_id,
             subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id,
             defaults, bank_account_map, created_at, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
          RETURNING ",
         connection_cols!()
     ))
@@ -126,6 +130,7 @@ pub async fn insert_ledger_connection(
         .bind(new.provider)
         .bind(new.environment)
         .bind(new.account_id)
+        .bind(new.entity_name)
         .bind(new.subsidiary_id)
         .bind(new.subsidiary_name)
         .bind(new.currency)
@@ -176,6 +181,30 @@ pub async fn ledger_connection_by_id(
     Ok(row.as_ref().map(connection))
 }
 
+/// The live connection (active or awaiting re-auth) without locking its row.
+pub async fn live_ledger_connection_read(tx: &mut Tx) -> anyhow::Result<Option<LedgerConnection>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM ledger_connections WHERE status IN ('active', 'needs_auth')"
+    ))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(connection))
+}
+
+/// The live connection (active or awaiting re-auth), locked for update.
+pub async fn live_ledger_connection(tx: &mut Tx) -> anyhow::Result<Option<LedgerConnection>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        connection_cols!(),
+        " FROM ledger_connections WHERE status IN ('active', 'needs_auth') FOR UPDATE"
+    ))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(connection))
+}
+
 pub async fn active_ledger_connection(tx: &mut Tx) -> anyhow::Result<Option<LedgerConnection>> {
     let row = sqlx::query(concat!(
         "SELECT ",
@@ -204,8 +233,13 @@ pub async fn update_ledger_connection(
     token_sealed: Option<&[u8]>,
 ) -> anyhow::Result<()> {
     // The entity is also the books' subsidiary: posting refuses without one.
+    // Supplying a fresh sealed token restores an active connection from needs_auth.
     sqlx::query(
-        "UPDATE ledger_connections SET origin = $2, account_id = $3, subsidiary_id = $3, post_when = $4, ap_account_id = $5, defaults = $6, bank_account_map = $7, token_sealed = COALESCE($8, token_sealed) WHERE id = $1",
+        "UPDATE ledger_connections
+         SET origin = $2, account_id = $3, subsidiary_id = $3, post_when = $4, ap_account_id = $5,
+             defaults = $6, bank_account_map = $7, token_sealed = COALESCE($8, token_sealed),
+             status = CASE WHEN $8 IS NOT NULL THEN 'active' ELSE status END
+         WHERE id = $1",
     )
     .bind(id)
     .bind(origin)
@@ -218,6 +252,18 @@ pub async fn update_ledger_connection(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Mark an active connection as needing fresh credentials (e.g. expired or
+/// revoked token). Its links stay intact so re-authenticating resumes posting.
+pub async fn set_ledger_connection_needs_auth(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE ledger_connections SET status = 'needs_auth' WHERE id = $1 AND status = 'active'",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 /// Retire a connection so a different one can be the active one. Its
@@ -355,12 +401,20 @@ pub async fn sync_ledger_records(
     Ok((added, updated, retired))
 }
 
-pub async fn set_catalog_synced(tx: &mut Tx, id: Uuid, at: DateTime<Utc>) -> anyhow::Result<()> {
-    sqlx::query("UPDATE ledger_connections SET catalog_synced_at = $2 WHERE id = $1")
-        .bind(id)
-        .bind(at)
-        .execute(&mut **tx)
-        .await?;
+pub async fn set_catalog_synced(
+    tx: &mut Tx,
+    id: Uuid,
+    at: DateTime<Utc>,
+    entity_name: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE ledger_connections SET catalog_synced_at = $2, entity_name = COALESCE($3, entity_name) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(at)
+    .bind(entity_name)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -591,7 +645,9 @@ pub struct LedgerJob {
 
 /// Queue a job unless an identical live one already stands. Inserted in
 /// the caller's transaction: the job exists exactly when the fact that
-/// caused it committed.
+/// caused it committed. When `paused_reason` is `Some`, the job is stored
+/// paused (for example while the ledger awaits re-authentication) and will
+/// run as soon as the connection is restored.
 pub async fn enqueue_ledger_job(
     tx: &mut Tx,
     org: Uuid,
@@ -601,11 +657,38 @@ pub async fn enqueue_ledger_job(
     payload: &Value,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    enqueue_ledger_job_with_pause(tx, org, kind, bill_id, payment_id, payload, now, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_ledger_job_with_pause(
+    tx: &mut Tx,
+    org: Uuid,
+    kind: &str,
+    bill_id: Option<Uuid>,
+    payment_id: Option<Uuid>,
+    payload: &Value,
+    now: DateTime<Utc>,
+    paused_reason: Option<&str>,
+) -> anyhow::Result<()> {
+    let status = if paused_reason.is_some() {
+        "paused"
+    } else {
+        "pending"
+    };
     sqlx::query(
-        "INSERT INTO ledger_jobs (id, org_id, kind, bill_id, payment_id, payload, next_attempt_at, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7) ON CONFLICT DO NOTHING",
+        "INSERT INTO ledger_jobs (id, org_id, kind, bill_id, payment_id, payload, status, paused_reason, next_attempt_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $9) ON CONFLICT DO NOTHING",
     )
-    .bind(Uuid::new_v4()).bind(org).bind(kind).bind(bill_id).bind(payment_id).bind(payload).bind(now)
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .bind(kind)
+    .bind(bill_id)
+    .bind(payment_id)
+    .bind(payload)
+    .bind(status)
+    .bind(paused_reason)
+    .bind(now)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -780,6 +863,93 @@ pub async fn defer_ledger_job(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Pause the claimed job (giving back its attempt) and every other pending or
+/// failed job in this org when the ledger refuses credentials (`needs_auth`).
+/// Reconnecting resumes them without having burned any retry attempts.
+pub async fn pause_ledger_jobs_for_auth(
+    tx: &mut Tx,
+    job_id: Uuid,
+    error: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<u64> {
+    sqlx::query(
+        "UPDATE ledger_jobs
+         SET status = 'paused', paused_reason = 'needs_auth', last_error = $2,
+             attempts = GREATEST(attempts - 1, 0), lease_until = NULL, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(job_id)
+    .bind(error)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    let others = sqlx::query(
+        "UPDATE ledger_jobs
+         SET status = 'paused', paused_reason = 'needs_auth', updated_at = $1
+         WHERE status IN ('pending', 'failed')",
+    )
+    .bind(now)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(1 + others)
+}
+
+/// Resume jobs that were paused while the ledger awaited re-authentication.
+pub async fn resume_paused_ledger_jobs(tx: &mut Tx, now: DateTime<Utc>) -> anyhow::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE ledger_jobs
+         SET status = 'pending', paused_reason = NULL, next_attempt_at = $1, updated_at = $1
+         WHERE status = 'paused' AND paused_reason = 'needs_auth'",
+    )
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Stop one in-flight job whose connection was replaced or disconnected before
+/// it finished, without affecting any jobs queued for a newer connection.
+pub async fn stop_stale_ledger_job(
+    tx: &mut Tx,
+    id: Uuid,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE ledger_jobs
+         SET status = 'dead', paused_reason = NULL, lease_until = NULL,
+             last_error = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Stop pending, failed, and paused jobs when the company disconnects or
+/// switches to a different set of books so old queued work never fires against
+/// a new ledger.
+pub async fn cancel_queued_ledger_jobs(
+    tx: &mut Tx,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE ledger_jobs
+         SET status = 'dead', paused_reason = NULL, last_error = $1, updated_at = $2
+         WHERE status IN ('pending', 'failed', 'paused')",
+    )
+    .bind(reason)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 pub async fn set_ledger_link_bank_reference(

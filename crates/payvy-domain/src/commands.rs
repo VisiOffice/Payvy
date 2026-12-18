@@ -2202,10 +2202,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ledger.settings",
-        summary: "The company's ledger connection: provider, origin, entity, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false.",
+        summary: "The company's ledger connection: provider, capabilities, available providers, origin, entity, entity_name, currency, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+    },
+    CommandSpec {
+        name: "ledger.disconnect",
+        summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs while keeping audit history and prior links intact.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
     },
     CommandSpec {

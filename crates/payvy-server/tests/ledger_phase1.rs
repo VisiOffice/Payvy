@@ -719,3 +719,292 @@ async fn a_credit_closes_the_posted_bill_and_replays_once() {
     tx.rollback().await.unwrap();
     db.drop().await;
 }
+
+#[tokio::test]
+async fn disconnect_retires_connection_and_stops_queued_jobs() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _fake) = with_fake(&db);
+    let vendor_id = connected(&db, &state, "approval").await;
+    let bill = invoice(&state, vendor_id, "DISC-1").await;
+    // Queue a pending job before disconnecting.
+    let now = *db.clock.lock().unwrap();
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    store::enqueue_ledger_job(
+        &mut tx,
+        DEFAULT_ORG,
+        "post_bill",
+        Some(bill),
+        None,
+        &json!({}),
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Agents cannot disconnect.
+    let err = commit(&state, &agent("claude-ap"), "ledger.disconnect", json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::PersonOnly(_)), "{err}");
+
+    // Disconnecting requires confirmation.
+    let err = commit(&state, &person("ada"), "ledger.disconnect", json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::NeedsConfirmation(_)), "{err}");
+
+    let out = confirm(&state, &person("ada"), "ledger.disconnect", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(out["result"]["provider"], "netsuite");
+    assert_eq!(out["result"]["cancelled_jobs"], 1);
+
+    let settings = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(settings["result"]["connected"], false);
+    assert!(settings["result"]["available_providers"].is_array());
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn needs_auth_pauses_jobs_and_reconnect_resumes_them() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, fake) = with_fake(&db);
+    let vendor_id = connected(&db, &state, "approval").await;
+    let bill = invoice(&state, vendor_id, "AUTH-1").await;
+    // Queue a post job and script a NeedsAuth refusal.
+    let now = *db.clock.lock().unwrap();
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    store::enqueue_ledger_job(
+        &mut tx,
+        DEFAULT_ORG,
+        "post_bill",
+        Some(bill),
+        None,
+        &json!({}),
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    fake.script_err(payvy_ledger::LedgerError::new(
+        payvy_ledger::Code::NeedsAuth,
+        "token expired",
+    ));
+    payvy_server::ledger_worker::tick(&state).await.unwrap();
+
+    // Connection stays visible in settings with status = needs_auth, and the
+    // job is paused (attempts returned to 0, never dead-lettered).
+    let settings = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(settings["result"]["connected"], true);
+    assert_eq!(settings["result"]["status"], "needs_auth");
+    assert_eq!(settings["result"]["currency"], "USD");
+    assert!(settings["result"]["capabilities"].is_object());
+
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let (status, reason, attempts): (String, Option<String>, i32) = sqlx::query_as(
+        "SELECT status, paused_reason, attempts FROM ledger_jobs WHERE bill_id = $1",
+    )
+    .bind(bill)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(status, "paused");
+    assert_eq!(reason.as_deref(), Some("needs_auth"));
+    assert_eq!(attempts, 0);
+    // Worker ticks do not claim paused jobs.
+    tx.rollback().await.unwrap();
+    assert_eq!(payvy_server::ledger_worker::tick(&state).await.unwrap(), 0);
+
+    // Restoring credentials resumes the paused job and posts the bill.
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let conn = store::live_ledger_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    store::update_ledger_connection(
+        &mut tx,
+        conn.id,
+        conn.origin.as_deref(),
+        &conn.account_id,
+        &conn.post_when,
+        conn.ap_account_id.as_deref(),
+        &conn.defaults,
+        &conn.bank_account_map,
+        Some(&conn.token_sealed),
+    )
+    .await
+    .unwrap();
+    let now = *db.clock.lock().unwrap();
+    let resumed = store::resume_paused_ledger_jobs(&mut tx, now)
+        .await
+        .unwrap();
+    assert_eq!(resumed, 1);
+    tx.commit().await.unwrap();
+
+    payvy_server::ledger_worker::tick(&state).await.unwrap();
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let link = store::ledger_link_read(&mut tx, conn.id, "bill", bill)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.status, "posted");
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn stale_needs_auth_cannot_pause_rotated_or_replaced_connection() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _fake) = with_fake(&db);
+    let vendor_id = connected(&db, &state, "approval").await;
+    let bill = invoice(&state, vendor_id, "STALE-1").await;
+    let now = *db.clock.lock().unwrap();
+
+    // Capture the original connection + sealed token snapshot and claim a job.
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let original = store::active_ledger_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_snapshot = payvy_server::commands::AuthSnapshot {
+        connection_id: original.id,
+        token_sealed: original.token_sealed.clone(),
+    };
+    store::enqueue_ledger_job(
+        &mut tx,
+        DEFAULT_ORG,
+        "post_bill",
+        Some(bill),
+        None,
+        &json!({}),
+        now,
+    )
+    .await
+    .unwrap();
+    let claimed = store::claim_ledger_jobs(&mut tx, now, 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    let job_id = claimed[0].id;
+
+    // 1. Key rotated on the same connection while the job was in flight.
+    let rotated_token = b"fresh-sealed-token-bytes".to_vec();
+    store::update_ledger_connection(
+        &mut tx,
+        original.id,
+        original.origin.as_deref(),
+        &original.account_id,
+        &original.post_when,
+        original.ap_account_id.as_deref(),
+        &original.defaults,
+        &original.bank_account_map,
+        Some(&rotated_token),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    payvy_server::commands::pause_on_auth_loss(
+        &state,
+        DEFAULT_ORG,
+        job_id,
+        Some(&stale_snapshot),
+        "old key rejected",
+    )
+    .await
+    .unwrap();
+
+    // The freshly rotated connection stays active and the job is deferred back
+    // to pending (attempts refunded) to retry with the new credentials.
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let live = store::live_ledger_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.status, "active");
+    let (status, attempts): (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM ledger_jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(attempts, 0);
+    let auth_lost: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'ledger.auth_lost'")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(auth_lost, 0);
+
+    // 2. Connection replaced by a different set of books while a job was in flight.
+    let claimed = store::claim_ledger_jobs(&mut tx, now, 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    store::disable_ledger_connection(&mut tx, original.id)
+        .await
+        .unwrap();
+    let replacement = store::insert_ledger_connection(
+        &mut tx,
+        DEFAULT_ORG,
+        &store::NewLedgerConnection {
+            id: Uuid::new_v4(),
+            origin: None,
+            provider: "netsuite",
+            environment: "production",
+            account_id: "9999999",
+            entity_name: None,
+            subsidiary_id: Some("2"),
+            subsidiary_name: Some("Other"),
+            currency: "USD",
+            status: "active",
+            auth_kind: "client_credentials",
+            token_sealed: b"replacement-sealed-token",
+            post_when: "approval",
+            ap_account_id: Some("25"),
+            defaults: &json!({ "expense_account_id": "65" }),
+            bank_account_map: &json!({}),
+            created_at: now,
+            created_by: "ada",
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    payvy_server::commands::pause_on_auth_loss(
+        &state,
+        DEFAULT_ORG,
+        job_id,
+        Some(&stale_snapshot),
+        "old books rejected",
+    )
+    .await
+    .unwrap();
+
+    // The replacement connection stays active and the stale job stops cleanly.
+    let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+    let live = store::live_ledger_connection(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.id, replacement.id);
+    assert_eq!(live.status, "active");
+    let status: String = sqlx::query_scalar("SELECT status FROM ledger_jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "dead");
+    tx.rollback().await.unwrap();
+    db.drop().await;
+}
