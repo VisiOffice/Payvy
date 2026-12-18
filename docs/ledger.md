@@ -61,6 +61,23 @@ reconnect in place (all links remain intact).
 branching on provider names. Every provider is dispatched through
 `payvy_ledger::Provider`.
 
+### QuickBooks Online
+
+To enable QuickBooks Online on a server, set `PAYVY_SECRETS_KEY` along with:
+
+- `PAYVY_QBO_CLIENT_ID` and `PAYVY_QBO_CLIENT_SECRET` (server-only Intuit app credentials; never returned by any command)
+- `PAYVY_QBO_REDIRECT_URI` (registered in the Intuit Developer portal, pointing to `/settings/ledger`)
+- `PAYVY_QBO_ENVIRONMENT` (`sandbox` or `production`, default `sandbox`)
+
+Once an Admin completes the OAuth flow in **Settings → Ledger**, `ledger.sync`
+reads `CompanyInfo`, `Preferences` (home currency, closing date, and
+department terminology), and paginated `Account`, `Vendor`, `Class`, and
+`Department` lists from QuickBooks Online (`minorversion=75`) into
+`ledger_records`, where `ledger.vendor_matches`, `ledger.link_vendor`, and
+`ledger.configure` work identically to VisiBooks. QuickBooks Online bill,
+payment, attachment, credit, and void posting are added in `#277` (write calls
+return `not_supported` until then).
+
 ## The catalog and vendor links (`ledger.sync`, `ledger.link_vendor`)
 
 Every post is checked against Payvy's copy of the books before anything is

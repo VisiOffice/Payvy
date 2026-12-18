@@ -199,11 +199,11 @@ export function LedgerSettings() {
     } finally { setBusy(false); }
   }
 
-  async function sync() {
+  async function sync(label?: string) {
     setBusy(true);
     try {
       const r = (await run<{ counts: Record<string, { total: number }>; vendors: { linked: number; suggested: number; unmatched: number } }>('ledger.sync', {})).result;
-      toast({ body: `Synced ${r.counts.accounts?.total ?? 0} accounts and ${r.counts.vendors?.total ?? 0} vendors from ${providerName}` });
+      toast({ body: `Synced ${r.counts.accounts?.total ?? 0} accounts and ${r.counts.vendors?.total ?? 0} vendors from ${label ?? providerName}` });
       await load();
     } catch (e) {
       toast({ body: message(e), type: 'error' });
@@ -285,6 +285,7 @@ export function LedgerSettings() {
           connected={data.connected}
           onActivated={async () => {
             await load();
+            await sync('the ledger');
           }}
         />
       )}
@@ -324,7 +325,7 @@ export function LedgerSettings() {
                   {isOAuth && data.status === 'active' && (
                     <Button label="Check access" variant="secondary" clickAction={renewOAuth} isDisabled={busy} />
                   )}
-                  <Button label={synced ? 'Sync now' : 'Sync accounts and vendors'} variant={synced ? 'secondary' : 'primary'} clickAction={sync} isDisabled={busy} />
+                  <Button label={synced ? 'Sync now' : 'Sync accounts and vendors'} variant={synced ? 'secondary' : 'primary'} clickAction={() => void sync()} isDisabled={busy} />
                   <Button label="Disconnect" variant="ghost" clickAction={disconnect} isDisabled={busy} />
                 </HStack>
               </HStack>

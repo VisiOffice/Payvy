@@ -500,6 +500,7 @@ fn vendor(row: &Value) -> Result<CatalogVendor, LedgerError> {
         archived: flag(row, "archived"),
         ap_owner: text(row, "ap_owner"),
         default_expense_account_id: text(row, "default_expense_account_id"),
+        currency: text(row, "currency"),
         external_source: text(row, "external_source"),
         // Compared exactly, as VisiBooks stores it: not trimmed.
         external_id: row.get("external_id").and_then(|v| match v {

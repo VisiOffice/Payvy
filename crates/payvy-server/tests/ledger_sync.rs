@@ -100,6 +100,7 @@ fn vendor(id: &str, name: &str) -> CatalogVendor {
         default_expense_account_id: None,
         external_source: None,
         external_id: None,
+        currency: None,
     }
 }
 

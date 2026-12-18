@@ -11,7 +11,9 @@
 
 mod fake;
 pub mod oauth;
+pub mod qbo;
 mod visibooks;
+pub use qbo::{Qbo, QboEnvironment, QboOAuth};
 pub use visibooks::VisiBooks;
 
 use std::collections::BTreeMap;
@@ -667,6 +669,8 @@ pub struct CatalogVendor {
     pub archived: bool,
     pub ap_owner: Option<String>,
     pub default_expense_account_id: Option<String>,
+    /// ISO 4217 currency of this vendor in the books, when published.
+    pub currency: Option<String>,
     /// The vendor's id in another system, with that system's name. Matched
     /// only as a pair: an id without a source is never matched alone.
     pub external_source: Option<String>,

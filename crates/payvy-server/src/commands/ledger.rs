@@ -760,7 +760,24 @@ async fn adapter_for<'s>(
             let adapter = visibooks_at(origin, &connection.account_id, &token)?;
             Ok(Adapter::Built(Box::new(adapter)))
         }
-        Provider::OpenHttp | Provider::Qbo | Provider::Xero | Provider::Netsuite => {
+        Provider::Qbo | Provider::Xero => {
+            if connection.auth_kind == "authorization_code"
+                && let Some(oauth) = cx.ledger_oauth.get(provider)
+            {
+                let token = super::ledger_oauth::access_token_for(cx, connection).await?;
+                let adapter = oauth
+                    .build_ledger(&token, &connection.account_id)
+                    .map_err(ledger_error)?;
+                return Ok(Adapter::Built(adapter));
+            }
+            if let Ok(static_adapter) = cx.ledger() {
+                return Ok(Adapter::Static(static_adapter));
+            }
+            Err(CommandError::NotConfigured(
+                "this ledger provider is not configured on this server yet",
+            ))
+        }
+        Provider::OpenHttp | Provider::Netsuite => {
             if let Ok(static_adapter) = cx.ledger() {
                 return Ok(Adapter::Static(static_adapter));
             }
@@ -777,23 +794,30 @@ async fn adapter_for<'s>(
 /// idempotency key, and the second is a replay of the first.
 /// A configured adapter without a connection (tests) still says
 /// "connect one"; no adapter at all says it isn't configured.
+/// Authoritative auth-state check: for OAuth connections,
+/// `ledger_oauth_tokens.needs_reauth` is the source of truth because mirroring
+/// `needs_auth` onto `ledger_connections` uses `SKIP LOCKED` and can be skipped
+/// if an outer command held the connection row.
+async fn is_needs_auth(
+    cx: &mut Cx<'_>,
+    connection: &store::LedgerConnection,
+) -> Result<bool, CommandError> {
+    if connection.status == "needs_auth" {
+        return Ok(true);
+    }
+    if connection.auth_kind == "authorization_code" {
+        let tokens = store::ledger_oauth::get_oauth_tokens(&mut cx.tx, connection.id).await?;
+        return Ok(tokens.is_some_and(|t| t.needs_reauth));
+    }
+    Ok(false)
+}
+
 async fn connection_read(cx: &mut Cx<'_>) -> Result<store::LedgerConnection, CommandError> {
     match store::live_ledger_connection_read(&mut cx.tx).await? {
-        Some(c) if c.status == "needs_auth" => Err(CommandError::Ledger {
+        Some(c) if is_needs_auth(cx, &c).await? => Err(CommandError::Ledger {
             code: "needs_auth",
             detail: "Reconnect the ledger in Settings → Ledger before posting.".into(),
         }),
-        Some(c)
-            if c.auth_kind == "authorization_code"
-                && store::ledger_oauth::get_oauth_tokens(&mut cx.tx, c.id)
-                    .await?
-                    .is_some_and(|t| t.needs_reauth) =>
-        {
-            Err(CommandError::Ledger {
-                code: "needs_auth",
-                detail: "Reconnect the ledger in Settings → Ledger before posting.".into(),
-            })
-        }
         Some(c) => Ok(c),
         None if cx.ledger().is_ok() => Err(CommandError::Ledger {
             code: "needs_auth",
@@ -1202,9 +1226,11 @@ pub async fn disconnect(cx: &mut Cx<'_>, _input: Disconnect) -> Result<Value, Co
     let connection = store::live_ledger_connection(&mut cx.tx)
         .await?
         .ok_or(CommandError::NotFound("ledger connection"))?;
-    // Read the refresh token before disabling; actual HTTP revocation executes
-    // only after tx.commit() succeeds in commands::run.
+    // Read the refresh token before removing it; actual HTTP revocation
+    // executes only after tx.commit() succeeds in commands::run. Deleting the
+    // token row here guarantees no refresh token outlives a dead connection.
     super::ledger_oauth::queue_revoke_after_commit(cx, &connection).await;
+    store::ledger_oauth::delete_oauth_tokens(&mut cx.tx, connection.id).await?;
     store::disable_ledger_connection(&mut cx.tx, connection.id).await?;
     let cancelled =
         store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger was disconnected", cx.now).await?;
@@ -1406,8 +1432,11 @@ async fn hook_connection(cx: &mut Cx<'_>) -> Result<Option<store::LedgerConnecti
     Ok(store::live_ledger_connection_read(&mut cx.tx).await?)
 }
 
-fn pause_reason(connection: &store::LedgerConnection) -> Option<&'static str> {
-    (connection.status == "needs_auth").then_some("needs_auth")
+async fn pause_reason(
+    cx: &mut Cx<'_>,
+    connection: &store::LedgerConnection,
+) -> Result<Option<&'static str>, CommandError> {
+    Ok(is_needs_auth(cx, connection).await?.then_some("needs_auth"))
 }
 
 /// A bill moved in its workflow (an approval landed, a signal
@@ -1418,15 +1447,8 @@ pub async fn on_bill_progressed(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<(), Co
         return Ok(());
     };
     if connection.post_when == "approval" {
-        enqueue_with_pause(
-            cx,
-            "post_bill",
-            Some(bill_id),
-            None,
-            json!({}),
-            pause_reason(&connection),
-        )
-        .await?;
+        let pause = pause_reason(cx, &connection).await?;
+        enqueue_with_pause(cx, "post_bill", Some(bill_id), None, json!({}), pause).await?;
     }
     Ok(())
 }
@@ -1545,7 +1567,7 @@ pub async fn on_payment_sent(
         return Ok(());
     };
     let post_date = (connection.post_when == "payment").then_some(paid_on);
-    let pause = pause_reason(&connection);
+    let pause = pause_reason(cx, &connection).await?;
     enqueue_with_pause(
         cx,
         "post_bill",
@@ -1581,7 +1603,7 @@ pub async fn on_outside_payment(
         return Ok(());
     };
     let post_date = (connection.post_when == "payment").then_some(paid_on);
-    let pause = pause_reason(&connection);
+    let pause = pause_reason(cx, &connection).await?;
     enqueue_with_pause(
         cx,
         "post_bill",
@@ -1621,13 +1643,14 @@ pub async fn on_bank_reference(
     if link.status != "posted" || link.bank_reference.as_deref() == Some(reference) {
         return Ok(());
     }
+    let pause = pause_reason(cx, &connection).await?;
     enqueue_with_pause(
         cx,
         "bank_reference",
         Some(payment.bill_id),
         Some(payment.id),
         json!({ "reference": reference }),
-        pause_reason(&connection),
+        pause,
     )
     .await?;
     Ok(())
@@ -2154,6 +2177,12 @@ pub async fn sync(cx: &mut Cx<'_>, _input: SyncInput) -> Result<Value, CommandEr
             code: "needs_auth",
             detail: "Connect a ledger in Settings → Ledger before syncing.".into(),
         })?;
+    if is_needs_auth(cx, &connection).await? {
+        return Err(CommandError::Ledger {
+            code: "needs_auth",
+            detail: "Reconnect the ledger in Settings → Ledger before syncing.".into(),
+        });
+    }
     let catalog = {
         let adapter = adapter_for(cx, &connection).await?;
         adapter.get().catalog().await.map_err(ledger_error)?
@@ -2250,6 +2279,7 @@ async fn write_catalog(
                 "default_expense_account_id": v.default_expense_account_id,
                 "external_source": v.external_source,
                 "external_id": v.external_id,
+                "currency": v.currency,
             }),
         })
         .collect();
