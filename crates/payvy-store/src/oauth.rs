@@ -225,7 +225,15 @@ impl Store {
                AND t.revoked_at IS NULL \
                AND t.expires_at > $2 \
                AND c.revoked_at IS NULL \
-               AND c.expires_at > $2",
+               AND c.expires_at > $2 \
+               AND NOT EXISTS ( \
+                   SELECT 1 \
+                     FROM directory_suspensions ds \
+                     JOIN people p ON p.id = ds.person_id AND p.org_id = ds.org_id \
+                    WHERE ds.org_id = c.org_id \
+                      AND p.actor = c.approved_by \
+                      AND p.removed_at IS NULL \
+               )",
         )
         .bind(token_hash)
         .bind(now)
@@ -331,7 +339,7 @@ impl Store {
         }
 
         let conn_row = sqlx::query(
-            "SELECT expires_at, revoked_at FROM agent_connections WHERE id = $1 FOR UPDATE",
+            "SELECT approved_by, expires_at, revoked_at FROM agent_connections WHERE id = $1 FOR UPDATE",
         )
         .bind(connection_id)
         .fetch_optional(&mut *tx)
@@ -339,9 +347,13 @@ impl Store {
         let Some(conn_row) = conn_row else {
             return Ok(CodeExchangeResult::Invalid);
         };
+        let conn_approved_by: String = conn_row.get("approved_by");
         let conn_expires_at: DateTime<Utc> = conn_row.get("expires_at");
         let conn_revoked_at: Option<DateTime<Utc>> = conn_row.get("revoked_at");
-        if conn_revoked_at.is_some() || conn_expires_at <= ex.now {
+        if conn_revoked_at.is_some()
+            || conn_expires_at <= ex.now
+            || approver_is_suspended(&mut tx, org_id, &conn_approved_by).await?
+        {
             return Ok(CodeExchangeResult::Invalid);
         }
 
@@ -451,7 +463,7 @@ impl Store {
         }
 
         let conn_row = sqlx::query(
-            "SELECT client_id, expires_at, revoked_at FROM agent_connections WHERE id = $1 FOR UPDATE",
+            "SELECT client_id, approved_by, expires_at, revoked_at FROM agent_connections WHERE id = $1 FOR UPDATE",
         )
         .bind(connection_id)
         .fetch_optional(&mut *tx)
@@ -460,9 +472,13 @@ impl Store {
             return Ok(RefreshExchangeResult::Invalid);
         };
         let conn_client_id: Uuid = conn_row.get("client_id");
+        let conn_approved_by: String = conn_row.get("approved_by");
         let conn_expires_at: DateTime<Utc> = conn_row.get("expires_at");
         let conn_revoked_at: Option<DateTime<Utc>> = conn_row.get("revoked_at");
-        if conn_revoked_at.is_some() || conn_expires_at <= ex.now {
+        if conn_revoked_at.is_some()
+            || conn_expires_at <= ex.now
+            || approver_is_suspended(&mut tx, org_id, &conn_approved_by).await?
+        {
             return Ok(RefreshExchangeResult::Invalid);
         }
         if let Some(cid) = ex.client_id
@@ -582,6 +598,26 @@ impl Store {
         tx.commit().await?;
         Ok(true)
     }
+}
+
+async fn approver_is_suspended(
+    tx: &mut Tx,
+    org_id: Uuid,
+    approved_by: &str,
+) -> anyhow::Result<bool> {
+    let suspended: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM directory_suspensions ds
+               JOIN people p ON p.id = ds.person_id AND p.org_id = ds.org_id
+              WHERE ds.org_id = $1 AND p.actor = $2 AND p.removed_at IS NULL
+         )",
+    )
+    .bind(org_id)
+    .bind(approved_by)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(suspended)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -199,6 +199,7 @@ pub async fn run(
         "entitlement.set" => set_entitlement(state, parse(&input)?, preview).await?,
         "entitlement.get" => (get_entitlement(state, parse(&input)?).await?, Vec::new()),
         "sso.disable" => disable_sso(state, parse(&input)?, preview).await?,
+        "suite.disable" => disable_suite(state, parse(&input)?, preview).await?,
         other => return Err(CommandError::Unknown(other.to_owned())),
     };
 
@@ -572,6 +573,93 @@ async fn disable_sso(
             "was_required": was_required,
         }),
         vec!["sso.disabled".to_owned()],
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisableSuiteInput {
+    org_id: Uuid,
+    reason: Option<String>,
+}
+
+/// Break-glass recovery for hosted operators and CLI: temporarily disables
+/// shared sign-in enforcement for one linked company so an Admin can sign in
+/// with an emailed link again. Switching back is a confirmed Admin action
+/// (`suite.enable`).
+async fn disable_suite(
+    state: &AppState,
+    input: DisableSuiteInput,
+    preview: bool,
+) -> Result<(Value, Vec<String>), CommandError> {
+    let reason = match input.reason.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(r) => {
+            if r.chars().count() > 500 || r.chars().any(char::is_control) {
+                return Err(CommandError::Invalid(
+                    "reason must be at most 500 printable characters".into(),
+                ));
+            }
+            Some(r.to_owned())
+        }
+    };
+    let now = (state.clock)();
+    let mut tx = state.store.begin(input.org_id).await?;
+    if payvy_store::organization(&mut tx, input.org_id)
+        .await?
+        .is_none()
+    {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+        return Err(CommandError::NotFound("organization"));
+    }
+    payvy_store::suite::lock_suite(&mut tx, input.org_id).await?;
+    let Some(link) = payvy_store::suite::get_link_for_update(&mut tx).await? else {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+        return Err(CommandError::NotFound("suite link"));
+    };
+    if !link.enforced() {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+        return Err(CommandError::Conflict(
+            "shared sign-in is already disabled for this company".into(),
+        ));
+    }
+    let updated =
+        payvy_store::suite::set_disabled(&mut tx, input.org_id, reason.as_deref(), "operator", now)
+            .await?;
+    payvy_store::append_event(
+        &mut tx,
+        input.org_id,
+        "company.suite_disabled",
+        Some(input.org_id),
+        "operator",
+        &json!({
+            "directory_organisation_id": updated.directory_organisation_id,
+            "issuer": updated.issuer,
+            "break_glass": true,
+            "reason": reason,
+        }),
+        now,
+    )
+    .await?;
+    if preview {
+        tx.rollback().await.map_err(anyhow::Error::from)?;
+    } else {
+        tx.commit().await.map_err(anyhow::Error::from)?;
+    }
+    Ok((
+        json!({
+            "org_id": input.org_id,
+            "link": {
+                "org_id": updated.org_id,
+                "directory_organisation_id": updated.directory_organisation_id,
+                "issuer": updated.issuer,
+                "enforced": updated.enforced(),
+                "disabled_at": updated.disabled_at,
+                "disabled_reason": updated.disabled_reason,
+                "disabled_by": updated.disabled_by,
+            },
+        }),
+        vec!["company.suite_disabled".to_owned()],
     ))
 }
 

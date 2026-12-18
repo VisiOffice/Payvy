@@ -173,6 +173,16 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     }
 
     db::lock_sso(&mut cx.tx, cx.org).await?;
+    store::suite::lock_suite(&mut cx.tx, cx.org).await?;
+    if store::suite::get_link(&mut cx.tx)
+        .await?
+        .is_some_and(|l| l.enforced())
+    {
+        return Err(CommandError::Conflict(
+            "per-company single sign-on cannot be configured while this company uses shared sign-in"
+                .into(),
+        ));
+    }
     let existing = db::get_connection_for_update(&mut cx.tx).await?;
     if existing.is_none() && new_secret.is_none() {
         return Err(CommandError::Invalid(
@@ -264,6 +274,16 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
 pub async fn activate(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
     cx.require(Need::Sso).await?;
     db::lock_sso(&mut cx.tx, cx.org).await?;
+    store::suite::lock_suite(&mut cx.tx, cx.org).await?;
+    if store::suite::get_link(&mut cx.tx)
+        .await?
+        .is_some_and(|l| l.enforced())
+    {
+        return Err(CommandError::Conflict(
+            "per-company single sign-on cannot be activated while this company uses shared sign-in"
+                .into(),
+        ));
+    }
     let conn = db::get_connection_for_update(&mut cx.tx)
         .await?
         .ok_or(CommandError::NotFound("sso connection"))?;

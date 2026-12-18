@@ -2147,6 +2147,10 @@ pub async fn execute_job(
         scanner: state.scanner.as_deref(),
         office_converter: state.office_converter.as_deref(),
         confirm: &state.confirm,
+        app_state: state,
+        suite: state.suite.as_deref(),
+        directory: state.directory.as_deref(),
+        membership_cache: &state.membership_cache,
     };
     let result = run_job(&mut cx, job).await;
     if matches!(result, Ok(JobOutcome::Done)) {

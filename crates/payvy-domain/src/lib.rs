@@ -8,6 +8,7 @@ pub mod cards;
 pub mod commands;
 pub mod currency;
 pub mod custom_fields;
+pub mod directory;
 pub mod documents;
 pub mod duties;
 pub mod email;

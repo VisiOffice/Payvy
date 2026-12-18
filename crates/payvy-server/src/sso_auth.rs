@@ -479,6 +479,18 @@ async fn callback(
         Err(_) => return failure_redirect("provider", secure),
     };
 
+    match store::suite::is_person_suspended(&mut tx, org_id, person.id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            let _ =
+                db::finish_attempt(&mut tx, attempt.id, "not_a_person", Some(&claims.email)).await;
+            let _ = db::record_failure(&mut tx, live_conn.id, "not_a_person", now).await;
+            let _ = tx.commit().await;
+            return failure_redirect("account", secure);
+        }
+        Err(_) => return failure_redirect("provider", secure),
+    }
+
     // Draft test sign-ins must be completed by an Admin of this company.
     if attempt.is_test {
         let actor = Actor::person(org_id, &person.actor);

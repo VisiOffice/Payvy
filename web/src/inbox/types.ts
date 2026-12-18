@@ -136,6 +136,16 @@ export interface LedgerNotice {
   message: string;
 }
 
+export interface DirectoryNotice {
+  kind: 'last_admin_removal_blocked' | 'reconcile_guard_triggered';
+  subject_key: string;
+  person_id: string | null;
+  details: Record<string, unknown>;
+  message: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
 export interface Inbox {
   bills: BillItem[];
   payee_changes: PayeeChange[];
@@ -170,6 +180,8 @@ export interface Inbox {
   bank_notices?: BankNotice[];
   /** Ledger posting collisions (e.g. duplicate invoice number / DocNumber) needing a person's review. */
   ledger_notices?: LedgerNotice[];
+  /** Organisation directory alerts for Admins (last-Admin removal blocked, reconciliation guard). */
+  directory_notices?: DirectoryNotice[];
   /** Bank details from the vendor portal, held for a person to decide on. */
   portal_payment_details?: PortalPaymentDetails[];
   /** Vendors whose contacts changed where they are paid, not yet marked seen. */

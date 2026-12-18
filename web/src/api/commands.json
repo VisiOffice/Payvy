@@ -2577,6 +2577,46 @@
       "tier": "read"
     },
     {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false}",
+      "name": "suite.get",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Show this company's shared sign-in and organisation directory link status, break-glass state, bound people, and the caller's owned directory organisations when verified.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"directory_organisation_id\"],\"properties\":{\"directory_organisation_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"The directory organisation UUID to link this company to\"},\"acknowledge_unmatched_emails\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Emails of unbound company people not matching any directory member (listed by preview) that the Admin explicitly acknowledges will lose access\"}}}",
+      "name": "suite.link",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, stops emailed links for this company, lists unbound non-matching people in preview, and requires explicit acknowledgement of those emails to commit.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"directory_organisation_id\"],\"properties\":{\"directory_organisation_id\":{\"type\":\"string\",\"format\":\"uuid\",\"description\":\"The directory organisation UUID to create a linked company for\"},\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100,\"description\":\"Optional company name override; defaults to the directory organisation's name\"},\"time_zone\":{\"type\":\"string\",\"description\":\"Company IANA time zone, default UTC\"}}}",
+      "name": "suite.create_company",
+      "permission": "read",
+      "person_only": true,
+      "summary": "Create a new Payvy company linked to an unlinked directory organisation that the caller owns. The organisation owner becomes the new company's first Admin.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false}",
+      "name": "suite.enable",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Re-enable shared sign-in for a linked company after break-glass recovery, turning emailed sign-in links off again and ending emailed-link sessions.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"actor\"],\"properties\":{\"actor\":{\"type\":\"string\",\"description\":\"The person's actor handle in this company\"}}}",
+      "name": "suite.reset_person",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Clear a person's recorded shared sign-in subject binding in this company so their next shared sign-in binds a new subject.",
+      "tier": "routine"
+    },
+    {
       "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"include_retired\":{\"type\":\"boolean\",\"description\":\"Include retired definitions (default false)\"},\"applies_to\":{\"type\":\"string\",\"enum\":[\"bill\",\"purchase_order\",\"vendor\"],\"description\":\"Optional filter to fields applying to one entity kind\"}}}",
       "name": "custom_field.list",
       "permission": "request",

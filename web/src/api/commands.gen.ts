@@ -5125,6 +5125,43 @@ export interface SsoHistoryInput {
   limit?: number;
 }
 
+export interface SuiteGetInput {}
+
+export interface SuiteLinkInput {
+  /**
+   * The directory organisation UUID to link this company to
+   */
+  directory_organisation_id: string;
+  /**
+   * Emails of unbound company people not matching any directory member (listed by preview) that the Admin explicitly acknowledges will lose access
+   */
+  acknowledge_unmatched_emails?: string[];
+}
+
+export interface SuiteCreateCompanyInput {
+  /**
+   * The directory organisation UUID to create a linked company for
+   */
+  directory_organisation_id: string;
+  /**
+   * Optional company name override; defaults to the directory organisation's name
+   */
+  name?: string;
+  /**
+   * Company IANA time zone, default UTC
+   */
+  time_zone?: string;
+}
+
+export interface SuiteEnableInput {}
+
+export interface SuiteResetPersonInput {
+  /**
+   * The person's actor handle in this company
+   */
+  actor: string;
+}
+
 export interface CustomFieldListInput {
   /**
    * Include retired definitions (default false)
@@ -5529,6 +5566,11 @@ export interface CommandInputs {
   "sso.reset_person": SsoResetPersonInput;
   "sso.disable": SsoDisableInput;
   "sso.history": SsoHistoryInput;
+  "suite.get": SuiteGetInput;
+  "suite.link": SuiteLinkInput;
+  "suite.create_company": SuiteCreateCompanyInput;
+  "suite.enable": SuiteEnableInput;
+  "suite.reset_person": SuiteResetPersonInput;
   "custom_field.list": CustomFieldListInput;
   "custom_field.define": CustomFieldDefineInput;
   "custom_field.update": CustomFieldUpdateInput;
@@ -5863,6 +5905,11 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "sso.reset_person": { tier: "routine", personOnly: true, summary: "Clear a person's recorded provider subject binding so their next SSO sign-in binds a new subject." },
   "sso.disable": { tier: "confirmed", personOnly: true, summary: "Disable single sign-on for this company and turn off SSO requirement while keeping the saved configuration." },
   "sso.history": { tier: "read", personOnly: true, summary: "Recent single sign-on attempts for this company, with coarse outcome word, email address, and timestamp (never tokens)." },
+  "suite.get": { tier: "read", personOnly: true, summary: "Show this company's shared sign-in and organisation directory link status, break-glass state, bound people, and the caller's owned directory organisations when verified." },
+  "suite.link": { tier: "confirmed", personOnly: true, summary: "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, stops emailed links for this company, lists unbound non-matching people in preview, and requires explicit acknowledgement of those emails to commit." },
+  "suite.create_company": { tier: "confirmed", personOnly: true, summary: "Create a new Payvy company linked to an unlinked directory organisation that the caller owns. The organisation owner becomes the new company's first Admin." },
+  "suite.enable": { tier: "confirmed", personOnly: true, summary: "Re-enable shared sign-in for a linked company after break-glass recovery, turning emailed sign-in links off again and ending emailed-link sessions." },
+  "suite.reset_person": { tier: "routine", personOnly: true, summary: "Clear a person's recorded shared sign-in subject binding in this company so their next shared sign-in binds a new subject." },
   "custom_field.list": { tier: "read", personOnly: false, summary: "List company-defined custom fields in display order. Vendor owners see only vendor custom fields." },
   "custom_field.define": { tier: "routine", personOnly: true, summary: "Define a new custom field for bills, purchase orders, and/or vendors (Admin only; at most 30 live fields per company). Custom fields never drive Payvy behaviour. vendor_visible, off by default, lets a vendor see the value on their invoices." },
   "custom_field.update": { tier: "routine", personOnly: true, summary: "Update a live custom field's label, applies_to, choice options (add/retire only, never rename), required flags, position, or whether vendors see it on their invoices (Admin only). Key and kind are immutable. Omit a field to keep it." },

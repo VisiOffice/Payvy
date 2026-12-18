@@ -153,7 +153,8 @@ async fn org_create_provisions_admin_audit_events_sign_in_and_defaults() {
             "usage.summary",
             "entitlement.set",
             "entitlement.get",
-            "sso.disable"
+            "sso.disable",
+            "suite.disable"
         ]
     );
 

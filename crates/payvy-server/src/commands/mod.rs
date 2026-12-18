@@ -60,7 +60,7 @@ mod notifications;
 mod org;
 mod payee_invites;
 mod payments;
-mod people;
+pub(crate) mod people;
 mod portal_commands;
 mod portal_preview;
 pub use portal_preview::{PREVIEW_HEADER, preview_actor};
@@ -77,6 +77,7 @@ mod request_notifications;
 mod requests;
 mod rules;
 mod sso;
+mod suite;
 mod usage;
 mod vendor_api_keys;
 mod vendor_contacts;
@@ -133,6 +134,9 @@ pub enum CommandError {
     /// The hosted management app refused or didn't answer (`billing.*`).
     #[error("{0}")]
     Billing(String),
+    /// The organisation directory refused or didn't answer (`suite.*`).
+    #[error("{0}")]
+    Directory(String),
     /// A ledger refusal with the stable code a person acts on. The link row
     /// is kept: `run` commits this error instead of rolling it back.
     #[error("{detail}")]
@@ -158,6 +162,7 @@ impl CommandError {
             CommandError::RateLimited(_) => "rate_limited",
             CommandError::Bank(_) => "bank_error",
             CommandError::Billing(_) => "billing_error",
+            CommandError::Directory(_) => "directory_error",
             CommandError::Ledger { code, .. } => code,
             CommandError::Internal(_) => "internal",
         }
@@ -182,7 +187,9 @@ impl CommandError {
             | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
             CommandError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
             CommandError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-            CommandError::Bank(_) | CommandError::Billing(_) => StatusCode::BAD_GATEWAY,
+            CommandError::Bank(_) | CommandError::Billing(_) | CommandError::Directory(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             CommandError::Ledger { code, .. } => match *code {
                 "conflict" => StatusCode::CONFLICT,
                 "needs_auth" | "concurrency" | "timeout" => StatusCode::SERVICE_UNAVAILABLE,
@@ -202,6 +209,88 @@ pub enum Mode {
     },
 }
 
+/// Builds a `Cx` for system-initiated actions inside an existing RLS-scoped
+/// transaction (such as directory membership revocations), so they execute the
+/// exact same domain checks and event recording as command handlers.
+pub(crate) async fn system_cx<'a>(
+    state: &'a AppState,
+    mut tx: store::Tx,
+    org: Uuid,
+    actor: &'a Actor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Cx<'a>> {
+    let company = Cx::load_company(&mut tx, org, false)
+        .await
+        .map_err(|e| anyhow::anyhow!("load company for system cx: {e}"))?;
+    Ok(Cx {
+        company,
+        tx,
+        roles: Vec::new(),
+        store: &state.store,
+        org,
+        actor,
+        now,
+        clock: &state.clock,
+        events: Vec::new(),
+        card_updates: Default::default(),
+        mail_after_commit: Vec::new(),
+        ledger_oauth_revokes_after_commit: Vec::new(),
+        extraction_claim: None,
+        bill_inputs: None,
+        auto_pay_holds: None,
+        rule_cache: None,
+        preview: false,
+        storage: state.storage.as_deref(),
+        inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
+        extractor: state.extractor.as_deref(),
+        reader_key_origin: state.reader_key_origin.as_deref(),
+        bank: state.bank.as_deref(),
+        nacha_vault: state.nacha_vault.as_deref(),
+        auth: state.auth.as_deref(),
+        ledger: state.ledger.as_deref(),
+        ledger_oauth: &state.ledger_oauth,
+        hosted: state.hosted,
+        billing: state.billing.as_deref(),
+        txt_resolver: state.txt_resolver.as_ref(),
+        portal: state.portal.as_deref(),
+        scanner: state.scanner.as_deref(),
+        office_converter: state.office_converter.as_deref(),
+        confirm: &state.confirm,
+        app_state: state,
+        suite: state.suite.as_deref(),
+        directory: state.directory.as_deref(),
+        membership_cache: &state.membership_cache,
+    })
+}
+
+/// Runs the registered `suite.create_company` command for a verified shared
+/// sign-in person who does not belong to any Payvy company yet (after
+/// `/auth/suite/create-company` has atomically consumed their single-use choice
+/// ticket). Enforces the registry spec (`person_only`) and runs the exact same
+/// handler and event recording as `commands::run("suite.create_company")`.
+pub async fn run_suite_create_company(
+    state: &AppState,
+    actor: &Actor,
+    owner_email: &str,
+    owner_name: Option<&str>,
+    input: Value,
+) -> Result<Value, CommandError> {
+    let spec = commands::find("suite.create_company")
+        .ok_or_else(|| CommandError::Unknown("suite.create_company".to_owned()))?;
+    if spec.person_only && actor.kind != ActorKind::Person {
+        return Err(CommandError::PersonOnly(spec.name));
+    }
+    let parsed: suite::CreateCompany = parse(&input)?;
+    let (result, events) =
+        suite::execute_create_company(state, actor, owner_email, owner_name, parsed, false).await?;
+    Ok(json!({
+        "command": spec.name,
+        "mode": "commit",
+        "result": result,
+        "events": events,
+    }))
+}
+
 /// Runs one command. A commit returns the resulting state and the events it
 /// appended; a write that changes nothing is an error, never a bare success.
 pub async fn run(
@@ -218,6 +307,21 @@ pub async fn run(
         && let Some(ids) = input.get_mut("bill_ids").and_then(|v| v.as_array_mut())
     {
         ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    if name == "suite.link"
+        && let Some(emails) = input
+            .get_mut("acknowledge_unmatched_emails")
+            .and_then(|v| v.as_array_mut())
+    {
+        let mut normalized: Vec<String> = emails
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        *emails = normalized.into_iter().map(Value::String).collect();
     }
     let Some(spec) = commands::find(name) else {
         if commands::find_operator(name).is_some() {
@@ -351,6 +455,10 @@ pub async fn run(
         scanner: state.scanner.as_deref(),
         office_converter: state.office_converter.as_deref(),
         confirm: &state.confirm,
+        app_state: state,
+        suite: state.suite.as_deref(),
+        directory: state.directory.as_deref(),
+        membership_cache: &state.membership_cache,
     };
     // Serialize credit balance decisions and release before locking bill rows.
     if matches!(
@@ -860,6 +968,11 @@ where
         "sso.reset_person" => Box::pin(sso::reset_person(cx, parse(input)?)),
         "sso.disable" => Box::pin(sso::disable(cx, parse(input)?)),
         "sso.history" => Box::pin(sso::history(cx, parse(input)?)),
+        "suite.get" => Box::pin(suite::get(cx, parse(input)?)),
+        "suite.link" => Box::pin(suite::link(cx, parse(input)?)),
+        "suite.create_company" => Box::pin(suite::create_company(cx, parse(input)?)),
+        "suite.enable" => Box::pin(suite::enable(cx, parse(input)?)),
+        "suite.reset_person" => Box::pin(suite::reset_person(cx, parse(input)?)),
         "custom_field.list" => Box::pin(custom_fields::list(cx, parse(input)?)),
         "custom_field.define" => Box::pin(custom_fields::define(cx, parse(input)?)),
         "custom_field.update" => Box::pin(custom_fields::update(cx, parse(input)?)),
@@ -920,6 +1033,14 @@ pub(crate) struct Cx<'a> {
     pub office_converter: Option<&'a dyn crate::convert::OfficeConverter>,
     /// Signs the ticket `vendor.portal_preview` hands out.
     confirm: &'a crate::confirm::Confirmer,
+    /// Full server state for cross-org provisioning (`suite.create_company`).
+    app_state: &'a AppState,
+    /// Shared OIDC sign-in configuration (None when unset).
+    suite: Option<&'a crate::suite_auth::SuiteConfig>,
+    /// Upstream organisation directory client (None when unset).
+    directory: Option<&'a dyn crate::directory::OrganisationDirectory>,
+    /// Shared 5-minute directory membership check cache.
+    membership_cache: &'a crate::directory::MembershipCache,
 }
 
 impl<'a> Cx<'a> {

@@ -1,16 +1,26 @@
 //! Who can sign in to the web app. A person signs in with a link sent to
 //! their email and acts as the actor of the same name.
 
+use std::collections::HashMap;
+
 use chrono::Duration;
-use payvy_store::{self as store, ActorKind, NewPerson, Person, Role};
+use payvy_domain::directory::is_vendor_owner_only;
+use payvy_store::{self as store, ActorKind, NewPerson, Person, Role, suite as suite_db};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::{CommandError, Cx, text};
 
 pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let mut people = Vec::new();
     let access = store::people_access(&mut cx.tx, cx.org).await?;
+    let suspended: HashMap<Uuid, suite_db::DirectorySuspension> =
+        suite_db::list_suspended_people(&mut cx.tx, cx.org)
+            .await?
+            .into_iter()
+            .map(|s| (s.person_id, s))
+            .collect();
     for p in store::people(&mut cx.tx, cx.org).await? {
         let roles = store::actor_roles(&mut cx.tx, cx.org, &p.actor).await?;
         let mut row = json!(p);
@@ -19,6 +29,10 @@ pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             row["invited_at"] = json!(a.invited_at);
             row["invited_by"] = json!(a.invited_by);
             row["last_signed_in_at"] = json!(a.last_signed_in_at);
+        }
+        if let Some(s) = suspended.get(&p.id) {
+            row["directory_status"] = json!("not_in_organisation");
+            row["directory_suspended_at"] = json!(s.suspended_at);
         }
         people.push(row);
     }
@@ -90,6 +104,10 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
         ))
     })?;
     store::set_actor_roles(&mut cx.tx, cx.org, &actor, &roles).await?;
+    if roles.contains(&Role::Admin) && store::sign_in_admins(&mut cx.tx, cx.org).await?.len() > 1 {
+        suite_db::clear_directory_notices_of_kind(&mut cx.tx, cx.org, "last_admin_removal_blocked")
+            .await?;
+    }
     cx.emit(
         "person.added",
         person.id,
@@ -210,6 +228,362 @@ pub struct Remove {
     actor: String,
 }
 
+/// A bill whose open approval step would have no remaining eligible approver
+/// if the person were removed or lost `Permission::Approve`.
+#[derive(Debug, Clone)]
+pub(crate) struct StrandedApproval {
+    pub bill_id: uuid::Uuid,
+    pub invoice_number: String,
+    pub step_id: String,
+}
+
+/// Outcome of [`remove_person_in_cx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoveOutcome {
+    Removed { id: Uuid, events: Vec<String> },
+    NotFound,
+    SkippedLastAdmin { id: Uuid, recorded_event: bool },
+    SkippedVendorOwner { id: Uuid },
+}
+
+/// Outcome of [`suspend_unbound_person_in_cx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SuspendOutcome {
+    Suspended {
+        id: Uuid,
+        newly_suspended: bool,
+        revoked_connections: usize,
+    },
+    NotFound,
+    SkippedLastAdmin {
+        id: Uuid,
+        recorded_event: bool,
+    },
+    SkippedVendorOwner {
+        id: Uuid,
+    },
+}
+
+/// Records an active `last_admin_removal_blocked` notice (for Waiting on you)
+/// and emits `directory.reconcile_skipped_last_admin` ONLY on the state
+/// transition (first time this Admin is blocked, not on subsequent hourly runs).
+async fn record_last_admin_removal_blocked(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    person: &Person,
+    by: &str,
+    trigger: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<bool> {
+    let details = json!({
+        "actor": person.actor,
+        "person_id": person.id,
+        "name": person.name,
+        "email": person.email,
+        "reason": "last_admin",
+        "trigger": trigger,
+    });
+    let state_changed = suite_db::upsert_directory_notice(
+        tx,
+        org_id,
+        "last_admin_removal_blocked",
+        &person.actor,
+        Some(person.id),
+        &details,
+        now,
+    )
+    .await?;
+    if state_changed {
+        tracing::warn!(
+            org = %org_id,
+            actor = %person.actor,
+            trigger = %trigger,
+            "directory removal skipped for last admin"
+        );
+        store::append_event(
+            tx,
+            org_id,
+            "directory.reconcile_skipped_last_admin",
+            Some(person.id),
+            by,
+            &details,
+            now,
+        )
+        .await?;
+    }
+    Ok(state_changed)
+}
+
+/// Single shared removal path used by `person.remove` and by organisation
+/// directory revocations (membership webhook, sign-in membership re-check,
+/// and hourly reconciliation).
+///
+/// For directory-driven removals (`reason.is_some()`):
+/// - Takes role and people locks.
+/// - Never removes Vendor owner-only people (outside parties).
+/// - Never removes the last Admin: skips removal, upserts a Waiting-on-you
+///   notice, and emits `directory.reconcile_skipped_last_admin` once per state
+///   change.
+/// - Warns and records `person.removal_stranded_approvals` in the same
+///   transaction if removing that person strands an open approval step.
+///
+/// For a person caller (`reason.is_none()`), refuses if any bill would be
+/// stranded.
+///
+/// Marks the person removed, deletes their roles, subject binding, suspension,
+/// and notices, revokes their person API keys, ends their sessions (and logout
+/// routing entries), revokes any OAuth agent connections they approved, and
+/// appends `connection.revoked`, optional `person.removal_stranded_approvals`,
+/// and `person.removed` events — all inside `cx.tx`.
+pub(crate) async fn remove_person_in_cx(
+    cx: &mut Cx<'_>,
+    actor: &str,
+    removed_by: &str,
+    reason: Option<&str>,
+) -> Result<RemoveOutcome, CommandError> {
+    if let Some(trigger) = reason {
+        store::lock_roles(&mut cx.tx, cx.org).await?;
+        store::lock_people(&mut cx.tx, cx.org).await?;
+        let Some(person) = store::person_by_actor_in_org(&mut cx.tx, cx.org, actor).await? else {
+            return Ok(RemoveOutcome::NotFound);
+        };
+        let roles = store::actor_roles(&mut cx.tx, cx.org, actor).await?;
+        if is_vendor_owner_only(&roles) {
+            return Ok(RemoveOutcome::SkippedVendorOwner { id: person.id });
+        }
+        if is_last_admin(&mut cx.tx, cx.org, actor).await? {
+            let recorded = record_last_admin_removal_blocked(
+                &mut cx.tx, cx.org, &person, removed_by, trigger, cx.now,
+            )
+            .await?;
+            return Ok(RemoveOutcome::SkippedLastAdmin {
+                id: person.id,
+                recorded_event: recorded,
+            });
+        }
+    }
+    let stranded = find_stranded_approvals(cx, actor).await?;
+    if reason.is_none()
+        && let Some(first) = stranded.first()
+    {
+        return Err(CommandError::Conflict(format!(
+            "bill {} is waiting on {actor}'s approval (step {}) and nobody else can still approve that step; have them approve or reject it first — it keeps the workflow version it arrived under",
+            first.invoice_number, first.step_id
+        )));
+    }
+    let Some(id) = store::remove_person(&mut cx.tx, cx.org, actor, cx.now, removed_by).await?
+    else {
+        return Ok(RemoveOutcome::NotFound);
+    };
+    let conn_by = match reason {
+        Some(r) => format!("system:{r}"),
+        None => "system:approver_removed".to_owned(),
+    };
+    let conn_reason = reason.unwrap_or("approver_removed");
+    let revoked_conns =
+        store::revoke_connections_approved_by(&mut cx.tx, cx.org, actor, &conn_by, cx.now).await?;
+    let mut emitted = Vec::with_capacity(revoked_conns.len() + 2);
+    for conn_id in revoked_conns {
+        store::append_event(
+            &mut cx.tx,
+            cx.org,
+            "connection.revoked",
+            Some(conn_id),
+            removed_by,
+            &json!({ "connection_id": conn_id, "reason": conn_reason, "approver": actor }),
+            cx.now,
+        )
+        .await?;
+        emitted.push("connection.revoked".to_owned());
+    }
+    if let Some(r) = reason
+        && !stranded.is_empty()
+    {
+        let bills_json: Vec<Value> = stranded
+            .iter()
+            .map(|s| {
+                json!({
+                    "bill_id": s.bill_id,
+                    "invoice_number": s.invoice_number,
+                    "step_id": s.step_id,
+                })
+            })
+            .collect();
+        tracing::warn!(
+            org = %cx.org,
+            actor = %actor,
+            reason = %r,
+            stranded_bills = stranded.len(),
+            "directory removal left open bills with no eligible approver"
+        );
+        store::append_event(
+            &mut cx.tx,
+            cx.org,
+            "person.removal_stranded_approvals",
+            Some(id),
+            removed_by,
+            &json!({
+                "actor": actor,
+                "reason": r,
+                "bills": bills_json,
+            }),
+            cx.now,
+        )
+        .await?;
+        emitted.push("person.removal_stranded_approvals".to_owned());
+    }
+    let payload = match reason {
+        Some(r) => json!({ "actor": actor, "reason": r }),
+        None => json!({ "actor": actor }),
+    };
+    store::append_event(
+        &mut cx.tx,
+        cx.org,
+        "person.removed",
+        Some(id),
+        removed_by,
+        &payload,
+        cx.now,
+    )
+    .await?;
+    emitted.push("person.removed".to_owned());
+    Ok(RemoveOutcome::Removed {
+        id,
+        events: emitted,
+    })
+}
+
+/// Suspends an active, unbound person in a linked company whose email does not
+/// match any directory member (or who left via `member.left` webhook).
+///
+/// - Vendor owner-only people are outside parties and are left untouched.
+/// - The last Admin is never suspended: skipped with a once-per-state-change
+///   `directory.reconcile_skipped_last_admin` event and Waiting-on-you notice.
+/// - Otherwise: revokes person API keys, ends sessions (and logout routes),
+///   revokes approved MCP agent connections, preserves `people` and
+///   `actor_roles`, records `directory_suspensions` ("Not in the organisation"),
+///   and emits `person.directory_suspended` once per state change.
+pub(crate) async fn suspend_unbound_person_in_cx(
+    cx: &mut Cx<'_>,
+    actor: &str,
+    by: &str,
+    reason: &str,
+) -> Result<SuspendOutcome, CommandError> {
+    store::lock_roles(&mut cx.tx, cx.org).await?;
+    store::lock_people(&mut cx.tx, cx.org).await?;
+    let Some(person) = store::person_by_actor_in_org(&mut cx.tx, cx.org, actor).await? else {
+        return Ok(SuspendOutcome::NotFound);
+    };
+    let roles = store::actor_roles(&mut cx.tx, cx.org, actor).await?;
+    if is_vendor_owner_only(&roles) {
+        return Ok(SuspendOutcome::SkippedVendorOwner { id: person.id });
+    }
+    if is_last_admin(&mut cx.tx, cx.org, actor).await? {
+        let recorded =
+            record_last_admin_removal_blocked(&mut cx.tx, cx.org, &person, by, reason, cx.now)
+                .await?;
+        return Ok(SuspendOutcome::SkippedLastAdmin {
+            id: person.id,
+            recorded_event: recorded,
+        });
+    }
+
+    store::revoke_person_credentials(&mut cx.tx, cx.org, person.id, &person.actor, cx.now).await?;
+    let conn_by = format!("system:{reason}");
+    let revoked_conns =
+        store::revoke_connections_approved_by(&mut cx.tx, cx.org, &person.actor, &conn_by, cx.now)
+            .await?;
+    for conn_id in &revoked_conns {
+        store::append_event(
+            &mut cx.tx,
+            cx.org,
+            "connection.revoked",
+            Some(*conn_id),
+            by,
+            &json!({ "connection_id": conn_id, "reason": reason, "approver": person.actor }),
+            cx.now,
+        )
+        .await?;
+    }
+
+    let newly_suspended =
+        suite_db::record_directory_suspension(&mut cx.tx, cx.org, person.id, reason, cx.now)
+            .await?;
+    if newly_suspended {
+        store::append_event(
+            &mut cx.tx,
+            cx.org,
+            "person.directory_suspended",
+            Some(person.id),
+            by,
+            &json!({
+                "actor": person.actor,
+                "person_id": person.id,
+                "email": person.email,
+                "reason": reason,
+            }),
+            cx.now,
+        )
+        .await?;
+    }
+
+    Ok(SuspendOutcome::Suspended {
+        id: person.id,
+        newly_suspended,
+        revoked_connections: revoked_conns.len(),
+    })
+}
+
+/// Revokes sessions, person API keys, and approved OAuth agent connections for
+/// every active company person (excluding Vendor owner-only outside parties)
+/// in a linked company when the directory disables this application for the
+/// organisation. Preserves `people` and `actor_roles` so re-enabling the app
+/// does not lose company role configuration.
+pub(crate) async fn revoke_company_access(
+    tx: &mut store::Tx,
+    org_id: uuid::Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+    by: &str,
+    reason: &str,
+) -> anyhow::Result<usize> {
+    let people = store::people(tx, org_id).await?;
+    let mut revoked_people = 0usize;
+    let conn_by = format!("system:{reason}");
+    for p in &people {
+        let roles = store::actor_roles(tx, org_id, &p.actor).await?;
+        if is_vendor_owner_only(&roles) {
+            continue;
+        }
+        store::revoke_person_credentials(tx, org_id, p.id, &p.actor, now).await?;
+        let revoked_conns =
+            store::revoke_connections_approved_by(tx, org_id, &p.actor, &conn_by, now).await?;
+        for conn_id in revoked_conns {
+            store::append_event(
+                tx,
+                org_id,
+                "connection.revoked",
+                Some(conn_id),
+                by,
+                &json!({ "connection_id": conn_id, "reason": reason, "approver": p.actor }),
+                now,
+            )
+            .await?;
+        }
+        revoked_people += 1;
+    }
+    store::append_event(
+        tx,
+        org_id,
+        "company.suite_app_disabled",
+        Some(org_id),
+        by,
+        &json!({ "reason": reason, "affected_people": revoked_people }),
+        now,
+    )
+    .await?;
+    Ok(revoked_people)
+}
+
 pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandError> {
     let actor = input.actor.trim().to_lowercase();
     let people = store::lock_people(&mut cx.tx, cx.org).await?;
@@ -227,28 +601,14 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
         )));
     }
     protect_last_admin(cx, &actor).await?;
-    approver_strand_refusal(cx, &actor).await?;
-    let id = store::remove_person(&mut cx.tx, cx.org, &actor, cx.now, &cx.actor.name)
-        .await?
-        .ok_or(CommandError::NotFound("person"))?;
-    let revoked_conns = store::revoke_connections_approved_by(
-        &mut cx.tx,
-        cx.org,
-        &actor,
-        "system:approver_removed",
-        cx.now,
-    )
-    .await?;
-    for conn_id in revoked_conns {
-        cx.emit(
-            "connection.revoked",
-            conn_id,
-            json!({ "connection_id": conn_id, "reason": "approver_removed", "approver": actor }),
-        )
-        .await?;
-    }
-    cx.emit("person.removed", id, json!({ "actor": actor }))
-        .await?;
+    let removed_by = cx.actor.name.clone();
+    let RemoveOutcome::Removed {
+        events: emitted, ..
+    } = remove_person_in_cx(cx, &actor, &removed_by, None).await?
+    else {
+        return Err(CommandError::NotFound("person"));
+    };
+    cx.events.extend(emitted);
     Ok(
         json!({ "removed": actor, "note": "signed out everywhere; their past actions stay on the record" }),
     )
@@ -282,12 +642,25 @@ fn validate_roles(mut roles: Vec<Role>) -> Result<Vec<Role>, CommandError> {
 /// Role changes at other times stay possible, and queued notices
 /// recheck eligibility before send.
 async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), CommandError> {
+    if let Some(first) = find_stranded_approvals(cx, actor).await?.into_iter().next() {
+        return Err(CommandError::Conflict(format!(
+            "bill {} is waiting on {actor}'s approval (step {}) and nobody else can still approve that step; have them approve or reject it first — it keeps the workflow version it arrived under",
+            first.invoice_number, first.step_id
+        )));
+    }
+    Ok(())
+}
+
+async fn find_stranded_approvals(
+    cx: &mut Cx<'_>,
+    actor: &str,
+) -> Result<Vec<StrandedApproval>, CommandError> {
     use payvy_domain::bills::State;
     use payvy_domain::permissions::Permission;
     use payvy_domain::workflow::{Require, Status, StepKind, Workflow};
     let roles = store::actor_roles(&mut cx.tx, cx.org, actor).await?;
     if !Permission::Approve.allows(&roles) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Who in the company can approve, by actor.
     let mut can_approve: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -307,7 +680,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
         .collect();
     let bills = store::list_bills(&mut cx.tx, Some(State::Open), None, None, 5_000).await?;
     if bills.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let wf_ids: Vec<uuid::Uuid> = bills.iter().filter_map(|b| b.workflow_id).collect();
     let workflows: std::collections::HashMap<uuid::Uuid, Workflow> =
@@ -320,6 +693,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
     let uploaders = store::bill_uploaders(&mut cx.tx, &ids).await?;
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
     let builtin = Workflow::builtin_default();
+    let mut stranded = Vec::new();
     for bill in &bills {
         let wf = bill
             .workflow_id
@@ -352,7 +726,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
             continue;
         };
         // The same turn computation that approves bills decides who
-        // could still approve this step; refuse only when the actor can
+        // could still approve this step; flag only when the actor can
         // approve and is the last such person: an "all" step still waits
         // on them, or an "any" step has nobody else left.
         let uploaded_by: Vec<String> = uploaders
@@ -393,18 +767,27 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 .any(|o| can_approve.get(o).copied().unwrap_or(false)),
         };
         if last_eligible {
-            return Err(CommandError::Conflict(format!(
-                "bill {} is waiting on {actor}'s approval (step {step_id}) and nobody else can still approve that step; have them approve or reject it first — it keeps the workflow version it arrived under",
-                bill.invoice_number
-            )));
+            stranded.push(StrandedApproval {
+                bill_id: bill.id,
+                invoice_number: bill.invoice_number.clone(),
+                step_id: step_id.clone(),
+            });
         }
     }
-    Ok(())
+    Ok(stranded)
+}
+
+pub(crate) async fn is_last_admin(
+    tx: &mut store::Tx,
+    org_id: uuid::Uuid,
+    actor: &str,
+) -> anyhow::Result<bool> {
+    let admins = store::sign_in_admins(tx, org_id).await?;
+    Ok(admins.len() == 1 && admins[0] == actor)
 }
 
 async fn protect_last_admin(cx: &mut Cx<'_>, actor: &str) -> Result<(), CommandError> {
-    let admins = store::sign_in_admins(&mut cx.tx, cx.org).await?;
-    if admins.len() == 1 && admins[0] == actor {
+    if is_last_admin(&mut cx.tx, cx.org, actor).await? {
         return Err(CommandError::Conflict(
             "this is the last admin who can sign in; give another person the Admin role first"
                 .into(),
@@ -440,6 +823,10 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
         approver_strand_refusal(cx, &actor).await?;
     }
     store::set_actor_roles(&mut cx.tx, cx.org, &actor, &roles).await?;
+    if roles.contains(&Role::Admin) && store::sign_in_admins(&mut cx.tx, cx.org).await?.len() > 1 {
+        suite_db::clear_directory_notices_of_kind(&mut cx.tx, cx.org, "last_admin_removal_blocked")
+            .await?;
+    }
     if before.contains(&Role::Admin) && !roles.contains(&Role::Admin) {
         let revoked_conns = store::revoke_connections_approved_by(
             &mut cx.tx,

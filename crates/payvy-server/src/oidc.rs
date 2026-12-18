@@ -190,6 +190,8 @@ pub struct DiscoveryDoc {
     pub token_endpoint: String,
     pub jwks_uri: String,
     #[serde(default)]
+    pub end_session_endpoint: Option<String>,
+    #[serde(default)]
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
@@ -209,7 +211,10 @@ impl DiscoveryDoc {
     }
 }
 
-fn pinned_client(shape: &UrlShape, addr: SocketAddr) -> Result<reqwest::Client, OidcError> {
+pub(crate) fn pinned_client(
+    shape: &UrlShape,
+    addr: SocketAddr,
+) -> Result<reqwest::Client, OidcError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
@@ -266,6 +271,9 @@ pub async fn fetch_discovery(issuer: &str) -> Result<DiscoveryDoc, OidcError> {
     validate_endpoint_url(&doc.authorization_endpoint, allow_loopback)?;
     validate_endpoint_url(&doc.token_endpoint, allow_loopback)?;
     validate_endpoint_url(&doc.jwks_uri, allow_loopback)?;
+    if let Some(ref end_session) = doc.end_session_endpoint {
+        validate_endpoint_url(end_session, allow_loopback)?;
+    }
     Ok(doc)
 }
 
@@ -496,11 +504,33 @@ pub struct VerifiedClaims {
     pub email: String,
 }
 
+/// Verified ID token claims for shared OIDC sign-in (strictly requires
+/// `email_verified: true` and extracts optional `name`, `sid`, and `apps`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuiteVerifiedClaims {
+    pub sub: String,
+    pub email: String,
+    pub name: Option<String>,
+    pub sid: Option<String>,
+    pub apps: Option<Vec<String>>,
+}
+
+/// Verified claims from an OIDC Back-Channel Logout 1.0 `logout_token`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoutTokenClaims {
+    pub jti: String,
+    pub sub: Option<String>,
+    pub sid: Option<String>,
+    pub exp: i64,
+}
+
 #[derive(Deserialize)]
 struct JwtHeader {
     alg: String,
     #[serde(default)]
     kid: Option<String>,
+    #[serde(default)]
+    typ: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -750,6 +780,318 @@ pub fn verify_id_token_against_jwks(
     Ok(VerifiedClaims { sub, email })
 }
 
+const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
+/// Verifies a shared sign-in ID token against `jwks_uri` (with rate-limited
+/// unknown-`kid` refetch). Strictly requires `email_verified === true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_suite_id_token_with_cache(
+    id_token: &str,
+    jwks_uri: &str,
+    cache: &JwksCache,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    expected_nonce: &str,
+    apps_claim: &str,
+    clock: &Clock,
+) -> Result<SuiteVerifiedClaims, OidcError> {
+    let now = clock();
+    let header = parse_header(id_token)?;
+    let keys = cache.get(jwks_uri, now).await?;
+    if select_key(&keys, &header).is_some() {
+        return verify_suite_id_token_against_jwks(
+            id_token,
+            &keys,
+            expected_issuer,
+            expected_client_id,
+            expected_nonce,
+            apps_claim,
+            now.timestamp(),
+        );
+    }
+    if let Some(fresh) = cache.refetch_if_allowed(jwks_uri, now).await? {
+        return verify_suite_id_token_against_jwks(
+            id_token,
+            &fresh,
+            expected_issuer,
+            expected_client_id,
+            expected_nonce,
+            apps_claim,
+            now.timestamp(),
+        );
+    }
+    Err(OidcError::TokenInvalid)
+}
+
+/// Pure shared sign-in ID token verification against an explicit `JwkSet`.
+/// Unlike per-company SSO, `email_verified` MUST be boolean `true`.
+pub fn verify_suite_id_token_against_jwks(
+    id_token: &str,
+    jwks: &JwkSet,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    expected_nonce: &str,
+    apps_claim: &str,
+    now_unix: i64,
+) -> Result<SuiteVerifiedClaims, OidcError> {
+    let parts: Vec<&str> = id_token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(OidcError::TokenInvalid);
+    }
+    let header = parse_header(id_token)?;
+    let jwk = select_key(jwks, &header).ok_or(OidcError::TokenInvalid)?;
+    let sig = URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| OidcError::TokenInvalid)?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    verify_signature(jwk, &header.alg, signing_input.as_bytes(), &sig)?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| OidcError::TokenInvalid)?;
+    let raw: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&payload_bytes).map_err(|_| OidcError::TokenInvalid)?;
+
+    // 1. Exact issuer match.
+    if raw.get("iss").and_then(|v| v.as_str()) != Some(expected_issuer) {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 2. Audience & azp.
+    let (aud_matches, aud_multiple) = match raw.get("aud") {
+        Some(serde_json::Value::String(a)) => (a == expected_client_id, false),
+        Some(serde_json::Value::Array(list)) => (
+            list.iter().any(|a| a.as_str() == Some(expected_client_id)),
+            list.len() > 1,
+        ),
+        _ => (false, false),
+    };
+    if !aud_matches {
+        return Err(OidcError::TokenInvalid);
+    }
+    match raw.get("azp").and_then(|v| v.as_str()) {
+        Some(azp) if azp != expected_client_id => return Err(OidcError::TokenInvalid),
+        None if aud_multiple => return Err(OidcError::TokenInvalid),
+        _ => {}
+    }
+
+    // 3. Time bounds.
+    let exp = raw
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or(OidcError::TokenInvalid)?;
+    let iat = raw
+        .get("iat")
+        .and_then(|v| v.as_i64())
+        .ok_or(OidcError::TokenInvalid)?;
+    if exp <= now_unix - CLOCK_LEEWAY_SECS || iat > now_unix + CLOCK_LEEWAY_SECS {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 4. Nonce.
+    let nonce = raw
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .ok_or(OidcError::TokenInvalid)?;
+    if !secret_eq(nonce, expected_nonce) {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 5. Subject, email, and strict `email_verified === true`.
+    let sub = raw
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    if sub.is_empty() || sub.len() > 255 {
+        return Err(OidcError::TokenInvalid);
+    }
+    if raw.get("email_verified") != Some(&serde_json::Value::Bool(true)) {
+        return Err(OidcError::TokenInvalid);
+    }
+    let email = raw
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if email.is_empty() || !email.contains('@') || email.len() > 320 {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    let sid = raw
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .map(str::to_owned);
+
+    let apps = match raw.get(apps_claim) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or(OidcError::TokenInvalid)?;
+                out.push(s.to_owned());
+            }
+            Some(out)
+        }
+        Some(_) => return Err(OidcError::TokenInvalid),
+    };
+
+    Ok(SuiteVerifiedClaims {
+        sub,
+        email,
+        name,
+        sid,
+        apps,
+    })
+}
+
+/// Verifies an OIDC Back-Channel Logout 1.0 `logout_token` against `jwks_uri`.
+pub async fn verify_logout_token_with_cache(
+    logout_token: &str,
+    jwks_uri: &str,
+    cache: &JwksCache,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    clock: &Clock,
+) -> Result<LogoutTokenClaims, OidcError> {
+    let now = clock();
+    let header = parse_header(logout_token)?;
+    let keys = cache.get(jwks_uri, now).await?;
+    if select_key(&keys, &header).is_some() {
+        return verify_logout_token_against_jwks(
+            logout_token,
+            &keys,
+            expected_issuer,
+            expected_client_id,
+            now.timestamp(),
+        );
+    }
+    if let Some(fresh) = cache.refetch_if_allowed(jwks_uri, now).await? {
+        return verify_logout_token_against_jwks(
+            logout_token,
+            &fresh,
+            expected_issuer,
+            expected_client_id,
+            now.timestamp(),
+        );
+    }
+    Err(OidcError::TokenInvalid)
+}
+
+/// Pure OIDC Back-Channel Logout 1.0 `logout_token` verification.
+pub fn verify_logout_token_against_jwks(
+    logout_token: &str,
+    jwks: &JwkSet,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    now_unix: i64,
+) -> Result<LogoutTokenClaims, OidcError> {
+    let parts: Vec<&str> = logout_token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(OidcError::TokenInvalid);
+    }
+    let header = parse_header(logout_token)?;
+    if !header
+        .typ
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("logout+jwt"))
+    {
+        return Err(OidcError::TokenInvalid);
+    }
+    let jwk = select_key(jwks, &header).ok_or(OidcError::TokenInvalid)?;
+    let sig = URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| OidcError::TokenInvalid)?;
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    verify_signature(jwk, &header.alg, signing_input.as_bytes(), &sig)?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| OidcError::TokenInvalid)?;
+    let raw: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&payload_bytes).map_err(|_| OidcError::TokenInvalid)?;
+
+    // 1. Issuer.
+    if raw.get("iss").and_then(|v| v.as_str()) != Some(expected_issuer) {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 2. Audience must contain client_id.
+    let aud_matches = match raw.get("aud") {
+        Some(serde_json::Value::String(a)) => a == expected_client_id,
+        Some(serde_json::Value::Array(list)) => {
+            list.iter().any(|a| a.as_str() == Some(expected_client_id))
+        }
+        _ => false,
+    };
+    if !aud_matches {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 3. Time bounds.
+    let exp = raw
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or(OidcError::TokenInvalid)?;
+    let iat = raw
+        .get("iat")
+        .and_then(|v| v.as_i64())
+        .ok_or(OidcError::TokenInvalid)?;
+    if exp <= now_unix - CLOCK_LEEWAY_SECS || iat > now_unix + CLOCK_LEEWAY_SECS {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 4. `nonce` MUST NOT be present.
+    if raw.contains_key("nonce") {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 5. `events` MUST be an object containing the backchannel-logout URI.
+    let has_event = raw
+        .get("events")
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| obj.contains_key(BACKCHANNEL_LOGOUT_EVENT));
+    if !has_event {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    // 6. `jti` required for replay cache.
+    let jti = raw
+        .get("jti")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .ok_or(OidcError::TokenInvalid)?
+        .to_owned();
+
+    // 7. At least one of `sub` or `sid` required.
+    let sub = raw
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .map(str::to_owned);
+    let sid = raw
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .map(str::to_owned);
+    if sub.is_none() && sid.is_none() {
+        return Err(OidcError::TokenInvalid);
+    }
+
+    Ok(LogoutTokenClaims { jti, sub, sid, exp })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +1308,146 @@ mod tests {
                     "https://idp.example.com",
                     "client-1",
                     "nonce-abc",
+                    now,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn suite_id_token_requires_verified_email_strictly_and_reads_sid_and_apps() {
+        let (kp, jwk) = make_es256_key_and_jwk("k-suite");
+        let jwks = JwkSet { keys: vec![jwk] };
+        let now = 1_750_000_000i64;
+        let hdr = json!({ "alg": "ES256", "kid": "k-suite", "typ": "JWT" });
+        let ok_payload = json!({
+            "iss": "https://id.aurora.example",
+            "sub": "sub-123",
+            "aud": "payvy-suite-client",
+            "exp": now + 300,
+            "iat": now,
+            "nonce": "nonce-xyz",
+            "email": "Alice@Aurora.Example",
+            "email_verified": true,
+            "name": "Alice North",
+            "sid": "sid-999",
+            "apps": ["mail", "payvy"],
+        });
+        let verified = verify_suite_id_token_against_jwks(
+            &sign_es256(&kp, &hdr, &ok_payload),
+            &jwks,
+            "https://id.aurora.example",
+            "payvy-suite-client",
+            "nonce-xyz",
+            "apps",
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified.sub, "sub-123");
+        assert_eq!(verified.email, "alice@aurora.example");
+        assert_eq!(verified.name.as_deref(), Some("Alice North"));
+        assert_eq!(verified.sid.as_deref(), Some("sid-999"));
+        assert_eq!(
+            verified.apps,
+            Some(vec!["mail".to_owned(), "payvy".to_owned()])
+        );
+
+        // Unverified (false, absent, or string "true") must all be refused.
+        for bad in [json!(false), json!("true"), json!(null)] {
+            let mut p = ok_payload.clone();
+            p["email_verified"] = bad;
+            assert!(
+                verify_suite_id_token_against_jwks(
+                    &sign_es256(&kp, &hdr, &p),
+                    &jwks,
+                    "https://id.aurora.example",
+                    "payvy-suite-client",
+                    "nonce-xyz",
+                    "apps",
+                    now,
+                )
+                .is_err()
+            );
+        }
+        let mut missing = ok_payload.clone();
+        missing.as_object_mut().unwrap().remove("email_verified");
+        assert!(
+            verify_suite_id_token_against_jwks(
+                &sign_es256(&kp, &hdr, &missing),
+                &jwks,
+                "https://id.aurora.example",
+                "payvy-suite-client",
+                "nonce-xyz",
+                "apps",
+                now,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn backchannel_logout_token_checks_typ_events_no_nonce_and_jti() {
+        let (kp, jwk) = make_es256_key_and_jwk("k-bcl");
+        let jwks = JwkSet { keys: vec![jwk] };
+        let now = 1_750_000_000i64;
+        let hdr = json!({ "alg": "ES256", "kid": "k-bcl", "typ": "logout+jwt" });
+        let ok_payload = json!({
+            "iss": "https://id.aurora.example",
+            "aud": "payvy-suite-client",
+            "iat": now,
+            "exp": now + 120,
+            "jti": "jti-001",
+            "sub": "sub-123",
+            "events": {
+                "http://schemas.openid.net/event/backchannel-logout": {}
+            }
+        });
+        let verified = verify_logout_token_against_jwks(
+            &sign_es256(&kp, &hdr, &ok_payload),
+            &jwks,
+            "https://id.aurora.example",
+            "payvy-suite-client",
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified.jti, "jti-001");
+        assert_eq!(verified.sub.as_deref(), Some("sub-123"));
+        assert_eq!(verified.sid, None);
+
+        // Wrong typ refused.
+        let wrong_typ = json!({ "alg": "ES256", "kid": "k-bcl", "typ": "JWT" });
+        assert!(
+            verify_logout_token_against_jwks(
+                &sign_es256(&kp, &wrong_typ, &ok_payload),
+                &jwks,
+                "https://id.aurora.example",
+                "payvy-suite-client",
+                now,
+            )
+            .is_err()
+        );
+
+        // Nonce present, missing events, missing jti, missing both sub and sid -> all refused.
+        for mutate in [
+            Box::new(|p: &mut serde_json::Value| p["nonce"] = json!("nope"))
+                as Box<dyn Fn(&mut serde_json::Value)>,
+            Box::new(|p| p["events"] = json!({})),
+            Box::new(|p| {
+                p.as_object_mut().unwrap().remove("jti");
+            }),
+            Box::new(|p| {
+                p.as_object_mut().unwrap().remove("sub");
+            }),
+        ] {
+            let mut p = ok_payload.clone();
+            mutate(&mut p);
+            assert!(
+                verify_logout_token_against_jwks(
+                    &sign_es256(&kp, &hdr, &p),
+                    &jwks,
+                    "https://id.aurora.example",
+                    "payvy-suite-client",
                     now,
                 )
                 .is_err()

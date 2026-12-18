@@ -1,0 +1,420 @@
+//! Hourly organisation directory reconciliation worker.
+//!
+//! Pages through every linked company's directory member list and reconciles
+//! active company people (excluding Vendor owner-only outside parties):
+//! - Bound people (`suite_subjects`) missing from the member list are removed
+//!   via the single shared removal path (`commands::people::remove_person_in_cx`),
+//!   which protects the last Admin (recording once per state change and
+//!   surfacing in Waiting on you).
+//! - Unbound people (never signed in through shared sign-in yet) whose verified
+//!   email matches no directory member are suspended via
+//!   `commands::people::suspend_unbound_person_in_cx` (keys, sessions, and
+//!   agent connections revoked; Payvy roles kept until an Admin removes them
+//!   or they bind; shown as "Not in the organisation").
+//! - Any paging failure (page error, mismatched `organisation_id`, missing
+//!   `next_cursor` mid-list, cursor loop, truncated total) aborts the pass for
+//!   that company without removing or suspending anyone.
+//! - Suspicious empty member lists and proportional mass-removal/suspension
+//!   lists (`would_remove + would_suspend > max(2, 20% of covered people)`)
+//!   abort the pass without removing or suspending anyone, record
+//!   `directory.reconcile_guard_triggered` once per state change, and surface
+//!   a notice to Admins in Waiting on you.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use payvy_domain::directory::{exceeds_removal_threshold, is_vendor_owner_only, removal_threshold};
+use payvy_store::{self as store, suite as db};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::commands::people::{
+    RemoveOutcome, SuspendOutcome, remove_person_in_cx, revoke_company_access,
+    suspend_unbound_person_in_cx,
+};
+use crate::directory::{FetchMembersOutcome, fetch_all_members};
+use crate::{Actor, AppState, commands};
+
+const INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub companies_checked: usize,
+    pub companies_skipped_on_error: usize,
+    pub companies_skipped_on_guard: usize,
+    pub companies_app_disabled: usize,
+    pub people_removed: usize,
+    pub people_suspended: usize,
+    pub last_admins_skipped: usize,
+}
+
+pub async fn run(state: AppState) {
+    let mut interval = tokio::time::interval(INTERVAL);
+    // Do not run immediately at boot; wait one tick or let startup finish cleanly.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        match tick(&state).await {
+            Ok(report)
+                if report.people_removed > 0
+                    || report.people_suspended > 0
+                    || report.companies_app_disabled > 0
+                    || report.companies_skipped_on_guard > 0
+                    || report.last_admins_skipped > 0 =>
+            {
+                tracing::info!(
+                    checked = report.companies_checked,
+                    skipped_error = report.companies_skipped_on_error,
+                    skipped_guard = report.companies_skipped_on_guard,
+                    disabled = report.companies_app_disabled,
+                    removed = report.people_removed,
+                    suspended = report.people_suspended,
+                    last_admins_skipped = report.last_admins_skipped,
+                    "directory reconciliation completed"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("directory reconciliation pass failed: {e:#}"),
+        }
+    }
+}
+
+/// Records an active `reconcile_guard_triggered` notice (for Admins in Waiting
+/// on you) and emits `directory.reconcile_guard_triggered` ONLY on the initial
+/// state transition (not every hour while the guard stays tripped).
+async fn record_reconcile_guard(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    reason: &str,
+    details: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<bool> {
+    let state_changed = db::upsert_directory_notice(
+        tx,
+        org_id,
+        "reconcile_guard_triggered",
+        reason,
+        None,
+        details,
+        now,
+    )
+    .await?;
+    if state_changed {
+        store::append_event(
+            tx,
+            org_id,
+            "directory.reconcile_guard_triggered",
+            Some(org_id),
+            "system:directory_reconcile",
+            details,
+            now,
+        )
+        .await?;
+    }
+    Ok(state_changed)
+}
+
+/// Runs one reconciliation pass across every linked company.
+pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
+    let (Some(suite), Some(dir)) = (state.suite.as_deref(), state.directory.as_deref()) else {
+        return Ok(ReconcileReport::default());
+    };
+    let routes = state
+        .store
+        .list_suite_routes_for_issuer(&suite.issuer)
+        .await?;
+    let mut report = ReconcileReport::default();
+
+    for route in routes {
+        let members = match fetch_all_members(dir, route.directory_organisation_id).await {
+            FetchMembersOutcome::Members(m) => m,
+            FetchMembersOutcome::AppNotEnabled => {
+                let now = (state.clock)();
+                let mut tx = state.store.begin(route.org_id).await?;
+                if db::get_link(&mut tx)
+                    .await?
+                    .is_some_and(|l| l.directory_organisation_id == route.directory_organisation_id)
+                {
+                    revoke_company_access(
+                        &mut tx,
+                        route.org_id,
+                        now,
+                        "system:directory_reconcile",
+                        "directory_app_disabled",
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    state.membership_cache.invalidate_org(route.org_id);
+                    report.companies_app_disabled += 1;
+                } else {
+                    tx.rollback().await?;
+                }
+                continue;
+            }
+            FetchMembersOutcome::PagingError(reason) => {
+                tracing::warn!(
+                    org = %route.org_id,
+                    directory_org = %route.directory_organisation_id,
+                    reason = %reason,
+                    "directory reconciliation aborted company pass due to paging failure; removing no one"
+                );
+                report.companies_skipped_on_error += 1;
+                continue;
+            }
+            FetchMembersOutcome::DirectoryError(e) => {
+                // Outage, rate limit, or transient error: remove NO ONE.
+                tracing::warn!(
+                    org = %route.org_id,
+                    error = %e,
+                    "directory reconciliation skipped company due to directory error"
+                );
+                report.companies_skipped_on_error += 1;
+                continue;
+            }
+        };
+
+        let mut live_subs = HashSet::with_capacity(members.len());
+        let mut live_emails = HashSet::with_capacity(members.len());
+        for m in members {
+            let email = m.email.trim().to_ascii_lowercase();
+            if !email.is_empty() {
+                live_emails.insert(email);
+            }
+            live_subs.insert(m.sub);
+        }
+
+        let now = (state.clock)();
+        let mut tx = state.store.begin(route.org_id).await?;
+        let Some(link) = db::get_link(&mut tx).await? else {
+            tx.rollback().await?;
+            continue;
+        };
+        if link.directory_organisation_id != route.directory_organisation_id
+            || link.issuer != suite.issuer
+        {
+            tx.rollback().await?;
+            continue;
+        }
+
+        store::lock_roles(&mut tx, route.org_id).await?;
+        store::lock_people(&mut tx, route.org_id).await?;
+        let active_people = store::people(&mut tx, route.org_id).await?;
+        let bound = db::list_bound_active_people(&mut tx, route.org_id, &suite.issuer).await?;
+        let bound_by_person: HashMap<Uuid, String> =
+            bound.into_iter().map(|b| (b.person_id, b.sub)).collect();
+        let already_suspended: HashSet<Uuid> = db::list_suspended_people(&mut tx, route.org_id)
+            .await?
+            .into_iter()
+            .map(|s| s.person_id)
+            .collect();
+
+        // Filter out Vendor owner-only people (outside parties; never touched
+        // by the directory).
+        let mut directory_people = Vec::with_capacity(active_people.len());
+        for p in active_people {
+            let roles = store::actor_roles(&mut tx, route.org_id, &p.actor).await?;
+            if is_vendor_owner_only(&roles) {
+                continue;
+            }
+            directory_people.push(p);
+        }
+
+        let bound_directory_count = directory_people
+            .iter()
+            .filter(|p| bound_by_person.contains_key(&p.id))
+            .count();
+        let covered_people_count = directory_people
+            .iter()
+            .filter(|p| !already_suspended.contains(&p.id))
+            .count();
+
+        // Guard 1: treat an empty member list for a company with company people
+        // as suspicious: remove no one, record once per state change, surface
+        // to Admins.
+        if live_subs.is_empty() && (!directory_people.is_empty() || bound_directory_count > 0) {
+            tracing::warn!(
+                org = %route.org_id,
+                directory_org = %route.directory_organisation_id,
+                active_people = directory_people.len(),
+                bound_people = bound_directory_count,
+                "directory reconciliation received empty member list for company with people; skipping without removing anyone"
+            );
+            record_reconcile_guard(
+                &mut tx,
+                route.org_id,
+                "empty_member_list",
+                &json!({
+                    "reason": "empty_member_list",
+                    "directory_organisation_id": route.directory_organisation_id,
+                    "active_people": directory_people.len(),
+                    "bound_people": bound_directory_count,
+                }),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            report.companies_skipped_on_error += 1;
+            report.companies_skipped_on_guard += 1;
+            continue;
+        }
+
+        let mut still_members = Vec::new();
+        let mut bound_to_remove: Vec<(store::Person, String)> = Vec::new();
+        let mut unbound_to_suspend = Vec::new();
+
+        for p in directory_people {
+            match bound_by_person.get(&p.id) {
+                Some(sub) => {
+                    if live_subs.contains(sub) {
+                        still_members.push(p);
+                    } else {
+                        bound_to_remove.push((p, sub.clone()));
+                    }
+                }
+                None => {
+                    if live_emails.contains(&p.email.trim().to_ascii_lowercase()) {
+                        still_members.push(p);
+                    } else {
+                        unbound_to_suspend.push(p);
+                    }
+                }
+            }
+        }
+
+        // Guard 2: proportional mass-removal/suspension guard. If
+        // reconciliation would remove or newly suspend more than
+        // max(2, 20% of the people the pass covers) in one company in one pass,
+        // remove/suspend no one, record one event per state change, and
+        // surface a notice to Admins in Waiting on you.
+        let would_remove = bound_to_remove.len();
+        let would_suspend = unbound_to_suspend
+            .iter()
+            .filter(|p| !already_suspended.contains(&p.id))
+            .count();
+        let would_affect = would_remove + would_suspend;
+        if exceeds_removal_threshold(would_affect, covered_people_count) {
+            let threshold = removal_threshold(covered_people_count);
+            tracing::warn!(
+                org = %route.org_id,
+                directory_org = %route.directory_organisation_id,
+                would_remove = would_remove,
+                would_suspend = would_suspend,
+                covered_people = covered_people_count,
+                bound_people = bound_directory_count,
+                threshold = threshold,
+                "directory reconciliation exceeded proportional removal/suspension threshold; skipping without removing or suspending anyone"
+            );
+            record_reconcile_guard(
+                &mut tx,
+                route.org_id,
+                "removal_threshold_exceeded",
+                &json!({
+                    "reason": "removal_threshold_exceeded",
+                    "directory_organisation_id": route.directory_organisation_id,
+                    "would_remove": would_remove,
+                    "would_suspend": would_suspend,
+                    "would_affect": would_affect,
+                    "covered_people": covered_people_count,
+                    "bound_people": bound_directory_count,
+                    "threshold": threshold,
+                }),
+                now,
+            )
+            .await?;
+            tx.commit().await?;
+            report.companies_skipped_on_guard += 1;
+            continue;
+        }
+
+        // Clean pass: clear any prior guard notices so a future guard trip
+        // records a fresh state-change event.
+        db::clear_directory_notices_of_kind(&mut tx, route.org_id, "reconcile_guard_triggered")
+            .await?;
+
+        // Clear resolved notices/suspensions for people currently listed in
+        // the directory.
+        for p in &still_members {
+            db::clear_directory_notice(
+                &mut tx,
+                route.org_id,
+                "last_admin_removal_blocked",
+                &p.actor,
+            )
+            .await?;
+            if db::clear_directory_suspension(&mut tx, route.org_id, p.id).await? {
+                store::append_event(
+                    &mut tx,
+                    route.org_id,
+                    "person.directory_restored",
+                    Some(p.id),
+                    "system:directory_reconcile",
+                    &json!({
+                        "actor": p.actor,
+                        "person_id": p.id,
+                        "email": p.email,
+                    }),
+                    now,
+                )
+                .await?;
+            }
+        }
+
+        let sys_actor = Actor::agent(route.org_id, "system:directory_reconcile");
+        let mut cx = commands::system_cx(state, tx, route.org_id, &sys_actor, now).await?;
+        let mut removed_here = 0usize;
+        let mut suspended_here = 0usize;
+
+        for (p, sub) in bound_to_remove {
+            match remove_person_in_cx(
+                &mut cx,
+                &p.actor,
+                "system:directory_reconcile",
+                Some("directory_reconciled"),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("reconcile remove {}: {e}", p.actor))?
+            {
+                RemoveOutcome::Removed { .. } => {
+                    state.membership_cache.invalidate_person(route.org_id, &sub);
+                    removed_here += 1;
+                }
+                RemoveOutcome::SkippedLastAdmin { .. } => {
+                    report.last_admins_skipped += 1;
+                }
+                RemoveOutcome::SkippedVendorOwner { .. } | RemoveOutcome::NotFound => {}
+            }
+        }
+
+        for p in unbound_to_suspend {
+            match suspend_unbound_person_in_cx(
+                &mut cx,
+                &p.actor,
+                "system:directory_reconcile",
+                "directory_reconciled",
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("reconcile suspend {}: {e}", p.actor))?
+            {
+                SuspendOutcome::Suspended {
+                    newly_suspended, ..
+                } => {
+                    if newly_suspended {
+                        suspended_here += 1;
+                    }
+                }
+                SuspendOutcome::SkippedLastAdmin { .. } => {
+                    report.last_admins_skipped += 1;
+                }
+                SuspendOutcome::SkippedVendorOwner { .. } | SuspendOutcome::NotFound => {}
+            }
+        }
+
+        cx.tx.commit().await?;
+        report.companies_checked += 1;
+        report.people_removed += removed_here;
+        report.people_suspended += suspended_here;
+    }
+
+    Ok(report)
+}

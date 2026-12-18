@@ -247,6 +247,39 @@ export function Inbox() {
         || view === 'changes' && !changes(data) && data.payee_changes.length === 0) &&
         <EmptyState title="You’re all caught up here" description="Choose another view to continue reviewing." />}
 
+      {data && (view === 'all' || view === 'changes') && !!data.directory_notices?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Organisation directory</Heading>
+          {data.directory_notices.map((n) => (
+            <Card key={`${n.kind}:${n.subject_key}`}>
+              <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                <VStack gap={1}>
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Text weight="semibold">
+                      {n.kind === 'last_admin_removal_blocked'
+                        ? 'Last Admin left the organisation'
+                        : 'Directory check paused'}
+                    </Text>
+                    <Badge
+                      label={n.kind === 'last_admin_removal_blocked' ? 'Last Admin' : 'Safety guard'}
+                      variant="warning"
+                    />
+                  </HStack>
+                  <Text type="supporting">
+                    {n.message} First seen {date(n.first_seen_at)}.
+                  </Text>
+                </VStack>
+                <Button
+                  label={n.kind === 'last_admin_removal_blocked' ? 'Open People' : 'Shared sign-in'}
+                  variant="secondary"
+                  size="sm"
+                  href={n.kind === 'last_admin_removal_blocked' ? '/settings/people' : '/settings/shared-sign-in'}
+                />
+              </HStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
       {data && (view === 'all' || view === 'changes') && data.payee_changes.length > 0 && (
         <VStack gap={3}>
           <HStack gap={3} vAlign="center" wrap="wrap">
@@ -772,6 +805,7 @@ function changes(d: InboxData) {
     (d.portal_payment_details?.length ?? 0) +
     (d.vendor_payee_changes?.length ?? 0) +
     (d.funding_withdrawn?.length ?? 0) +
+    (d.directory_notices?.length ?? 0) +
     (d.requests?.length ?? 0) +
     (d.requests_sent_back?.length ?? 0)
   );

@@ -478,7 +478,7 @@ async fn run_command(
             return signed_out();
         }
         match crate::actor_for_vendor_key(&state, token).await {
-            crate::VendorKeyLookup::Actor(actor) => actor,
+            crate::VendorKeyLookup::Actor(actor) => *actor,
             crate::VendorKeyLookup::RateLimited => {
                 return error(
                     StatusCode::TOO_MANY_REQUESTS,
