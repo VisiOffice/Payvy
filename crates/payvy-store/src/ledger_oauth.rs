@@ -287,6 +287,17 @@ pub async fn get_oauth_tokens(
     Ok(row.as_ref().map(token_row))
 }
 
+/// Remove the sealed OAuth credentials row when a connection is disconnected
+/// or retired so a refresh token never outlives a dead connection even if
+/// post-commit remote revocation fails.
+pub async fn delete_oauth_tokens(tx: &mut Tx, connection_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM ledger_oauth_tokens WHERE connection_id = $1")
+        .bind(connection_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub struct NewOAuthLedgerConnection<'a> {
     pub id: Uuid,
     pub provider: &'a str,

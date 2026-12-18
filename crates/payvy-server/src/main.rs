@@ -615,6 +615,15 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => tracing::warn!("PAYVY_SECRETS_KEY not set; bills are paid outside Payvy"),
             }
+            if let Some(qbo) = payvy_server::qbo::Config::from_env()? {
+                anyhow::ensure!(
+                    paying,
+                    "PAYVY_QBO_CLIENT_ID requires PAYVY_SECRETS_KEY to seal QuickBooks Online OAuth credentials"
+                );
+                let env_label = qbo.environment.as_str();
+                state = state.with_ledger_oauth(qbo.oauth()?);
+                tracing::info!(environment = env_label, "QuickBooks Online OAuth enabled");
+            }
             if let Some(key) = nacha_key {
                 if let Some(sec) = secrets_key {
                     // Compared as keys, not as text: the same key in

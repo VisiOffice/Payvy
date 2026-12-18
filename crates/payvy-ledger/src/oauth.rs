@@ -124,6 +124,19 @@ pub trait LedgerOAuthProvider: Send + Sync {
     ) -> OAuthCall<'a, DiscoveredEntity>;
 
     fn revoke<'a>(&'a self, refresh_token: &'a str) -> OAuthCall<'a, ()>;
+
+    /// Construct a read/write [`crate::Ledger`] adapter authenticated with
+    /// `access_token` for `entity_id` (e.g. QBO `realmId` or Xero `tenantId`).
+    fn build_ledger(
+        &self,
+        _access_token: &str,
+        _entity_id: &str,
+    ) -> Result<Box<dyn crate::Ledger>, crate::LedgerError> {
+        Err(crate::LedgerError::new(
+            crate::Code::Unsupported,
+            "this ledger adapter is not implemented yet",
+        ))
+    }
 }
 
 // ── In-memory fake for deterministic tests (no network) ─────────────────────

@@ -586,6 +586,8 @@ pub async fn activate(cx: &mut Cx<'_>, input: Activate) -> Result<Value, Command
         (current.id, resumed, 0)
     } else {
         let cancelled = if let Some(old) = &existing {
+            queue_revoke_after_commit(cx, old).await;
+            db::delete_oauth_tokens(&mut cx.tx, old.id).await?;
             store::disable_ledger_connection(&mut cx.tx, old.id).await?;
             store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger connection replaced", cx.now)
                 .await?
@@ -1308,7 +1310,6 @@ pub async fn access_token_for_connection(
     .await
 }
 
-#[allow(dead_code)]
 pub(crate) async fn access_token_for(
     cx: &Cx<'_>,
     connection: &store::LedgerConnection,

@@ -23,6 +23,7 @@ pub mod operator;
 pub mod page_count;
 pub mod payment_worker;
 pub mod portal;
+pub mod qbo;
 pub mod scan;
 pub mod secrets;
 pub mod sigv4;
