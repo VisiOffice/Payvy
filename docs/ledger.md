@@ -82,6 +82,21 @@ Posting to QuickBooks Online records:
 - Every mutating call sends a deterministic `requestid` derived from Payvy's external key and body hash, and every create queries QBO for an existing `[payvy:...]` record first (and again after any timeout/5xx unclear answer) so crashes or retries never create duplicate bills, payments, credits, or attachments.
 - Bill/payment/credit currency must match the books' home currency, and dates on or before QBO's synced closing date are refused locally before any write call.
 
+### Xero
+
+To enable Xero on a server, set `PAYVY_SECRETS_KEY` along with:
+
+- `PAYVY_XERO_CLIENT_ID` and `PAYVY_XERO_CLIENT_SECRET` (server-only Xero app credentials; never returned by any command)
+- `PAYVY_XERO_REDIRECT_URI` (registered in the Xero Developer portal, pointing to `/settings/ledger`)
+
+Xero uses OAuth 2.0 with `S256` PKCE and multi-tenant discovery (`GET /connections` + `GET /Organisation`), so an Admin with access to multiple Xero organisations picks which organisation to connect in **Settings → Ledger**. Xero rotates refresh tokens on every refresh, committed atomically under `ledger_oauth_tokens`'s per-connection advisory lock.
+
+- `ledger.sync` reads `Organisation` (`BaseCurrency`, `PeriodLockDate`, and `EndOfYearLockDate` → synthetic locked period `xero_lock_date`), `Accounts` (bank, payment-enabled clearing/credit-card accounts, expense, and direct costs), paginated `Contacts` (`IsSupplier==true&includeArchived=true`), and `TrackingCategories` (`includeArchived=true`).
+- Posting records `ACCPAY` bills (`POST /Invoices`), `Payments` (`PUT /Payments`), native attachments (`PUT /Invoices/{id}/Attachments/{name}?IncludeOnline=false`, tracked in `ledger_files`), `ACCPAYCREDIT` vendor credits + allocations (`POST /CreditNotes` + `PUT /CreditNotes/{id}/Allocations`), and voids/deletes (unlinking allocations and deleting payments before voiding the bill).
+- Every mutating call sends a deterministic `Idempotency-Key` UUID header and performs a lookup-before-create (and unclear-answer recovery lookup). Because Xero's API restricts `Reference` to `ACCREC`/`ACCRECCREDIT` on invoices and credit notes, Payvy embeds its `[payvy:...]` marker in the first line's `Description` on `ACCPAY` bills and `ACCPAYCREDIT` credit notes (matching both that marker and the natural key `Contact + InvoiceNumber/CreditNoteNumber + Date + Total`) and in `Reference` on `Payments`. Books currency equality and lock dates are refused locally before any write.
+
+> **Do not edit or remove Payvy's `[payvy:...]` marker:** On QuickBooks Online (`PrivateNote`) and Xero (first line's `Description` on `ACCPAY` bills and `ACCPAYCREDIT` credit notes; `Reference` on `Payments`), Payvy embeds `[payvy:bill:<uuid>]` / `[payvy:payment:<uuid>]` / `[payvy:bill-credit:...]` so lookup-before-create can recover from unclear answers and crashes indefinitely. Removing that marker from a record defeats marker-based lookup (and total-mismatch conflict detection) once the provider's native idempotency window (`requestid` / `Idempotency-Key`, roughly 24 hours) has expired. Duplicate invoice / `DocNumber` collisions are surfaced directly in **Waiting on you** (`inbox.get` → `ledger_notices`) so a person can reconcile them without hunting through error logs.
+
 ## The catalog and vendor links (`ledger.sync`, `ledger.link_vendor`)
 
 Every post is checked against Payvy's copy of the books before anything is

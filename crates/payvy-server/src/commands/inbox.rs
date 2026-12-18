@@ -23,7 +23,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "rule_proposals": [], "pay_by_notices": [],
             "request_workflow_proposals": [],
             "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
-            "stale_nacha_batches": [], "bank_notices": [], "portal_payment_details": [],
+            "stale_nacha_batches": [], "bank_notices": [], "ledger_notices": [], "portal_payment_details": [],
             "vendor_payee_changes": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
@@ -174,6 +174,14 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         Vec::new()
     };
 
+    // Ledger duplicate-invoice / DocNumber collisions surfaced clearly so a
+    // person can reconcile them in the books instead of seeing a generic error.
+    let ledger_notices = if cx.can("ledger.post_bill") {
+        super::ledger::duplicate_invoice_notices(cx).await?
+    } else {
+        Vec::new()
+    };
+
     let uncharged_bills = if cx.can("bill.release") {
         store::cards::funding::overdue(&mut cx.tx, cx.org, cx.now).await?
     } else {
@@ -195,13 +203,14 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "funding_withdrawn": funding_withdrawn,
             "stale_nacha_batches": stale_nacha_batches,
             "bank_notices": bank_notices,
+            "ledger_notices": ledger_notices,
             "portal_payment_details": portal_payment_details,
             "vendor_payee_changes": vendor_payee_changes,
             "requests": requests,
             "requests_sent_back": requests_sent_back,
             "count": yours + actionable_payees + workflows.len() + rule_proposals.len() + pay_by_notices.len()
                 + request_workflow_proposals.len() + funding_withdrawn.len()
-                + stale_nacha_batches.len() + bank_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + vendor_payee_changes.len() + request_count,
+                + stale_nacha_batches.len() + bank_notices.len() + ledger_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + vendor_payee_changes.len() + request_count,
         }),
     )
 }

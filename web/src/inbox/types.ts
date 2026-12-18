@@ -122,6 +122,20 @@ export interface BankNotice {
   since: string;
 }
 
+export interface LedgerNotice {
+  kind: 'duplicate_invoice';
+  bill_id: string;
+  vendor_id: string;
+  vendor_name: string;
+  invoice_number: string;
+  amount_cents: number;
+  currency: string;
+  provider: string;
+  provider_name: string;
+  error_code: string;
+  message: string;
+}
+
 export interface Inbox {
   bills: BillItem[];
   payee_changes: PayeeChange[];
@@ -154,6 +168,8 @@ export interface Inbox {
   stale_nacha_batches?: import('../pages/NachaBatches').NachaBatchSummary[];
   /** Airwallex payments to look at in Airwallex: no clear answer for a day, or a wallet that can't fund one. */
   bank_notices?: BankNotice[];
+  /** Ledger posting collisions (e.g. duplicate invoice number / DocNumber) needing a person's review. */
+  ledger_notices?: LedgerNotice[];
   /** Bank details from the vendor portal, held for a person to decide on. */
   portal_payment_details?: PortalPaymentDetails[];
   /** Vendors whose contacts changed where they are paid, not yet marked seen. */

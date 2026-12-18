@@ -1092,3 +1092,52 @@ pub async fn put_ledger_file(
         name: row.get("name"),
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct DuplicateInvoiceNotice {
+    pub bill_id: Uuid,
+    pub vendor_id: Uuid,
+    pub vendor_name: String,
+    pub invoice_number: String,
+    pub amount_cents: i64,
+    pub currency: String,
+    pub provider: String,
+    pub error_detail: Option<String>,
+}
+
+/// Live-connection bill links whose post failed with `duplicate_invoice`, for
+/// surfacing clearly in Waiting on you rather than burying as a generic error.
+pub async fn ledger_duplicate_invoice_notices(
+    tx: &mut Tx,
+) -> anyhow::Result<Vec<DuplicateInvoiceNotice>> {
+    let rows = sqlx::query(
+        "SELECT l.payvy_id AS bill_id, b.vendor_id, v.name AS vendor_name,
+                b.invoice_number, b.amount_cents, b.currency,
+                c.provider, l.error_detail
+         FROM ledger_links l
+         JOIN ledger_connections c ON c.id = l.connection_id
+         JOIN bills b ON b.id = l.payvy_id
+         JOIN vendors v ON v.id = b.vendor_id
+         WHERE c.status IN ('active', 'needs_auth')
+           AND l.entity = 'bill'
+           AND l.status = 'error'
+           AND l.error_code = 'duplicate_invoice'
+           AND b.state NOT IN ('rejected', 'void')
+         ORDER BY b.received_at DESC, b.id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| DuplicateInvoiceNotice {
+            bill_id: r.get("bill_id"),
+            vendor_id: r.get("vendor_id"),
+            vendor_name: r.get("vendor_name"),
+            invoice_number: r.get("invoice_number"),
+            amount_cents: r.get("amount_cents"),
+            currency: r.get("currency"),
+            provider: r.get("provider"),
+            error_detail: r.get("error_detail"),
+        })
+        .collect())
+}

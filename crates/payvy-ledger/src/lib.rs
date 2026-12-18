@@ -13,8 +13,10 @@ mod fake;
 pub mod oauth;
 pub mod qbo;
 mod visibooks;
+pub mod xero;
 pub use qbo::{Qbo, QboEnvironment, QboOAuth};
 pub use visibooks::VisiBooks;
+pub use xero::{Xero, XeroOAuth};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -196,7 +198,7 @@ impl Provider {
                 supports_credit_adjustment: true,
                 supports_document_link: false,
                 supports_file_attachment: true,
-                supports_bank_reference: true,
+                supports_bank_reference: false,
                 dimension_mode: DimensionMode::TrackingCategories { max_per_line: 2 },
                 idempotency_mode: IdempotencyMode::RequestHeader,
             },

@@ -31,6 +31,7 @@ pub mod source_text;
 pub mod sso_auth;
 pub mod webhook_delivery;
 pub mod webhook_worker;
+pub mod xero;
 
 mod permissions;
 
