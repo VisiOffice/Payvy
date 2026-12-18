@@ -33,6 +33,8 @@ pub struct LedgerConnection {
     /// When `ledger.sync` last read the whole catalog. None: never.
     pub catalog_synced_at: Option<DateTime<Utc>>,
     pub oauth_client_id: Option<String>,
+    /// Server-advertised features for `open_http` connections (`GET /v1/capabilities`).
+    pub remote_capabilities: Option<Value>,
 }
 
 impl std::fmt::Debug for LedgerConnection {
@@ -58,6 +60,7 @@ impl std::fmt::Debug for LedgerConnection {
             .field("created_by", &self.created_by)
             .field("catalog_synced_at", &self.catalog_synced_at)
             .field("oauth_client_id", &self.oauth_client_id)
+            .field("remote_capabilities", &self.remote_capabilities)
             .finish()
     }
 }
@@ -105,12 +108,13 @@ fn connection(row: &sqlx::postgres::PgRow) -> LedgerConnection {
         created_by: row.get("created_by"),
         catalog_synced_at: row.get("catalog_synced_at"),
         oauth_client_id: row.get("oauth_client_id"),
+        remote_capabilities: row.get("remote_capabilities"),
     }
 }
 
 macro_rules! connection_cols {
     () => {
-"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at, oauth_client_id"
+"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at, oauth_client_id, remote_capabilities"
     };
 }
 
@@ -409,13 +413,22 @@ pub async fn set_catalog_synced(
     id: Uuid,
     at: DateTime<Utc>,
     entity_name: Option<&str>,
+    currency: Option<&str>,
+    remote_capabilities: Option<&Value>,
 ) -> anyhow::Result<()> {
     sqlx::query(
-        "UPDATE ledger_connections SET catalog_synced_at = $2, entity_name = COALESCE($3, entity_name) WHERE id = $1",
+        "UPDATE ledger_connections
+         SET catalog_synced_at = $2,
+             entity_name = COALESCE($3, entity_name),
+             currency = COALESCE($4, currency),
+             remote_capabilities = COALESCE($5, remote_capabilities)
+         WHERE id = $1",
     )
     .bind(id)
     .bind(at)
     .bind(entity_name)
+    .bind(currency)
+    .bind(remote_capabilities)
     .execute(&mut **tx)
     .await?;
     Ok(())

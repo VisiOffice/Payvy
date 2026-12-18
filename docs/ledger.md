@@ -97,6 +97,10 @@ Xero uses OAuth 2.0 with `S256` PKCE and multi-tenant discovery (`GET /connectio
 
 > **Do not edit or remove Payvy's `[payvy:...]` marker:** On QuickBooks Online (`PrivateNote`) and Xero (first line's `Description` on `ACCPAY` bills and `ACCPAYCREDIT` credit notes; `Reference` on `Payments`), Payvy embeds `[payvy:bill:<uuid>]` / `[payvy:payment:<uuid>]` / `[payvy:bill-credit:...]` so lookup-before-create can recover from unclear answers and crashes indefinitely. Removing that marker from a record defeats marker-based lookup (and total-mismatch conflict detection) once the provider's native idempotency window (`requestid` / `Idempotency-Key`, roughly 24 hours) has expired. Duplicate invoice / `DocNumber` collisions are surfaced directly in **Waiting on you** (`inbox.get` → `ledger_notices`) so a person can reconcile them without hunting through error logs.
 
+### Open HTTP Ledger (`open_http`)
+
+Any custom accounting system or self-hosted bridge (Sage, Odoo, ERPNext, NetSuite, Beancount, etc.) can connect without compiling Rust by implementing the versioned [Open Accounting HTTP Protocol (`v1`)](open-accounting-protocol.md). An Admin connects it via **Settings → Ledger** or `ledger.connect` with `provider: "open_http"`, an HTTPS origin, an entity ID, and a bearer API key (sealed with `PAYVY_SECRETS_KEY`). On `ledger.sync`, Payvy probes `GET /v1/capabilities` to record the entity name, home currency, and optional feature flags (`ap_account`, `credit_adjustments`, `attachments`, `document_link`, `bank_reference`, `void_bill`, `void_payment`, `max_segments_per_line`) on the connection, then reads cursor-paginated accounts, periods, vendors, and segments. All origin SSRF checks, HTTPS-only enforcement, no-redirect rules, timeouts, response size caps, and redacted error mappings are shared with `visibooks`.
+
 ## The catalog and vendor links (`ledger.sync`, `ledger.link_vendor`)
 
 Every post is checked against Payvy's copy of the books before anything is
@@ -105,7 +109,7 @@ the bill. `ledger.sync` (Routine; an agent may run it) reads the books into
 `ledger_records`: accounts (type, active, required segment types),
 periods (and a closed span before the books' start date), vendors
 (archived, default expense account, and their id in another system) and
-segments. Nothing is sent to the ledger. A row that leaves the books is
+segments. For every provider (VisiBooks, QuickBooks Online, Xero, and Open HTTP), `ledger.sync` also updates the connection's `entity_name` and `currency` from the remote books' reported home currency when a valid 3-letter ISO 4217 code is published. Nothing is sent to the ledger. A row that leaves the books is
 marked inactive, never deleted. Settings → Ledger runs it after connecting
 and on **Sync now**.
 

@@ -39,6 +39,7 @@ interface LedgerCapabilities {
   supports_void_bill: 'void' | 'delete' | 'unsupported';
   supports_void_payment: 'void' | 'delete' | 'unsupported';
   supports_credit_adjustment: boolean;
+  reverse_credit_before_void?: boolean;
   supports_document_link: boolean;
   supports_file_attachment: boolean;
   supports_bank_reference: boolean;
@@ -117,6 +118,7 @@ export function LedgerSettings() {
   const [banks, setBanks] = useState<BankConnection[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [apiProvider, setApiProvider] = useState<'visibooks' | 'open_http'>('visibooks');
   const [origin, setOrigin] = useState('');
   const [entity, setEntity] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -151,11 +153,18 @@ export function LedgerSettings() {
   async function connect() {
     setBusy(true);
     try {
-      const input = { origin: origin.trim(), entity: entity.trim(), api_key: apiKey, post_when: postWhen };
+      const input = {
+        provider: apiProvider,
+        origin: origin.trim(),
+        entity: entity.trim(),
+        api_key: apiKey,
+        post_when: postWhen,
+      };
       await confirmed<LedgerSettings>('ledger.connect', input as never);
       setApiKey('');
-      toast({ body: 'VisiBooks connected. Syncing its accounts and vendors…' });
-      await sync();
+      const label = apiProvider === 'open_http' ? 'Open HTTP Ledger' : 'VisiBooks';
+      toast({ body: `${label} connected. Syncing its accounts and vendors…` });
+      await sync(label);
     } catch (e) {
       toast({ body: message(e), type: 'error' });
     } finally { setBusy(false); }
@@ -292,11 +301,31 @@ export function LedgerSettings() {
       {data && !data.connected && (
         <Card>
           <VStack gap={3}>
-            <Text weight="semibold">Connect VisiBooks</Text>
-            <TextInput label="Origin" value={origin} onChange={setOrigin} placeholder="https://books.example.com" />
-            <TextInput label="Entity ID" value={entity} onChange={setEntity} />
+            <Text weight="semibold">
+              {apiProvider === 'open_http' ? 'Connect Open HTTP Ledger' : 'Connect VisiBooks'}
+            </Text>
+            <SegmentedControl label="Provider" value={apiProvider} onChange={(v) => setApiProvider(v as 'visibooks' | 'open_http')}>
+              <SegmentedControlItem value="visibooks" label="VisiBooks" />
+              <SegmentedControlItem value="open_http" label="Open HTTP Ledger" />
+            </SegmentedControl>
+            <TextInput
+              label="Origin"
+              value={origin}
+              onChange={setOrigin}
+              placeholder={apiProvider === 'open_http' ? 'https://ledger-bridge.example.com' : 'https://books.example.com'}
+            />
+            <TextInput
+              label="Entity ID"
+              value={entity}
+              onChange={setEntity}
+              placeholder={apiProvider === 'open_http' ? 'acme-us' : '12'}
+            />
             <TextInput label="API key" type="password" value={apiKey} onChange={setApiKey} />
-            <Text type="supporting">The key is sealed on the server and never shown again. Reconnecting with a new key replaces it on the same connection.</Text>
+            <Text type="supporting">
+              {apiProvider === 'open_http'
+                ? 'Connect any bridge implementing the Open Accounting HTTP Protocol v1 over HTTPS. The API key is sealed on the server and never shown again.'
+                : 'The key is sealed on the server and never shown again. Reconnecting with a new key replaces it on the same connection.'}
+            </Text>
             <SegmentedControl label="Post bills" value={postWhen} onChange={(v) => setPostWhen(v as 'approval' | 'payment')}>
               <SegmentedControlItem value="approval" label="When approved" />
               <SegmentedControlItem value="payment" label="When paid" />
@@ -384,17 +413,17 @@ export function LedgerSettings() {
                   <Badge label={`${matches.summary.unmatched} not matched`} variant="neutral" />
                 </HStack>
               )}
-              {!synced && <Text type="supporting">Sync first to see VisiBooks' vendors.</Text>}
+              {!synced && <Text type="supporting">Sync first to see {providerName}&apos;s vendors.</Text>}
               {synced && (matches?.vendors ?? []).map(v => (
                 <HStack key={v.vendor_id} gap={3} hAlign="between" vAlign="center" wrap="wrap">
                   <VStack gap={1}>
                     <Text weight="semibold">{v.name}</Text>
                     <Text type="supporting">
                       {v.linked
-                        ? `Linked to ${v.linked.name || v.linked.external_id}${v.linked.archived ? ' (archived in VisiBooks)' : ''}`
+                        ? `Linked to ${v.linked.name || v.linked.external_id}${v.linked.archived ? ` (archived in ${providerName})` : ''}`
                         : v.suggestion
                           ? `Suggested: ${v.suggestion.name} (${v.suggestion.reason === 'external_id' ? 'same vendor id' : 'same name'})`
-                          : 'No match in VisiBooks'}
+                          : `No match in ${providerName}`}
                     </Text>
                   </VStack>
                   <HStack gap={2} vAlign="end">
@@ -404,7 +433,7 @@ export function LedgerSettings() {
                     )}
                     {!v.linked && free.length > 0 && (
                       <>
-                        <Selector label="Or choose" placeholder="Choose a VisiBooks vendor" size="sm"
+                        <Selector label="Or choose" placeholder={`Choose a ${providerName} vendor`} size="sm"
                           options={free.map(f => ({ value: f.external_id, label: f.name }))}
                           value={picks[v.vendor_id] ?? ''} onChange={x => setPicks(p => ({ ...p, [v.vendor_id]: x }))} />
                         <Button label="Link chosen" variant="secondary" size="sm" clickAction={() => link(v, picks[v.vendor_id] ?? null)}

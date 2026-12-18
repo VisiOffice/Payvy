@@ -994,6 +994,7 @@ impl Ledger for Qbo {
                 vendors,
                 segments,
                 segmentation_enabled: false,
+                open_http_features: None,
             })
         })
     }

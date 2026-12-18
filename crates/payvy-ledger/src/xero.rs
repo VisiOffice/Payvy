@@ -1122,6 +1122,7 @@ impl Ledger for Xero {
                 vendors,
                 segments,
                 segmentation_enabled: false,
+                open_http_features: None,
             })
         })
     }

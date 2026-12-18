@@ -575,14 +575,11 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
             }
             let payment_ids: Vec<&str> =
                 posted_payments.iter().map(|(_, id)| id.as_str()).collect();
-            // Providers whose bill delete or payment delete requires unlinking
-            // credits first (QBO, Xero) must reverse any posted credit
-            // adjustment before voiding/deleting the bill.
+            // Providers whose capabilities declare `reverse_credit_before_void`
+            // must reverse any posted credit adjustment before voiding/deleting
+            // the bill.
             let caps = adapter.get().capabilities();
-            let posted_credit_external = if caps.supports_void_bill
-                == payvy_ledger::VoidMode::Delete
-                || caps.supports_void_payment == payvy_ledger::VoidMode::Delete
-            {
+            let posted_credit_external = if caps.reverse_credit_before_void {
                 store::ledger_link_read(&mut cx.tx, connection.id, "credit_adjustment", bill.id)
                     .await?
                     .filter(|link| link.status == "posted")
@@ -869,12 +866,22 @@ fn provider_of(connection: &store::LedgerConnection) -> Result<Provider, Command
 
 fn provider_configured(cx: &Cx<'_>, provider: Provider) -> bool {
     match provider {
-        Provider::Visibooks => true,
-        Provider::OpenHttp => false,
+        Provider::Visibooks | Provider::OpenHttp => true,
         Provider::Qbo | Provider::Xero | Provider::Netsuite => {
             cx.ledger_oauth.is_configured(provider)
         }
     }
+}
+
+fn capabilities_for(connection: &store::LedgerConnection) -> Option<payvy_ledger::Capabilities> {
+    let provider = Provider::parse(&connection.provider)?;
+    if provider == Provider::OpenHttp
+        && let Some(raw) = &connection.remote_capabilities
+        && let Ok(features) = serde_json::from_value::<payvy_ledger::OpenHttpFeatures>(raw.clone())
+    {
+        return Some(features.to_capabilities());
+    }
+    Some(provider.capabilities())
 }
 
 fn available_providers(cx: &Cx<'_>) -> Value {
@@ -909,13 +916,38 @@ async fn adapter_for<'s>(
                         "the VisiBooks connection has no origin; an admin sets it in Settings → Ledger",
                     )
                 })?;
+            let addr = resolve_origin(origin).await?;
             let bank = cx.bank()?;
             let token = bank.sealer.open(
                 cx.org,
                 &payvy_ledger::seal_purpose(provider.as_str()),
                 &connection.token_sealed,
             )?;
-            let adapter = visibooks_at(origin, &connection.account_id, &token)?;
+            let adapter = visibooks_at_pinned(origin, &connection.account_id, &token, addr)?;
+            Ok(Adapter::Built(Box::new(adapter)))
+        }
+        Provider::OpenHttp => {
+            let origin = connection
+                .origin
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CommandError::NotConfigured(
+                        "the Open HTTP Ledger connection has no origin; an admin sets it in Settings → Ledger",
+                    )
+                })?;
+            let addr = resolve_origin(origin).await?;
+            let bank = cx.bank()?;
+            let token = bank.sealer.open(
+                cx.org,
+                &payvy_ledger::seal_purpose(provider.as_str()),
+                &connection.token_sealed,
+            )?;
+            let features = connection.remote_capabilities.as_ref().and_then(|v| {
+                serde_json::from_value::<payvy_ledger::OpenHttpFeatures>(v.clone()).ok()
+            });
+            let adapter =
+                open_http_at_pinned(origin, &connection.account_id, &token, features, addr)?;
             Ok(Adapter::Built(Box::new(adapter)))
         }
         Provider::Qbo | Provider::Xero => {
@@ -935,7 +967,7 @@ async fn adapter_for<'s>(
                 "this ledger provider is not configured on this server yet",
             ))
         }
-        Provider::OpenHttp | Provider::Netsuite => {
+        Provider::Netsuite => {
             if let Ok(static_adapter) = cx.ledger() {
                 return Ok(Adapter::Static(static_adapter));
             }
@@ -1081,7 +1113,7 @@ pub(super) fn connection_view(
 ) -> Value {
     match connection {
         Some(c) => {
-            let capabilities = Provider::parse(&c.provider).map(Provider::capabilities);
+            let capabilities = capabilities_for(c);
             let is_oauth = c.auth_kind == "authorization_code";
             let health =
                 is_oauth.then(|| super::ledger_oauth::health_view(c, oauth_tokens, cx.now));
@@ -1154,32 +1186,62 @@ pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, Comman
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connect {
+    provider: Option<String>,
     origin: String,
     entity: String,
     api_key: String,
     post_when: Option<String>,
+    replacing_connection_id: Option<Uuid>,
 }
 
-/// Build the adapter for an origin: loopback over HTTP is the
-/// development allowance, everything else must be HTTPS.
-fn visibooks_at(
-    origin: &str,
-    entity: &str,
-    token: &str,
-) -> Result<payvy_ledger::VisiBooks, CommandError> {
-    // Plain-HTTP loopback is a development allowance only; a release
-    // server must never be pointed at its own internal ports.
-    let loopback = cfg!(debug_assertions)
+fn is_debug_loopback_origin(origin: &str) -> bool {
+    cfg!(debug_assertions)
         && reqwest::Url::parse(origin)
             .ok()
             .and_then(|u| u.host_str().map(str::to_owned))
-            .is_some_and(|h| h == "127.0.0.1" || h == "::1" || h.eq_ignore_ascii_case("localhost"));
-    let built = if loopback {
-        payvy_ledger::VisiBooks::new_local(origin, entity, token)
+            .is_some_and(|h| {
+                h == "127.0.0.1"
+                    || h == "::1"
+                    || h == "[::1]"
+                    || h.eq_ignore_ascii_case("localhost")
+            })
+}
+
+/// Build the VisiBooks adapter pinned to a pre-checked `SocketAddr`: loopback
+/// over HTTP is the development allowance, everything else must be HTTPS.
+fn visibooks_at_pinned(
+    origin: &str,
+    entity: &str,
+    token: &str,
+    addr: std::net::SocketAddr,
+) -> Result<payvy_ledger::VisiBooks, CommandError> {
+    let built = if is_debug_loopback_origin(origin) {
+        payvy_ledger::VisiBooks::new_local_pinned(origin, entity, token, addr)
     } else {
-        payvy_ledger::VisiBooks::new(origin, entity, token)
+        payvy_ledger::VisiBooks::new_pinned(origin, entity, token, addr)
     };
     built.map_err(|e| CommandError::Invalid(e.to_string()))
+}
+
+/// Build the Open HTTP Ledger adapter pinned to a pre-checked `SocketAddr`:
+/// loopback over HTTP is the development allowance, everything else must be HTTPS.
+fn open_http_at_pinned(
+    origin: &str,
+    entity: &str,
+    token: &str,
+    features: Option<payvy_ledger::OpenHttpFeatures>,
+    addr: std::net::SocketAddr,
+) -> Result<payvy_ledger::OpenHttp, CommandError> {
+    let built = if is_debug_loopback_origin(origin) {
+        payvy_ledger::OpenHttp::new_local_pinned(origin, entity, token, addr)
+    } else {
+        payvy_ledger::OpenHttp::new_pinned(origin, entity, token, addr)
+    };
+    let adapter = built.map_err(|e| CommandError::Invalid(e.to_string()))?;
+    Ok(match features {
+        Some(f) => adapter.with_features(f),
+        None => adapter,
+    })
 }
 
 /// One rule for every address the server may call out to.
@@ -1187,30 +1249,45 @@ fn refused_ip(ip: std::net::IpAddr) -> bool {
     payvy_domain::webhooks::refused_ip(ip)
 }
 
-/// The server calls this origin on every post, so it must not point at
-/// the private network: private, link-local and unspecified addresses
-/// are refused — for literal addresses and for whatever the hostname
-/// resolves to. Loopback stays available in development builds only,
-/// matching the adapter's own local allowance.
-async fn check_origin(origin: &str) -> Result<(), CommandError> {
+/// Check every resolved address for `host` and return the first address to pin.
+/// Fails closed if `addrs` is empty or if any resolved IP is private, link-local,
+/// unspecified, or (outside debug builds) loopback.
+fn check_resolved_addresses(
+    host: &str,
+    addrs: Vec<std::net::SocketAddr>,
+    allow_loopback: bool,
+) -> Result<std::net::SocketAddr, CommandError> {
+    if addrs.is_empty() {
+        return Err(CommandError::Invalid(format!(
+            "the origin host {host} could not be resolved"
+        )));
+    }
+    for address in &addrs {
+        let ip = address.ip();
+        if refused_ip(ip) || (payvy_domain::webhooks::loopback_ip(ip) && !allow_loopback) {
+            return Err(CommandError::Invalid(format!(
+                "the origin host {host} resolves to a private or loopback address; refusing to call it"
+            )));
+        }
+    }
+    Ok(addrs[0])
+}
+
+/// Resolve and SSRF-check a ledger origin once, returning the exact `SocketAddr`
+/// the adapter must pin with `.resolve(host, addr)` so DNS rebinding cannot
+/// redirect the call inward. Fails closed on DNS lookup errors or refused IPs.
+async fn resolve_origin(origin: &str) -> Result<std::net::SocketAddr, CommandError> {
     let url = reqwest::Url::parse(origin)
         .map_err(|_| CommandError::Invalid("the origin is not a valid URL".into()))?;
     let host = url
         .host_str()
         .ok_or_else(|| CommandError::Invalid("the origin has no host".into()))?;
-    if host.eq_ignore_ascii_case("localhost") {
-        return if cfg!(debug_assertions) {
-            Ok(())
-        } else {
-            Err(CommandError::Invalid(
-                "a loopback origin is only allowed in development builds".into(),
-            ))
-        };
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    let port = url.port_or_known_default().unwrap_or(443);
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
         if payvy_domain::webhooks::loopback_ip(ip) {
             return if cfg!(debug_assertions) {
-                Ok(())
+                Ok(std::net::SocketAddr::new(ip, port))
             } else {
                 Err(CommandError::Invalid(
                     "a loopback origin is only allowed in development builds".into(),
@@ -1222,23 +1299,21 @@ async fn check_origin(origin: &str) -> Result<(), CommandError> {
                 "the origin host {host} is a private or link-local address; refusing to call it"
             )));
         }
-        return Ok(());
+        return Ok(std::net::SocketAddr::new(ip, port));
     }
-    // A hostname is only as public as what it resolves to right now.
-    let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(addresses) = tokio::net::lookup_host((host, port)).await {
-        for address in addresses {
-            let ip = address.ip();
-            if refused_ip(ip)
-                || (payvy_domain::webhooks::loopback_ip(ip) && !cfg!(debug_assertions))
-            {
-                return Err(CommandError::Invalid(format!(
-                    "the origin host {host} resolves to a private or loopback address; refusing to call it"
-                )));
-            }
-        }
+    if bare_host.eq_ignore_ascii_case("localhost") && !cfg!(debug_assertions) {
+        return Err(CommandError::Invalid(
+            "a loopback origin is only allowed in development builds".into(),
+        ));
     }
-    Ok(())
+    // Fail closed if DNS lookup fails or returns no addresses.
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|_| {
+            CommandError::Invalid(format!("the origin host {host} could not be resolved"))
+        })?
+        .collect();
+    check_resolved_addresses(host, addrs, cfg!(debug_assertions))
 }
 
 fn valid_post_when(value: Option<&str>) -> Result<String, CommandError> {
@@ -1250,21 +1325,27 @@ fn valid_post_when(value: Option<&str>) -> Result<String, CommandError> {
     }
 }
 
-/// Connect VisiBooks for this company (Admin, person only). The API key
-/// is sealed at once and never read back; reconnecting updates the same
+/// Connect an API-key ledger (`visibooks` or `open_http`) for this company
+/// (Admin, person only). The API key is sealed at once and never read back;
+/// reconnecting the same provider, origin, and entity updates the same
 /// connection row, so its links stand.
 pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandError> {
+    let provider = match input.provider.as_deref().unwrap_or("visibooks") {
+        "visibooks" => Provider::Visibooks,
+        "open_http" => Provider::OpenHttp,
+        other => {
+            return Err(CommandError::Invalid(format!(
+                "ledger.connect supports visibooks or open_http, not {other}"
+            )));
+        }
+    };
     let origin = input.origin.trim().trim_end_matches('/').to_owned();
     // Plain HTTP only to a literal loopback host, and only in
     // development builds; a prefix match would let
     // `http://127.0.0.1.evil.example` through.
     let parsed = reqwest::Url::parse(&origin)
         .map_err(|_| CommandError::Invalid("the origin is not a valid URL".into()))?;
-    let http_loopback = cfg!(debug_assertions)
-        && parsed.scheme() == "http"
-        && parsed
-            .host_str()
-            .is_some_and(|h| h == "127.0.0.1" || h == "::1" || h.eq_ignore_ascii_case("localhost"));
+    let http_loopback = parsed.scheme() == "http" && is_debug_loopback_origin(&origin);
     if !(parsed.scheme() == "https" || http_loopback) {
         return Err(CommandError::Invalid(
             "the origin must be an https URL (http is allowed only for loopback in development)"
@@ -1278,93 +1359,126 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
         ));
     }
     let post_when = valid_post_when(input.post_when.as_deref())?;
-    check_origin(&origin).await?;
+    let addr = resolve_origin(&origin).await?;
     // The adapter's own constructor refuses bad origins, entities and
     // keys before anything is stored.
-    visibooks_at(&origin, &entity, input.api_key.trim())?;
+    match provider {
+        Provider::Visibooks => {
+            visibooks_at_pinned(&origin, &entity, input.api_key.trim(), addr)?;
+        }
+        Provider::OpenHttp => {
+            open_http_at_pinned(&origin, &entity, input.api_key.trim(), None, addr)?;
+        }
+        Provider::Qbo | Provider::Xero | Provider::Netsuite => {
+            return Err(CommandError::Invalid(format!(
+                "ledger.connect supports visibooks or open_http, not {}",
+                provider.as_str()
+            )));
+        }
+    }
     let bank = cx.bank()?;
     let sealed = bank.sealer.seal(
         cx.org,
-        &payvy_ledger::seal_purpose("visibooks"),
+        &payvy_ledger::seal_purpose(provider.as_str()),
         input.api_key.trim(),
     )?;
     let existing = store::live_ledger_connection(&mut cx.tx).await?;
-    // A different entity or origin is a different set of books: the old
-    // connection is retired and a new one starts, with no links carried
-    // over. Only a key rotation (same entity and origin) keeps them.
-    if let Some(c) = &existing
-        && Provider::parse(&c.provider) == Some(Provider::Visibooks)
-        && (c.account_id != entity || c.origin.as_deref() != Some(origin.as_str()))
+    if let Some(replacing_id) = input.replacing_connection_id
+        && existing.as_ref().map(|c| c.id) != Some(replacing_id)
     {
-        store::disable_ledger_connection(&mut cx.tx, c.id).await?;
-        store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger connection replaced", cx.now).await?;
+        return Err(CommandError::Conflict(
+            "The current ledger connection changed; review and try again".into(),
+        ));
     }
-    let existing = store::live_ledger_connection(&mut cx.tx).await?;
-    let (id, resumed_jobs) = match &existing {
-        Some(c) if Provider::parse(&c.provider) == Some(Provider::Visibooks) => {
-            store::update_ledger_connection(
-                &mut cx.tx,
-                c.id,
-                Some(&origin),
-                &entity,
-                input
-                    .post_when
-                    .as_deref()
-                    .map(|_| post_when.as_str())
-                    .unwrap_or(&c.post_when),
-                c.ap_account_id.as_deref(),
-                &c.defaults,
-                &c.bank_account_map,
-                Some(&sealed),
-            )
-            .await?;
-            let resumed = store::resume_paused_ledger_jobs(&mut cx.tx, cx.now).await?;
-            (c.id, resumed)
-        }
-        Some(c) => {
-            return Err(CommandError::Conflict(format!(
-                "a {} ledger is already connected for this company; disconnect it before connecting VisiBooks",
-                c.provider
-            )));
-        }
-        None => {
-            let row = store::insert_ledger_connection(
-                &mut cx.tx,
-                cx.org,
-                &store::NewLedgerConnection {
-                    id: Uuid::new_v4(),
-                    origin: Some(&origin),
-                    provider: Provider::Visibooks.as_str(),
-                    environment: "production",
-                    account_id: &entity,
-                    entity_name: None,
-                    subsidiary_id: Some(&entity),
-                    subsidiary_name: None,
-                    currency: "USD",
-                    status: "active",
-                    auth_kind: "client_credentials",
-                    token_sealed: &sealed,
-                    post_when: &post_when,
-                    ap_account_id: None,
-                    defaults: &json!({}),
-                    bank_account_map: &json!({}),
-                    created_at: cx.now,
-                    created_by: &cx.actor.name,
-                },
-            )
-            .await?;
-            (row.id, 0)
-        }
+    let same_books = existing.as_ref().is_some_and(|c| {
+        Provider::parse(&c.provider) == Some(provider)
+            && c.account_id == entity
+            && c.origin.as_deref() == Some(origin.as_str())
+    });
+    let (id, resumed_jobs, cancelled_jobs, replaced_connection_id) = if same_books {
+        let c = existing.as_ref().expect("same_books implies existing");
+        store::update_ledger_connection(
+            &mut cx.tx,
+            c.id,
+            Some(&origin),
+            &entity,
+            input
+                .post_when
+                .as_deref()
+                .map(|_| post_when.as_str())
+                .unwrap_or(&c.post_when),
+            c.ap_account_id.as_deref(),
+            &c.defaults,
+            &c.bank_account_map,
+            Some(&sealed),
+        )
+        .await?;
+        let resumed = store::resume_paused_ledger_jobs(&mut cx.tx, cx.now).await?;
+        (c.id, resumed, 0u64, None)
+    } else {
+        let (cancelled, replaced_id) = if let Some(c) = &existing {
+            // Switching across providers requires explicit `replacing_connection_id`
+            // (or disconnecting first). Replacing the same provider with a
+            // different origin/entity keeps backwards-compatible retirement.
+            if Provider::parse(&c.provider) != Some(provider)
+                && input.replacing_connection_id != Some(c.id)
+            {
+                return Err(CommandError::Conflict(format!(
+                    "a {} ledger is already connected for this company; pass replacing_connection_id ({}) or disconnect it before connecting {}",
+                    c.provider,
+                    c.id,
+                    provider.display_name()
+                )));
+            }
+            super::ledger_oauth::queue_revoke_after_commit(cx, c).await;
+            store::ledger_oauth::delete_oauth_tokens(&mut cx.tx, c.id).await?;
+            store::disable_ledger_connection(&mut cx.tx, c.id).await?;
+            let cancelled =
+                store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger connection replaced", cx.now)
+                    .await?;
+            (cancelled, Some(c.id))
+        } else {
+            (0u64, None)
+        };
+        let row = store::insert_ledger_connection(
+            &mut cx.tx,
+            cx.org,
+            &store::NewLedgerConnection {
+                id: Uuid::new_v4(),
+                origin: Some(&origin),
+                provider: provider.as_str(),
+                environment: "production",
+                account_id: &entity,
+                entity_name: None,
+                subsidiary_id: Some(&entity),
+                subsidiary_name: None,
+                currency: "USD",
+                status: "active",
+                auth_kind: "client_credentials",
+                token_sealed: &sealed,
+                post_when: &post_when,
+                ap_account_id: None,
+                defaults: &json!({}),
+                bank_account_map: &json!({}),
+                created_at: cx.now,
+                created_by: &cx.actor.name,
+            },
+        )
+        .await?;
+        (row.id, 0u64, cancelled, replaced_id)
     };
     cx.emit(
         "ledger.connected",
         id,
         json!({
-            "provider": Provider::Visibooks.as_str(),
+            "provider": provider.as_str(),
             "origin": origin,
             "entity": entity,
             "post_when": post_when,
+            "rotated_in_place": same_books,
+            "replaced_connection_id": replaced_connection_id,
             "resumed_jobs": resumed_jobs,
+            "cancelled_jobs": cancelled_jobs,
         }),
     )
     .await?;
@@ -2396,11 +2510,22 @@ pub async fn sync(cx: &mut Cx<'_>, _input: SyncInput) -> Result<Value, CommandEr
         adapter.get().catalog().await.map_err(ledger_error)?
     };
     let counts = write_catalog(cx, connection.id, &catalog).await?;
+    let synced_currency = catalog
+        .home_currency
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()));
+    let remote_capabilities = catalog
+        .open_http_features
+        .as_ref()
+        .and_then(|f| serde_json::to_value(f).ok());
     store::set_catalog_synced(
         &mut cx.tx,
         connection.id,
         cx.now,
         catalog.entity_name.as_deref(),
+        synced_currency,
+        remote_capabilities.as_ref(),
     )
     .await?;
     let matches = vendor_matches_for(cx, &connection).await?;
@@ -2805,4 +2930,50 @@ pub async fn link_vendor(cx: &mut Cx<'_>, input: LinkVendor) -> Result<Value, Co
     )
     .await?;
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn resolved_hostname_refuses_private_loopback_and_empty_answers() {
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let private = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443);
+        let metadata = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443);
+        let mapped = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x0101)),
+            443,
+        );
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+
+        // Empty DNS answer fails closed.
+        let err = check_resolved_addresses("books.example", vec![], true).unwrap_err();
+        assert!(err.to_string().contains("could not be resolved"), "{err}");
+
+        // Any private/metadata/mapped address in the answer set fails closed,
+        // even when a public IP is listed first.
+        for bad in [private, metadata, mapped] {
+            let err =
+                check_resolved_addresses("rebind.example", vec![public, bad], true).unwrap_err();
+            assert!(err.to_string().contains("private"), "{bad}: {err}");
+        }
+
+        // Loopback is refused when allow_loopback is false (release builds).
+        let err = check_resolved_addresses("local.example", vec![loopback], false).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err}");
+
+        // Public address succeeds and pins the exact checked SocketAddr.
+        let pinned = check_resolved_addresses("books.example", vec![public], false).unwrap();
+        assert_eq!(pinned, public);
+    }
+
+    #[tokio::test]
+    async fn resolve_origin_fails_closed_on_dns_lookup_failure() {
+        let err = resolve_origin("https://nonexistent.invalid")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("could not be resolved"), "{err}");
+    }
 }

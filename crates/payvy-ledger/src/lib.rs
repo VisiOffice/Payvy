@@ -10,10 +10,13 @@
 //! [`VisiBooks`] records over HTTPS, and unit tests supply [`FakeLedger`].
 
 mod fake;
+mod http_transport;
 pub mod oauth;
+pub mod open_http;
 pub mod qbo;
 mod visibooks;
 pub mod xero;
+pub use open_http::{OpenHttp, OpenHttpFeatures, RemoteCapabilities};
 pub use qbo::{Qbo, QboEnvironment, QboOAuth};
 pub use visibooks::VisiBooks;
 pub use xero::{Xero, XeroOAuth};
@@ -24,7 +27,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -50,7 +53,7 @@ pub enum AuthKind {
     OAuth2AuthorizationCode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoidMode {
     Void,
@@ -94,6 +97,10 @@ pub struct Capabilities {
     pub supports_void_bill: VoidMode,
     pub supports_void_payment: VoidMode,
     pub supports_credit_adjustment: bool,
+    /// Whether `ledger.void` must reverse any posted credit adjustment before
+    /// voiding/deleting the bill (true for QBO, Xero, and Open HTTP; false when
+    /// credit adjustments are unsupported or cascade with the bill void).
+    pub reverse_credit_before_void: bool,
     pub supports_document_link: bool,
     pub supports_file_attachment: bool,
     pub supports_bank_reference: bool,
@@ -145,6 +152,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: false,
+                reverse_credit_before_void: false,
                 supports_document_link: true,
                 supports_file_attachment: false,
                 supports_bank_reference: true,
@@ -162,6 +170,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: true,
                 supports_document_link: true,
                 supports_file_attachment: true,
                 supports_bank_reference: true,
@@ -177,6 +186,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Delete,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: true,
                 supports_document_link: false,
                 supports_file_attachment: true,
                 supports_bank_reference: true,
@@ -196,6 +206,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Delete,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: true,
                 supports_document_link: false,
                 supports_file_attachment: true,
                 supports_bank_reference: false,
@@ -211,6 +222,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: false,
                 supports_document_link: true,
                 supports_file_attachment: true,
                 supports_bank_reference: true,
@@ -328,16 +340,21 @@ pub fn payment_key(id: Uuid) -> String {
     format!("payvy:payment:{id}")
 }
 
-/// Minor units to a decimal string for `currency`, by its exponent.
-/// Never a binary float.
-pub fn minor_to_amount(minor: i64, currency: &str) -> String {
-    // Exponent without depending on payvy-domain: USD/EUR/etc 2, JPY 0, KWD 3.
-    let exp: u32 = match currency {
+/// ISO 4217 minor-unit exponent for a currency code (0 for JPY/KRW/etc.,
+/// 3 for KWD/BHD/etc., 2 for USD/EUR/GBP/CAD/etc.).
+pub(crate) fn currency_exponent(currency: &str) -> u32 {
+    match currency {
         "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "BIF" | "DJF" | "GNF" | "KMF" | "PYG" | "RWF"
         | "UGX" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
         "KWD" | "BHD" | "OMR" | "JOD" | "TND" | "IQD" | "LYD" => 3,
         _ => 2,
-    };
+    }
+}
+
+/// Minor units to a decimal string for `currency`, by its exponent.
+/// Never a binary float.
+pub fn minor_to_amount(minor: i64, currency: &str) -> String {
+    let exp = currency_exponent(currency);
     let value = i128::from(minor);
     let negative = value < 0;
     let value = value.unsigned_abs();
@@ -640,6 +657,9 @@ pub struct Catalog {
     pub segments: Vec<CatalogSegment>,
     /// Whether accounts' required segment types are enforced.
     pub segmentation_enabled: bool,
+    /// Optional server-advertised features for `open_http` connections
+    /// probed from `GET /v1/capabilities`.
+    pub open_http_features: Option<OpenHttpFeatures>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2175,5 +2195,47 @@ mod tests {
             assert!(!caps.display_name.is_empty());
         }
         assert_eq!(Provider::parse("unknown"), None);
+    }
+
+    #[test]
+    fn every_provider_explicitly_decides_reverse_credit_before_void() {
+        // Exhaustive match (no wildcard arm): adding a new Provider variant
+        // forces an explicit decision on whether `ledger.void` must reverse
+        // posted credit adjustments before voiding/deleting the bill.
+        for provider in Provider::ALL {
+            let caps = provider.capabilities();
+            let expected = match provider {
+                // QBO, Xero, and Open HTTP track credit adjustments separately
+                // and require explicit reversal before voiding/deleting the bill.
+                Provider::Qbo | Provider::Xero | Provider::OpenHttp => true,
+                // VisiBooks does not support credit adjustments yet
+                // (`supports_credit_adjustment == false`), so no posted
+                // adjustment can exist to reverse.
+                Provider::Visibooks => {
+                    assert!(!caps.supports_credit_adjustment);
+                    false
+                }
+                // NetSuite / FakeLedger cascades bill voids to adjustments.
+                Provider::Netsuite => false,
+            };
+            assert_eq!(
+                caps.reverse_credit_before_void, expected,
+                "{provider:?} reverse_credit_before_void mismatch"
+            );
+        }
+        // Open HTTP disables reverse_credit_before_void when the remote server
+        // advertises `credit_adjustments: false`, and enables it when `true`.
+        let off = OpenHttpFeatures {
+            credit_adjustments: false,
+            ..OpenHttpFeatures::default()
+        }
+        .to_capabilities();
+        assert!(!off.reverse_credit_before_void);
+        let on = OpenHttpFeatures {
+            credit_adjustments: true,
+            ..OpenHttpFeatures::default()
+        }
+        .to_capabilities();
+        assert!(on.reverse_credit_before_void);
     }
 }

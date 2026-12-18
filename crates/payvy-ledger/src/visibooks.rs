@@ -1,14 +1,20 @@
 //! VisiBooks recording transport. No payment rail, credential logging, or redirects.
 use crate::{
-    BillBody, Capabilities, Catalog, CatalogAccount, CatalogPeriod, CatalogSegment, CatalogVendor,
-    Code, LEDGER_CALL_TIMEOUT, Ledger, LedgerError, PaymentBody, Posted, Provider,
+    BillBody, Capabilities, Catalog, Code, Ledger, LedgerError, PaymentBody, Posted, Provider,
+    http_transport::{
+        self, CATALOG_PAGE_LIMIT, CATALOG_SYNC_TIMEOUT, MAX_CATALOG_PAGE_BYTES, MAX_CATALOG_PAGES,
+        MAX_CATALOG_ROWS_PER_LIST, MAX_WRITE_BYTES, parse_account, parse_period, parse_segment,
+        parse_vendor, text, unreadable, validate_external_key as key,
+    },
 };
-use chrono::NaiveDate;
-use reqwest::{Client, Method, Url, header};
+use reqwest::{Client, Method, Url, header::HeaderName};
 use serde_json::{Value, json};
-use std::{future::Future, pin::Pin};
+use std::{future::Future, net::SocketAddr, pin::Pin};
 
 type Call<'a, T> = Pin<Box<dyn Future<Output = Result<T, LedgerError>> + Send + 'a>>;
+
+const LABEL: &str = "VisiBooks";
+const ENTITY_HEADER: HeaderName = HeaderName::from_static("x-books-entity-id");
 
 pub struct VisiBooks {
     client: Client,
@@ -20,13 +26,34 @@ impl VisiBooks {
     /// HTTPS origin only. Credentials are installed as a sensitive header and
     /// never exposed through Debug or provider error messages.
     pub fn new(origin: &str, entity: &str, token: &str) -> Result<Self, LedgerError> {
-        Self::build(origin, entity, token, false)
+        Self::build(origin, entity, token, false, None)
+    }
+
+    /// HTTPS origin pinned to a pre-checked `SocketAddr` so DNS rebinding
+    /// cannot redirect the connection inward after SSRF validation.
+    pub fn new_pinned(
+        origin: &str,
+        entity: &str,
+        token: &str,
+        addr: SocketAddr,
+    ) -> Result<Self, LedgerError> {
+        Self::build(origin, entity, token, false, Some(addr))
     }
 
     /// A loopback origin over plain HTTP, for development and tests
     /// against a local VisiAPI. Refuses anything that isn't loopback.
     pub fn new_local(origin: &str, entity: &str, token: &str) -> Result<Self, LedgerError> {
-        Self::build(origin, entity, token, true)
+        Self::build(origin, entity, token, true, None)
+    }
+
+    /// Loopback origin pinned to a pre-checked `SocketAddr` (debug/test only).
+    pub fn new_local_pinned(
+        origin: &str,
+        entity: &str,
+        token: &str,
+        addr: SocketAddr,
+    ) -> Result<Self, LedgerError> {
+        Self::build(origin, entity, token, true, Some(addr))
     }
 
     fn build(
@@ -34,22 +61,9 @@ impl VisiBooks {
         entity: &str,
         token: &str,
         local_test: bool,
+        pinned: Option<SocketAddr>,
     ) -> Result<Self, LedgerError> {
-        let base = Url::parse(origin).map_err(|_| missing("Invalid VisiBooks origin"))?;
-        let loopback =
-            local_test && base.scheme() == "http" && base.host_str() == Some("127.0.0.1");
-        if (base.scheme() != "https" && !loopback)
-            || base.host_str().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || base.path() != "/"
-        {
-            return Err(missing(
-                "VisiBooks requires an HTTPS origin without credentials or a path",
-            ));
-        }
+        let base = http_transport::parse_origin(origin, local_test, pinned, LABEL)?;
         id(entity)?;
         if !token.starts_with("vk_") || token.trim() != token {
             return Err(LedgerError::new(
@@ -57,21 +71,14 @@ impl VisiBooks {
                 "Provide a VisiBooks API key",
             ));
         }
-        let mut headers = header::HeaderMap::new();
-        let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| LedgerError::new(Code::NeedsAuth, "Invalid VisiBooks API key"))?;
-        auth.set_sensitive(true);
-        headers.insert(header::AUTHORIZATION, auth);
-        headers.insert(
-            "x-books-entity-id",
-            header::HeaderValue::from_str(entity).map_err(|_| missing("Invalid entity"))?,
-        );
-        let client = Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(LEDGER_CALL_TIMEOUT)
-            .build()
-            .map_err(|_| missing("Could not configure VisiBooks client"))?;
+        let client = http_transport::build_bearer_client(
+            &base,
+            token,
+            ENTITY_HEADER,
+            entity,
+            pinned,
+            LABEL,
+        )?;
         Ok(Self {
             client,
             base,
@@ -80,109 +87,81 @@ impl VisiBooks {
     }
 
     async fn request(&self, method: Method, path: &str, body: Value) -> Result<Value, LedgerError> {
-        self.send(method, path, Some(body), 65_536).await
+        http_transport::send_json(
+            &self.client,
+            &self.base,
+            method,
+            path,
+            Some(&body),
+            MAX_WRITE_BYTES,
+            LABEL,
+        )
+        .await
     }
 
     /// One page of a read. Pages are larger than post answers (up to 100
-    /// rows), so the cap is 1 MiB; it is still a cap.
+    /// rows), so the cap is 128 KiB; it is still a cap.
     async fn read(&self, path: &str) -> Result<Value, LedgerError> {
-        self.send(Method::GET, path, None, 1_048_576).await
+        http_transport::send_json(
+            &self.client,
+            &self.base,
+            Method::GET,
+            path,
+            None,
+            MAX_CATALOG_PAGE_BYTES,
+            LABEL,
+        )
+        .await
     }
 
     /// Every row of a list, following `page.has_more` with `after=<last id>`.
-    /// Ids must strictly increase, so a server that repeats a page can't
-    /// loop forever; at most 500 pages are read.
+    /// Ids must strictly increase, pages cannot exceed the requested limit,
+    /// and reads are capped at 200 pages and 20,000 rows without cloning pages.
     async fn read_all(&self, path: &str) -> Result<(Vec<Value>, Value), LedgerError> {
         let mut rows = Vec::new();
         let mut first = Value::Null;
         let mut after: Option<i64> = None;
         let joiner = if path.contains('?') { '&' } else { '?' };
-        for _ in 0..500 {
+        for _ in 0..MAX_CATALOG_PAGES {
             let url = match after {
-                Some(id) => format!("{path}{joiner}limit=100&after={id}"),
-                None => format!("{path}{joiner}limit=100"),
+                Some(id) => format!("{path}{joiner}limit={CATALOG_PAGE_LIMIT}&after={id}"),
+                None => format!("{path}{joiner}limit={CATALOG_PAGE_LIMIT}"),
             };
-            let page = self.read(&url).await?;
-            let data = page
-                .get("data")
-                .and_then(Value::as_array)
-                .ok_or_else(|| unreadable("a list without data"))?;
-            for row in data {
-                let id = row
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| unreadable("a row without an id"))?;
-                if after.is_some_and(|last| id <= last) {
-                    return Err(unreadable("ids that don't increase"));
-                }
-                after = Some(id);
-                rows.push(row.clone());
-            }
-            if first.is_null() {
-                first = page.clone();
-            }
+            let mut page = self.read(&url).await?;
             let more = page
                 .pointer("/page/has_more")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !more || data.is_empty() {
+            let data = match page.get_mut("data").map(Value::take) {
+                Some(Value::Array(arr)) => arr,
+                _ => return Err(unreadable(LABEL, "a list without data")),
+            };
+            if data.len() > CATALOG_PAGE_LIMIT {
+                return Err(unreadable(LABEL, "more rows than requested in a page"));
+            }
+            if rows.len() + data.len() > MAX_CATALOG_ROWS_PER_LIST {
+                return Err(unreadable(LABEL, "more than 20,000 rows in a catalog list"));
+            }
+            let empty = data.is_empty();
+            for row in data {
+                let id = row
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| unreadable(LABEL, "a row without an id"))?;
+                if after.is_some_and(|last| id <= last) {
+                    return Err(unreadable(LABEL, "ids that don't increase"));
+                }
+                after = Some(id);
+                rows.push(row);
+            }
+            if first.is_null() {
+                first = page;
+            }
+            if !more || empty {
                 return Ok((rows, first));
             }
         }
-        Err(unreadable("more than 500 pages"))
-    }
-
-    async fn send(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        cap: usize,
-    ) -> Result<Value, LedgerError> {
-        let url = self
-            .base
-            .join(path)
-            .map_err(|_| missing("Invalid ledger path"))?;
-        let mut request = self.client.request(method, url);
-        if let Some(body) = &body {
-            request = request.json(body);
-        }
-        let mut response = request.send().await.map_err(transport_error)?;
-        let status = response.status();
-        // Never buffer arbitrary upstream pages (or reflect their content into
-        // the bill's history). Large or malformed answers leave the same key retryable.
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if bytes.len() + chunk.len() > cap {
-                return Err(LedgerError::new(
-                    Code::Timeout,
-                    "VisiBooks response was too large; retry the same request",
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if status.is_redirection() {
-            return Err(LedgerError::new(
-                Code::NeedsAuth,
-                "VisiBooks redirected the request; check its origin",
-            ));
-        }
-        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
-        if !status.is_success() {
-            return Err(response_error(
-                status.as_u16(),
-                parsed
-                    .as_ref()
-                    .and_then(|v| v.pointer("/error/code"))
-                    .and_then(Value::as_str),
-            ));
-        }
-        parsed.ok_or_else(|| {
-            LedgerError::new(
-                Code::Timeout,
-                "VisiBooks returned an unreadable response; retry the same request",
-            )
-        })
+        Err(unreadable(LABEL, "more than 200 pages"))
     }
 
     fn check_entity(&self, entity: &str) -> Result<(), LedgerError> {
@@ -398,132 +377,58 @@ impl Ledger for VisiBooks {
 
     fn catalog<'a>(&'a self) -> Call<'a, Catalog> {
         Box::pin(async move {
-            let (accounts, _) = self.read_all("/api/v1/books/accounts").await?;
-            let (periods, periods_page) = self.read_all("/api/v1/books/periods").await?;
-            let (mut vendors, _) = self
-                .read_all("/api/v1/books/contacts?contact_type=vendor")
-                .await?;
-            let (both, _) = self
-                .read_all("/api/v1/books/contacts?contact_type=both")
-                .await?;
-            vendors.extend(both);
-            let (segments, segments_page) = self.read_all("/api/v1/books/segments").await?;
-            Ok(Catalog {
-                home_currency: text(&periods_page, "currency"),
-                entity_name: text(&periods_page, "entity_name"),
-                accounts: accounts.iter().map(account).collect::<Result<_, _>>()?,
-                periods: periods.iter().map(period).collect::<Result<_, _>>()?,
-                ledger_start_date: match periods_page.get("ledger_start_date") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(date(v, "ledger_start_date")?),
-                },
-                vendors: vendors.iter().map(vendor).collect::<Result<_, _>>()?,
-                segments: segments.iter().map(segment).collect::<Result<_, _>>()?,
-                segmentation_enabled: segments_page
-                    .get("segmentation_enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+            tokio::time::timeout(CATALOG_SYNC_TIMEOUT, async move {
+                let (accounts, _) = self.read_all("/api/v1/books/accounts").await?;
+                let (periods, periods_page) = self.read_all("/api/v1/books/periods").await?;
+                let (mut vendors, _) = self
+                    .read_all("/api/v1/books/contacts?contact_type=vendor")
+                    .await?;
+                let (both, _) = self
+                    .read_all("/api/v1/books/contacts?contact_type=both")
+                    .await?;
+                vendors.extend(both);
+                let (segments, segments_page) = self.read_all("/api/v1/books/segments").await?;
+                Ok(Catalog {
+                    home_currency: text(&periods_page, "currency"),
+                    entity_name: text(&periods_page, "entity_name"),
+                    accounts: accounts
+                        .iter()
+                        .map(|row| parse_account(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    periods: periods
+                        .iter()
+                        .map(|row| parse_period(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    ledger_start_date: match periods_page.get("ledger_start_date") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(http_transport::date(v, "ledger_start_date", LABEL)?),
+                    },
+                    vendors: vendors
+                        .iter()
+                        .map(|row| parse_vendor(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    segments: segments
+                        .iter()
+                        .map(|row| parse_segment(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    segmentation_enabled: segments_page
+                        .get("segmentation_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    open_http_features: None,
+                })
             })
+            .await
+            .map_err(|_| {
+                LedgerError::new(
+                    Code::Timeout,
+                    "VisiBooks catalog sync timed out; try the sync again",
+                )
+            })?
         })
     }
 }
 
-fn unreadable(what: &str) -> LedgerError {
-    LedgerError::new(
-        Code::Timeout,
-        format!("VisiBooks returned {what}; try the sync again"),
-    )
-}
-
-/// An id or code as text: VisiBooks sends numbers, Payvy stores strings.
-fn text(row: &Value, field: &str) -> Option<String> {
-    match row.get(field)? {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn required(row: &Value, field: &str) -> Result<String, LedgerError> {
-    text(row, field).ok_or_else(|| unreadable(&format!("a row without {field}")))
-}
-
-fn flag(row: &Value, field: &str) -> bool {
-    row.get(field).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn date(value: &Value, field: &str) -> Result<NaiveDate, LedgerError> {
-    value
-        .as_str()
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-        .ok_or_else(|| unreadable(&format!("an unreadable {field}")))
-}
-
-fn account(row: &Value) -> Result<CatalogAccount, LedgerError> {
-    Ok(CatalogAccount {
-        id: required(row, "id")?,
-        number: text(row, "number"),
-        name: text(row, "name").unwrap_or_default(),
-        account_type: required(row, "account_type")?,
-        sub_type: text(row, "sub_type"),
-        active: flag(row, "active"),
-        required_segment_type_ids: row
-            .get("required_segment_type_ids")
-            .and_then(Value::as_array)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|v| match v {
-                        Value::Number(n) => Some(n.to_string()),
-                        Value::String(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    })
-}
-
-fn period(row: &Value) -> Result<CatalogPeriod, LedgerError> {
-    Ok(CatalogPeriod {
-        id: required(row, "id")?,
-        name: text(row, "name").unwrap_or_default(),
-        start: date(row.get("start_date").unwrap_or(&Value::Null), "start_date")?,
-        end: date(row.get("end_date").unwrap_or(&Value::Null), "end_date")?,
-        status: required(row, "status")?,
-    })
-}
-
-fn vendor(row: &Value) -> Result<CatalogVendor, LedgerError> {
-    Ok(CatalogVendor {
-        id: required(row, "id")?,
-        name: text(row, "name").unwrap_or_default(),
-        email: text(row, "email"),
-        archived: flag(row, "archived"),
-        ap_owner: text(row, "ap_owner"),
-        default_expense_account_id: text(row, "default_expense_account_id"),
-        currency: text(row, "currency"),
-        external_source: text(row, "external_source"),
-        // Compared exactly, as VisiBooks stores it: not trimmed.
-        external_id: row.get("external_id").and_then(|v| match v {
-            Value::String(s) if !s.is_empty() => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        }),
-    })
-}
-
-fn segment(row: &Value) -> Result<CatalogSegment, LedgerError> {
-    let kind = row.get("segment_type").unwrap_or(&Value::Null);
-    Ok(CatalogSegment {
-        id: required(row, "id")?,
-        name: text(row, "name").unwrap_or_default(),
-        code: text(row, "code"),
-        active: flag(row, "active"),
-        accepts_postings: flag(row, "accepts_postings"),
-        type_id: required(kind, "id")?,
-        type_name: text(kind, "name").unwrap_or_default(),
-    })
-}
 fn missing(message: &str) -> LedgerError {
     LedgerError::new(Code::MissingField, message)
 }
@@ -536,17 +441,6 @@ fn id(value: &str) -> Result<i64, LedgerError> {
         .ok()
         .filter(|v| *v > 0)
         .ok_or_else(|| missing("Invalid VisiBooks ID"))
-}
-fn key(value: &str) -> Result<(), LedgerError> {
-    if value.is_empty()
-        || value.len() > 200
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b))
-    {
-        return Err(missing("Invalid external key"));
-    }
-    Ok(())
 }
 fn cents(value: &str) -> Result<i64, LedgerError> {
     let (whole, fraction) = value
@@ -569,53 +463,14 @@ fn cents(value: &str) -> Result<i64, LedgerError> {
         .filter(|v| *v > 0)
         .ok_or_else(|| missing("Amount is zero or exceeds the supported range"))
 }
-fn transport_error(_error: reqwest::Error) -> LedgerError {
-    LedgerError::new(
-        Code::Timeout,
-        "VisiBooks could not confirm the request; retry with the same key",
-    )
-}
-fn response_error(status: u16, code: Option<&str>) -> LedgerError {
-    let (code, message) = match (status, code) {
-        (401 | 403, _) => (
-            Code::NeedsAuth,
-            "Check VisiBooks credentials, entity access, and write permission",
-        ),
-        (429 | 503, _) | (_, Some("BUSY")) => (
-            Code::Concurrency,
-            "VisiBooks is busy; retry the same request",
-        ),
-        (_, Some("PERIOD_CLOSED")) => (Code::PeriodClosed, "Choose an open accounting period"),
-        (_, Some("UNKNOWN_ACCOUNT")) => {
-            (Code::UnknownAccount, "Choose an active VisiBooks account")
-        }
-        (_, Some("VENDOR_UNLINKED")) => (Code::VendorUnlinked, "Link this vendor to VisiBooks"),
-        (_, Some("CURRENCY")) => (Code::Currency, "The ledger currency is not supported"),
-        (_, Some("DUPLICATE_INVOICE")) => (
-            Code::DuplicateInvoice,
-            "This vendor invoice already exists in VisiBooks",
-        ),
-        (_, Some("MISSING_FIELD" | "VALIDATION_ERROR")) => (
-            Code::MissingField,
-            "Check required VisiBooks fields and coding",
-        ),
-        (500..=599, _) => (
-            Code::Timeout,
-            "VisiBooks did not confirm the request; retry the same key",
-        ),
-        _ => (
-            Code::Conflict,
-            "VisiBooks refused this operation; reconcile the existing record",
-        ),
-    };
-    LedgerError::new(code, message)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::BillLineBody;
     use axum::{Json, Router, extract::State, http::StatusCode, routing::any};
+    use chrono::NaiveDate;
+    use reqwest::header;
     use std::sync::{Arc, Mutex};
 
     fn bill() -> BillBody {
@@ -672,7 +527,7 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (
-            VisiBooks::build(&origin, "12", "vk_test-only", true).unwrap(),
+            VisiBooks::build(&origin, "12", "vk_test-only", true, None).unwrap(),
             received,
             task,
         )
@@ -855,7 +710,8 @@ mod tests {
         let path = std::env::var("PAYVY_VISIBOOKS_TEST_FIXTURE").expect("fixture path");
         let fixture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let get = |key: &str| fixture[key].as_str().unwrap();
-        let client = VisiBooks::build(get("origin"), get("entity"), get("token"), true).unwrap();
+        let client =
+            VisiBooks::build(get("origin"), get("entity"), get("token"), true, None).unwrap();
         for method in [
             "ach",
             "check",
@@ -996,7 +852,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let _task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let books = VisiBooks::build(&origin, "12", "vk_test-only", true).unwrap();
+        let books = VisiBooks::build(&origin, "12", "vk_test-only", true, None).unwrap();
         let catalog = books.catalog().await.unwrap();
         assert_eq!(catalog.accounts.len(), 2);
         assert_eq!(catalog.accounts[0].required_segment_type_ids, vec!["2"]);
@@ -1035,7 +891,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let _task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let books = VisiBooks::build(&origin, "12", "vk_test-only", true).unwrap();
+        let books = VisiBooks::build(&origin, "12", "vk_test-only", true, None).unwrap();
         let e = books.catalog().await.unwrap_err();
         assert!(e.detail.contains("don't increase"), "{}", e.detail);
     }

@@ -4163,10 +4163,18 @@ export interface EmailGetInput {
 }
 
 export interface LedgerConnectInput {
+  /**
+   * Ledger provider (defaults to visibooks)
+   */
+  provider?: "visibooks" | "open_http";
   origin: string;
   entity: string;
   api_key: string;
   post_when?: "approval" | "payment";
+  /**
+   * Optional live ledger connection ID being replaced; required when replacing a different provider
+   */
+  replacing_connection_id?: string | null;
 }
 
 export interface LedgerSettingsInput {}
@@ -5881,7 +5889,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "email.import": { tier: "routine", personOnly: false, summary: "Read a raw email (an .eml file, base64) into the inbox: its PDF and image attachments become documents, including those of a forwarded email. The inbound webhook uses this too. Refused if the same email is already here. The result lists what was skipped and why." },
   "email.list": { tier: "read", personOnly: false, summary: "Emails received, newest first: sender, subject and what was skipped." },
   "email.get": { tier: "read", personOnly: false, summary: "One email: its details, the documents it brought in, and a 15-minute download link for the original message." },
-  "ledger.connect": { tier: "confirmed", personOnly: true, summary: "Connect VisiBooks for this company (person only): its HTTPS origin, entity id and API key. The key is sealed at once and never read back; reconnecting updates the same connection, so its links stand. Confirmed, because it carries a credential." },
+  "ledger.connect": { tier: "confirmed", personOnly: true, summary: "Connect an API-key ledger (VisiBooks or an Open HTTP Ledger implementing the Open Accounting HTTP Protocol v1) for this company (person only): its HTTPS origin, entity id, and API key. The key is sealed at once and never read back; reconnecting the same provider, origin, and entity rotates the key in place so its links stand. Pass replacing_connection_id to explicitly replace a live connection of another provider. Confirmed, because it carries a credential." },
   "ledger.settings": { tier: "read", personOnly: false, summary: "The company's ledger connection: provider, capabilities, available providers, origin, entity, entity_name, currency, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false." },
   "ledger.disconnect": { tier: "confirmed", personOnly: true, summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs and revokes OAuth credentials best-effort while keeping audit history and prior links intact." },
   "ledger.authorize": { tier: "routine", personOnly: true, summary: "Begin OAuth 2.0 authorization for an accounting ledger (QuickBooks Online or Xero). Person-only Admin; returns a consent URL while keeping any active connection untouched. Authorization expires after ten minutes." },

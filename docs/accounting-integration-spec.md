@@ -293,8 +293,11 @@ documented specification (`docs/open-accounting-protocol.md`) that VisiBooks
 implements natively and external bridges can implement in any language:
 
 - **Transport rules:** HTTPS only (loopback HTTP allowed in debug builds only),
-  SSRF validation via `payvy_domain::webhooks::refused_ip`, no redirects,
-  30-second timeout, 64 KiB cap on write responses, 1 MiB cap on catalog pages,
+  fail-closed DNS resolution + SSRF validation via
+  `payvy_domain::webhooks::refused_ip` pinned into the HTTP client
+  (`.resolve(host, addr)`) with `.no_proxy()`, no redirects, 10-second connect
+  timeout, 30-second request timeout, 2-minute overall catalog sync deadline,
+  64 KiB cap on write responses, 128 KiB cap on catalog pages,
   `Authorization: Bearer <token>`, entity header (`X-Ledger-Entity-Id`;
   `X-Books-Entity-Id` retained for `visibooks`).
 - **Endpoints:**
@@ -302,7 +305,8 @@ implements natively and external bridges can implement in any language:
     optional features (`credit_adjustments`, `attachments`, `document_link`,
     `bank_reference`, `max_segments_per_line`).
   - `GET /v1/catalog/{accounts,periods,vendors,segments}` — strictly increasing
-    cursor pagination (`limit`, `after`, `page.has_more`, capped at 500 pages).
+    cursor pagination (`limit`, `after`, `page.has_more`, capped at 200 pages /
+    20,000 rows per list with a 2-minute overall sync deadline).
   - `PUT /v1/bills/{external_key}` — idempotent create/replay; returns `409` on
     conflicting body under the same key.
   - `PUT /v1/payments/{external_key}` — idempotent payment recording.
@@ -311,7 +315,7 @@ implements natively and external bridges can implement in any language:
   - `POST /v1/{bills,payments,credit-adjustments}/{id}/void` — idempotent void.
   - Optional follow-ups: `PUT /v1/bills/{external_key}/document-link`,
     `PUT /v1/payments/{external_key}/bank-reference`,
-    `PUT /v1/bills/{id}/attachments/{name}`.
+    `PUT /v1/bills/{id}/attachments/{sha256}` (with `X-Attachment-Filename`).
 - **Error envelope:** `{ "error": { "code": "<stable_code>" } }` mapped
   directly to `payvy_ledger::Code` with fixed safe user-facing messages.
 
