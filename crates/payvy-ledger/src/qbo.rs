@@ -31,9 +31,9 @@ const PROD_API_ORIGIN: &str = "https://quickbooks.api.intuit.com";
 const SANDBOX_API_ORIGIN: &str = "https://sandbox-quickbooks.api.intuit.com";
 
 const MAX_WRITE_BYTES: usize = 65_536;
-const MAX_READ_BYTES: usize = 1_048_576;
-const DEFAULT_PAGE_SIZE: usize = 1000;
-const MAX_PAGES: usize = 100;
+const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_PAGE_SIZE: usize = 200;
+const MAX_PAGES: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QboEnvironment {
@@ -687,7 +687,7 @@ impl Qbo {
         for page in 0..MAX_PAGES {
             let start = page * self.page_size + 1;
             let sql = format!(
-                "SELECT * FROM {entity} STARTPOSITION {start} MAXRESULTS {}",
+                "SELECT * FROM {entity} WHERE Active IN (true, false) ORDERBY Id STARTPOSITION {start} MAXRESULTS {}",
                 self.page_size
             );
             let body = self.get_json(&path, &[("query", &sql)]).await?;
@@ -987,6 +987,9 @@ mod tests {
         home_currency: Option<String>,
         include_classes: bool,
         include_departments: bool,
+        seen_queries: Vec<String>,
+        vendors_override: Option<Vec<Value>>,
+        oversized_query: bool,
     }
 
     async fn spawn_fake(state: Arc<Mutex<FakeQboState>>) -> (String, tokio::task::JoinHandle<()>) {
@@ -1093,18 +1096,36 @@ mod tests {
                             return (code, Json(val));
                         }
                         let sql = params.get("query").map(String::as_str).unwrap_or("");
+                        s.seen_queries.push(sql.to_owned());
+                        if s.oversized_query {
+                            let big = "x".repeat(MAX_READ_BYTES + 4096);
+                            return (
+                                StatusCode::OK,
+                                Json(json!({ "QueryResponse": { "padding": big } })),
+                            );
+                        }
+                        let include_inactive = sql.contains("WHERE Active IN (true, false)");
                         let parse_num = |kw: &str| -> Option<usize> {
                             let rest = sql.split(kw).nth(1)?;
                             rest.split_whitespace().next()?.parse().ok()
                         };
                         let start = parse_num("STARTPOSITION").unwrap_or(1).saturating_sub(1);
-                        let max_results = parse_num("MAXRESULTS").unwrap_or(1000);
+                        let max_results = parse_num("MAXRESULTS").unwrap_or(DEFAULT_PAGE_SIZE);
                         let slice_response = |key: &str, all: Vec<Value>| -> Value {
-                            if start >= all.len() {
+                            // Mirror real QBO behavior: inactive records are omitted unless
+                            // explicitly requested via `WHERE Active IN (true, false)`.
+                            let filtered: Vec<Value> = all
+                                .into_iter()
+                                .filter(|row| {
+                                    include_inactive
+                                        || row.get("Active").and_then(Value::as_bool).unwrap_or(true)
+                                })
+                                .collect();
+                            if start >= filtered.len() {
                                 json!({ "QueryResponse": {} })
                             } else {
-                                let end = (start + max_results).min(all.len());
-                                let page = all[start..end].to_vec();
+                                let end = (start + max_results).min(filtered.len());
+                                let page = filtered[start..end].to_vec();
                                 json!({ "QueryResponse": { key: page } })
                             }
                         };
@@ -1121,8 +1142,7 @@ mod tests {
                                 ],
                             )
                         } else if sql.contains("FROM Vendor") {
-                            slice_response(
-                                "Vendor",
+                            let vendors = s.vendors_override.clone().unwrap_or_else(|| {
                                 vec![
                                     json!({
                                         "Id": "101",
@@ -1136,13 +1156,17 @@ mod tests {
                                         "DisplayName": "Retired Hauler",
                                         "Active": false
                                     }),
-                                ],
-                            )
+                                ]
+                            });
+                            slice_response("Vendor", vendors)
                         } else if sql.contains("FROM Class") {
                             if s.include_classes {
                                 slice_response(
                                     "Class",
-                                    vec![json!({ "Id": "c1", "FullyQualifiedName": "Operations:North", "Active": true })],
+                                    vec![
+                                        json!({ "Id": "c1", "FullyQualifiedName": "Operations:North", "Active": true }),
+                                        json!({ "Id": "c2", "FullyQualifiedName": "Operations:Retired", "Active": false }),
+                                    ],
                                 )
                             } else {
                                 json!({ "QueryResponse": {} })
@@ -1151,7 +1175,10 @@ mod tests {
                             if s.include_departments {
                                 slice_response(
                                     "Department",
-                                    vec![json!({ "Id": "d1", "Name": "Austin Yard", "Active": true })],
+                                    vec![
+                                        json!({ "Id": "d1", "Name": "Austin Yard", "Active": true }),
+                                        json!({ "Id": "d2", "Name": "Closed Yard", "Active": false }),
+                                    ],
                                 )
                             } else {
                                 json!({ "QueryResponse": {} })
@@ -1311,10 +1338,31 @@ mod tests {
         assert!(!cat.vendors[0].archived);
         assert!(cat.vendors[1].archived);
 
-        assert_eq!(cat.segments.len(), 2);
+        assert_eq!(cat.segments.len(), 4);
         assert_eq!(cat.segments[0].type_id, "class");
-        assert_eq!(cat.segments[1].type_id, "department");
-        assert_eq!(cat.segments[1].type_name, "Location");
+        assert!(cat.segments[0].active);
+        assert_eq!(cat.segments[1].type_id, "class");
+        assert!(!cat.segments[1].active);
+        assert_eq!(cat.segments[2].type_id, "department");
+        assert_eq!(cat.segments[2].type_name, "Location");
+        assert!(cat.segments[2].active);
+        assert_eq!(cat.segments[3].type_id, "department");
+        assert!(!cat.segments[3].active);
+
+        // Every catalog query requests both active and inactive records in stable Id order.
+        {
+            let queries = &state.lock().unwrap().seen_queries;
+            assert!(!queries.is_empty());
+            for entity in ["Account", "Vendor", "Class", "Department"] {
+                let prefix = format!(
+                    "SELECT * FROM {entity} WHERE Active IN (true, false) ORDERBY Id STARTPOSITION "
+                );
+                assert!(
+                    queries.iter().any(|q| q.starts_with(&prefix)),
+                    "expected query for {entity} with active filter and ORDERBY Id, got {queries:?}"
+                );
+            }
+        }
 
         assert_eq!(cat.periods.len(), 1);
         assert_eq!(cat.periods[0].id, "qbo_closing_date");
@@ -1348,6 +1396,103 @@ mod tests {
             json!({ "Fault": { "Error": [{ "code": "3001" }] } }),
         ));
         assert_eq!(ledger.catalog().await.unwrap_err().code, Code::Concurrency);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_handles_large_realistic_vendor_pages_and_enforces_read_cap() {
+        // 750 realistic ~1.6 KB QBO vendor payloads (~1.2 MB total JSON), which
+        // would overflow a 1 MB single page at 1000/page, cleanly paged at DEFAULT_PAGE_SIZE (200).
+        let address_blob = "1234 Industrial Quarry Road, Suite 400, Austin, TX 78701, USA";
+        let notes_blob =
+            "Heavy equipment hauling, aggregate transport, and site maintenance vendor. "
+                .repeat(15);
+        let vendors: Vec<Value> = (1..=750)
+            .map(|i| {
+                json!({
+                    "Id": i.to_string(),
+                    "DisplayName": format!("Vendor {i:04} Operations LLC"),
+                    "CompanyName": format!("Vendor {i:04} Operations LLC"),
+                    "Active": i % 10 != 0,
+                    "Balance": 0,
+                    "PrimaryEmailAddr": { "Address": format!("ap-{i}@vendor.example") },
+                    "PrimaryPhone": { "FreeFormNumber": "(512) 555-0199" },
+                    "BillAddr": {
+                        "Id": format!("addr-{i}"),
+                        "Line1": address_blob,
+                        "City": "Austin",
+                        "CountrySubDivisionCode": "TX",
+                        "PostalCode": "78701",
+                        "Country": "USA"
+                    },
+                    "TermRef": { "value": "3", "name": "Net 30" },
+                    "CurrencyRef": { "value": "USD", "name": "United States Dollar" },
+                    "Notes": notes_blob,
+                    "MetaData": {
+                        "CreateTime": "2024-01-15T10:00:00-06:00",
+                        "LastUpdatedTime": "2026-06-01T14:30:00-05:00"
+                    }
+                })
+            })
+            .collect();
+        let approx_total_bytes = serde_json::to_vec(&vendors).unwrap().len();
+        assert!(
+            approx_total_bytes > 1_048_576,
+            "fixture must exceed 1 MiB total to exercise multi-page realistic payloads (got {approx_total_bytes})"
+        );
+
+        let state = Arc::new(Mutex::new(FakeQboState {
+            home_currency: Some("USD".into()),
+            vendors_override: Some(vendors),
+            ..Default::default()
+        }));
+        let (origin, handle) = spawn_fake(state.clone()).await;
+        let oauth = QboOAuth::sandbox_at(
+            &origin,
+            "cid",
+            "csec",
+            "https://app.payvy.example/settings/ledger",
+        )
+        .unwrap();
+        let ledger = oauth.build_ledger("qbo-access-1", "934145001").unwrap();
+
+        let cat = ledger.catalog().await.unwrap();
+        assert_eq!(cat.vendors.len(), 750);
+        assert_eq!(cat.vendors.iter().filter(|v| v.archived).count(), 75);
+        assert_eq!(cat.vendors[0].id, "1");
+        assert_eq!(cat.vendors[749].id, "750");
+
+        let vendor_pages: Vec<String> = state
+            .lock()
+            .unwrap()
+            .seen_queries
+            .iter()
+            .filter(|q| q.contains("FROM Vendor"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            vendor_pages,
+            vec![
+                format!(
+                    "SELECT * FROM Vendor WHERE Active IN (true, false) ORDERBY Id STARTPOSITION 1 MAXRESULTS {DEFAULT_PAGE_SIZE}"
+                ),
+                format!(
+                    "SELECT * FROM Vendor WHERE Active IN (true, false) ORDERBY Id STARTPOSITION 201 MAXRESULTS {DEFAULT_PAGE_SIZE}"
+                ),
+                format!(
+                    "SELECT * FROM Vendor WHERE Active IN (true, false) ORDERBY Id STARTPOSITION 401 MAXRESULTS {DEFAULT_PAGE_SIZE}"
+                ),
+                format!(
+                    "SELECT * FROM Vendor WHERE Active IN (true, false) ORDERBY Id STARTPOSITION 601 MAXRESULTS {DEFAULT_PAGE_SIZE}"
+                ),
+            ]
+        );
+
+        // Single response exceeding MAX_READ_BYTES is still strictly rejected.
+        state.lock().unwrap().oversized_query = true;
+        let err = ledger.catalog().await.unwrap_err();
+        assert_eq!(err.code, Code::Timeout);
 
         handle.abort();
     }

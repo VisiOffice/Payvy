@@ -179,18 +179,26 @@ async fn start_fake_qbo(
                         );
                     }
                     let sql = params.get("query").map(String::as_str).unwrap_or("");
+                    let include_inactive = sql.contains("WHERE Active IN (true, false)");
                     let parse_num = |kw: &str| -> Option<usize> {
                         let rest = sql.split(kw).nth(1)?;
                         rest.split_whitespace().next()?.parse().ok()
                     };
                     let start = parse_num("STARTPOSITION").unwrap_or(1).saturating_sub(1);
-                    let max_results = parse_num("MAXRESULTS").unwrap_or(1000);
+                    let max_results = parse_num("MAXRESULTS").unwrap_or(200);
                     let slice = |key: &str, all: Vec<Value>| -> Value {
-                        if start >= all.len() {
+                        let filtered: Vec<Value> = all
+                            .into_iter()
+                            .filter(|row| {
+                                include_inactive
+                                    || row.get("Active").and_then(Value::as_bool).unwrap_or(true)
+                            })
+                            .collect();
+                        if start >= filtered.len() {
                             json!({ "QueryResponse": {} })
                         } else {
-                            let end = (start + max_results).min(all.len());
-                            json!({ "QueryResponse": { key: all[start..end].to_vec() } })
+                            let end = (start + max_results).min(filtered.len());
+                            json!({ "QueryResponse": { key: filtered[start..end].to_vec() } })
                         }
                     };
                     let body = if sql.contains("FROM Account") {
