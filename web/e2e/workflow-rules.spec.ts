@@ -22,8 +22,9 @@ test('a person defines a group, assigns a vendor, accepts a proposed rule after 
     amount_cents: 450_000,
   });
 
-  // 1. Person defines a vendor group in Settings > Rules.
-  await page.goto('/settings/workflows#rules');
+  // 1. Person defines a vendor group in Settings › Workflows › Vendor groups.
+  await page.goto('/settings/workflows');
+  await page.getByRole('tab', { name: 'Vendor groups' }).click();
   await page.getByLabel('Group name').fill('subcontractor');
   await page.getByLabel('Description').fill('Field trade subcontractors');
   await page.getByRole('button', { name: 'Define group', exact: true }).click();
@@ -51,7 +52,9 @@ test('a person defines a group, assigns a vendor, accepts a proposed rule after 
   });
 
   // 4. Person reviews the CEL, plain-English reading, and 90-day replay, then clicks Accept.
+  // The old #rules address opens the Rules tab.
   await page.goto('/settings/workflows#rules');
+  await expect(page.getByRole('tab', { name: 'Rules', selected: true })).toBeVisible();
   await expect(page.getByText('Proposed changes')).toBeVisible();
   await expect(page.getByText('when: "subcontractor" in vendor.groups')).toBeVisible();
   await expect(page.getByText('Subcontractor bills wait 5 days before becoming payable')).toBeVisible();

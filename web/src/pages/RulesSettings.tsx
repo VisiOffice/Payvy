@@ -1,6 +1,6 @@
-// Settings › Workflows › Bill workflows › Rules: company-wide CEL workflow rules, proposals with side-by-side
-// human + mechanical readings and 90-day replay before Accept, version history,
-// "Describe a rule" MCP instructions, and person-only vendor groups.
+// Settings › Workflows, Rules tab: company-wide CEL workflow rules, proposals with side-by-side
+// human + mechanical readings and 90-day replay before Accept, "Describe a rule" MCP
+// instructions and version history. Vendor groups tab: person-only vendor groups.
 import { useCallback, useEffect, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -221,7 +221,7 @@ const STATUS_BADGE: Record<RuleVersion['status'], { label: string; variant: 'suc
   declined: { label: 'Declined', variant: 'error' },
 };
 
-export function RulesPanel() {
+export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
   const toast = useToast();
   const [data, setData] = useState<RuleListResult | null>(null);
   const [history, setHistory] = useState<RuleVersion[] | null>(null);
@@ -238,6 +238,7 @@ export function RulesPanel() {
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupError, setGroupError] = useState<string | null>(null);
   const [expandedVersion, setExpandedVersion] = useState<string | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -259,11 +260,6 @@ export function RulesPanel() {
     void load();
   }, [load]);
 
-  // Links to /settings/workflows#rules land here once the rules have loaded.
-  const loaded = data !== null;
-  useEffect(() => {
-    if (loaded && window.location.hash === '#rules') document.getElementById('rules')?.scrollIntoView();
-  }, [loaded]);
 
   async function decide(proposalId: string, accept: boolean) {
     setBusyId(proposalId);
@@ -328,6 +324,8 @@ export function RulesPanel() {
         {error && <Banner status="error" title="Couldn't load workflow rules" description={error} />}
         {!error && (!data || !history || !groups) && <Spinner label="Loading" />}
 
+        {section === 'rules' && (
+        <>
         {data && data.proposals.length > 0 && (
           <VStack gap={3}>
             <Heading level={3}>Proposed changes</Heading>
@@ -468,9 +466,11 @@ export function RulesPanel() {
           </Card>
         </VStack>
 
-        {groups && (
+        </>
+        )}
+
+        {section === 'groups' && groups && (
           <VStack gap={3} maxWidth={760}>
-            <Heading level={3}>Vendor groups</Heading>
             <Card>
               <VStack gap={4}>
                 <Text type="supporting">
@@ -549,9 +549,18 @@ export function RulesPanel() {
           </VStack>
         )}
 
-        {history && history.length > 0 && (
+        {section === 'rules' && history && history.length > 0 && (
           <VStack gap={3}>
-            <Heading level={3}>Version history</Heading>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Heading level={3}>Version history</Heading>
+              <Button
+                label={showHistory ? 'Hide' : `Show ${history.length} ${history.length === 1 ? 'version' : 'versions'}`}
+                variant="ghost"
+                size="sm"
+                clickAction={() => setShowHistory(!showHistory)}
+              />
+            </HStack>
+            {showHistory && (
             <VStack gap={2}>
               {history.map((v) => {
                 const sb = STATUS_BADGE[v.status];
@@ -584,6 +593,7 @@ export function RulesPanel() {
                 );
               })}
             </VStack>
+            )}
           </VStack>
         )}
       </VStack>
