@@ -1153,6 +1153,250 @@ pub(super) fn connection_view(
 #[serde(deny_unknown_fields)]
 pub struct Settings {}
 
+/// Compute drift warnings when a synced account referenced by `ap_account_id`,
+/// `defaults`, or `bank_account_map` — or a linked vendor — becomes inactive or
+/// archived in the remote books. Returns an empty list until the catalog has
+/// been synced at least once.
+fn compute_drift_warnings(
+    connection: &store::LedgerConnection,
+    records: &[store::LedgerRecord],
+    vendor_links: &[store::LedgerLink],
+    vendor_names: &[(Uuid, String)],
+    banks: &[store::BankConnection],
+) -> Vec<Value> {
+    if connection.catalog_synced_at.is_none() {
+        return Vec::new();
+    }
+    let provider_label = Provider::parse(&connection.provider)
+        .map(Provider::display_name)
+        .unwrap_or(connection.provider.as_str());
+    let caps = capabilities_for(connection);
+    let mut warnings = Vec::new();
+
+    let find_account = |id: &str| {
+        records
+            .iter()
+            .find(|r| r.kind == "account" && r.external_id == id)
+    };
+    let find_segment = |id: &str| {
+        records
+            .iter()
+            .find(|r| r.kind == "segment" && r.external_id == id)
+    };
+    let find_vendor = |id: &str| {
+        records
+            .iter()
+            .find(|r| r.kind == "vendor" && r.external_id == id)
+    };
+
+    // 1. Accounts payable account.
+    if caps.as_ref().is_none_or(|cap| cap.supports_ap_account)
+        && let Some(ap_id) = connection
+            .ap_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        match find_account(ap_id) {
+            Some(rec) if rec.inactive => warnings.push(json!({
+                "kind": "ap_account",
+                "external_id": ap_id,
+                "name": rec.name,
+                "reason": "inactive",
+                "message": format!(
+                    "Accounts payable account {} ({ap_id}) is inactive in {provider_label}; choose an active account.",
+                    rec.name
+                ),
+            })),
+            None => warnings.push(json!({
+                "kind": "ap_account",
+                "external_id": ap_id,
+                "name": Value::Null,
+                "reason": "missing",
+                "message": format!(
+                    "Accounts payable account {ap_id} isn't in the synced {provider_label} catalog; choose an active account."
+                ),
+            })),
+            Some(_) => {}
+        }
+    }
+
+    // 2. Default expense account and default coding segments.
+    if let Some(obj) = connection.defaults.as_object() {
+        if let Some(exp_id) = obj
+            .get("expense_account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match find_account(exp_id) {
+                Some(rec) if rec.inactive => warnings.push(json!({
+                    "kind": "default_expense_account",
+                    "external_id": exp_id,
+                    "name": rec.name,
+                    "reason": "inactive",
+                    "message": format!(
+                        "Default expense account {} ({exp_id}) is inactive in {provider_label}; choose an active account.",
+                        rec.name
+                    ),
+                })),
+                None => warnings.push(json!({
+                    "kind": "default_expense_account",
+                    "external_id": exp_id,
+                    "name": Value::Null,
+                    "reason": "missing",
+                    "message": format!(
+                        "Default expense account {exp_id} isn't in the synced {provider_label} catalog; choose an active account."
+                    ),
+                })),
+                Some(_) => {}
+            }
+        }
+        for (field, label) in [
+            ("department_id", "department"),
+            ("class_id", "class"),
+            ("location_id", "location"),
+        ] {
+            if let Some(seg_id) = obj
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match find_segment(seg_id) {
+                    Some(seg) => {
+                        let accepts = seg
+                            .detail
+                            .get("accepts_postings")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if seg.inactive || !accepts {
+                            warnings.push(json!({
+                                "kind": "default_segment",
+                                "field": field,
+                                "external_id": seg_id,
+                                "name": seg.name,
+                                "reason": "inactive",
+                                "message": format!(
+                                    "Default {label} {} ({seg_id}) is inactive in {provider_label}; update your coding defaults.",
+                                    seg.name
+                                ),
+                            }));
+                        }
+                    }
+                    None => warnings.push(json!({
+                        "kind": "default_segment",
+                        "field": field,
+                        "external_id": seg_id,
+                        "name": Value::Null,
+                        "reason": "missing",
+                        "message": format!(
+                            "Default {label} {seg_id} isn't in the synced {provider_label} catalog; update your coding defaults."
+                        ),
+                    })),
+                }
+            }
+        }
+    }
+
+    // 3. Bank account mappings (sorted deterministically by key).
+    if let Some(map) = connection.bank_account_map.as_object() {
+        let mut entries: Vec<(&String, &str)> = map
+            .iter()
+            .filter_map(|(k, v)| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|acct| (k, acct))
+            })
+            .collect();
+        entries.sort_by_key(|(a, _)| *a);
+        for (bank_key, acct_id) in entries {
+            let bank_label = banks
+                .iter()
+                .find(|b| b.id.to_string() == *bank_key)
+                .map(|b| format!("{} ({})", b.account_name, b.provider))
+                .unwrap_or_else(|| bank_key.clone());
+            match find_account(acct_id) {
+                Some(rec) if rec.inactive => warnings.push(json!({
+                    "kind": "bank_account_map",
+                    "bank_key": bank_key,
+                    "bank_label": bank_label,
+                    "external_id": acct_id,
+                    "name": rec.name,
+                    "reason": "inactive",
+                    "message": format!(
+                        "Mapped payment account {} ({acct_id}) for {bank_label} is inactive in {provider_label}; remap it before posting payments.",
+                        rec.name
+                    ),
+                })),
+                None => warnings.push(json!({
+                    "kind": "bank_account_map",
+                    "bank_key": bank_key,
+                    "bank_label": bank_label,
+                    "external_id": acct_id,
+                    "name": Value::Null,
+                    "reason": "missing",
+                    "message": format!(
+                        "Mapped payment account {acct_id} for {bank_label} isn't in the synced {provider_label} catalog; remap it before posting payments."
+                    ),
+                })),
+                Some(_) => {}
+            }
+        }
+    }
+
+    // 4. Linked vendors whose remote ledger vendor is archived or missing.
+    let mut live_links: Vec<&store::LedgerLink> = vendor_links
+        .iter()
+        .filter(|l| l.status == "linked" || l.status == "posted")
+        .collect();
+    live_links.sort_by_key(|l| l.payvy_id);
+    for link in live_links {
+        let Some(ext_id) = link
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let vendor_name = vendor_names
+            .iter()
+            .find(|(id, _)| *id == link.payvy_id)
+            .map(|(_, name)| name.as_str())
+            .unwrap_or("Unknown vendor");
+        match find_vendor(ext_id) {
+            Some(rec) if rec.inactive => warnings.push(json!({
+                "kind": "linked_vendor",
+                "vendor_id": link.payvy_id,
+                "vendor_name": vendor_name,
+                "external_id": ext_id,
+                "name": rec.name,
+                "reason": "archived",
+                "message": format!(
+                    "Vendor {vendor_name} is linked to {} ({ext_id}), which is archived in {provider_label}.",
+                    rec.name
+                ),
+            })),
+            None => warnings.push(json!({
+                "kind": "linked_vendor",
+                "vendor_id": link.payvy_id,
+                "vendor_name": vendor_name,
+                "external_id": ext_id,
+                "name": Value::Null,
+                "reason": "missing",
+                "message": format!(
+                    "Vendor {vendor_name} is linked to {ext_id}, which isn't in the synced {provider_label} catalog."
+                ),
+            })),
+            Some(_) => {}
+        }
+    }
+
+    warnings
+}
+
 pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, CommandError> {
     let connection = store::live_ledger_connection_read(&mut cx.tx).await?;
     let oauth_tokens = match &connection {
@@ -1162,10 +1406,11 @@ pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, Comman
         _ => None,
     };
     let mut view = connection_view(cx, connection.as_ref(), oauth_tokens.as_ref());
-    // The synced accounts, so Settings can offer them by name.
+    // The synced accounts and drift warnings, so Settings can offer active
+    // accounts by name and flag any archived/inactive mappings.
     if let Some(c) = &connection {
-        let accounts: Vec<Value> = store::ledger_records(&mut cx.tx, c.id)
-            .await?
+        let records = store::ledger_records(&mut cx.tx, c.id).await?;
+        let accounts: Vec<Value> = records
             .iter()
             .filter(|r| r.kind == "account")
             .map(|r| {
@@ -1178,7 +1423,13 @@ pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, Comman
                 })
             })
             .collect();
+        let vendor_links = store::ledger_vendor_links(&mut cx.tx, c.id).await?;
+        let vendor_names = store::vendor_names(&mut cx.tx).await?;
+        let banks = store::live_connections(&mut cx.tx).await?;
+        let drift_warnings =
+            compute_drift_warnings(c, &records, &vendor_links, &vendor_names, &banks);
         view["accounts"] = json!(accounts);
+        view["drift_warnings"] = json!(drift_warnings);
     }
     Ok(view)
 }

@@ -2133,7 +2133,7 @@
       "name": "ledger.settings",
       "permission": "read",
       "person_only": false,
-      "summary": "The company's ledger connection: provider, capabilities, available providers, origin, entity, entity_name, currency, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false.",
+      "summary": "The company's ledger connection: provider, capabilities, available providers, origin, entity, entity_name, currency, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced, the synced accounts, and drift_warnings for any mapped accounts or linked vendors that became inactive/archived in the remote books. Never the credential. Disconnected companies read connected: false.",
       "tier": "read"
     },
     {

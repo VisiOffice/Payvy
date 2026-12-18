@@ -63,6 +63,19 @@ interface LedgerHealth {
   failures: number;
 }
 
+interface DriftWarning {
+  kind: 'ap_account' | 'default_expense_account' | 'default_segment' | 'bank_account_map' | 'linked_vendor';
+  external_id: string;
+  name?: string | null;
+  reason: 'inactive' | 'archived' | 'missing';
+  message: string;
+  bank_key?: string;
+  bank_label?: string;
+  vendor_id?: string;
+  vendor_name?: string;
+  field?: string;
+}
+
 interface LedgerSettings {
   connected: boolean;
   connection_id?: string;
@@ -81,6 +94,7 @@ interface LedgerSettings {
   health?: LedgerHealth | null;
   catalog_synced_at?: string | null;
   accounts?: Account[];
+  drift_warnings?: DriftWarning[];
 }
 
 interface BankConnection {
@@ -286,6 +300,17 @@ export function LedgerSettings() {
       {data?.connected && data.status === 'needs_auth' && (
         <Banner status="warning" title={`${providerName} needs authentication`}
           description="Queued posts are paused until an Admin reconnects with fresh credentials. Existing vendor and bill links are preserved." />
+      )}
+      {data?.connected && (data.drift_warnings?.length ?? 0) > 0 && (
+        <Banner
+          status="warning"
+          title={
+            data.drift_warnings!.length === 1
+              ? `1 ${providerName} mapping needs attention`
+              : `${data.drift_warnings!.length} ${providerName} mappings need attention`
+          }
+          description={data.drift_warnings!.map(w => w.message).join(' ')}
+        />
       )}
       {!data && !error && <Spinner label="Loading ledger settings" />}
       {data && (
