@@ -345,6 +345,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
 
   // "Describe a rule" helper (generates an MCP prompt; never writes directly).
   const [draftWords, setDraftWords] = useState('');
+  const [describing, setDescribing] = useState<boolean | null>(null);
 
   // Vendor group form
   const [groupName, setGroupName] = useState('');
@@ -434,6 +435,8 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
 
   const liveGroups = (groups ?? []).filter((g) => !g.retired_at);
   const retiredGroups = (groups ?? []).filter((g) => !!g.retired_at);
+  // Open by default only when there are no active rules and no proposals; otherwise behind the button.
+  const describeOpen = describing ?? (!!data && data.rules.length === 0 && data.proposals.length === 0);
 
   return (
       <VStack gap={6}>
@@ -442,6 +445,66 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
 
         {section === 'rules' && (
         <>
+        <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+          <Text type="supporting">
+            Rules add requirements to every new bill. An agent proposes them over MCP; an Admin accepts here.
+          </Text>
+          <Button
+            label={describeOpen ? 'Close' : 'Describe a rule'}
+            variant={describeOpen ? 'secondary' : 'primary'}
+            size="sm"
+            clickAction={() => setDescribing(!describeOpen)}
+          />
+        </HStack>
+        {describeOpen && (
+        <VStack gap={3} maxWidth={760}>
+          <Card>
+            <VStack gap={3}>
+              <Text type="supporting">
+                Describe the rule in plain words, then ask your agent over MCP to draft the CEL and call{' '}
+                <code>rule.propose</code>. Payvy validates the CEL against its typed fact schema, runs a 90-day replay,
+                and waits here for a person Admin to accept.
+              </Text>
+              <TextArea
+                label="What should this rule do?"
+                value={draftWords}
+                onChange={setDraftWords}
+                placeholder="e.g. Hold bills over $5,000 for a person, or wait until 2 days before the job starts for subcontractor vendors"
+              />
+              {mcpPrompt && (
+                <VStack gap={2}>
+                  <Text weight="semibold">Ask your agent over MCP</Text>
+                  <pre style={{ margin: 0, padding: '10px 12px', borderRadius: 6, background: 'var(--ax-color-bg-subtle, rgba(128,128,128,0.08))', whiteSpace: 'pre-wrap', fontSize: 12 }}>
+                    <code>{mcpPrompt}</code>
+                  </pre>
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Button
+                      label="Copy prompt"
+                      variant="secondary"
+                      size="sm"
+                      clickAction={async () => {
+                        await navigator.clipboard?.writeText(mcpPrompt);
+                        toast({ body: 'Prompt copied for your MCP agent' });
+                      }}
+                    />
+                    <Text type="supporting">
+                      MCP endpoint: <code>{mcpUrl}</code> ·{' '}
+                      <Link href="/settings/agents">Manage agent connections</Link>
+                    </Text>
+                  </HStack>
+                </VStack>
+              )}
+              {!mcpPrompt && (
+                <Text type="supporting">
+                  Connect an agent at <code>{mcpUrl}</code> (<Link href="/settings/agents">Settings › Agents</Link>).
+                  Nothing in the web app writes rules outside <code>rule.propose</code> and <code>rule.accept</code>.
+                </Text>
+              )}
+            </VStack>
+          </Card>
+        </VStack>
+        )}
+
         {data && data.proposals.length > 0 && (
           <VStack gap={3}>
             <Heading level={3}>Proposed changes</Heading>
@@ -522,61 +585,13 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
             {data.rules.length === 0 ? (
               <EmptyState
                 title="No active workflow rules"
-                description="Describe a rule below and ask your connected agent over MCP to propose it. Once accepted, new bills pin and follow that version."
+                description="Use Describe a rule above and ask your connected agent over MCP to propose it. Once accepted, new bills pin and follow that version."
               />
             ) : (
               <RuleCards rules={data.rules} readings={data.readings} />
             )}
           </VStack>
         )}
-
-        <VStack gap={3} maxWidth={760}>
-          <Heading level={3}>Describe a rule</Heading>
-          <Card>
-            <VStack gap={3}>
-              <Text type="supporting">
-                Describe the rule in plain words, then ask your agent over MCP to draft the CEL and call{' '}
-                <code>rule.propose</code>. Payvy validates the CEL against its typed fact schema, runs a 90-day replay,
-                and waits here for a person Admin to accept.
-              </Text>
-              <TextArea
-                label="What should this rule do?"
-                value={draftWords}
-                onChange={setDraftWords}
-                placeholder="e.g. Hold bills over $5,000 for a person, or wait until 2 days before the job starts for subcontractor vendors"
-              />
-              {mcpPrompt && (
-                <VStack gap={2}>
-                  <Text weight="semibold">Ask your agent over MCP</Text>
-                  <pre style={{ margin: 0, padding: '10px 12px', borderRadius: 6, background: 'var(--ax-color-bg-subtle, rgba(128,128,128,0.08))', whiteSpace: 'pre-wrap', fontSize: 12 }}>
-                    <code>{mcpPrompt}</code>
-                  </pre>
-                  <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Button
-                      label="Copy prompt"
-                      variant="secondary"
-                      size="sm"
-                      clickAction={async () => {
-                        await navigator.clipboard?.writeText(mcpPrompt);
-                        toast({ body: 'Prompt copied for your MCP agent' });
-                      }}
-                    />
-                    <Text type="supporting">
-                      MCP endpoint: <code>{mcpUrl}</code> ·{' '}
-                      <Link href="/settings/agents">Manage agent connections</Link>
-                    </Text>
-                  </HStack>
-                </VStack>
-              )}
-              {!mcpPrompt && (
-                <Text type="supporting">
-                  Connect an agent at <code>{mcpUrl}</code> (<Link href="/settings/agents">Settings › Agents</Link>).
-                  Nothing in the web app writes rules outside <code>rule.propose</code> and <code>rule.accept</code>.
-                </Text>
-              )}
-            </VStack>
-          </Card>
-        </VStack>
 
         </>
         )}
