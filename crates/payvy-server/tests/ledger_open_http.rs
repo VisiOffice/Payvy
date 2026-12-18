@@ -508,19 +508,19 @@ async fn open_http_connect_sync_post_credit_attach_and_void_end_to_end() {
     )
     .await;
 
+    let pdf = format!("%PDF-1.4\n% open-http invoice {}\n%%EOF\n", Uuid::new_v4());
     let doc = commit(
         &state,
-        &person("ada"),
+        &person("sam"),
         "document.upload",
         json!({
             "filename": "northstar-100.pdf",
-            "content_type": "application/pdf",
-            "bytes_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"%PDF-1.7 open-http")
+            "content_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pdf.as_bytes()),
         }),
     )
     .await
     .unwrap();
-    let doc_id = Uuid::parse_str(doc["result"]["document"]["id"].as_str().unwrap()).unwrap();
+    let doc_id = Uuid::parse_str(doc["result"]["id"].as_str().unwrap()).unwrap();
 
     // USD bill is refused locally against CAD books with zero HTTP post call.
     let usd_bill = Uuid::parse_str(
