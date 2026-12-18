@@ -86,7 +86,7 @@ async fn connect_seals_the_key_and_configure_changes_how_it_posts() {
         &state,
         &agent("claude-ap"),
         "ledger.connect",
-        json!({ "origin": "https://books.example.test", "entity": "42", "api_key": "vk_live_secret" }),
+        json!({ "origin": "https://93.184.216.34", "entity": "42", "api_key": "vk_live_secret" }),
     )
     .await
     .unwrap_err();
@@ -96,7 +96,7 @@ async fn connect_seals_the_key_and_configure_changes_how_it_posts() {
         &state,
         &person("ada"),
         "ledger.connect",
-        json!({ "origin": "https://books.example.test", "entity": "42", "api_key": "vk_live_secret", "post_when": "payment" }),
+        json!({ "origin": "https://93.184.216.34", "entity": "42", "api_key": "vk_live_secret", "post_when": "payment" }),
     )
     .await
     .unwrap();
@@ -107,7 +107,7 @@ async fn connect_seals_the_key_and_configure_changes_how_it_posts() {
     );
     assert_eq!(connected["result"]["connected"], true);
     assert_eq!(connected["result"]["post_when"], "payment");
-    assert_eq!(connected["result"]["origin"], "https://books.example.test");
+    assert_eq!(connected["result"]["origin"], "https://93.184.216.34");
 
     // The stored token is sealed, and reconnecting keeps one connection.
     let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
@@ -123,7 +123,7 @@ async fn connect_seals_the_key_and_configure_changes_how_it_posts() {
         &state,
         &person("ada"),
         "ledger.connect",
-        json!({ "origin": "https://books.example.test", "entity": "42", "api_key": "vk_live_secret2" }),
+        json!({ "origin": "https://93.184.216.34", "entity": "42", "api_key": "vk_live_secret2" }),
     )
     .await
     .unwrap();
@@ -143,7 +143,7 @@ async fn connect_seals_the_key_and_configure_changes_how_it_posts() {
         &state,
         &person("ada"),
         "ledger.connect",
-        json!({ "origin": "https://books.example.test", "entity": "43", "api_key": "vk_live_secret2" }),
+        json!({ "origin": "https://93.184.216.34", "entity": "43", "api_key": "vk_live_secret2" }),
     )
     .await
     .unwrap();

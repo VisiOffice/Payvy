@@ -299,21 +299,25 @@ async fn serve(fake: FakeOpenHttp) -> (String, tokio::task::JoinHandle<()>) {
             ),
         )
         .route(
-            "/v1/bills/{id}/attachments/{name}",
+            "/v1/bills/{id}/attachments/{sha256}",
             put(
                 |State(f): State<FakeOpenHttp>,
                  headers: HeaderMap,
-                 Path((id, name)): Path<(String, String)>,
+                 Path((id, sha256)): Path<(String, String)>,
                  bytes: Bytes| async move {
                     f.check_auth(&headers);
+                    let filename = headers["x-attachment-filename"]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
                     f.attachments
                         .lock()
                         .unwrap()
-                        .push((id.clone(), name.clone(), bytes.len()));
+                        .push((id.clone(), filename, bytes.len()));
                     f.calls
                         .lock()
                         .unwrap()
-                        .push(("PUT".into(), format!("/v1/bills/{id}/attachments/{name}")));
+                        .push(("PUT".into(), format!("/v1/bills/{id}/attachments/{sha256}")));
                     (
                         StatusCode::CREATED,
                         Json(json!({ "data": { "id": "att_1" } })),
@@ -390,6 +394,25 @@ async fn open_http_connect_sync_post_credit_attach_and_void_end_to_end() {
         .unwrap_err();
         assert!(err.to_string().contains("private"), "{bad}: {err}");
     }
+
+    // Unresolvable hostname fails closed (DNS lookup error never passes SSRF check).
+    let err = confirm(
+        &state,
+        &person("ada"),
+        "ledger.connect",
+        json!({
+            "provider": "open_http",
+            "origin": "https://nonexistent.invalid",
+            "entity": "acme-ca",
+            "api_key": "oh_super_secret"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("could not be resolved"),
+        "lookup failure must fail closed: {err}"
+    );
 
     // Connect Open HTTP Ledger and verify the secret never leaks.
     let connected = confirm(
@@ -700,7 +723,7 @@ async fn replacing_connection_id_and_minimal_remote_capabilities_are_enforced() 
         &person("ada"),
         "ledger.connect",
         json!({
-            "origin": "https://books.example.test",
+            "origin": "https://93.184.216.34",
             "entity": "12",
             "api_key": "vk_initial"
         }),

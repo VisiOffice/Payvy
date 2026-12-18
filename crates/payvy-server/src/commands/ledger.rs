@@ -919,14 +919,14 @@ async fn adapter_for<'s>(
                         "the VisiBooks connection has no origin; an admin sets it in Settings → Ledger",
                     )
                 })?;
-            check_origin(origin).await?;
+            let addr = resolve_origin(origin).await?;
             let bank = cx.bank()?;
             let token = bank.sealer.open(
                 cx.org,
                 &payvy_ledger::seal_purpose(provider.as_str()),
                 &connection.token_sealed,
             )?;
-            let adapter = visibooks_at(origin, &connection.account_id, &token)?;
+            let adapter = visibooks_at_pinned(origin, &connection.account_id, &token, addr)?;
             Ok(Adapter::Built(Box::new(adapter)))
         }
         Provider::OpenHttp => {
@@ -939,7 +939,7 @@ async fn adapter_for<'s>(
                         "the Open HTTP Ledger connection has no origin; an admin sets it in Settings → Ledger",
                     )
                 })?;
-            check_origin(origin).await?;
+            let addr = resolve_origin(origin).await?;
             let bank = cx.bank()?;
             let token = bank.sealer.open(
                 cx.org,
@@ -949,7 +949,8 @@ async fn adapter_for<'s>(
             let features = connection.remote_capabilities.as_ref().and_then(|v| {
                 serde_json::from_value::<payvy_ledger::OpenHttpFeatures>(v.clone()).ok()
             });
-            let adapter = open_http_at(origin, &connection.account_id, &token, features)?;
+            let adapter =
+                open_http_at_pinned(origin, &connection.account_id, &token, features, addr)?;
             Ok(Adapter::Built(Box::new(adapter)))
         }
         Provider::Qbo | Provider::Xero => {
@@ -1209,33 +1210,35 @@ fn is_debug_loopback_origin(origin: &str) -> bool {
             })
 }
 
-/// Build the VisiBooks adapter for an origin: loopback over HTTP is the
-/// development allowance, everything else must be HTTPS.
-fn visibooks_at(
+/// Build the VisiBooks adapter pinned to a pre-checked `SocketAddr`: loopback
+/// over HTTP is the development allowance, everything else must be HTTPS.
+fn visibooks_at_pinned(
     origin: &str,
     entity: &str,
     token: &str,
+    addr: std::net::SocketAddr,
 ) -> Result<payvy_ledger::VisiBooks, CommandError> {
     let built = if is_debug_loopback_origin(origin) {
-        payvy_ledger::VisiBooks::new_local(origin, entity, token)
+        payvy_ledger::VisiBooks::new_local_pinned(origin, entity, token, addr)
     } else {
-        payvy_ledger::VisiBooks::new(origin, entity, token)
+        payvy_ledger::VisiBooks::new_pinned(origin, entity, token, addr)
     };
     built.map_err(|e| CommandError::Invalid(e.to_string()))
 }
 
-/// Build the Open HTTP Ledger adapter for an origin: loopback over HTTP is the
-/// development allowance, everything else must be HTTPS.
-fn open_http_at(
+/// Build the Open HTTP Ledger adapter pinned to a pre-checked `SocketAddr`:
+/// loopback over HTTP is the development allowance, everything else must be HTTPS.
+fn open_http_at_pinned(
     origin: &str,
     entity: &str,
     token: &str,
     features: Option<payvy_ledger::OpenHttpFeatures>,
+    addr: std::net::SocketAddr,
 ) -> Result<payvy_ledger::OpenHttp, CommandError> {
     let built = if is_debug_loopback_origin(origin) {
-        payvy_ledger::OpenHttp::new_local(origin, entity, token)
+        payvy_ledger::OpenHttp::new_local_pinned(origin, entity, token, addr)
     } else {
-        payvy_ledger::OpenHttp::new(origin, entity, token)
+        payvy_ledger::OpenHttp::new_pinned(origin, entity, token, addr)
     };
     let adapter = built.map_err(|e| CommandError::Invalid(e.to_string()))?;
     Ok(match features {
@@ -1249,31 +1252,45 @@ fn refused_ip(ip: std::net::IpAddr) -> bool {
     payvy_domain::webhooks::refused_ip(ip)
 }
 
-/// The server calls this origin on every post, so it must not point at
-/// the private network: private, link-local and unspecified addresses
-/// are refused — for literal addresses and for whatever the hostname
-/// resolves to. Loopback stays available in development builds only,
-/// matching the adapter's own local allowance.
-async fn check_origin(origin: &str) -> Result<(), CommandError> {
+/// Check every resolved address for `host` and return the first address to pin.
+/// Fails closed if `addrs` is empty or if any resolved IP is private, link-local,
+/// unspecified, or (outside debug builds) loopback.
+fn check_resolved_addresses(
+    host: &str,
+    addrs: Vec<std::net::SocketAddr>,
+    allow_loopback: bool,
+) -> Result<std::net::SocketAddr, CommandError> {
+    if addrs.is_empty() {
+        return Err(CommandError::Invalid(format!(
+            "the origin host {host} could not be resolved"
+        )));
+    }
+    for address in &addrs {
+        let ip = address.ip();
+        if refused_ip(ip) || (payvy_domain::webhooks::loopback_ip(ip) && !allow_loopback) {
+            return Err(CommandError::Invalid(format!(
+                "the origin host {host} resolves to a private or loopback address; refusing to call it"
+            )));
+        }
+    }
+    Ok(addrs[0])
+}
+
+/// Resolve and SSRF-check a ledger origin once, returning the exact `SocketAddr`
+/// the adapter must pin with `.resolve(host, addr)` so DNS rebinding cannot
+/// redirect the call inward. Fails closed on DNS lookup errors or refused IPs.
+async fn resolve_origin(origin: &str) -> Result<std::net::SocketAddr, CommandError> {
     let url = reqwest::Url::parse(origin)
         .map_err(|_| CommandError::Invalid("the origin is not a valid URL".into()))?;
     let host = url
         .host_str()
         .ok_or_else(|| CommandError::Invalid("the origin has no host".into()))?;
-    if host.eq_ignore_ascii_case("localhost") {
-        return if cfg!(debug_assertions) {
-            Ok(())
-        } else {
-            Err(CommandError::Invalid(
-                "a loopback origin is only allowed in development builds".into(),
-            ))
-        };
-    }
+    let port = url.port_or_known_default().unwrap_or(443);
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
         if payvy_domain::webhooks::loopback_ip(ip) {
             return if cfg!(debug_assertions) {
-                Ok(())
+                Ok(std::net::SocketAddr::new(ip, port))
             } else {
                 Err(CommandError::Invalid(
                     "a loopback origin is only allowed in development builds".into(),
@@ -1285,23 +1302,21 @@ async fn check_origin(origin: &str) -> Result<(), CommandError> {
                 "the origin host {host} is a private or link-local address; refusing to call it"
             )));
         }
-        return Ok(());
+        return Ok(std::net::SocketAddr::new(ip, port));
     }
-    // A hostname is only as public as what it resolves to right now.
-    let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(addresses) = tokio::net::lookup_host((host, port)).await {
-        for address in addresses {
-            let ip = address.ip();
-            if refused_ip(ip)
-                || (payvy_domain::webhooks::loopback_ip(ip) && !cfg!(debug_assertions))
-            {
-                return Err(CommandError::Invalid(format!(
-                    "the origin host {host} resolves to a private or loopback address; refusing to call it"
-                )));
-            }
-        }
+    if bare_host.eq_ignore_ascii_case("localhost") && !cfg!(debug_assertions) {
+        return Err(CommandError::Invalid(
+            "a loopback origin is only allowed in development builds".into(),
+        ));
     }
-    Ok(())
+    // Fail closed if DNS lookup fails or returns no addresses.
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|_| {
+            CommandError::Invalid(format!("the origin host {host} could not be resolved"))
+        })?
+        .collect();
+    check_resolved_addresses(host, addrs, cfg!(debug_assertions))
 }
 
 fn valid_post_when(value: Option<&str>) -> Result<String, CommandError> {
@@ -1347,17 +1362,22 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
         ));
     }
     let post_when = valid_post_when(input.post_when.as_deref())?;
-    check_origin(&origin).await?;
+    let addr = resolve_origin(&origin).await?;
     // The adapter's own constructor refuses bad origins, entities and
     // keys before anything is stored.
     match provider {
         Provider::Visibooks => {
-            visibooks_at(&origin, &entity, input.api_key.trim())?;
+            visibooks_at_pinned(&origin, &entity, input.api_key.trim(), addr)?;
         }
         Provider::OpenHttp => {
-            open_http_at(&origin, &entity, input.api_key.trim(), None)?;
+            open_http_at_pinned(&origin, &entity, input.api_key.trim(), None, addr)?;
         }
-        _ => unreachable!("provider checked above"),
+        Provider::Qbo | Provider::Xero | Provider::Netsuite => {
+            return Err(CommandError::Invalid(format!(
+                "ledger.connect supports visibooks or open_http, not {}",
+                provider.as_str()
+            )));
+        }
     }
     let bank = cx.bank()?;
     let sealed = bank.sealer.seal(
@@ -2909,4 +2929,50 @@ pub async fn link_vendor(cx: &mut Cx<'_>, input: LinkVendor) -> Result<Value, Co
     )
     .await?;
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn resolved_hostname_refuses_private_loopback_and_empty_answers() {
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let private = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443);
+        let metadata = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443);
+        let mapped = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x0101)),
+            443,
+        );
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+
+        // Empty DNS answer fails closed.
+        let err = check_resolved_addresses("books.example", vec![], true).unwrap_err();
+        assert!(err.to_string().contains("could not be resolved"), "{err}");
+
+        // Any private/metadata/mapped address in the answer set fails closed,
+        // even when a public IP is listed first.
+        for bad in [private, metadata, mapped] {
+            let err =
+                check_resolved_addresses("rebind.example", vec![public, bad], true).unwrap_err();
+            assert!(err.to_string().contains("private"), "{bad}: {err}");
+        }
+
+        // Loopback is refused when allow_loopback is false (release builds).
+        let err = check_resolved_addresses("local.example", vec![loopback], false).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err}");
+
+        // Public address succeeds and pins the exact checked SocketAddr.
+        let pinned = check_resolved_addresses("books.example", vec![public], false).unwrap();
+        assert_eq!(pinned, public);
+    }
+
+    #[tokio::test]
+    async fn resolve_origin_fails_closed_on_dns_lookup_failure() {
+        let err = resolve_origin("https://nonexistent.invalid")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("could not be resolved"), "{err}");
+    }
 }

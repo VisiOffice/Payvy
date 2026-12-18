@@ -6,20 +6,24 @@
 //! `VisiBooks`. Neither `OpenHttp` nor its internals implement `Debug` or
 //! `Serialize`, so credentials can never leak into logs or events.
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, net::SocketAddr, pin::Pin, time::Duration};
 
-use reqwest::{Client, Method, Url, header::HeaderName};
+use reqwest::{
+    Client, Method, Url,
+    header::{HeaderName, HeaderValue},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     AuthKind, BillBody, Capabilities, Catalog, Code, CreditAdjustment, DimensionMode,
     IdempotencyMode, Ledger, LedgerError, PaymentBody, Posted, Provider, VoidMode,
     currency_exponent,
     http_transport::{
-        self, MAX_CATALOG_PAGE_BYTES, MAX_CATALOG_PAGES, MAX_WRITE_BYTES, parse_account,
-        parse_period, parse_segment, parse_vendor, percent_encode, text, unreadable,
-        validate_external_key,
+        self, CATALOG_PAGE_LIMIT, CATALOG_SYNC_TIMEOUT, MAX_CATALOG_PAGE_BYTES, MAX_CATALOG_PAGES,
+        MAX_CATALOG_ROWS_PER_LIST, MAX_WRITE_BYTES, parse_account, parse_period, parse_segment,
+        parse_vendor, percent_encode, text, unreadable, validate_external_key,
     },
 };
 
@@ -27,6 +31,7 @@ type Call<'a, T> = Pin<Box<dyn Future<Output = Result<T, LedgerError>> + Send + 
 
 const LABEL: &str = "Open HTTP Ledger";
 const ENTITY_HEADER: HeaderName = HeaderName::from_static("x-ledger-entity-id");
+const ATTACHMENT_FILENAME_HEADER: HeaderName = HeaderName::from_static("x-attachment-filename");
 const MAX_ATTACH_BYTES: usize = 20 * 1024 * 1024;
 const MAX_ID_LEN: usize = 128;
 
@@ -115,19 +120,41 @@ pub struct OpenHttp {
     base: Url,
     entity: String,
     capabilities: Capabilities,
+    catalog_timeout: Duration,
 }
 
 impl OpenHttp {
     /// HTTPS origin only. Credentials are installed as a sensitive header and
     /// never exposed through `Debug` or provider error messages.
     pub fn new(origin: &str, entity: &str, token: &str) -> Result<Self, LedgerError> {
-        Self::build(origin, entity, token, false)
+        Self::build(origin, entity, token, false, None)
+    }
+
+    /// HTTPS origin pinned to a pre-checked `SocketAddr` so DNS rebinding
+    /// cannot redirect the connection inward after SSRF validation.
+    pub fn new_pinned(
+        origin: &str,
+        entity: &str,
+        token: &str,
+        addr: SocketAddr,
+    ) -> Result<Self, LedgerError> {
+        Self::build(origin, entity, token, false, Some(addr))
     }
 
     /// Loopback origin over plain HTTP, allowed only in debug/test builds.
     /// Refuses non-loopback origins and all release-build calls.
     pub fn new_local(origin: &str, entity: &str, token: &str) -> Result<Self, LedgerError> {
-        Self::build(origin, entity, token, true)
+        Self::build(origin, entity, token, true, None)
+    }
+
+    /// Loopback origin pinned to a pre-checked `SocketAddr` (debug/test only).
+    pub fn new_local_pinned(
+        origin: &str,
+        entity: &str,
+        token: &str,
+        addr: SocketAddr,
+    ) -> Result<Self, LedgerError> {
+        Self::build(origin, entity, token, true, Some(addr))
     }
 
     /// Apply server-advertised features previously fetched from
@@ -137,21 +164,36 @@ impl OpenHttp {
         self
     }
 
+    #[cfg(test)]
+    fn with_catalog_timeout(mut self, timeout: Duration) -> Self {
+        self.catalog_timeout = timeout;
+        self
+    }
+
     fn build(
         origin: &str,
         entity: &str,
         token: &str,
         local_test: bool,
+        pinned: Option<SocketAddr>,
     ) -> Result<Self, LedgerError> {
-        let base = http_transport::parse_origin(origin, local_test, LABEL)?;
+        let base = http_transport::parse_origin(origin, local_test, pinned, LABEL)?;
         validate_id(entity, "entity")?;
         validate_token(token)?;
-        let client = http_transport::build_bearer_client(token, ENTITY_HEADER, entity, LABEL)?;
+        let client = http_transport::build_bearer_client(
+            &base,
+            token,
+            ENTITY_HEADER,
+            entity,
+            pinned,
+            LABEL,
+        )?;
         Ok(Self {
             client,
             base,
             entity: entity.to_owned(),
             capabilities: Provider::OpenHttp.capabilities(),
+            catalog_timeout: CATALOG_SYNC_TIMEOUT,
         })
     }
 
@@ -212,6 +254,14 @@ impl OpenHttp {
             Some(value) => serde_json::from_value::<OpenHttpFeatures>(value.clone())
                 .map_err(|_| unreadable(LABEL, "unreadable capability features"))?,
         };
+        if matches!(features.void_bill, VoidMode::Delete)
+            || matches!(features.void_payment, VoidMode::Delete)
+        {
+            return Err(LedgerError::new(
+                Code::Unsupported,
+                "Open HTTP Ledger protocol v1 supports only 'void' or 'unsupported' void modes",
+            ));
+        }
         Ok(RemoteCapabilities {
             protocol_version,
             entity_name,
@@ -248,7 +298,9 @@ impl OpenHttp {
 
     /// Read all rows from a cursor-paginated catalog endpoint, enforcing
     /// strictly increasing row IDs (either integer or lexicographical string,
-    /// never mixed) and at most `MAX_CATALOG_PAGES` pages.
+    /// never mixed), no more rows than requested per page, at most
+    /// `MAX_CATALOG_PAGES` pages, and at most `MAX_CATALOG_ROWS_PER_LIST` rows
+    /// without cloning pages or rows.
     async fn read_all(&self, path: &str) -> Result<(Vec<Value>, Value), LedgerError> {
         let mut rows = Vec::new();
         let mut first = Value::Null;
@@ -257,38 +309,45 @@ impl OpenHttp {
         for _ in 0..MAX_CATALOG_PAGES {
             let url = match &after {
                 Some(cursor) => format!(
-                    "{path}{joiner}limit=100&after={}",
+                    "{path}{joiner}limit={CATALOG_PAGE_LIMIT}&after={}",
                     percent_encode(&cursor.as_query())
                 ),
-                None => format!("{path}{joiner}limit=100"),
+                None => format!("{path}{joiner}limit={CATALOG_PAGE_LIMIT}"),
             };
-            let page = self.read_page(&url).await?;
-            let data = page
-                .get("data")
-                .and_then(Value::as_array)
-                .ok_or_else(|| unreadable(LABEL, "a list without data"))?;
+            let mut page = self.read_page(&url).await?;
+            let more = page
+                .pointer("/page/has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let data = match page.get_mut("data").map(Value::take) {
+                Some(Value::Array(arr)) => arr,
+                _ => return Err(unreadable(LABEL, "a list without data")),
+            };
+            if data.len() > CATALOG_PAGE_LIMIT {
+                return Err(unreadable(LABEL, "more rows than requested in a page"));
+            }
+            if rows.len() + data.len() > MAX_CATALOG_ROWS_PER_LIST {
+                return Err(unreadable(LABEL, "more than 20,000 rows in a catalog list"));
+            }
+            let empty = data.is_empty();
             for row in data {
-                let id = CursorId::from_row(row)?;
+                let id = CursorId::from_row(&row)?;
                 if let Some(prev) = &after
                     && !id.strictly_after(prev)?
                 {
                     return Err(unreadable(LABEL, "ids that don't increase"));
                 }
                 after = Some(id);
-                rows.push(row.clone());
+                rows.push(row);
             }
             if first.is_null() {
-                first = page.clone();
+                first = page;
             }
-            let more = page
-                .pointer("/page/has_more")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !more || data.is_empty() {
+            if !more || empty {
                 return Ok((rows, first));
             }
         }
-        Err(unreadable(LABEL, "more than 500 pages"))
+        Err(unreadable(LABEL, "more than 200 pages"))
     }
 
     fn check_entity(&self, entity: &str) -> Result<(), LedgerError> {
@@ -527,25 +586,25 @@ impl Ledger for OpenHttp {
 
     fn void_bill<'a>(&'a self, external_id: &'a str) -> Call<'a, ()> {
         Box::pin(async move {
-            if self.capabilities.supports_void_bill == VoidMode::Unsupported {
-                return Err(LedgerError::new(
+            match self.capabilities.supports_void_bill {
+                VoidMode::Void => self.void_record("bills", external_id).await,
+                VoidMode::Delete | VoidMode::Unsupported => Err(LedgerError::new(
                     Code::Unsupported,
                     "Voiding bills is not supported by this ledger",
-                ));
+                )),
             }
-            self.void_record("bills", external_id).await
         })
     }
 
     fn void_payment<'a>(&'a self, external_id: &'a str) -> Call<'a, ()> {
         Box::pin(async move {
-            if self.capabilities.supports_void_payment == VoidMode::Unsupported {
-                return Err(LedgerError::new(
+            match self.capabilities.supports_void_payment {
+                VoidMode::Void => self.void_record("payments", external_id).await,
+                VoidMode::Delete | VoidMode::Unsupported => Err(LedgerError::new(
                     Code::Unsupported,
                     "Voiding payments is not supported by this ledger",
-                ));
+                )),
             }
-            self.void_record("payments", external_id).await
         })
     }
 
@@ -625,20 +684,23 @@ impl Ledger for OpenHttp {
                 return Err(missing("Attachment exceeds the 20 MiB limit"));
             }
             let safe_name = sanitize_filename(name)?;
+            let content_hash = hex::encode(Sha256::digest(bytes));
             let content_type = if safe_name.to_ascii_lowercase().ends_with(".pdf") {
                 "application/pdf"
             } else {
                 "application/octet-stream"
             };
+            let header_filename = HeaderValue::from_str(&percent_encode(safe_name))
+                .map_err(|_| missing("Invalid attachment filename"))?;
             let result = http_transport::put_bytes(
                 &self.client,
                 &self.base,
                 &format!(
-                    "/v1/bills/{}/attachments/{}",
-                    percent_encode(bill_external_id),
-                    percent_encode(safe_name)
+                    "/v1/bills/{}/attachments/{content_hash}",
+                    percent_encode(bill_external_id)
                 ),
                 content_type,
+                &[(ATTACHMENT_FILENAME_HEADER, header_filename)],
                 bytes.to_vec(),
                 MAX_WRITE_BYTES,
                 LABEL,
@@ -655,46 +717,55 @@ impl Ledger for OpenHttp {
 
     fn catalog<'a>(&'a self) -> Call<'a, Catalog> {
         Box::pin(async move {
-            let remote = self.probe_capabilities().await?;
-            let (accounts, _) = self.read_all("/v1/catalog/accounts").await?;
-            let (periods, periods_page) = self.read_all("/v1/catalog/periods").await?;
-            let (vendors, _) = self.read_all("/v1/catalog/vendors").await?;
-            let (segments, segments_page) = self.read_all("/v1/catalog/segments").await?;
-            let home_currency = remote.home_currency.or_else(|| {
-                text(&periods_page, "currency").filter(|c| validate_currency(c).is_ok())
-            });
-            let entity_name = remote
-                .entity_name
-                .or_else(|| text(&periods_page, "entity_name"));
-            Ok(Catalog {
-                home_currency,
-                entity_name,
-                accounts: accounts
-                    .iter()
-                    .map(|row| parse_account(row, LABEL))
-                    .collect::<Result<_, _>>()?,
-                periods: periods
-                    .iter()
-                    .map(|row| parse_period(row, LABEL))
-                    .collect::<Result<_, _>>()?,
-                ledger_start_date: match periods_page.get("ledger_start_date") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(http_transport::date(v, "ledger_start_date", LABEL)?),
-                },
-                vendors: vendors
-                    .iter()
-                    .map(|row| parse_vendor(row, LABEL))
-                    .collect::<Result<_, _>>()?,
-                segments: segments
-                    .iter()
-                    .map(|row| parse_segment(row, LABEL))
-                    .collect::<Result<_, _>>()?,
-                segmentation_enabled: segments_page
-                    .get("segmentation_enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                open_http_features: Some(remote.features),
+            tokio::time::timeout(self.catalog_timeout, async move {
+                let remote = self.probe_capabilities().await?;
+                let (accounts, _) = self.read_all("/v1/catalog/accounts").await?;
+                let (periods, periods_page) = self.read_all("/v1/catalog/periods").await?;
+                let (vendors, _) = self.read_all("/v1/catalog/vendors").await?;
+                let (segments, segments_page) = self.read_all("/v1/catalog/segments").await?;
+                let home_currency = remote.home_currency.or_else(|| {
+                    text(&periods_page, "currency").filter(|c| validate_currency(c).is_ok())
+                });
+                let entity_name = remote
+                    .entity_name
+                    .or_else(|| text(&periods_page, "entity_name"));
+                Ok(Catalog {
+                    home_currency,
+                    entity_name,
+                    accounts: accounts
+                        .iter()
+                        .map(|row| parse_account(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    periods: periods
+                        .iter()
+                        .map(|row| parse_period(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    ledger_start_date: match periods_page.get("ledger_start_date") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(http_transport::date(v, "ledger_start_date", LABEL)?),
+                    },
+                    vendors: vendors
+                        .iter()
+                        .map(|row| parse_vendor(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    segments: segments
+                        .iter()
+                        .map(|row| parse_segment(row, LABEL))
+                        .collect::<Result<_, _>>()?,
+                    segmentation_enabled: segments_page
+                        .get("segmentation_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    open_http_features: Some(remote.features),
+                })
             })
+            .await
+            .map_err(|_| {
+                LedgerError::new(
+                    Code::Timeout,
+                    "Open HTTP Ledger catalog sync timed out; try the sync again",
+                )
+            })?
         })
     }
 }
@@ -1219,24 +1290,26 @@ mod tests {
                 ),
             )
             .route(
-                "/v1/bills/{id}/attachments/{name}",
+                "/v1/bills/{id}/attachments/{sha256}",
                 put(
                     |State(s): State<FakeState>,
-                     Path((id, name)): Path<(String, String)>,
+                     Path((id, sha256)): Path<(String, String)>,
                      headers: HeaderMap,
                      bytes: Bytes| async move {
-                        if name.ends_with(".pdf") {
+                        let actual_hash = hex::encode(Sha256::digest(bytes.as_ref()));
+                        if actual_hash != sha256 {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({ "error": { "code": "CONFLICT" } })),
+                            );
+                        }
+                        let filename = headers["x-attachment-filename"].to_str().unwrap();
+                        if filename.ends_with(".pdf") {
                             assert_eq!(headers["content-type"], "application/pdf");
                         }
                         let mut map = s.attachments.lock().unwrap();
-                        let key = (id, name);
-                        if let Some((att_id, existing)) = map.get(&key) {
-                            if existing.as_slice() != bytes.as_ref() {
-                                return (
-                                    StatusCode::CONFLICT,
-                                    Json(json!({ "error": { "code": "CONFLICT" } })),
-                                );
-                            }
+                        let key = (id, sha256);
+                        if let Some((att_id, _existing)) = map.get(&key) {
                             return (
                                 StatusCode::OK,
                                 Json(json!({ "data": { "id": att_id } })),
@@ -1305,7 +1378,9 @@ mod tests {
             Code::MissingField
         );
 
-        // Follow-ups: document link & PDF attachment (replay + conflict).
+        // Follow-ups: document link & PDF attachments keyed by content hash
+        // (same bytes replay the same ID; distinct bytes with the same filename
+        // succeed under distinct SHA-256 keys without conflicting).
         client
             .set_document_link(&bill.external_key, "https://app.payvy.example/bills/1")
             .await
@@ -1323,14 +1398,11 @@ mod tests {
                 .unwrap(),
             "att_1"
         );
-        assert_eq!(
-            client
-                .attach_file(&posted_bill.external_id, "invoice.pdf", b"%PDF-1.7 diff")
-                .await
-                .unwrap_err()
-                .code,
-            Code::Conflict
-        );
+        let second_att = client
+            .attach_file(&posted_bill.external_id, "invoice.pdf", b"%PDF-1.7 diff")
+            .await
+            .unwrap();
+        assert_eq!(second_att, "att_2");
 
         // Payment + bank reference + credit adjustment.
         let payment = sample_payment();
@@ -1466,7 +1538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_protocol_version_is_refused() {
+    async fn unsupported_protocol_version_and_delete_void_mode_are_refused() {
         let state = FakeState::full();
         *state.protocol_version.lock().unwrap() = 2;
         let (client, task) = start_fake(state).await;
@@ -1474,6 +1546,154 @@ mod tests {
             client.probe_capabilities().await.unwrap_err().code,
             Code::Unsupported
         );
+        task.abort();
+
+        // Protocol v1 only defines POST .../void, so "delete" void mode is refused.
+        let state = FakeState::full();
+        *state.features.lock().unwrap() = json!({
+            "void_bill": "delete",
+            "void_payment": "void"
+        });
+        let (client, task) = start_fake(state).await;
+        assert_eq!(
+            client.probe_capabilities().await.unwrap_err().code,
+            Code::Unsupported
+        );
+        // Even if constructed directly with Delete, void_bill refuses without sending.
+        let client = client.with_features(OpenHttpFeatures {
+            void_bill: VoidMode::Delete,
+            void_payment: VoidMode::Delete,
+            ..OpenHttpFeatures::default()
+        });
+        assert_eq!(
+            client.void_bill("bill_1").await.unwrap_err().code,
+            Code::Unsupported
+        );
+        assert_eq!(
+            client.void_payment("pmt_1").await.unwrap_err().code,
+            Code::Unsupported
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_client_connects_directly_to_the_checked_address() {
+        let seen_host = Arc::new(Mutex::new(None::<String>));
+        let app = Router::new().route(
+            "/v1/capabilities",
+            get({
+                let seen_host = seen_host.clone();
+                move |headers: HeaderMap| {
+                    let seen_host = seen_host.clone();
+                    async move {
+                        *seen_host.lock().unwrap() = headers
+                            .get("host")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        Json(json!({
+                            "data": { "protocol_version": 1, "entity_name": "Pinned Co" }
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // `.invalid` never resolves via DNS (RFC 2606); succeeding proves reqwest
+        // connected directly to the pinned SocketAddr without re-resolving.
+        let origin = format!("http://pinned-ledger.invalid:{}", addr.port());
+        let client = OpenHttp::new_local_pinned(&origin, "acme-us", "tok", addr).unwrap();
+        let caps = client.probe_capabilities().await.unwrap();
+        assert_eq!(caps.entity_name.as_deref(), Some("Pinned Co"));
+        assert_eq!(
+            seen_host.lock().unwrap().as_deref(),
+            Some(format!("pinned-ledger.invalid:{}", addr.port()).as_str())
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_drip_catalog_server_is_cut_off_by_overall_timeout() {
+        let app = Router::new().fallback(any(|req: Request| async move {
+            if req.uri().path() == "/v1/capabilities" {
+                return Json(json!({ "data": { "protocol_version": 1 } }));
+            }
+            // Simulate a hostile server dripping pages slower than the sync budget.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Json(json!({
+                "data": [{ "id": 1, "account_type": "expense", "active": true }],
+                "page": { "has_more": false }
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = OpenHttp::new_local(&origin, "acme-us", "tok")
+            .unwrap()
+            .with_catalog_timeout(Duration::from_millis(120));
+        let started = tokio::time::Instant::now();
+        let err = client.catalog().await.unwrap_err();
+        assert_eq!(err.code, Code::Timeout);
+        assert!(err.detail.contains("timed out"), "{}", err.detail);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn timeout_followed_by_retry_with_same_key_replays_without_duplicate() {
+        let attempts = Arc::new(Mutex::new(0usize));
+        let stored = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let app = Router::new().route(
+            "/v1/bills/{key}",
+            put({
+                let attempts = attempts.clone();
+                let stored = stored.clone();
+                move |Path(key): Path<String>, Json(_body): Json<Value>| {
+                    let attempts = attempts.clone();
+                    let stored = stored.clone();
+                    async move {
+                        let mut count = attempts.lock().unwrap();
+                        *count += 1;
+                        let n = *count;
+                        drop(count);
+                        // First attempt commits the bill on the ledger side, then
+                        // drops/times out before confirming (504 Gateway Timeout).
+                        let mut map = stored.lock().unwrap();
+                        let id = map
+                            .entry(key.clone())
+                            .or_insert_with(|| "bill_81".into())
+                            .clone();
+                        if n == 1 {
+                            return (
+                                StatusCode::GATEWAY_TIMEOUT,
+                                Json(json!({ "error": { "code": "TIMEOUT" } })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": { "id": id, "external_key": key, "status": "posted" }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = OpenHttp::new_local(&origin, "acme-us", "tok").unwrap();
+        let bill = sample_bill();
+
+        let err = client.post_bill(&bill).await.unwrap_err();
+        assert_eq!(err.code, Code::Timeout);
+
+        let posted = client.post_bill(&bill).await.unwrap();
+        assert_eq!(posted.external_id, "bill_81");
+        assert_eq!(posted.external_key, bill.external_key);
+        assert_eq!(stored.lock().unwrap().len(), 1);
+        assert_eq!(*attempts.lock().unwrap(), 2);
         task.abort();
     }
 
@@ -1518,7 +1738,36 @@ mod tests {
         assert!(err.detail.contains("mixed id types"), "{}", err.detail);
         task.abort();
 
-        // 3. Oversized (> 1 MiB) catalog page is refused as Timeout.
+        // 3. Page returning more rows than requested limit (> 100) is refused.
+        let too_many_rows: Vec<Value> = (1..=101)
+            .map(|i| json!({ "id": i, "account_type": "expense", "active": true }))
+            .collect();
+        let app = Router::new().fallback(any(move |req: Request| {
+            let too_many_rows = too_many_rows.clone();
+            async move {
+                if req.uri().path() == "/v1/capabilities" {
+                    return Json(json!({ "data": { "protocol_version": 1 } }));
+                }
+                Json(json!({
+                    "data": too_many_rows,
+                    "page": { "has_more": false }
+                }))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = OpenHttp::new_local(&origin, "acme-us", "tok").unwrap();
+        let err = client.catalog().await.unwrap_err();
+        assert_eq!(err.code, Code::Timeout);
+        assert!(
+            err.detail.contains("more rows than requested"),
+            "{}",
+            err.detail
+        );
+        task.abort();
+
+        // 4. Oversized (> 1 MiB) catalog page is refused as Timeout.
         let big = "x".repeat(MAX_CATALOG_PAGE_BYTES + 1024);
         let app = Router::new().fallback(any(move |req: Request| {
             let big = big.clone();
@@ -1537,6 +1786,31 @@ mod tests {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = OpenHttp::new_local(&origin, "acme-us", "tok").unwrap();
         assert_eq!(client.catalog().await.unwrap_err().code, Code::Timeout);
+        task.abort();
+
+        // 5. Exceeding MAX_CATALOG_PAGES (200) is refused.
+        let app = Router::new().fallback(any(
+            |Query(q): Query<HashMap<String, String>>, req: Request| async move {
+                if req.uri().path() == "/v1/capabilities" {
+                    return Json(json!({ "data": { "protocol_version": 1 } }));
+                }
+                let next = q
+                    .get("after")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                Json(json!({
+                    "data": [{ "id": next, "account_type": "expense", "active": true }],
+                    "page": { "has_more": true }
+                }))
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = OpenHttp::new_local(&origin, "acme-us", "tok").unwrap();
+        let err = client.catalog().await.unwrap_err();
+        assert!(err.detail.contains("more than 200 pages"), "{}", err.detail);
         task.abort();
     }
 

@@ -109,7 +109,7 @@ the bill. `ledger.sync` (Routine; an agent may run it) reads the books into
 `ledger_records`: accounts (type, active, required segment types),
 periods (and a closed span before the books' start date), vendors
 (archived, default expense account, and their id in another system) and
-segments. Nothing is sent to the ledger. A row that leaves the books is
+segments. For every provider (VisiBooks, QuickBooks Online, Xero, and Open HTTP), `ledger.sync` also updates the connection's `entity_name` and `currency` from the remote books' reported home currency when a valid 3-letter ISO 4217 code is published. Nothing is sent to the ledger. A row that leaves the books is
 marked inactive, never deleted. Settings → Ledger runs it after connecting
 and on **Sync now**.
 

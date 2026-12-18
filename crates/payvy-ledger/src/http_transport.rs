@@ -1,8 +1,12 @@
 //! Shared HTTPS transport helpers for API-key-with-origin ledger adapters
 //! (`VisiBooks` and `OpenHttp`). Enforces HTTPS-only origins (with a debug-only
-//! loopback allowance), sensitive bearer credentials, no redirects, 30-second
-//! timeouts, bounded response reads, and fixed safe error messages so raw
-//! upstream text never enters bill history or events.
+//! loopback allowance), sensitive bearer credentials, pinned DNS resolution,
+//! disabled HTTP proxies, no redirects, bounded timeouts, bounded response
+//! reads, and fixed safe error messages so raw upstream text never enters bill
+//! history or events.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use chrono::NaiveDate;
 use reqwest::{
@@ -18,24 +22,35 @@ use crate::{
 
 pub const MAX_WRITE_BYTES: usize = 65_536;
 pub const MAX_CATALOG_PAGE_BYTES: usize = 1_048_576;
-pub const MAX_CATALOG_PAGES: usize = 500;
+pub const CATALOG_PAGE_LIMIT: usize = 100;
+pub const MAX_CATALOG_PAGES: usize = 200;
+pub const MAX_CATALOG_ROWS_PER_LIST: usize = 20_000;
+pub const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CATALOG_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Parse and validate a ledger origin URL.
 ///
 /// Only `https://` origins without embedded credentials, query strings,
 /// fragments, or path segments are accepted. When `local_test` is true in
-/// debug/test builds, plain `http://` to a literal loopback host
-/// (`127.0.0.1`, `[::1]`, or `localhost`) is permitted.
-pub fn parse_origin(origin: &str, local_test: bool, label: &str) -> Result<Url, LedgerError> {
+/// debug/test builds, plain `http://` is permitted when either the host is a
+/// literal loopback host (`127.0.0.1`, `[::1]`, or `localhost`) OR `pinned`
+/// targets a loopback `SocketAddr`.
+pub fn parse_origin(
+    origin: &str,
+    local_test: bool,
+    pinned: Option<SocketAddr>,
+    label: &str,
+) -> Result<Url, LedgerError> {
     let base = Url::parse(origin)
         .map_err(|_| LedgerError::new(Code::MissingField, format!("Invalid {label} origin")))?;
     let allow_loopback = local_test && cfg!(any(test, debug_assertions));
-    let loopback = allow_loopback
-        && base.scheme() == "http"
-        && matches!(
-            base.host_str(),
-            Some("127.0.0.1" | "[::1]" | "::1" | "localhost")
-        );
+    let host_is_loopback = matches!(
+        base.host_str(),
+        Some("127.0.0.1" | "[::1]" | "::1" | "localhost")
+    );
+    let pinned_is_loopback = pinned.is_some_and(|addr| addr.ip().is_loopback());
+    let loopback =
+        allow_loopback && base.scheme() == "http" && (host_is_loopback || pinned_is_loopback);
     if (base.scheme() != "https" && !loopback)
         || base.host_str().is_none()
         || !base.username().is_empty()
@@ -53,11 +68,15 @@ pub fn parse_origin(origin: &str, local_test: bool, label: &str) -> Result<Url, 
 }
 
 /// Build a hardened `reqwest::Client` with a sensitive `Authorization: Bearer`
-/// header, entity scoping header, no redirects, and the standard ledger timeout.
+/// header, entity scoping header, proxies disabled, no redirects, bounded
+/// connect/request timeouts, and optional DNS pinning to a pre-checked
+/// `SocketAddr`.
 pub fn build_bearer_client(
+    base: &Url,
     token: &str,
     entity_header: HeaderName,
     entity: &str,
+    pinned: Option<SocketAddr>,
     label: &str,
 ) -> Result<Client, LedgerError> {
     let mut headers = header::HeaderMap::new();
@@ -71,17 +90,26 @@ pub fn build_bearer_client(
             .map_err(|_| LedgerError::new(Code::MissingField, "Invalid entity"))?,
     );
     headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    Client::builder()
+    let mut builder = Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(LEDGER_CALL_TIMEOUT)
-        .build()
-        .map_err(|_| {
-            LedgerError::new(
-                Code::MissingField,
-                format!("Could not configure {label} client"),
-            )
-        })
+        .no_proxy()
+        .connect_timeout(CATALOG_CONNECT_TIMEOUT)
+        .timeout(LEDGER_CALL_TIMEOUT);
+    if let Some(addr) = pinned
+        && let Some(host) = base.host_str()
+    {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.parse::<IpAddr>().is_err() {
+            builder = builder.resolve(bare, addr);
+        }
+    }
+    builder.build().map_err(|_| {
+        LedgerError::new(
+            Code::MissingField,
+            format!("Could not configure {label} client"),
+        )
+    })
 }
 
 /// Send an optional JSON body and stream a bounded JSON response.
@@ -104,13 +132,15 @@ pub async fn send_json(
     execute_bounded_json(request, cap, label).await
 }
 
-/// Send raw bytes with `PUT` and an explicit content type, streaming a bounded
-/// JSON response.
+/// Send raw bytes with `PUT`, explicit content type, and optional extra
+/// headers, streaming a bounded JSON response.
+#[allow(clippy::too_many_arguments)]
 pub async fn put_bytes(
     client: &Client,
     base: &Url,
     path: &str,
     content_type: &'static str,
+    extra_headers: &[(HeaderName, HeaderValue)],
     bytes: Vec<u8>,
     cap: usize,
     label: &str,
@@ -118,11 +148,13 @@ pub async fn put_bytes(
     let url = base
         .join(path)
         .map_err(|_| LedgerError::new(Code::MissingField, "Invalid ledger path"))?;
-    let request = client
+    let mut request = client
         .request(Method::PUT, url)
-        .header(header::CONTENT_TYPE, content_type)
-        .body(bytes);
-    execute_bounded_json(request, cap, label).await
+        .header(header::CONTENT_TYPE, content_type);
+    for (name, value) in extra_headers {
+        request = request.header(name, value);
+    }
+    execute_bounded_json(request.body(bytes), cap, label).await
 }
 
 async fn execute_bounded_json(
@@ -135,6 +167,15 @@ async fn execute_bounded_json(
     // Never buffer arbitrary upstream pages or reflect their content into
     // Payvy's history. Oversized or unreadable answers stay retryable with the
     // same idempotency key.
+    if response
+        .content_length()
+        .is_some_and(|len| len as usize > cap)
+    {
+        return Err(LedgerError::new(
+            Code::Timeout,
+            format!("{label} response was too large; retry the same request"),
+        ));
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| transport_error(label))? {
         if bytes.len() + chunk.len() > cap {

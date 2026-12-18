@@ -11,13 +11,14 @@ VisiBooks is the reference implementation (`provider: "visibooks"` keeps its exi
 Payvy enforces these rules on every outbound call:
 
 - **HTTPS only:** Production servers require an `https://` origin with no embedded credentials, no path, no query string, and no fragment (e.g. `https://ledger-bridge.example.com`). Plain `http://` is permitted only for loopback hosts (`127.0.0.1`, `::1`, `localhost`) in development/debug builds.
-- **SSRF protection:** Private, link-local (including cloud metadata), unspecified, multicast, CGNAT, and NAT64-mapped private addresses are refused both on literal IPs and on DNS resolution, at connect time and before every adapter build.
+- **SSRF protection & DNS pinning:** Private, link-local (including cloud metadata), unspecified, multicast, CGNAT, and NAT64-mapped private addresses are refused both on literal IPs and on DNS resolution. Before each adapter build (and at connect time), Payvy resolves the hostname once, fails closed if DNS lookup fails or if **any** returned address is refused, pins the checked `SocketAddr` into the HTTP client (`.resolve(host, addr)`), and disables HTTP proxies (`.no_proxy()`), so DNS rebinding cannot redirect credentials or bill payloads inward.
 - **No redirects:** HTTP `3xx` responses are never followed and are treated as `needs_auth`.
-- **Timeout:** Every request has a 30-second timeout.
-- **Response size caps:**
+- **Timeouts:** Every single request has a 10-second connect timeout and a 30-second request timeout; a full catalog sync (`GET /v1/capabilities` plus all four catalog lists) has a 2-minute overall deadline.
+- **Response & catalog size caps:**
   - `64 KiB` (`65,536` bytes) for capability probes, writes (`PUT`/`POST`), follow-ups, and attachment receipts.
   - `1 MiB` (`1,048,576` bytes) per catalog page.
-  - Oversized or unreadable responses fail as `timeout` so the caller can retry with the same idempotency key.
+  - At most `100` rows per catalog page (servers returning more rows than the requested `limit` are refused), at most `200` pages per list, and at most `20,000` total rows per list.
+  - Oversized, slow-drip, or unreadable responses fail as `timeout` so the caller can retry with the same idempotency key.
 - **Headers sent on every request:**
   - `Authorization: Bearer <token>` — sealed on the Payvy server with `PAYVY_SECRETS_KEY`, installed as a sensitive header, and never logged, printed, or returned by any command.
   - `X-Ledger-Entity-Id: <entity>` — identifies which company/book/entity inside the remote accounting system this connection targets.
@@ -100,8 +101,8 @@ Reports the target entity's display name, home currency, protocol version, and w
   - `attachments` (bool, default `false`): whether `PUT /v1/bills/{id}/attachments/{name}` is implemented.
   - `document_link` (bool, default `false`): whether `PUT /v1/bills/{external_key}/document-link` is implemented.
   - `bank_reference` (bool, default `false`): whether `PUT /v1/payments/{external_key}/bank-reference` is implemented.
-  - `void_bill` (`"void" | "delete" | "unsupported"`, default `"void"`).
-  - `void_payment` (`"void" | "delete" | "unsupported"`, default `"void"`).
+  - `void_bill` (`"void" | "unsupported"`, default `"void"`). Protocol `v1` only defines `POST .../void`; `"delete"` is refused as `not_supported`.
+  - `void_payment` (`"void" | "unsupported"`, default `"void"`). Protocol `v1` only defines `POST .../void`; `"delete"` is refused as `not_supported`.
   - `max_segments_per_line` (`null` for unlimited, or integer `0..=255`; default `null`). If a bill line carries more dimensions than `max_segments_per_line`, Payvy refuses before sending rather than silently dropping coding.
 
 ---
@@ -133,7 +134,7 @@ Every catalog endpoint uses cursor pagination:
    - If IDs are JSON integers, they MUST strictly increase numerically (`id > prev`).
    - If IDs are JSON strings, they MUST strictly increase in UTF-8/byte lexicographical order (`id > prev`).
    - Mixed integer and string IDs within the same list are rejected.
-3. Payvy reads at most **500 pages** per endpoint (`1 MiB` max per page). A server that repeats a page or fails to advance fails the sync cleanly rather than looping forever.
+3. Payvy enforces strict bounds per catalog endpoint: every page MUST contain at most `100` rows (no more than the requested `limit`), at most `1 MiB` per page, at most **200 pages** per list, at most **20,000 total rows** per list, and a **2-minute overall deadline** across the entire catalog sync. A server that repeats a page, returns more rows than asked, or drips data slowly fails the sync cleanly rather than looping or holding resources open.
 4. Inactive/archived records SHOULD be returned with `active: false` (or `archived: true` for vendors) so Payvy marks them inactive while keeping historical links intact.
 
 #### `GET /v1/catalog/accounts`
@@ -419,8 +420,12 @@ Each follow-up is idempotent and outside the bill/payment request hash:
    - Response: `200 OK` JSON (e.g. `{ "data": { "ok": true } }`).
 
 3. **Native file attachment** (when `features.attachments: true`):
-   - `PUT /v1/bills/{id}/attachments/{name}`
-   - Request body: raw file bytes (at most `20 MiB`), with `Content-Type: application/pdf` (for `.pdf` files) or `application/octet-stream`. `{name}` is a sanitized basename (URL-encoded).
+   - `PUT /v1/bills/{id}/attachments/{sha256}`
+   - `{sha256}` is the lowercase hex SHA-256 digest of the raw file bytes.
+   - Request headers:
+     - `Content-Type: application/pdf` (for `.pdf` files) or `application/octet-stream`.
+     - `X-Attachment-Filename: <filename>` — sanitized, percent-encoded original basename for display in the ledger.
+   - Request body: raw file bytes (at most `20 MiB`).
    - Response (`200 OK` or `201 Created`):
      ```json
      {
@@ -429,7 +434,7 @@ Each follow-up is idempotent and outside the bill/payment request hash:
        }
      }
      ```
-   - Idempotency: uploading the same `{name}` with identical bytes to the same bill MUST return the existing attachment `id`. Uploading different bytes under the same `{name}` MUST return `409 Conflict`.
+   - Idempotency: keying by `{sha256}` means uploading identical bytes twice returns the existing attachment `id` (`200 OK`), while uploading two distinct files that happen to share a filename (e.g. two `invoice.pdf` files) stores both without conflict. A server MAY verify `sha256(body) == {sha256}` and return `409 Conflict` on mismatch.
 
 ---
 
