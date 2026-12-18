@@ -19,7 +19,7 @@ use payvy_domain::directory::{DirectoryError, DirectoryRole};
 use payvy_server::auth::{Auth, CLIENT_HEADER};
 use payvy_server::commands::{CommandError, Mode};
 use payvy_server::directory::{
-    FakeOrganisationDirectory, HttpOrganisationDirectory, OrganisationDirectory,
+    DirectoryPaths, FakeOrganisationDirectory, HttpOrganisationDirectory, OrganisationDirectory,
 };
 use payvy_server::directory_webhook::{self, MembershipWebhookConfig};
 use payvy_server::directory_worker;
@@ -175,6 +175,7 @@ async fn fake_discovery(State(s): State<Arc<FakeSuiteIdpState>>) -> Response {
         "authorization_endpoint": format!("{}/authorize", s.issuer),
         "token_endpoint": format!("{}/token", s.issuer),
         "jwks_uri": format!("{}/jwks", s.issuer),
+        "end_session_endpoint": format!("{}/logout", s.issuer),
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
     }))
     .into_response()
@@ -277,7 +278,7 @@ fn capturing_mailer() -> (Mailer, Arc<Mutex<Vec<Mail>>>) {
 fn with_suite_stack(
     state: AppState,
     idp: &FakeSuiteIdp,
-    dir: Arc<FakeOrganisationDirectory>,
+    dir: Arc<dyn OrganisationDirectory>,
 ) -> (AppState, Arc<Mutex<Vec<Mail>>>) {
     let (mailer, sent) = capturing_mailer();
     let suite = SuiteConfig::new(&idp.issuer, CLIENT_ID, CLIENT_SECRET, None, None).unwrap();
@@ -442,15 +443,17 @@ async fn create_person_key_and_mcp_connection(
     .execute(&mut *tx)
     .await
     .unwrap();
+    let agent_actor = format!("agent-{actor}");
     sqlx::query(
         "INSERT INTO agent_connections (
             id, org_id, client_id, client_name, redirect_host, actor, scopes,
             approved_by, approved_at, expires_at
-         ) VALUES ($1, $2, $3, 'Test Agent', 'agent.example', 'agent-conn', ARRAY['read'], $4, $5, $6)",
+         ) VALUES ($1, $2, $3, 'Test Agent', 'agent.example', $4, ARRAY['read'], $5, $6, $7)",
     )
     .bind(conn_id)
     .bind(org)
     .bind(client_id)
+    .bind(&agent_actor)
     .bind(actor)
     .bind(now)
     .bind(now + Duration::days(30))
@@ -575,8 +578,9 @@ async fn shared_sign_in_happy_path_app_not_enabled_unverified_and_sign_out_upstr
     assert_eq!(out_res.status(), StatusCode::OK);
     let out_json = read_json(out_res).await;
     let sign_out_url = out_json["sign_out_url"].as_str().unwrap();
-    assert!(sign_out_url.starts_with(&format!("{}/oidc/signout?", idp.issuer)));
+    assert!(sign_out_url.starts_with(&format!("{}/logout?", idp.issuer)));
     assert!(sign_out_url.contains(&format!("client_id={CLIENT_ID}")));
+    assert!(sign_out_url.contains("post_logout_redirect_uri="));
 
     // Session is now dead.
     let after = app
@@ -1873,7 +1877,7 @@ async fn http_directory_client_and_rls_isolation() {
     let base_url = format!("http://{addr}");
     let fake_app = Router::new()
         .route(
-            "/api/apps/organisations",
+            "/organisations",
             get(
                 move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
                     let auth = headers
@@ -1911,7 +1915,7 @@ async fn http_directory_client_and_rls_isolation() {
             ),
         )
         .route(
-            "/api/apps/organisations/{id}/members",
+            "/organisations/{id}/members",
             get(move |Query(q): Query<HashMap<String, String>>| async move {
                 if !q.contains_key("cursor") {
                     Json(json!({
@@ -2176,6 +2180,1442 @@ async fn cli_suite_disable_turns_off_enforcement_and_records_event() {
 
     let route = state.store.suite_route_for_org(org).await.unwrap().unwrap();
     assert!(!route.enforced);
+
+    db.drop().await;
+}
+
+// ── Review fixes (#292) tests ───────────────────────────────────────────────
+
+/// Blocking #1: an existing person who never did a shared sign-in (no row in
+/// `suite_subjects`) and holds an MCP agent connection and person API key is
+/// matched by verified email during reconciliation and revoked once they leave
+/// the directory organisation.
+#[tokio::test]
+async fn unbound_person_with_mcp_connection_revoked_by_reconciliation() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "Bob@Northwind.Example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+
+    // Bob already had a person API key and an approved MCP connection before linking,
+    // and never signs in through shared sign-in (so he has no `suite_subjects` row).
+    let (bob_key, bob_mcp) = create_person_key_and_mcp_connection(&state, org, "bob").await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // Confirm Bob is unbound in `suite_subjects`.
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let bound = payvy_store::suite::list_bound_active_people(&mut tx, org, &idp.issuer)
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].actor, "alice");
+        tx.rollback().await.unwrap();
+    }
+
+    // While Bob is still in the directory member list (matched by verified email),
+    // reconciliation keeps him and his MCP connection active.
+    let rep1 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(rep1.companies_checked, 1);
+    assert_eq!(rep1.people_removed, 0);
+    let mcp_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_mcp}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_ok.status(), StatusCode::OK);
+
+    // Bob leaves the directory organisation; reconciliation matches unbound Bob by
+    // verified email, sees he is absent, and revokes his person API key + MCP connection.
+    dir.remove_member(dir_org_id, "sub-bob");
+    let rep2 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(rep2.companies_checked, 1);
+    assert_eq!(rep2.people_removed, 1);
+
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
+            .await
+            .unwrap()
+            .is_none(),
+        "unbound person's API key must be revoked"
+    );
+    let mcp_revoked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_mcp}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mcp_revoked.status(),
+        StatusCode::UNAUTHORIZED,
+        "unbound person's MCP connection must be revoked"
+    );
+
+    // Both `connection.revoked` and `person.removed` were recorded.
+    let mut tx = state.store.begin(org).await.unwrap();
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM events WHERE org_id = $1 AND kind IN ('connection.revoked', 'person.removed')",
+    )
+    .bind(org)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(kinds.contains(&"connection.revoked".to_owned()));
+    assert!(kinds.contains(&"person.removed".to_owned()));
+
+    db.drop().await;
+}
+
+/// Blocking #2: misshapen 200 (missing `members`), mismatched `organisation_id`,
+/// and empty `members: []` for a company with people are skipped without removing
+/// anyone; reconciliation also never removes the last Admin and records an event.
+#[tokio::test]
+async fn reconciliation_guards_misshapen_empty_mismatched_and_last_admin() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let other_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+
+    // Programmable fake HTTP directory server so we test through the real
+    // `HttpOrganisationDirectory` deserialization and worker path.
+    let members_payload: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!({
+        "organisation_id": dir_org_id,
+        "members": [{
+            "sub": "sub-alice",
+            "name": "Alice",
+            "email": "alice@northwind.example",
+            "role": "owner",
+            "joined_at": now
+        }]
+    })));
+    let payload_ref = members_payload.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let fake_http = Router::new()
+        .route(
+            "/organisations",
+            get(move || async move {
+                Json(json!({
+                    "organisations": [{
+                        "organisation_id": dir_org_id,
+                        "name": "Northwind",
+                        "role": "owner",
+                        "app_enabled": true
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/organisations/{id}/members",
+            get(move || {
+                let p = payload_ref.lock().unwrap().clone();
+                async move { Json(p) }
+            }),
+        );
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_http).await;
+    });
+
+    let http_dir =
+        Arc::new(HttpOrganisationDirectory::new(&base_url, CLIENT_ID, CLIENT_SECRET).unwrap());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, http_dir);
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["admin"],
+    )
+    .await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let bob = payvy_store::person_by_actor_in_org(&mut tx, org, "bob")
+            .await
+            .unwrap()
+            .unwrap();
+        payvy_store::suite::check_or_bind_subject(
+            &mut tx,
+            org,
+            &idp.issuer,
+            bob.id,
+            "sub-bob",
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Misshapen 200 missing `members` field -> rejected as Unavailable, removes no one.
+    *members_payload.lock().unwrap() = json!({ "organisation_id": dir_org_id });
+    let r1 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r1.companies_skipped_on_error, 1);
+    assert_eq!(r1.people_removed, 0);
+
+    // 2. Mismatched `organisation_id` -> rejected as Unavailable, removes no one.
+    *members_payload.lock().unwrap() = json!({
+        "organisation_id": other_org_id,
+        "members": [{
+            "sub": "sub-other",
+            "name": "Other",
+            "email": "other@northwind.example",
+            "role": "member",
+            "joined_at": now
+        }]
+    });
+    let r2 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r2.companies_skipped_on_error, 1);
+    assert_eq!(r2.people_removed, 0);
+
+    // 3. Empty `members: []` for a company with bound people -> suspicious, skips & removes no one.
+    *members_payload.lock().unwrap() = json!({
+        "organisation_id": dir_org_id,
+        "members": []
+    });
+    let r3 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r3.companies_skipped_on_error, 1);
+    assert_eq!(r3.people_removed, 0);
+
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(payvy_store::people(&mut tx, org).await.unwrap().len(), 2);
+        tx.rollback().await.unwrap();
+    }
+
+    // 4. Valid non-empty list containing neither Admin (only Charlie) -> removes
+    //    the first Admin, protects the LAST remaining Admin, and records an event.
+    *members_payload.lock().unwrap() = json!({
+        "organisation_id": dir_org_id,
+        "members": [{
+            "sub": "sub-charlie",
+            "name": "Charlie",
+            "email": "charlie@northwind.example",
+            "role": "member",
+            "joined_at": now
+        }]
+    });
+    let r4 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r4.companies_checked, 1);
+    assert_eq!(r4.people_removed, 1);
+    assert_eq!(r4.last_admins_skipped, 1);
+
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let admins = payvy_store::sign_in_admins(&mut tx, org).await.unwrap();
+        assert_eq!(
+            admins.len(),
+            1,
+            "last admin must never be removed by reconciliation"
+        );
+        let skip_events: Vec<Value> = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE org_id = $1 AND kind = 'directory.reconcile_skipped_last_admin'",
+        )
+        .bind(org)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(skip_events.len(), 1);
+        assert_eq!(skip_events[0]["actor"], admins[0]);
+        tx.rollback().await.unwrap();
+    }
+
+    db.drop().await;
+}
+
+/// Blocking #3: bare HTTP 404 (and unexpected 200 omitting the org) are treated
+/// as `Unavailable` and remove NO ONE; only explicit `403 {"error":"not_a_member"}`
+/// revokes access.
+#[tokio::test]
+async fn http_404_is_unavailable_and_only_explicit_not_a_member_revokes() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+
+    #[derive(Clone, Copy)]
+    enum Mode404 {
+        OkMember,
+        Bare404,
+        Json404,
+        Empty200,
+        ExplicitNotMember,
+    }
+    let mode = Arc::new(Mutex::new(Mode404::OkMember));
+    let mode_ref = mode.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let fake_http = Router::new().route(
+        "/organisations",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            let cur = *mode_ref.lock().unwrap();
+            async move {
+                if q.get("sub").map(String::as_str) == Some("sub-alice") {
+                    return Json(json!({
+                        "organisations": [{
+                            "organisation_id": dir_org_id,
+                            "name": "Northwind",
+                            "role": "owner",
+                            "app_enabled": true
+                        }]
+                    }))
+                    .into_response();
+                }
+                match cur {
+                    Mode404::OkMember => Json(json!({
+                        "organisations": [{
+                            "organisation_id": dir_org_id,
+                            "name": "Northwind",
+                            "role": "member",
+                            "app_enabled": true
+                        }]
+                    }))
+                    .into_response(),
+                    Mode404::Bare404 => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+                    Mode404::Json404 => {
+                        (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
+                            .into_response()
+                    }
+                    Mode404::Empty200 => Json(json!({ "organisations": [] })).into_response(),
+                    Mode404::ExplicitNotMember => (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "not_a_member" })),
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_http).await;
+    });
+
+    let http_dir =
+        Arc::new(HttpOrganisationDirectory::new(&base_url, CLIENT_ID, CLIENT_SECRET).unwrap());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, http_dir);
+    let app = payvy_server::router(state.clone());
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // Sign Bob in via real OIDC callback and give him a person API key + MCP connection.
+    idp.set_user(NextUser {
+        sub: "sub-bob".into(),
+        email: "bob@northwind.example".into(),
+        name: Some("Bob".into()),
+        email_verified: Some(true),
+        sid: Some("sid-bob-404".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, loc, bob_sess) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert_eq!(loc, "/");
+    let bob_sess = bob_sess.unwrap();
+    let (bob_key, bob_mcp) = create_person_key_and_mcp_connection(&state, org, "bob").await;
+
+    // Bare 404, JSON 404, and unexpected empty 200 -> all return Unavailable and remove NO ONE.
+    for m in [Mode404::Bare404, Mode404::Json404, Mode404::Empty200] {
+        *mode.lock().unwrap() = m;
+        *db.clock.lock().unwrap() += Duration::minutes(6);
+        let res = payvy_server::suite_auth::check_and_enforce_membership(
+            &state, org, dir_org_id, "sub-bob",
+        )
+        .await;
+        assert_eq!(
+            res,
+            Err(payvy_server::suite_auth::MembershipCheckError::Unavailable)
+        );
+        let t = *db.clock.lock().unwrap();
+        assert!(
+            state
+                .store
+                .session(&payvy_server::hash_key(&bob_sess), t)
+                .await
+                .unwrap()
+                .is_some(),
+            "session must survive 404/unexpected response"
+        );
+        assert!(
+            state
+                .store
+                .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
+                .await
+                .unwrap()
+                .is_some(),
+            "person API key must survive 404/unexpected response"
+        );
+        assert!(
+            state
+                .store
+                .actor_for_access_token_hash(&payvy_server::hash_key(&bob_mcp), t)
+                .await
+                .unwrap()
+                .is_some(),
+            "MCP connection must survive 404/unexpected response"
+        );
+    }
+
+    // Explicit 403 `not_a_member` -> revokes Bob's session, key, and MCP connection.
+    *mode.lock().unwrap() = Mode404::ExplicitNotMember;
+    *db.clock.lock().unwrap() += Duration::minutes(6);
+    let res =
+        payvy_server::suite_auth::check_and_enforce_membership(&state, org, dir_org_id, "sub-bob")
+            .await;
+    assert_eq!(
+        res,
+        Err(payvy_server::suite_auth::MembershipCheckError::NotMember)
+    );
+    let t = *db.clock.lock().unwrap();
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(&bob_sess), t)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .store
+            .actor_for_access_token_hash(&payvy_server::hash_key(&bob_mcp), t)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    db.drop().await;
+}
+
+/// Blocking #4: a per-person `app_not_enabled` / `app_enabled: false` check
+/// refuses ONLY that sign-in and never wipes company access; company-wide
+/// revocation happens only on a signed `app.disabled` webhook or reconciliation's
+/// organisation-level read.
+#[tokio::test]
+async fn per_person_app_not_enabled_only_refuses_that_signin() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // Sign Alice in and give her a person API key + MCP connection.
+    idp.set_user(NextUser {
+        sub: "sub-alice".into(),
+        email: "alice@northwind.example".into(),
+        name: Some("Alice".into()),
+        email_verified: Some(true),
+        sid: Some("sid-alice-keep".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, loc, alice_sess) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert_eq!(loc, "/");
+    let alice_sess = alice_sess.unwrap();
+    let (alice_key, alice_mcp) = create_person_key_and_mcp_connection(&state, org, "alice").await;
+
+    // Per-person app_enabled: false for Bob only.
+    dir.set_member_app_enabled(dir_org_id, "sub-bob", false);
+
+    // 1. Bob tries real OIDC callback -> refused with `app_not_enabled`, no session.
+    idp.set_user(NextUser {
+        sub: "sub-bob".into(),
+        email: "bob@northwind.example".into(),
+        name: Some("Bob".into()),
+        email_verified: Some(true),
+        sid: Some("sid-bob-noapp".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, bob_loc, bob_sess) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert_eq!(bob_loc, "/sign-in?suite_error=app_not_enabled");
+    assert!(bob_sess.is_none());
+
+    // 2. Direct per-person `check_and_enforce_membership` for Bob returns AppNotEnabled.
+    let chk =
+        payvy_server::suite_auth::check_and_enforce_membership(&state, org, dir_org_id, "sub-bob")
+            .await;
+    assert_eq!(
+        chk,
+        Err(payvy_server::suite_auth::MembershipCheckError::AppNotEnabled)
+    );
+
+    // Alice's session, person API key, and MCP connection are completely UNTOUCHED!
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(&alice_sess), now)
+            .await
+            .unwrap()
+            .is_some(),
+        "Alice's session must survive Bob's per-person app_not_enabled"
+    );
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&alice_key))
+            .await
+            .unwrap()
+            .is_some(),
+        "Alice's person API key must survive Bob's per-person app_not_enabled"
+    );
+    assert!(
+        state
+            .store
+            .actor_for_access_token_hash(&payvy_server::hash_key(&alice_mcp), now)
+            .await
+            .unwrap()
+            .is_some(),
+        "Alice's MCP connection must survive Bob's per-person app_not_enabled"
+    );
+
+    // 3. Signed `app.disabled` webhook for the organisation DOES revoke company access.
+    let body = serde_json::to_vec(&json!({
+        "id": "evt-app-disabled-1",
+        "type": "app.disabled",
+        "organisation_id": dir_org_id
+    }))
+    .unwrap();
+    let ts = now.timestamp();
+    let sig = directory_webhook::sign(WEBHOOK_SECRET.as_bytes(), ts, &body);
+    let wh_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/directory")
+                .header("X-Webhook-Timestamp", ts.to_string())
+                .header("X-Webhook-Signature", sig)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wh_res.status(), StatusCode::OK);
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(&alice_sess), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&alice_key))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .store
+            .actor_for_access_token_hash(&payvy_server::hash_key(&alice_mcp), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    db.drop().await;
+}
+
+/// Minor #5: leaving (removing a person) clears their subject binding so
+/// leave -> re-add -> sign in works instead of locking them out.
+#[tokio::test]
+async fn leave_readd_and_sign_in_succeeds() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // 1. Bob signs in (binds `sub-bob` to Bob's first person row).
+    idp.set_user(NextUser {
+        sub: "sub-bob".into(),
+        email: "bob@northwind.example".into(),
+        name: Some("Bob".into()),
+        email_verified: Some(true),
+        sid: Some("sid-bob-1".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, loc1, sess1) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert_eq!(loc1, "/");
+    assert!(sess1.is_some());
+
+    // 2. Bob leaves via signed `member.left` webhook.
+    dir.remove_member(dir_org_id, "sub-bob");
+    let body = serde_json::to_vec(&json!({
+        "id": "evt-bob-left-rejoin",
+        "type": "member.left",
+        "organisation_id": dir_org_id,
+        "sub": "sub-bob"
+    }))
+    .unwrap();
+    let ts = now.timestamp();
+    let sig = directory_webhook::sign(WEBHOOK_SECRET.as_bytes(), ts, &body);
+    let wh_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/directory")
+                .header("X-Webhook-Timestamp", ts.to_string())
+                .header("X-Webhook-Signature", sig)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wh_res.status(), StatusCode::OK);
+
+    // 3. Bob rejoins the directory and is re-added in Payvy (`person.add`).
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+
+    // 4. Bob signs in again through the real OIDC callback -> succeeds!
+    idp.set_user(NextUser {
+        sub: "sub-bob".into(),
+        email: "bob@northwind.example".into(),
+        name: Some("Bob".into()),
+        email_verified: Some(true),
+        sid: Some("sid-bob-2".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, loc2, sess2) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert_eq!(loc2, "/");
+    assert!(sess2.is_some(), "rejoined person must be able to sign in");
+
+    db.drop().await;
+}
+
+/// Minor #6: `intent=link` callback attaches `suite_sub` through the real HTTP
+/// callback path (not `with_suite_sub`) and enforces the same changed-sub check.
+#[tokio::test]
+async fn intent_link_callback_enforces_binding_rules_without_with_suite_sub() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, mailer) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice-real",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+
+    // Helper: sign Alice in via an emailed link to get a real session cookie.
+    let sign_in_by_email_link = || {
+        let app = app.clone();
+        let mailer = mailer.clone();
+        async move {
+            let before = mailer.lock().unwrap().len();
+            let ask = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/auth/link")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "email": "alice@northwind.example",
+                                "by_link": true
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ask.status(), StatusCode::ACCEPTED);
+            for _ in 0..20 {
+                if mailer.lock().unwrap().len() > before {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let body = {
+                let sent = mailer.lock().unwrap();
+                assert!(sent.len() > before);
+                sent.last().unwrap().text.clone()
+            };
+            let token = body
+                .split("#token=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned();
+            let open = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/auth/session")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({ "token": token })).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(open.status(), StatusCode::OK);
+            extract_cookie(&open, "payvy_session").unwrap()
+        }
+    };
+
+    // 1. Alice starts from an emailed-link session, runs `/auth/suite/start?intent=link`
+    //    through the real OIDC callback, and links the company via HTTP (no `with_suite_sub`).
+    let alice_sess = sign_in_by_email_link().await;
+    idp.set_user(NextUser {
+        sub: "sub-alice-real".into(),
+        email: "alice@northwind.example".into(),
+        name: Some("Alice".into()),
+        email_verified: Some(true),
+        sid: Some("sid-link-1".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (status, loc, _) = drive_suite_browser_flow(
+        &app,
+        "/auth/suite/start?intent=link&return_to=%2Fsettings%2Fshared-sign-in",
+        Some(&alice_sess),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(loc, "/settings/shared-sign-in");
+
+    // Preview + commit `suite.link` using ONLY the browser session cookie.
+    let preview_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/commands/suite.link")
+                .header(header::COOKIE, format!("payvy_session={alice_sess}"))
+                .header(CLIENT_HEADER, "web")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "mode": "preview",
+                        "input": { "directory_organisation_id": dir_org_id }
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview_res.status(), StatusCode::OK);
+    let preview_json = read_json(preview_res).await;
+    let confirm_token = preview_json["confirm_token"].as_str().unwrap().to_owned();
+
+    let commit_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/commands/suite.link")
+                .header(header::COOKIE, format!("payvy_session={alice_sess}"))
+                .header(CLIENT_HEADER, "web")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "mode": "commit",
+                        "confirm_token": confirm_token,
+                        "input": { "directory_organisation_id": dir_org_id }
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_res.status(), StatusCode::OK);
+
+    // 2. Break-glass disable so Alice can open a fresh email-link session, then
+    //    attempt `intent=link` with a CHANGED `sub` for the same email -> REFUSED!
+    payvy_server::operator::run(
+        &state,
+        "suite.disable",
+        json!({ "org_id": org, "reason": "test" }),
+        Mode::Commit {
+            confirm_token: None,
+        },
+    )
+    .await
+    .unwrap();
+    let break_glass_sess = sign_in_by_email_link().await;
+    idp.set_user(NextUser {
+        sub: "sub-alice-CHANGED".into(),
+        email: "alice@northwind.example".into(),
+        name: Some("Alice".into()),
+        email_verified: Some(true),
+        sid: Some("sid-link-changed".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (status2, loc2, _) = drive_suite_browser_flow(
+        &app,
+        "/auth/suite/start?intent=link&return_to=%2Fsettings%2Fshared-sign-in",
+        Some(&break_glass_sess),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::FOUND);
+    assert_eq!(
+        loc2, "/sign-in?suite_error=account",
+        "intent=link must refuse a changed sub"
+    );
+    let sess_row = state
+        .store
+        .session(&payvy_server::hash_key(&break_glass_sess), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sess_row.suite_sub, None,
+        "changed sub must not be attached to the session"
+    );
+
+    db.drop().await;
+}
+
+/// Minor #7: `/auth/suite/create-company` runs through the person-only command
+/// registry (`suite.create_company`) with events, and choice tickets are
+/// consumed atomically BEFORE work so one ticket can never make two companies
+/// or two sessions.
+#[tokio::test]
+async fn choice_ticket_atomic_and_create_company_goes_through_command() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let now = *db.clock.lock().unwrap();
+    let dir_org_new = Uuid::new_v4();
+    dir.add_org(dir_org_new, "Brand New Co", true);
+    dir.add_member(
+        dir_org_new,
+        "sub-owner-new",
+        "Dana Owner",
+        "dana@brandnew.example",
+        DirectoryRole::Owner,
+        now,
+    );
+
+    // 1. Agent actor cannot invoke `run_suite_create_company` (`person_only`).
+    let agent_actor = Actor::agent(Uuid::nil(), "agent-bot").with_suite_sub("sub-owner-new");
+    let agent_err = payvy_server::commands::run_suite_create_company(
+        &state,
+        &agent_actor,
+        "dana@brandnew.example",
+        Some("Dana Owner"),
+        json!({ "directory_organisation_id": dir_org_new }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        agent_err,
+        CommandError::PersonOnly("suite.create_company")
+    ));
+
+    // 2. Owner signs in -> gets single-use choice ticket for creating the company.
+    idp.set_user(NextUser {
+        sub: "sub-owner-new".into(),
+        email: "dana@brandnew.example".into(),
+        name: Some("Dana Owner".into()),
+        email_verified: Some(true),
+        sid: Some("sid-dana-1".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, loc, _) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    let ticket = loc
+        .split("#suite_ticket=")
+        .nth(1)
+        .expect("choice ticket in fragment")
+        .to_owned();
+
+    // Fire two concurrent `/auth/suite/create-company` requests with the SAME ticket.
+    let make_req = || {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/suite/create-company")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "ticket": ticket,
+                        "directory_organisation_id": dir_org_new
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+    };
+    let (res_a, res_b) = tokio::join!(make_req(), make_req());
+    let (res_a, res_b) = (res_a.unwrap(), res_b.unwrap());
+    let mut statuses = [res_a.status(), res_b.status()];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::UNAUTHORIZED],
+        "exactly one concurrent create-company request may succeed per ticket"
+    );
+
+    let ok_res = if res_a.status() == StatusCode::OK {
+        res_a
+    } else {
+        res_b
+    };
+    let ok_json = read_json(ok_res).await;
+    let created_org_id: Uuid = ok_json["organization"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Verify the registered command's events were recorded on the new company.
+    let mut tx = state.store.begin(created_org_id).await.unwrap();
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM events WHERE org_id = $1")
+        .bind(created_org_id)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(kinds.contains(&"org.created".to_owned()));
+    assert!(kinds.contains(&"person.added".to_owned()));
+    assert!(kinds.contains(&"company.suite_linked".to_owned()));
+
+    // 3. Same atomic single-use guarantee on `/auth/suite/choose`: add a second
+    //    creatable org so Dana gets a choice ticket, then race two `/auth/suite/choose` calls.
+    let dir_org_2 = Uuid::new_v4();
+    dir.add_org(dir_org_2, "Second Co", true);
+    dir.add_member(
+        dir_org_2,
+        "sub-owner-new",
+        "Dana Owner",
+        "dana@brandnew.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    let (_, loc2, _) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    let ticket2 = loc2
+        .split("#suite_ticket=")
+        .nth(1)
+        .expect("choice ticket 2")
+        .to_owned();
+    let make_choose = || {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/suite/choose")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "ticket": ticket2,
+                        "org_id": created_org_id
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+    };
+    let (c1, c2) = tokio::join!(make_choose(), make_choose());
+    let mut choose_statuses = [c1.unwrap().status(), c2.unwrap().status()];
+    choose_statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        choose_statuses,
+        [StatusCode::OK, StatusCode::UNAUTHORIZED],
+        "exactly one concurrent choose request may succeed per ticket"
+    );
+
+    db.drop().await;
+}
+
+/// Minor #8 & #9: upstream directory error codes never leak into command results,
+/// directory paths are configurable without private defaults, and upstream
+/// sign-out / apps URLs return None when unconfigured.
+#[tokio::test]
+async fn upstream_error_codes_never_leak_and_custom_paths_work() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let fake_http = Router::new().route(
+        "/custom-dir/orgs",
+        get(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "secret_upstream_provider_code_xyz" })),
+            )
+        }),
+    );
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_http).await;
+    });
+
+    let custom_paths = DirectoryPaths {
+        organisations: "/custom-dir/orgs".into(),
+        members: "/custom-dir/orgs/{organisation_id}/people".into(),
+        invitations: "/custom-dir/invites".into(),
+        seats: "/custom-dir/seats".into(),
+    };
+    let http_dir = Arc::new(
+        HttpOrganisationDirectory::with_paths(&base_url, CLIENT_ID, CLIENT_SECRET, custom_paths)
+            .unwrap(),
+    );
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, http_dir);
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+
+    let who = Actor::person(org, "alice").with_suite_sub("sub-alice");
+    let err = payvy_server::commands::run(
+        &state,
+        &who,
+        "suite.link",
+        json!({ "directory_organisation_id": dir_org_id }),
+        Mode::Preview,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("secret_upstream_provider_code_xyz"),
+        "upstream error code must never leak into command result: {msg}"
+    );
+    assert_eq!(msg, "the organisation directory refused this request");
+
+    // Verify SuiteConfig has no private fallback defaults for sign-out or apps URL.
+    let cfg_default = SuiteConfig::new(&idp.issuer, CLIENT_ID, CLIENT_SECRET, None, None).unwrap();
+    assert_eq!(cfg_default.apps_admin_url(), None);
+    assert_eq!(cfg_default.upstream_signout_url(APP_URL, None), None);
+    let discovered = cfg_default
+        .upstream_signout_url(APP_URL, Some(&format!("{}/logout", idp.issuer)))
+        .unwrap();
+    assert!(discovered.contains("client_id="));
+    assert!(discovered.contains("post_logout_redirect_uri="));
+
+    let cfg_custom = SuiteConfig::with_urls(
+        &idp.issuer,
+        CLIENT_ID,
+        CLIENT_SECRET,
+        None,
+        None,
+        Some(&format!("{}/custom-signout", idp.issuer)),
+        Some("return_to"),
+        Some(&format!("{}/manage-apps", idp.issuer)),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_custom.apps_admin_url(),
+        Some(format!("{}/manage-apps", idp.issuer).as_str())
+    );
+    let custom_out = cfg_custom.upstream_signout_url(APP_URL, None).unwrap();
+    assert!(custom_out.starts_with(&format!("{}/custom-signout?", idp.issuer)));
+    assert!(custom_out.contains("return_to="));
+
+    db.drop().await;
+}
+
+/// Minor #10: directory removal runs the same approver-strand check as
+/// `person.remove`: `person.remove` refuses, while a system directory removal
+/// completes the revocation and records a `person.removal_stranded_approvals`
+/// event naming the stranded bill in the same transaction.
+#[tokio::test]
+async fn directory_removal_records_stranded_approvals_warning_event() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // Sign Bob in so he is bound.
+    idp.set_user(NextUser {
+        sub: "sub-bob".into(),
+        email: "bob@northwind.example".into(),
+        name: Some("Bob".into()),
+        email_verified: Some(true),
+        sid: Some("sid-bob-strand".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (_, loc, _) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert_eq!(loc, "/");
+
+    // Create a vendor with a workflow that waits specifically on Bob's approval.
+    let alice = Actor::person(org, "alice");
+    let vendor_id = common::vendor(&state, &alice, "Acme Supplies").await;
+    let wf = commit(
+        &state,
+        &alice,
+        "workflow.propose",
+        json!({
+            "vendor_id": vendor_id,
+            "workflow": {
+                "steps": [
+                    { "id": "bob_signoff", "type": "approve", "approvers": ["bob"], "require": "all" },
+                    { "id": "pay", "type": "pay", "release": "manual" }
+                ]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let proposal_id = wf["result"]["proposal_id"].as_str().unwrap();
+    commit(
+        &state,
+        &alice,
+        "workflow.accept",
+        json!({ "proposal_id": proposal_id }),
+    )
+    .await
+    .unwrap();
+    let bill_id = common::bill(&state, &alice, &vendor_id, "INV-STRAND-99", 25_000).await;
+
+    // 1. Human `person.remove` refuses because Bob is the last eligible approver.
+    let err = commit(&state, &alice, "person.remove", json!({ "actor": "bob" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(_)));
+    assert!(err.to_string().contains("INV-STRAND-99"));
+
+    // 2. Signed `member.left` webhook completes the revocation AND records
+    //    `person.removal_stranded_approvals` naming INV-STRAND-99.
+    dir.remove_member(dir_org_id, "sub-bob");
+    let body = serde_json::to_vec(&json!({
+        "id": "evt-bob-stranded-1",
+        "type": "member.left",
+        "organisation_id": dir_org_id,
+        "sub": "sub-bob"
+    }))
+    .unwrap();
+    let ts = now.timestamp();
+    let sig = directory_webhook::sign(WEBHOOK_SECRET.as_bytes(), ts, &body);
+    let wh_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/directory")
+                .header("X-Webhook-Timestamp", ts.to_string())
+                .header("X-Webhook-Signature", sig)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wh_res.status(), StatusCode::OK);
+
+    let mut tx = state.store.begin(org).await.unwrap();
+    assert!(
+        payvy_store::person_by_actor_in_org(&mut tx, org, "bob")
+            .await
+            .unwrap()
+            .is_none(),
+        "Bob must be removed"
+    );
+    let stranded_events: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE org_id = $1 AND kind = 'person.removal_stranded_approvals'",
+    )
+    .bind(org)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(stranded_events.len(), 1);
+    assert_eq!(stranded_events[0]["actor"], "bob");
+    assert_eq!(stranded_events[0]["bills"][0]["bill_id"], bill_id);
+    assert_eq!(
+        stranded_events[0]["bills"][0]["invoice_number"],
+        "INV-STRAND-99"
+    );
+    assert_eq!(stranded_events[0]["bills"][0]["step_id"], "bob_signoff");
 
     db.drop().await;
 }

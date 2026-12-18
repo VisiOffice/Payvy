@@ -36,13 +36,15 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::commands::people::{revoke_company_access, revoke_person_access};
+use crate::commands::people::remove_person_in_cx;
+use crate::commands::{self, CommandError};
 use crate::secrets::Sealer;
 use crate::{Actor, AppState, auth, hash_key, oidc, permissions};
 
 pub const BIND_COOKIE: &str = "payvy_suite_bind";
 pub const DEFAULT_APPS_CLAIM: &str = "apps";
 pub const DEFAULT_APP_KEY: &str = "payvy";
+pub const DEFAULT_END_SESSION_REDIRECT_PARAM: &str = "post_logout_redirect_uri";
 const ATTEMPT_MINUTES: i64 = 10;
 const CHOICE_MINUTES: i64 = 10;
 /// Shared sign-in browser session lifetime (24 hours; ended immediately on
@@ -57,6 +59,9 @@ pub struct SuiteConfig {
     pub client_secret: Arc<str>,
     pub apps_claim: String,
     pub app_key: String,
+    pub end_session_url: Option<String>,
+    pub end_session_redirect_param: String,
+    pub apps_url: Option<String>,
     sealer: Sealer,
 }
 
@@ -68,6 +73,12 @@ impl fmt::Debug for SuiteConfig {
             .field("client_secret", &"<redacted>")
             .field("apps_claim", &self.apps_claim)
             .field("app_key", &self.app_key)
+            .field("end_session_url", &self.end_session_url)
+            .field(
+                "end_session_redirect_param",
+                &self.end_session_redirect_param,
+            )
+            .field("apps_url", &self.apps_url)
             .finish()
     }
 }
@@ -79,6 +90,29 @@ impl SuiteConfig {
         client_secret: &str,
         apps_claim: Option<&str>,
         app_key: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        Self::with_urls(
+            issuer,
+            client_id,
+            client_secret,
+            apps_claim,
+            app_key,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_urls(
+        issuer: &str,
+        client_id: &str,
+        client_secret: &str,
+        apps_claim: Option<&str>,
+        app_key: Option<&str>,
+        end_session_url: Option<&str>,
+        end_session_redirect_param: Option<&str>,
+        apps_url: Option<&str>,
     ) -> anyhow::Result<Self> {
         let issuer = issuer.trim().trim_end_matches('/').to_owned();
         oidc::validate_endpoint_url(&issuer, cfg!(debug_assertions))
@@ -105,6 +139,33 @@ impl SuiteConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_APP_KEY)
             .to_owned();
+        let end_session_url = match end_session_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                oidc::validate_endpoint_url(u, cfg!(debug_assertions))
+                    .map_err(|e| anyhow::anyhow!("invalid PAYVY_SUITE_END_SESSION_URL: {e}"))?;
+                Some(u.to_owned())
+            }
+            None => None,
+        };
+        let end_session_redirect_param = end_session_redirect_param
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_END_SESSION_REDIRECT_PARAM)
+            .to_owned();
+        anyhow::ensure!(
+            end_session_redirect_param
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "PAYVY_SUITE_END_SESSION_REDIRECT_PARAM must contain only ASCII letters, digits, '_' or '-'"
+        );
+        let apps_url = match apps_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                oidc::validate_endpoint_url(u, cfg!(debug_assertions))
+                    .map_err(|e| anyhow::anyhow!("invalid PAYVY_SUITE_APPS_URL: {e}"))?;
+                Some(u.to_owned())
+            }
+            None => None,
+        };
         let mut h = Sha256::new();
         h.update(b"payvy-suite-pkce:");
         h.update(client_secret.as_bytes());
@@ -116,6 +177,9 @@ impl SuiteConfig {
             client_secret: client_secret.into(),
             apps_claim,
             app_key,
+            end_session_url,
+            end_session_redirect_param,
+            apps_url,
             sealer,
         })
     }
@@ -124,31 +188,36 @@ impl SuiteConfig {
         format!("{}/auth/suite/callback", public_url.trim_end_matches('/'))
     }
 
-    /// Upstream sign-out URL to redirect the browser to after ending the local
-    /// Payvy session. Uses the discovery `end_session_endpoint` when provided,
-    /// otherwise `{issuer}/oidc/signout`.
+    /// Upstream RP-Initiated Logout URL to redirect the browser to after ending
+    /// the local Payvy session.
+    ///
+    /// Uses `PAYVY_SUITE_END_SESSION_URL` when explicitly configured, or else
+    /// the OIDC discovery `end_session_endpoint`. Returns `None` when neither
+    /// is configured or advertised (no private path is guessed). Uses standard
+    /// OIDC RP-Initiated Logout parameters (`client_id` and
+    /// `post_logout_redirect_uri`, unless the redirect parameter name is
+    /// overridden via `PAYVY_SUITE_END_SESSION_REDIRECT_PARAM`).
     pub fn upstream_signout_url(
         &self,
         public_url: &str,
         discovery_end_session: Option<&str>,
-    ) -> String {
-        let base = discovery_end_session
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}/oidc/signout", self.issuer));
+    ) -> Option<String> {
+        let base = self.end_session_url.as_deref().or(discovery_end_session)?;
         let return_to = format!("{}/", public_url.trim_end_matches('/'));
-        if let Ok(mut u) = reqwest::Url::parse(&base) {
+        if let Ok(mut u) = reqwest::Url::parse(base) {
             u.query_pairs_mut()
                 .append_pair("client_id", &self.client_id)
-                .append_pair("return_to", &return_to);
-            u.into()
+                .append_pair(&self.end_session_redirect_param, &return_to);
+            Some(u.into())
         } else {
-            base
+            None
         }
     }
 
-    /// Upstream page where an organisation owner can enable this application.
-    pub fn apps_admin_url(&self) -> String {
-        format!("{}/admin/apps", self.issuer)
+    /// Optional upstream page where an organisation owner can enable this
+    /// application (`PAYVY_SUITE_APPS_URL`). `None` when unconfigured.
+    pub fn apps_admin_url(&self) -> Option<&str> {
+        self.apps_url.as_deref()
     }
 
     pub(crate) fn seal_pkce(&self, state_hash: &str, verifier: &str) -> anyhow::Result<Vec<u8>> {
@@ -257,12 +326,13 @@ pub enum MembershipCheckError {
 /// Checks whether `sub` is currently a member of `directory_org_id` with this
 /// application enabled (cached for ~5 minutes).
 ///
-/// If the directory reports `NotMember` (403 `not_a_member`) or `NotFound`,
-/// revokes the person's sessions, person API keys, and MCP agent connections
-/// in `org_id` in one transaction (reusing `revoke_person_access`).
-/// If the directory reports `AppNotEnabled` (or `app_enabled == false`),
-/// revokes company access and refuses entry.
-/// On a directory outage (`Unavailable`), removes NO ONE.
+/// - Only an explicit `NotMember` (403 `not_a_member`) revokes that person's
+///   sessions, person API keys, and MCP agent connections in `org_id` in one
+///   transaction (reusing `remove_person_in_cx`).
+/// - A per-person `AppNotEnabled` (or `app_enabled == false`) refuses ONLY
+///   this sign-in; company-wide revocation happens exclusively on a signed
+///   `app.disabled` webhook or reconciliation's organisation-level read.
+/// - Any bare 404, outage, or unexpected response (`Unavailable`) removes NO ONE.
 pub async fn check_and_enforce_membership(
     state: &AppState,
     org_id: Uuid,
@@ -288,42 +358,38 @@ pub async fn check_and_enforce_membership(
             Ok(dir_org)
         }
         Ok(_) | Err(DirectoryError::AppNotEnabled) => {
-            state.membership_cache.invalidate_org(org_id);
-            if let Ok(mut tx) = state.store.begin(org_id).await {
-                let _ = revoke_company_access(
-                    &mut tx,
-                    org_id,
-                    now,
-                    "system:directory",
-                    "directory_app_disabled",
-                )
-                .await;
-                let _ = tx.commit().await;
-            }
+            // Per-person sign-in check only refuses this sign-in and never
+            // revokes other people's access in the company.
+            state.membership_cache.invalidate_person(org_id, sub);
             Err(MembershipCheckError::AppNotEnabled)
         }
-        Err(DirectoryError::NotMember | DirectoryError::NotFound) => {
+        Err(DirectoryError::NotMember) => {
             state.membership_cache.invalidate_person(org_id, sub);
             if let Ok(mut tx) = state.store.begin(org_id).await {
                 if let Ok(Some(person)) =
                     db::active_person_by_subject(&mut tx, org_id, &suite.issuer, sub).await
                 {
-                    let _ = revoke_person_access(
-                        &mut tx,
-                        org_id,
-                        &person.actor,
-                        now,
-                        "system:directory",
-                        Some("directory_not_a_member"),
-                    )
-                    .await;
+                    let sys_actor = Actor::agent(org_id, "system:directory");
+                    if let Ok(mut cx) =
+                        commands::system_cx(state, tx, org_id, &sys_actor, now).await
+                    {
+                        let _ = remove_person_in_cx(
+                            &mut cx,
+                            &person.actor,
+                            "system:directory",
+                            Some("directory_not_a_member"),
+                        )
+                        .await;
+                        let _ = cx.tx.commit().await;
+                    }
+                } else {
+                    let _ = tx.rollback().await;
                 }
-                let _ = tx.commit().await;
             }
             Err(MembershipCheckError::NotMember)
         }
         Err(_) => {
-            // Directory outage or transient failure: remove NO ONE.
+            // Directory outage, bare 404, or unexpected response: remove NO ONE.
             Err(MembershipCheckError::Unavailable)
         }
     }
@@ -569,115 +635,25 @@ pub fn derive_owner_actor(email: &str) -> String {
     }
 }
 
-#[derive(Debug)]
-pub enum CreateLinkedError {
-    NotConfigured,
-    NotOwner,
-    AppNotEnabled,
-    AlreadyLinked,
-    Invalid(String),
-    DirectoryUnavailable,
-    Internal(anyhow::Error),
-}
-
-/// Creates a new Payvy company from an unlinked directory organisation.
-/// The organisation owner becomes the first Payvy Admin.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_linked_company(
-    state: &AppState,
-    directory_organisation_id: Uuid,
-    owner_sub: &str,
-    owner_email: &str,
-    owner_name: Option<&str>,
-    name_override: Option<&str>,
-    time_zone: Tz,
-    preview: bool,
-) -> Result<db::CreatedLinkedOrg, CreateLinkedError> {
-    let (Some(suite), Some(dir)) = (state.suite.as_deref(), state.directory.as_deref()) else {
-        return Err(CreateLinkedError::NotConfigured);
-    };
-
-    let dir_org = match dir
-        .check_membership(owner_sub, directory_organisation_id)
-        .await
-    {
-        Ok(o) => o,
-        Err(DirectoryError::NotMember | DirectoryError::NotFound) => {
-            return Err(CreateLinkedError::NotOwner);
-        }
-        Err(DirectoryError::AppNotEnabled) => return Err(CreateLinkedError::AppNotEnabled),
-        Err(_) => return Err(CreateLinkedError::DirectoryUnavailable),
-    };
-    if !dir_org.app_enabled {
-        return Err(CreateLinkedError::AppNotEnabled);
-    }
-    if !dir_org.role.is_owner() {
-        return Err(CreateLinkedError::NotOwner);
-    }
-
-    let raw_name = name_override.unwrap_or(&dir_org.name);
-    let org_name = crate::commands::valid_org_name(raw_name)
-        .map_err(|e| CreateLinkedError::Invalid(e.to_string()))?;
-    let email = owner_email.trim().to_ascii_lowercase();
-    if email.is_empty() || !email.contains('@') || email.len() > 320 {
-        return Err(CreateLinkedError::Invalid(
-            "owner email is invalid".to_owned(),
-        ));
-    }
-    let actor = derive_owner_actor(&email);
-    let display_name = owner_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control))
-        .unwrap_or(&actor)
-        .to_owned();
-
-    let now = (state.clock)();
-    let outcome = state
-        .store
-        .create_linked_organization(
-            &db::CreateLinkedOrgInput {
-                directory_organisation_id,
-                issuer: &suite.issuer,
-                org_name: &org_name,
-                time_zone: time_zone.name(),
-                owner_sub,
-                owner_actor: &actor,
-                owner_email: &email,
-                owner_name: &display_name,
-                now,
-            },
-            preview,
-        )
-        .await
-        .map_err(CreateLinkedError::Internal)?;
-
-    match outcome {
-        db::CreateLinkedOrgOutcome::Created(c) => {
-            if !preview {
-                state
-                    .membership_cache
-                    .put(c.organization.id, owner_sub, dir_org, now);
-            }
-            Ok(*c)
-        }
-        db::CreateLinkedOrgOutcome::AlreadyLinked => Err(CreateLinkedError::AlreadyLinked),
-    }
-}
-
 // ── HTTP route handlers ─────────────────────────────────────────────────────
 
 async fn config(State(state): State<AppState>) -> Response {
     match (&state.suite, &state.auth) {
-        (Some(suite), Some(_)) => (
-            StatusCode::OK,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({
+        (Some(suite), Some(_)) => {
+            let mut body = json!({
                 "enabled": true,
                 "start_url": "/auth/suite/start",
-                "apps_url": suite.apps_admin_url(),
-            })),
-        )
-            .into_response(),
+            });
+            if let Some(apps_url) = suite.apps_admin_url() {
+                body["apps_url"] = json!(apps_url);
+            }
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(body),
+            )
+                .into_response()
+        }
         _ => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
@@ -908,50 +884,132 @@ async fn callback(
     }
 
     // If started with `intent=link`, verify the browser still holds the Admin's
-    // session for `target_org_id` and emails match, then attach `suite_sub`
-    // to that session (no company switch, no role grant).
-    if let Some(target_org) = attempt.target_org_id
-        && let Some(raw_session) = auth::session_cookie(&headers)
-        && let Ok(Some(current)) = auth::signed_in(&state, &headers).await
-        && current.person.org_id == target_org
-    {
-        if current.person.email.eq_ignore_ascii_case(&claims.email) {
-            let sub_hash = issuer_sub_hash(&suite.issuer, &claims.sub);
-            let sid_hash = claims
-                .sid
-                .as_deref()
-                .map(|s| issuer_sid_hash(&suite.issuer, s));
-            let _ = state
-                .store
-                .attach_suite_identity_to_session(
-                    &hash_key(&raw_session),
-                    &claims.sub,
-                    claims.sid.as_deref(),
-                    &sub_hash,
-                    sid_hash.as_deref(),
-                    (state.clock)(),
-                )
-                .await;
-            let dest = oidc::sanitize_return_to(Some(&attempt.return_to));
-            let mut res = (
-                StatusCode::FOUND,
-                [
-                    (header::LOCATION, dest),
-                    (header::CACHE_CONTROL, "no-store".to_owned()),
-                ],
-            )
-                .into_response();
-            res.headers_mut()
-                .append(header::SET_COOKIE, clear_bind_cookie(secure));
-            return res;
+    // session for `target_org_id`, apply the exact same single-email and
+    // per-company subject binding rules (refusing a changed `sub`), and attach
+    // `suite_sub` to that session without switching companies or granting roles.
+    if let Some(target_org) = attempt.target_org_id {
+        let Some(raw_session) = auth::session_cookie(&headers) else {
+            return failure_redirect("account", secure);
+        };
+        let Ok(Some(current)) = auth::signed_in(&state, &headers).await else {
+            return failure_redirect("account", secure);
+        };
+        if current.person.org_id != target_org {
+            return failure_redirect("account", secure);
         }
-        return failure_redirect("account", secure);
+        let now = (state.clock)();
+        let Ok(mut tx) = state.store.begin(target_org).await else {
+            return failure_redirect("provider", secure);
+        };
+        let people = match store::people_by_email_in_org(
+            &mut tx,
+            target_org,
+            &claims.email.trim().to_ascii_lowercase(),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return failure_redirect("provider", secure);
+            }
+        };
+        let matched = match match_single_email(people, &claims.email, |p| &p.email) {
+            EmailMatch::Matched(p) if p.id == current.person.id => p,
+            _ => {
+                let _ = tx.rollback().await;
+                return failure_redirect("account", secure);
+            }
+        };
+        let roles = match store::actor_roles(&mut tx, target_org, &matched.actor).await {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return failure_redirect("provider", secure);
+            }
+        };
+        if !payvy_domain::permissions::Permission::Admin.allows(&roles) {
+            let _ = tx.rollback().await;
+            return failure_redirect("account", secure);
+        }
+        let is_linked = match db::get_link(&mut tx).await {
+            Ok(l) => l.is_some(),
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return failure_redirect("provider", secure);
+            }
+        };
+        let subj = if is_linked {
+            db::check_or_bind_subject(
+                &mut tx,
+                target_org,
+                &suite.issuer,
+                matched.id,
+                &claims.sub,
+                now,
+            )
+            .await
+        } else {
+            db::preview_subject_check(&mut tx, target_org, &suite.issuer, matched.id, &claims.sub)
+                .await
+        };
+        match subj {
+            Ok(db::SubjectCheck::Matched | db::SubjectCheck::Bound) => {
+                if is_linked {
+                    if tx.commit().await.is_err() {
+                        return failure_redirect("provider", secure);
+                    }
+                } else {
+                    let _ = tx.rollback().await;
+                }
+            }
+            Ok(db::SubjectCheck::Conflict) => {
+                let _ = tx.rollback().await;
+                return failure_redirect("account", secure);
+            }
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return failure_redirect("provider", secure);
+            }
+        }
+        let sub_hash = issuer_sub_hash(&suite.issuer, &claims.sub);
+        let sid_hash = claims
+            .sid
+            .as_deref()
+            .map(|s| issuer_sid_hash(&suite.issuer, s));
+        if state
+            .store
+            .attach_suite_identity_to_session(
+                &hash_key(&raw_session),
+                &claims.sub,
+                claims.sid.as_deref(),
+                &sub_hash,
+                sid_hash.as_deref(),
+                now,
+            )
+            .await
+            .is_err()
+        {
+            return failure_redirect("provider", secure);
+        }
+        let dest = oidc::sanitize_return_to(Some(&attempt.return_to));
+        let mut res = (
+            StatusCode::FOUND,
+            [
+                (header::LOCATION, dest),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+        )
+            .into_response();
+        res.headers_mut()
+            .append(header::SET_COOKIE, clear_bind_cookie(secure));
+        return res;
     }
 
     // Fetch current directory organisations for this subject.
     let dir_orgs = match dir.list_organisations(&claims.sub).await {
         Ok(orgs) => orgs,
-        Err(DirectoryError::NotFound | DirectoryError::NotMember) => {
+        Err(DirectoryError::NotMember) => {
             return failure_redirect("account", secure);
         }
         Err(DirectoryError::AppNotEnabled) => {
@@ -1124,7 +1182,7 @@ async fn enforce_lost_memberships(
     for route in all_routes {
         let still_listed = current_dir_orgs
             .iter()
-            .any(|o| o.organisation_id == route.directory_organisation_id && o.app_enabled);
+            .any(|o| o.organisation_id == route.directory_organisation_id);
         if still_listed {
             continue;
         }
@@ -1278,13 +1336,15 @@ async fn choose(State(state): State<AppState>, Json(body): Json<SuiteChooseReque
     };
     let now = (state.clock)();
     let ticket_hash = hash_key(body.ticket.trim());
+    // Consume the single-use ticket atomically BEFORE any work so one ticket
+    // can never mint two sessions under concurrent requests.
     let ticket = match state
         .store
-        .peek_suite_choice_ticket(&ticket_hash, now)
+        .take_suite_choice_ticket(&ticket_hash, &suite.issuer, now)
         .await
     {
-        Ok(Some(t)) if t.issuer == suite.issuer => t,
-        Ok(_) => {
+        Ok(Some(t)) => t,
+        Ok(None) => {
             return json_error(
                 StatusCode::UNAUTHORIZED,
                 "ticket_expired",
@@ -1370,10 +1430,6 @@ async fn choose(State(state): State<AppState>, Json(body): Json<SuiteChooseReque
     .await
     {
         Ok(Ok(signed)) => {
-            let _ = state
-                .store
-                .consume_suite_choice_ticket(&ticket_hash, now)
-                .await;
             auth::suite_signed_in_response(
                 &state,
                 &auth_cfg,
@@ -1418,13 +1474,15 @@ async fn create_company_route(
     };
     let now = (state.clock)();
     let ticket_hash = hash_key(body.ticket.trim());
+    // Consume the single-use ticket atomically BEFORE creating a company or
+    // session so one ticket can never create two companies or sessions.
     let ticket = match state
         .store
-        .peek_suite_choice_ticket(&ticket_hash, now)
+        .take_suite_choice_ticket(&ticket_hash, &suite.issuer, now)
         .await
     {
-        Ok(Some(t)) if t.issuer == suite.issuer => t,
-        Ok(_) => {
+        Ok(Some(t)) => t,
+        Ok(None) => {
             return json_error(
                 StatusCode::UNAUTHORIZED,
                 "ticket_expired",
@@ -1440,58 +1498,63 @@ async fn create_company_route(
         }
     };
 
-    let created = match create_linked_company(
+    let actor =
+        Actor::person(Uuid::nil(), derive_owner_actor(&ticket.email)).with_suite_sub(&ticket.sub);
+    let mut cmd_input = json!({
+        "directory_organisation_id": body.directory_organisation_id,
+        "time_zone": body.time_zone.name(),
+    });
+    if let Some(name) = body.name {
+        cmd_input["name"] = json!(name);
+    }
+
+    let created_org_id = match commands::run_suite_create_company(
         &state,
-        body.directory_organisation_id,
-        &ticket.sub,
+        &actor,
         &ticket.email,
         ticket.name.as_deref(),
-        body.name.as_deref(),
-        body.time_zone,
-        false,
+        cmd_input,
     )
     .await
     {
-        Ok(c) => c,
-        Err(CreateLinkedError::NotConfigured) => {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "not_configured",
-                "Shared sign-in is not configured.",
-            );
+        Ok(out) => {
+            let Some(org_id) = out
+                .pointer("/result/organization/id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Something went wrong.",
+                );
+            };
+            org_id
         }
-        Err(CreateLinkedError::NotOwner) => {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "Only an owner of the directory organisation can create a company for it.",
-            );
+        Err(CommandError::NotConfigured(msg)) => {
+            return json_error(StatusCode::NOT_FOUND, "not_configured", msg);
         }
-        Err(CreateLinkedError::AppNotEnabled) => {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "app_not_enabled",
-                "Payvy isn't switched on for that organisation.",
-            );
+        Err(CommandError::Forbidden(msg)) => {
+            let code = if msg.contains("not enabled") {
+                "app_not_enabled"
+            } else {
+                "forbidden"
+            };
+            return json_error(StatusCode::FORBIDDEN, code, &msg);
         }
-        Err(CreateLinkedError::AlreadyLinked) => {
-            return json_error(
-                StatusCode::CONFLICT,
-                "conflict",
-                "That directory organisation is already linked to a Payvy company.",
-            );
+        Err(CommandError::Conflict(msg)) => {
+            return json_error(StatusCode::CONFLICT, "conflict", &msg);
         }
-        Err(CreateLinkedError::Invalid(msg)) => {
+        Err(CommandError::Invalid(msg)) => {
             return json_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_input", &msg);
         }
-        Err(CreateLinkedError::DirectoryUnavailable) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "directory_unavailable",
-                "Could not reach the organisation directory. Try again shortly.",
-            );
+        Err(CommandError::Directory(msg)) => {
+            return json_error(StatusCode::BAD_GATEWAY, "directory_unavailable", &msg);
         }
-        Err(CreateLinkedError::Internal(_)) => {
+        Err(CommandError::RateLimited(msg)) => {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", &msg);
+        }
+        Err(_) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -1510,13 +1573,9 @@ async fn create_company_route(
             );
         }
     };
-    let _ = state
-        .store
-        .consume_suite_choice_ticket(&ticket_hash, now)
-        .await;
     match complete_company_sign_in(
         &state,
-        created.organization.id,
+        created_org_id,
         &suite.issuer,
         &ticket.sub,
         ticket.sid.as_deref(),

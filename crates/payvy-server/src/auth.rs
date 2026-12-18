@@ -668,16 +668,18 @@ async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Respo
             .await
             .ok()
             .and_then(|d| d.end_session_endpoint);
-        let sign_out_url =
-            suite.upstream_signout_url(&auth_cfg.public_url, end_session_endpoint.as_deref());
-        let mut res = (
-            StatusCode::OK,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({ "sign_out_url": sign_out_url })),
-        )
-            .into_response();
-        res.headers_mut().insert(header::SET_COOKIE, clear_cookie);
-        return res;
+        if let Some(sign_out_url) =
+            suite.upstream_signout_url(&auth_cfg.public_url, end_session_endpoint.as_deref())
+        {
+            let mut res = (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({ "sign_out_url": sign_out_url })),
+            )
+                .into_response();
+            res.headers_mut().insert(header::SET_COOKIE, clear_cookie);
+            return res;
+        }
     }
     let mut res = StatusCode::NO_CONTENT.into_response();
     res.headers_mut().insert(header::SET_COOKIE, clear_cookie);

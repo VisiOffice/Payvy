@@ -27,8 +27,8 @@ use payvy_store::suite as db;
 use serde_json::json;
 use sha2::Sha256;
 
-use crate::AppState;
-use crate::commands::people::{revoke_company_access, revoke_person_access};
+use crate::commands::people::{remove_person_in_cx, revoke_company_access};
+use crate::{Actor, AppState, commands};
 
 pub const DEFAULT_HEADER_PREFIX: &str = "X-Webhook";
 
@@ -225,11 +225,20 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
                 match db::active_person_by_subject(&mut tx, route.org_id, &suite.issuer, sub).await
                 {
                     Ok(Some(person)) => {
-                        if let Err(e) = revoke_person_access(
-                            &mut tx,
-                            route.org_id,
+                        let sys_actor = Actor::agent(route.org_id, "system:directory");
+                        let mut cx =
+                            match commands::system_cx(&state, tx, route.org_id, &sys_actor, now)
+                                .await
+                            {
+                                Ok(cx) => cx,
+                                Err(e) => {
+                                    tracing::error!("directory webhook system cx: {e:#}");
+                                    return unavailable();
+                                }
+                            };
+                        if let Err(e) = remove_person_in_cx(
+                            &mut cx,
                             &person.actor,
-                            now,
                             "system:directory",
                             Some("directory_member_left"),
                         )
@@ -238,6 +247,7 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
                             tracing::error!("directory webhook revoke person: {e:#}");
                             return unavailable();
                         }
+                        tx = cx.tx;
                     }
                     Ok(None) => {}
                     Err(e) => {

@@ -25,12 +25,19 @@ Set these environment variables together on the server (alongside `PAYVY_PUBLIC_
 | `PAYVY_DIRECTORY_URL` | Base HTTPS URL of the organisation directory API (defaults to `PAYVY_SUITE_ISSUER` when omitted). |
 | `PAYVY_MEMBERSHIP_WEBHOOK_SECRET` | Shared HMAC-SHA256 secret for verifying signed directory membership webhooks at `POST /webhooks/directory` (never logged). |
 
-Optional overrides (defaults are generic):
+Optional overrides (defaults are generic, with no provider-specific routes):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PAYVY_SUITE_APPS_CLAIM` | `apps` | ID token claim naming the list of enabled application keys for the account. |
 | `PAYVY_SUITE_APP_KEY` | `payvy` | Application key required in the enabled-apps claim when that claim is present. |
+| `PAYVY_SUITE_END_SESSION_URL` | *(discovery `end_session_endpoint`)* | Optional upstream RP-Initiated Logout URL override. When neither this nor discovery provides one, browser sign-out ends only the local Payvy session. |
+| `PAYVY_SUITE_END_SESSION_REDIRECT_PARAM` | `post_logout_redirect_uri` | Query parameter name for the post-logout redirect URI sent to the upstream logout endpoint alongside `client_id`. |
+| `PAYVY_SUITE_APPS_URL` | *(none)* | Optional upstream URL where an organisation owner can enable this application, shown as a link on the app-not-enabled sign-in page. |
+| `PAYVY_DIRECTORY_ORGANISATIONS_PATH` | `/organisations` | Relative path on `PAYVY_DIRECTORY_URL` for listing and checking organisation membership. |
+| `PAYVY_DIRECTORY_MEMBERS_PATH` | `/organisations/{organisation_id}/members` | Relative path template on `PAYVY_DIRECTORY_URL` for paging organisation members. |
+| `PAYVY_DIRECTORY_INVITATIONS_PATH` | `/invitations` | Relative path on `PAYVY_DIRECTORY_URL` for sending organisation invitations. |
+| `PAYVY_DIRECTORY_SEATS_PATH` | `/seats` | Relative path on `PAYVY_DIRECTORY_URL` for adding organisation seats. |
 | `PAYVY_MEMBERSHIP_WEBHOOK_HEADER_PREFIX` | `X-Webhook` | Header prefix for webhook timestamp (`<prefix>-Timestamp`) and signature (`<prefix>-Signature`). |
 
 Leave all of these unset on self-hosted installs. Setting only some of `PAYVY_SUITE_ISSUER`, `PAYVY_SUITE_CLIENT_ID`, and `PAYVY_SUITE_CLIENT_SECRET` is a startup error.
@@ -48,28 +55,28 @@ Register Payvy at the shared OIDC provider with:
 
 ## Linking a company
 
-Both linking paths are person-only Confirmed commands that record audit events:
+Both linking paths go through person-only Confirmed commands that record audit events:
 
-1. **New company from a directory organisation (`suite.create_company`, or during initial shared sign-in):** An **owner** of an unlinked directory organisation (with Payvy enabled) creates a new linked Payvy company and becomes its first **Admin**. Records `org.created`, `person.added`, and `company.suite_linked`.
+1. **New company from a directory organisation (`suite.create_company`, or via `/auth/suite/create-company` after consuming a single-use sign-in choice ticket):** An **owner** of an unlinked directory organisation (with Payvy enabled) creates a new linked Payvy company and becomes its first **Admin**. Records `org.created`, `person.added`, and `company.suite_linked`.
 2. **Existing company (`suite.link`):** Only someone who is already a Payvy **Admin** of the company and also an **owner** of the directory organisation can link it. Linking grants no roles, refuses while per-company SSO is active, ends emailed-link sessions, stops emailed links for that company, and records `company.suite_linked`.
 
 Manage linking, break-glass status, and subject bindings in **Settings → Shared sign-in**.
 
 ## Leaving ends everything
 
-When a person leaves a linked company's directory organisation, Payvy ends their sessions, revokes their person API keys, revokes any OAuth agent connections they approved, removes them from the company, and records `connection.revoked` and `person.removed` — all in one database transaction, using the exact same removal path as `person.remove`.
+When a person leaves a linked company's directory organisation, Payvy ends their sessions, revokes their person API keys, revokes any OAuth agent connections they approved, clears their subject binding (so leaving and later rejoining does not lock them out), removes them from the company, and records `connection.revoked` and `person.removed` — all in one database transaction, using the exact same removal path as `person.remove`. If removing that person leaves any open bill with no remaining eligible approver, Payvy still completes the directory revocation, logs a warning, and records a `person.removal_stranded_approvals` event in the same transaction.
 
 Three layers enforce this:
 
 1. **Signed membership webhook (`POST /webhooks/directory`):** Verifies `<prefix>-Timestamp` (5-minute tolerance) and `<prefix>-Signature` (`v1=<hex>` HMAC-SHA256 over `"<timestamp>.<raw body>"`, constant-time compare) before parsing JSON. An unknown organisation gets the same `400` refusal as a bad signature and changes nothing. Verified event IDs are deduplicated per company in `directory_webhook_events` in the same transaction as the revocation.
    - `member.left`: revokes that person's access in the linked company.
    - `app.disabled`: revokes sessions, person API keys, and approved OAuth agent connections for the company.
-2. **Membership re-check on sign-in:** Entering or switching into a linked company re-checks current membership against the directory (cached for ~5 minutes). A `not_a_member` answer immediately revokes that person's access in that company.
-3. **Hourly reconciliation worker:** Pages through each linked organisation's active member list hourly and revokes anyone bound in Payvy who is no longer listed. Reconciliation is idempotent, and a directory outage removes no one.
+2. **Membership re-check on sign-in:** Entering or switching into a linked company re-checks current membership against the directory (cached for ~5 minutes). Only an explicit `403 {"error": "not_a_member"}` answer revokes that person's access; a bare `404` or any unexpected response is treated as unavailable and removes no one. A per-person `app_not_enabled` (or `app_enabled: false`) response refuses only that sign-in and never revokes access for the rest of the company.
+3. **Hourly reconciliation worker:** Pages through each linked organisation's active member list hourly and revokes anyone no longer listed — matching bound people by provider `sub` and unbound people (who have not yet done a shared sign-in since linking) by verified email against the directory member list. Reconciliation requires a well-formed `members` array and matching `organisation_id`, skips suspicious empty member lists for companies with active people, never removes the last Admin (skips and records `directory.reconcile_skipped_last_admin` instead), revokes company access only when the organisation-level read returns `app_not_enabled`, and removes no one on a directory outage.
 
 ## Sign-out and back-channel logout
 
-- **Browser sign-out (`DELETE /auth/session`):** Ends the local Payvy session and returns the upstream sign-out URL (`end_session_endpoint` from discovery, or `<issuer>/oidc/signout`, with `client_id` and `return_to=<PAYVY_PUBLIC_URL>/`) so the browser also signs out upstream.
+- **Browser sign-out (`DELETE /auth/session`):** Ends the local Payvy session and, when `PAYVY_SUITE_END_SESSION_URL` or OIDC discovery `end_session_endpoint` is available, returns an upstream RP-Initiated Logout URL with `client_id` and `post_logout_redirect_uri=<PAYVY_PUBLIC_URL>/` (or the configured redirect parameter name) so the browser also signs out upstream.
 - **Back-channel logout (`POST /auth/suite/backchannel-logout`):** Implements OpenID Connect Back-Channel Logout 1.0 (`typ: logout+jwt`, `events` containing `http://schemas.openid.net/event/backchannel-logout`, no `nonce`, `jti` replay cache in `suite_logout_jtis`, and `sub` and/or `sid`). Routed through the narrow pre-auth `suite_session_routes` table of opaque hashes, it ends matching sessions across every company without revoking API keys or agent connections.
 
 ## Break-glass recovery

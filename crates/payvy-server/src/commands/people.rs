@@ -210,23 +210,52 @@ pub struct Remove {
     actor: String,
 }
 
+/// A bill whose open approval step would have no remaining eligible approver
+/// if the person were removed or lost `Permission::Approve`.
+#[derive(Debug, Clone)]
+pub(crate) struct StrandedApproval {
+    pub bill_id: uuid::Uuid,
+    pub invoice_number: String,
+    pub step_id: String,
+}
+
 /// Single shared removal path used by `person.remove` and by organisation
 /// directory revocations (membership webhook, sign-in membership re-check,
 /// and hourly reconciliation).
 ///
-/// Marks the person removed, deletes their roles, revokes their person API
-/// keys, ends their sessions (and logout routing entries), revokes any OAuth
-/// agent connections they approved, and appends `connection.revoked` +
-/// `person.removed` events — all inside the caller's single transaction.
-pub(crate) async fn revoke_person_access(
-    tx: &mut store::Tx,
-    org_id: uuid::Uuid,
+/// Runs the approver-strand check before removal:
+/// - For a person caller (`reason.is_none()`), refuses if any bill would be
+///   stranded.
+/// - For a system caller (`reason.is_some()`), logs a warning and records a
+///   `person.removal_stranded_approvals` event in the same transaction, then
+///   completes the revocation.
+///
+/// Marks the person removed, deletes their roles and shared sign-in subject
+/// binding, revokes their person API keys, ends their sessions (and logout
+/// routing entries), revokes any OAuth agent connections they approved, and
+/// appends `connection.revoked`, optional `person.removal_stranded_approvals`,
+/// and `person.removed` events — all inside `cx.tx`.
+pub(crate) async fn remove_person_in_cx(
+    cx: &mut Cx<'_>,
     actor: &str,
-    now: chrono::DateTime<chrono::Utc>,
     removed_by: &str,
     reason: Option<&str>,
-) -> anyhow::Result<Option<(uuid::Uuid, Vec<String>)>> {
-    let Some(id) = store::remove_person(tx, org_id, actor, now, removed_by).await? else {
+) -> Result<Option<(uuid::Uuid, Vec<String>)>, CommandError> {
+    if reason.is_some() {
+        store::lock_roles(&mut cx.tx, cx.org).await?;
+        store::lock_people(&mut cx.tx, cx.org).await?;
+    }
+    let stranded = find_stranded_approvals(cx, actor).await?;
+    if reason.is_none()
+        && let Some(first) = stranded.first()
+    {
+        return Err(CommandError::Conflict(format!(
+            "bill {} is waiting on {actor}'s approval (step {}) and nobody else can still approve that step; have them approve or reject it first — it keeps the workflow version it arrived under",
+            first.invoice_number, first.step_id
+        )));
+    }
+    let Some(id) = store::remove_person(&mut cx.tx, cx.org, actor, cx.now, removed_by).await?
+    else {
         return Ok(None);
     };
     let conn_by = match reason {
@@ -235,33 +264,69 @@ pub(crate) async fn revoke_person_access(
     };
     let conn_reason = reason.unwrap_or("approver_removed");
     let revoked_conns =
-        store::revoke_connections_approved_by(tx, org_id, actor, &conn_by, now).await?;
-    let mut emitted = Vec::with_capacity(revoked_conns.len() + 1);
+        store::revoke_connections_approved_by(&mut cx.tx, cx.org, actor, &conn_by, cx.now).await?;
+    let mut emitted = Vec::with_capacity(revoked_conns.len() + 2);
     for conn_id in revoked_conns {
         store::append_event(
-            tx,
-            org_id,
+            &mut cx.tx,
+            cx.org,
             "connection.revoked",
             Some(conn_id),
             removed_by,
             &json!({ "connection_id": conn_id, "reason": conn_reason, "approver": actor }),
-            now,
+            cx.now,
         )
         .await?;
         emitted.push("connection.revoked".to_owned());
+    }
+    if let Some(r) = reason
+        && !stranded.is_empty()
+    {
+        let bills_json: Vec<Value> = stranded
+            .iter()
+            .map(|s| {
+                json!({
+                    "bill_id": s.bill_id,
+                    "invoice_number": s.invoice_number,
+                    "step_id": s.step_id,
+                })
+            })
+            .collect();
+        tracing::warn!(
+            org = %cx.org,
+            actor = %actor,
+            reason = %r,
+            stranded_bills = stranded.len(),
+            "directory removal left open bills with no eligible approver"
+        );
+        store::append_event(
+            &mut cx.tx,
+            cx.org,
+            "person.removal_stranded_approvals",
+            Some(id),
+            removed_by,
+            &json!({
+                "actor": actor,
+                "reason": r,
+                "bills": bills_json,
+            }),
+            cx.now,
+        )
+        .await?;
+        emitted.push("person.removal_stranded_approvals".to_owned());
     }
     let payload = match reason {
         Some(r) => json!({ "actor": actor, "reason": r }),
         None => json!({ "actor": actor }),
     };
     store::append_event(
-        tx,
-        org_id,
+        &mut cx.tx,
+        cx.org,
         "person.removed",
         Some(id),
         removed_by,
         &payload,
-        now,
+        cx.now,
     )
     .await?;
     emitted.push("person.removed".to_owned());
@@ -330,11 +395,10 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
         )));
     }
     protect_last_admin(cx, &actor).await?;
-    approver_strand_refusal(cx, &actor).await?;
-    let (_, emitted) =
-        revoke_person_access(&mut cx.tx, cx.org, &actor, cx.now, &cx.actor.name, None)
-            .await?
-            .ok_or(CommandError::NotFound("person"))?;
+    let removed_by = cx.actor.name.clone();
+    let (_, emitted) = remove_person_in_cx(cx, &actor, &removed_by, None)
+        .await?
+        .ok_or(CommandError::NotFound("person"))?;
     cx.events.extend(emitted);
     Ok(
         json!({ "removed": actor, "note": "signed out everywhere; their past actions stay on the record" }),
@@ -369,12 +433,25 @@ fn validate_roles(mut roles: Vec<Role>) -> Result<Vec<Role>, CommandError> {
 /// Role changes at other times stay possible, and queued notices
 /// recheck eligibility before send.
 async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), CommandError> {
+    if let Some(first) = find_stranded_approvals(cx, actor).await?.into_iter().next() {
+        return Err(CommandError::Conflict(format!(
+            "bill {} is waiting on {actor}'s approval (step {}) and nobody else can still approve that step; have them approve or reject it first — it keeps the workflow version it arrived under",
+            first.invoice_number, first.step_id
+        )));
+    }
+    Ok(())
+}
+
+async fn find_stranded_approvals(
+    cx: &mut Cx<'_>,
+    actor: &str,
+) -> Result<Vec<StrandedApproval>, CommandError> {
     use payvy_domain::bills::State;
     use payvy_domain::permissions::Permission;
     use payvy_domain::workflow::{Require, Status, StepKind, Workflow};
     let roles = store::actor_roles(&mut cx.tx, cx.org, actor).await?;
     if !Permission::Approve.allows(&roles) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Who in the company can approve, by actor.
     let mut can_approve: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -394,7 +471,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
         .collect();
     let bills = store::list_bills(&mut cx.tx, Some(State::Open), None, None, 5_000).await?;
     if bills.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let wf_ids: Vec<uuid::Uuid> = bills.iter().filter_map(|b| b.workflow_id).collect();
     let workflows: std::collections::HashMap<uuid::Uuid, Workflow> =
@@ -407,6 +484,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
     let uploaders = store::bill_uploaders(&mut cx.tx, &ids).await?;
     let limits = store::auto_pay_limits(&mut cx.tx).await?;
     let builtin = Workflow::builtin_default();
+    let mut stranded = Vec::new();
     for bill in &bills {
         let wf = bill
             .workflow_id
@@ -439,7 +517,7 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
             continue;
         };
         // The same turn computation that approves bills decides who
-        // could still approve this step; refuse only when the actor can
+        // could still approve this step; flag only when the actor can
         // approve and is the last such person: an "all" step still waits
         // on them, or an "any" step has nobody else left.
         let uploaded_by: Vec<String> = uploaders
@@ -480,18 +558,27 @@ async fn approver_strand_refusal(cx: &mut Cx<'_>, actor: &str) -> Result<(), Com
                 .any(|o| can_approve.get(o).copied().unwrap_or(false)),
         };
         if last_eligible {
-            return Err(CommandError::Conflict(format!(
-                "bill {} is waiting on {actor}'s approval (step {step_id}) and nobody else can still approve that step; have them approve or reject it first — it keeps the workflow version it arrived under",
-                bill.invoice_number
-            )));
+            stranded.push(StrandedApproval {
+                bill_id: bill.id,
+                invoice_number: bill.invoice_number.clone(),
+                step_id: step_id.clone(),
+            });
         }
     }
-    Ok(())
+    Ok(stranded)
+}
+
+pub(crate) async fn is_last_admin(
+    tx: &mut store::Tx,
+    org_id: uuid::Uuid,
+    actor: &str,
+) -> anyhow::Result<bool> {
+    let admins = store::sign_in_admins(tx, org_id).await?;
+    Ok(admins.len() == 1 && admins[0] == actor)
 }
 
 async fn protect_last_admin(cx: &mut Cx<'_>, actor: &str) -> Result<(), CommandError> {
-    let admins = store::sign_in_admins(&mut cx.tx, cx.org).await?;
-    if admins.len() == 1 && admins[0] == actor {
+    if is_last_admin(&mut cx.tx, cx.org, actor).await? {
         return Err(CommandError::Conflict(
             "this is the last admin who can sign in; give another person the Admin role first"
                 .into(),

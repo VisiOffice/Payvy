@@ -4425,6 +4425,11 @@ pub async fn remove_person(
             .bind(actor)
             .execute(&mut **tx)
             .await?;
+        sqlx::query("DELETE FROM suite_subjects WHERE org_id = $1 AND person_id = $2")
+            .bind(org_id)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         revoke_person_credentials(tx, org_id, id, actor, at).await?;
     }
     Ok(id)

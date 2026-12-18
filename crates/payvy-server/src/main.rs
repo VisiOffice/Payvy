@@ -365,6 +365,35 @@ struct SuiteArgs {
     /// Optional application key checked in the enabled-apps claim (defaults to `payvy`).
     #[arg(long, env = "PAYVY_SUITE_APP_KEY")]
     suite_app_key: Option<String>,
+    /// Optional upstream sign-out URL override (defaults to OIDC discovery
+    /// `end_session_endpoint`; when neither is set, sign-out ends only the
+    /// local Payvy session).
+    #[arg(long, env = "PAYVY_SUITE_END_SESSION_URL")]
+    suite_end_session_url: Option<String>,
+    /// Optional query parameter name for the post-logout return URL
+    /// (defaults to standard OIDC `post_logout_redirect_uri`).
+    #[arg(long, env = "PAYVY_SUITE_END_SESSION_REDIRECT_PARAM")]
+    suite_end_session_redirect_param: Option<String>,
+    /// Optional upstream URL where an organisation owner can enable this
+    /// application, linked from the app-not-enabled sign-in page.
+    #[arg(long, env = "PAYVY_SUITE_APPS_URL")]
+    suite_apps_url: Option<String>,
+    /// Optional relative path on `PAYVY_DIRECTORY_URL` for listing/checking
+    /// organisations (defaults to `/organisations`).
+    #[arg(long, env = "PAYVY_DIRECTORY_ORGANISATIONS_PATH")]
+    directory_organisations_path: Option<String>,
+    /// Optional relative path template on `PAYVY_DIRECTORY_URL` for listing
+    /// organisation members (defaults to `/organisations/{organisation_id}/members`).
+    #[arg(long, env = "PAYVY_DIRECTORY_MEMBERS_PATH")]
+    directory_members_path: Option<String>,
+    /// Optional relative path on `PAYVY_DIRECTORY_URL` for inviting members
+    /// (defaults to `/invitations`).
+    #[arg(long, env = "PAYVY_DIRECTORY_INVITATIONS_PATH")]
+    directory_invitations_path: Option<String>,
+    /// Optional relative path on `PAYVY_DIRECTORY_URL` for adding seats
+    /// (defaults to `/seats`).
+    #[arg(long, env = "PAYVY_DIRECTORY_SEATS_PATH")]
+    directory_seats_path: Option<String>,
     /// Optional header prefix for membership webhook timestamp/signature headers
     /// (defaults to `X-Webhook`).
     #[arg(long, env = "PAYVY_MEMBERSHIP_WEBHOOK_HEADER_PREFIX")]
@@ -789,18 +818,35 @@ async fn main() -> anyhow::Result<()> {
                         web.public_url.is_some(),
                         "shared sign-in (PAYVY_SUITE_ISSUER) requires PAYVY_PUBLIC_URL"
                     );
-                    let suite_cfg = payvy_server::suite_auth::SuiteConfig::new(
+                    let suite_cfg = payvy_server::suite_auth::SuiteConfig::with_urls(
                         issuer,
                         client_id,
                         client_secret,
                         suite.suite_apps_claim.as_deref(),
                         suite.suite_app_key.as_deref(),
+                        suite.suite_end_session_url.as_deref(),
+                        suite.suite_end_session_redirect_param.as_deref(),
+                        suite.suite_apps_url.as_deref(),
                     )?;
                     let dir_url = suite.directory_url.as_deref().unwrap_or(&suite_cfg.issuer);
-                    let directory = payvy_server::directory::HttpOrganisationDirectory::new(
+                    let mut dir_paths = payvy_server::directory::DirectoryPaths::default();
+                    if let Some(ref p) = suite.directory_organisations_path {
+                        dir_paths.organisations = p.clone();
+                    }
+                    if let Some(ref p) = suite.directory_members_path {
+                        dir_paths.members = p.clone();
+                    }
+                    if let Some(ref p) = suite.directory_invitations_path {
+                        dir_paths.invitations = p.clone();
+                    }
+                    if let Some(ref p) = suite.directory_seats_path {
+                        dir_paths.seats = p.clone();
+                    }
+                    let directory = payvy_server::directory::HttpOrganisationDirectory::with_paths(
                         dir_url,
                         &suite_cfg.client_id,
                         client_secret,
+                        dir_paths,
                     )?;
                     tracing::info!(issuer = %suite_cfg.issuer, directory = %dir_url, "shared OIDC sign-in and organisation directory enabled");
                     state = state

@@ -85,24 +85,44 @@ pub struct SeatOutcome {
     pub max_seats: Option<i64>,
 }
 
+/// Fixed reasons the organisation directory can refuse adding a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatRefusal {
+    SeatsNotAllowed,
+    SeatLimitReached,
+    NoPaymentMethod,
+    NoSubscription,
+    SubscriptionPastDue,
+}
+
+impl std::fmt::Display for SeatRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SeatsNotAllowed => "seats are not allowed for this organisation",
+            Self::SeatLimitReached => "the organisation has reached its seat limit",
+            Self::NoPaymentMethod => "the organisation has no payment method on file",
+            Self::NoSubscription => "the organisation has no active subscription",
+            Self::SubscriptionPastDue => "the organisation's subscription is past due",
+        })
+    }
+}
+
 /// Coarse failure categories from the organisation directory. Never carries raw
-/// upstream response bodies.
+/// upstream response bodies or arbitrary upstream error codes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DirectoryError {
     #[error("not a member of this organisation")]
     NotMember,
     #[error("this application is not enabled for the organisation")]
     AppNotEnabled,
-    #[error("organisation or account was not found")]
-    NotFound,
     #[error("directory client credentials were rejected")]
     Unauthorized,
     #[error("a fresh sign-in is required before calling the directory")]
     SignInRequired,
-    #[error("the directory refused this operation ({0})")]
-    Forbidden(String),
+    #[error("the directory refused this operation")]
+    Forbidden,
     #[error("the directory could not add a seat ({0})")]
-    SeatRefused(String),
+    SeatRefused(SeatRefusal),
     #[error("the directory rate-limited this request")]
     RateLimited,
     #[error("the organisation directory is currently unavailable")]

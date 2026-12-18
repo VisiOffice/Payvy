@@ -309,6 +309,7 @@ pub enum SubjectCheck {
 
 /// Checks whether `(org_id, issuer, person_id)` is compatible with `sub`
 /// without creating a binding yet (used when listing candidate companies).
+/// Ignores any bindings belonging to removed people.
 pub async fn preview_subject_check(
     tx: &mut Tx,
     org_id: Uuid,
@@ -317,8 +318,11 @@ pub async fn preview_subject_check(
     sub: &str,
 ) -> anyhow::Result<SubjectCheck> {
     let existing_for_person: Option<String> = sqlx::query_scalar(
-        "SELECT sub FROM suite_subjects
-          WHERE org_id = $1 AND issuer = $2 AND person_id = $3",
+        "SELECT ss.sub
+           FROM suite_subjects ss
+           JOIN people p ON p.id = ss.person_id
+          WHERE ss.org_id = $1 AND ss.issuer = $2 AND ss.person_id = $3
+            AND p.removed_at IS NULL",
     )
     .bind(org_id)
     .bind(issuer)
@@ -333,8 +337,11 @@ pub async fn preview_subject_check(
         });
     }
     let existing_for_sub: Option<Uuid> = sqlx::query_scalar(
-        "SELECT person_id FROM suite_subjects
-          WHERE org_id = $1 AND issuer = $2 AND sub = $3",
+        "SELECT ss.person_id
+           FROM suite_subjects ss
+           JOIN people p ON p.id = ss.person_id
+          WHERE ss.org_id = $1 AND ss.issuer = $2 AND ss.sub = $3
+            AND p.removed_at IS NULL",
     )
     .bind(org_id)
     .bind(issuer)
@@ -349,7 +356,9 @@ pub async fn preview_subject_check(
 
 /// Checks or records the `(org_id, issuer, person_id) <-> sub` binding.
 /// First sign-in binds `person_id` to `sub` (if `sub` isn't already bound to
-/// someone else in this company); later sign-ins require an exact match.
+/// another active person in this company); later sign-ins require an exact
+/// match. Any stale bindings belonging to removed people are cleared first so
+/// leaving and rejoining never locks someone out.
 pub async fn check_or_bind_subject(
     tx: &mut Tx,
     org_id: Uuid,
@@ -358,6 +367,22 @@ pub async fn check_or_bind_subject(
     sub: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<SubjectCheck> {
+    sqlx::query(
+        "DELETE FROM suite_subjects ss
+          USING people p
+          WHERE ss.person_id = p.id
+            AND ss.org_id = $1
+            AND ss.issuer = $2
+            AND (ss.sub = $3 OR ss.person_id = $4)
+            AND p.removed_at IS NOT NULL",
+    )
+    .bind(org_id)
+    .bind(issuer)
+    .bind(sub)
+    .bind(person_id)
+    .execute(&mut **tx)
+    .await?;
+
     let existing_for_person: Option<String> = sqlx::query_scalar(
         "SELECT sub FROM suite_subjects
           WHERE org_id = $1 AND issuer = $2 AND person_id = $3
@@ -985,6 +1010,44 @@ impl Store {
               WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2",
         )
         .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| SuiteChoiceTicket {
+            token_hash: r.get("token_hash"),
+            issuer: r.get("issuer"),
+            sub: r.get("sub"),
+            email: r.get("email"),
+            name: r.get("name"),
+            sid: r.get("sid"),
+            return_to: r.get("return_to"),
+            created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
+            used_at: r.get("used_at"),
+        }))
+    }
+
+    /// Atomically consumes a single-use choice ticket for `issuer` before
+    /// performing company selection or creation, so concurrent requests using
+    /// the same ticket can never succeed twice.
+    pub async fn take_suite_choice_ticket(
+        &self,
+        token_hash: &str,
+        issuer: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<SuiteChoiceTicket>> {
+        let row = sqlx::query(
+            "UPDATE suite_choice_tickets
+                SET used_at = $3
+              WHERE token_hash = $1
+                AND issuer = $2
+                AND used_at IS NULL
+                AND expires_at > $3
+              RETURNING token_hash, issuer, sub, email, name, sid, return_to,
+                        created_at, expires_at, used_at",
+        )
+        .bind(token_hash)
+        .bind(issuer)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;

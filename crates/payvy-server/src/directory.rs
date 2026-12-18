@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use payvy_domain::directory::{
     DirectoryError, DirectoryMember, DirectoryMembersPage, DirectoryOrganisation, DirectoryRole,
-    InviteOutcome, SeatOutcome,
+    InviteOutcome, SeatOutcome, SeatRefusal,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -67,6 +67,64 @@ pub trait OrganisationDirectory: Send + Sync {
 
 // ── HTTP implementation ─────────────────────────────────────────────────────
 
+/// Default relative path templates for the HTTP organisation directory.
+pub const DEFAULT_ORGANISATIONS_PATH: &str = "/organisations";
+pub const DEFAULT_MEMBERS_PATH: &str = "/organisations/{organisation_id}/members";
+pub const DEFAULT_INVITATIONS_PATH: &str = "/invitations";
+pub const DEFAULT_SEATS_PATH: &str = "/seats";
+
+/// Configurable relative path templates resolved against `PAYVY_DIRECTORY_URL`.
+///
+/// No vendor-specific routes are hard-coded; deployments override these via
+/// environment variables when their directory uses different paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryPaths {
+    pub organisations: String,
+    pub members: String,
+    pub invitations: String,
+    pub seats: String,
+}
+
+impl Default for DirectoryPaths {
+    fn default() -> Self {
+        Self {
+            organisations: DEFAULT_ORGANISATIONS_PATH.to_owned(),
+            members: DEFAULT_MEMBERS_PATH.to_owned(),
+            invitations: DEFAULT_INVITATIONS_PATH.to_owned(),
+            seats: DEFAULT_SEATS_PATH.to_owned(),
+        }
+    }
+}
+
+impl DirectoryPaths {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        validate_relative_path("PAYVY_DIRECTORY_ORGANISATIONS_PATH", &self.organisations)?;
+        validate_relative_path("PAYVY_DIRECTORY_MEMBERS_PATH", &self.members)?;
+        anyhow::ensure!(
+            self.members.contains("{organisation_id}"),
+            "PAYVY_DIRECTORY_MEMBERS_PATH must contain the {{organisation_id}} placeholder"
+        );
+        validate_relative_path("PAYVY_DIRECTORY_INVITATIONS_PATH", &self.invitations)?;
+        validate_relative_path("PAYVY_DIRECTORY_SEATS_PATH", &self.seats)?;
+        Ok(())
+    }
+}
+
+fn validate_relative_path(name: &str, raw: &str) -> anyhow::Result<()> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        trimmed == raw
+            && trimmed.starts_with('/')
+            && !trimmed.starts_with("//")
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !trimmed.contains('?')
+            && !trimmed.contains('#')
+            && !trimmed.contains(".."),
+        "{name} must be a clean relative path starting with '/'"
+    );
+    Ok(())
+}
+
 /// HTTP implementation of [`OrganisationDirectory`].
 ///
 /// Authenticates every call with HTTP Basic using the configured client ID and
@@ -77,17 +135,34 @@ pub trait OrganisationDirectory: Send + Sync {
 pub struct HttpOrganisationDirectory {
     base_url: String,
     basic_auth: Arc<str>,
+    paths: DirectoryPaths,
 }
 
 impl HttpOrganisationDirectory {
     pub fn new(base_url: &str, client_id: &str, client_secret: &str) -> anyhow::Result<Self> {
+        Self::with_paths(
+            base_url,
+            client_id,
+            client_secret,
+            DirectoryPaths::default(),
+        )
+    }
+
+    pub fn with_paths(
+        base_url: &str,
+        client_id: &str,
+        client_secret: &str,
+        paths: DirectoryPaths,
+    ) -> anyhow::Result<Self> {
         let base_url = base_url.trim().trim_end_matches('/').to_owned();
         oidc::validate_endpoint_url(&base_url, cfg!(debug_assertions))
             .map_err(|e| anyhow::anyhow!("invalid directory URL: {e}"))?;
+        paths.validate()?;
         let basic = STANDARD.encode(format!("{client_id}:{client_secret}"));
         Ok(Self {
             base_url,
             basic_auth: format!("Basic {basic}").into(),
+            paths,
         })
     }
 
@@ -168,36 +243,33 @@ fn map_error(status: reqwest::StatusCode, body: &[u8]) -> DirectoryError {
             "not_a_member" => DirectoryError::NotMember,
             "app_not_enabled" => DirectoryError::AppNotEnabled,
             "signin_required" => DirectoryError::SignInRequired,
-            "seats_not_allowed" => DirectoryError::SeatRefused("seats_not_allowed".into()),
-            other => DirectoryError::Forbidden(if other.is_empty() {
-                "forbidden".into()
-            } else {
-                other.to_owned()
-            }),
+            "seats_not_allowed" => DirectoryError::SeatRefused(SeatRefusal::SeatsNotAllowed),
+            _ => DirectoryError::Forbidden,
         },
-        404 => DirectoryError::NotFound,
         409 => match code.as_str() {
-            "seat_limit_reached"
-            | "no_payment_method"
-            | "no_subscription"
-            | "subscription_past_due" => DirectoryError::SeatRefused(code),
+            "seat_limit_reached" => DirectoryError::SeatRefused(SeatRefusal::SeatLimitReached),
+            "no_payment_method" => DirectoryError::SeatRefused(SeatRefusal::NoPaymentMethod),
+            "no_subscription" => DirectoryError::SeatRefused(SeatRefusal::NoSubscription),
+            "subscription_past_due" => {
+                DirectoryError::SeatRefused(SeatRefusal::SubscriptionPastDue)
+            }
             _ => DirectoryError::Unavailable,
         },
         429 => DirectoryError::RateLimited,
+        // Bare 404 or any other unexpected status is treated as unavailable so
+        // a misconfigured route or proxy error never revokes anyone.
         _ => DirectoryError::Unavailable,
     }
 }
 
 #[derive(Deserialize)]
 struct OrganisationsResponse {
-    #[serde(default)]
     organisations: Vec<DirectoryOrganisation>,
 }
 
 #[derive(Deserialize)]
 struct MembersResponse {
     organisation_id: Uuid,
-    #[serde(default)]
     members: Vec<DirectoryMember>,
     #[serde(default)]
     next_cursor: Option<String>,
@@ -206,8 +278,9 @@ struct MembersResponse {
 impl OrganisationDirectory for HttpOrganisationDirectory {
     fn list_organisations<'a>(&'a self, sub: &'a str) -> DirFuture<'a, Vec<DirectoryOrganisation>> {
         Box::pin(async move {
-            let mut url = reqwest::Url::parse(&format!("{}/api/apps/organisations", self.base_url))
-                .map_err(|_| DirectoryError::Unavailable)?;
+            let mut url =
+                reqwest::Url::parse(&format!("{}{}", self.base_url, self.paths.organisations))
+                    .map_err(|_| DirectoryError::Unavailable)?;
             url.query_pairs_mut().append_pair("sub", sub);
             let (status, body) = self.get_json(url.as_str()).await?;
             if !status.is_success() {
@@ -225,8 +298,9 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
         organisation_id: Uuid,
     ) -> DirFuture<'a, DirectoryOrganisation> {
         Box::pin(async move {
-            let mut url = reqwest::Url::parse(&format!("{}/api/apps/organisations", self.base_url))
-                .map_err(|_| DirectoryError::Unavailable)?;
+            let mut url =
+                reqwest::Url::parse(&format!("{}{}", self.base_url, self.paths.organisations))
+                    .map_err(|_| DirectoryError::Unavailable)?;
             url.query_pairs_mut()
                 .append_pair("sub", sub)
                 .append_pair("organisation_id", &organisation_id.to_string());
@@ -236,11 +310,14 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
             }
             let parsed: OrganisationsResponse =
                 serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)?;
+            // Only an explicit `403 {"error":"not_a_member"}` removes a person;
+            // an unexpected 200 omitting the requested organisation is treated
+            // as unavailable.
             parsed
                 .organisations
                 .into_iter()
                 .find(|o| o.organisation_id == organisation_id)
-                .ok_or(DirectoryError::NotMember)
+                .ok_or(DirectoryError::Unavailable)
         })
     }
 
@@ -251,11 +328,12 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
         limit: u32,
     ) -> DirFuture<'a, DirectoryMembersPage> {
         Box::pin(async move {
-            let mut url = reqwest::Url::parse(&format!(
-                "{}/api/apps/organisations/{organisation_id}/members",
-                self.base_url
-            ))
-            .map_err(|_| DirectoryError::Unavailable)?;
+            let path = self
+                .paths
+                .members
+                .replace("{organisation_id}", &organisation_id.to_string());
+            let mut url = reqwest::Url::parse(&format!("{}{path}", self.base_url))
+                .map_err(|_| DirectoryError::Unavailable)?;
             {
                 let mut q = url.query_pairs_mut();
                 q.append_pair("limit", &limit.clamp(1, 500).to_string());
@@ -269,6 +347,9 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
             }
             let parsed: MembersResponse =
                 serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)?;
+            if parsed.organisation_id != organisation_id {
+                return Err(DirectoryError::Unavailable);
+            }
             Ok(DirectoryMembersPage {
                 organisation_id: parsed.organisation_id,
                 members: parsed.members,
@@ -285,7 +366,7 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
         open_url: Option<&'a str>,
     ) -> DirFuture<'a, InviteOutcome> {
         Box::pin(async move {
-            let url = format!("{}/api/apps/organisation-invitations", self.base_url);
+            let url = format!("{}{}", self.base_url, self.paths.invitations);
             let payload = serde_json::json!({
                 "organisation_id": organisation_id,
                 "inviter_sub": inviter_sub,
@@ -303,7 +384,7 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
 
     fn add_seat<'a>(&'a self, organisation_id: Uuid, sub: &'a str) -> DirFuture<'a, SeatOutcome> {
         Box::pin(async move {
-            let url = format!("{}/api/apps/organisation-seats", self.base_url);
+            let url = format!("{}{}", self.base_url, self.paths.seats);
             let payload = serde_json::json!({
                 "organisation_id": organisation_id,
                 "sub": sub,
@@ -394,6 +475,7 @@ struct FakeOrg {
 #[derive(Default)]
 struct FakeDirectoryState {
     orgs: HashMap<Uuid, FakeOrg>,
+    per_sub_app_enabled: HashMap<(Uuid, String), bool>,
     outage: bool,
     page_size: Option<usize>,
     check_calls: usize,
@@ -427,6 +509,16 @@ impl FakeOrganisationDirectory {
         if let Some(o) = self.state.lock().unwrap().orgs.get_mut(&org_id) {
             o.app_enabled = enabled;
         }
+    }
+
+    /// Overrides `app_enabled` for a single subject's check in `org_id`
+    /// without disabling the organisation globally (used in tests).
+    pub fn set_member_app_enabled(&self, org_id: Uuid, sub: &str, enabled: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .per_sub_app_enabled
+            .insert((org_id, sub.to_owned()), enabled);
     }
 
     pub fn add_member(
@@ -488,11 +580,16 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
             let mut out = Vec::new();
             for (&org_id, org) in &guard.orgs {
                 if let Some(m) = org.members.iter().find(|m| m.sub == sub) {
+                    let app_enabled = guard
+                        .per_sub_app_enabled
+                        .get(&(org_id, sub.clone()))
+                        .copied()
+                        .unwrap_or(org.app_enabled);
                     out.push(DirectoryOrganisation {
                         organisation_id: org_id,
                         name: org.name.clone(),
                         role: m.role,
-                        app_enabled: org.app_enabled,
+                        app_enabled,
                     });
                 }
             }
@@ -520,11 +617,16 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
             let Some(m) = org.members.iter().find(|m| m.sub == sub) else {
                 return Err(DirectoryError::NotMember);
             };
+            let app_enabled = guard
+                .per_sub_app_enabled
+                .get(&(organisation_id, sub.clone()))
+                .copied()
+                .unwrap_or(org.app_enabled);
             Ok(DirectoryOrganisation {
                 organisation_id,
                 name: org.name.clone(),
                 role: m.role,
-                app_enabled: org.app_enabled,
+                app_enabled,
             })
         })
     }
@@ -544,7 +646,7 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
                 return Err(DirectoryError::Unavailable);
             }
             let Some(org) = guard.orgs.get(&organisation_id) else {
-                return Err(DirectoryError::NotFound);
+                return Err(DirectoryError::Unavailable);
             };
             if !org.app_enabled {
                 return Err(DirectoryError::AppNotEnabled);
@@ -588,7 +690,7 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
                 return Err(DirectoryError::Unavailable);
             }
             let Some(org) = guard.orgs.get(&organisation_id) else {
-                return Err(DirectoryError::NotFound);
+                return Err(DirectoryError::Unavailable);
             };
             if !org.app_enabled {
                 return Err(DirectoryError::AppNotEnabled);

@@ -209,6 +209,88 @@ pub enum Mode {
     },
 }
 
+/// Builds a `Cx` for system-initiated actions inside an existing RLS-scoped
+/// transaction (such as directory membership revocations), so they execute the
+/// exact same domain checks and event recording as command handlers.
+pub(crate) async fn system_cx<'a>(
+    state: &'a AppState,
+    mut tx: store::Tx,
+    org: Uuid,
+    actor: &'a Actor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Cx<'a>> {
+    let company = Cx::load_company(&mut tx, org, false)
+        .await
+        .map_err(|e| anyhow::anyhow!("load company for system cx: {e}"))?;
+    Ok(Cx {
+        company,
+        tx,
+        roles: Vec::new(),
+        store: &state.store,
+        org,
+        actor,
+        now,
+        clock: &state.clock,
+        events: Vec::new(),
+        card_updates: Default::default(),
+        mail_after_commit: Vec::new(),
+        ledger_oauth_revokes_after_commit: Vec::new(),
+        extraction_claim: None,
+        bill_inputs: None,
+        auto_pay_holds: None,
+        rule_cache: None,
+        preview: false,
+        storage: state.storage.as_deref(),
+        inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
+        extractor: state.extractor.as_deref(),
+        reader_key_origin: state.reader_key_origin.as_deref(),
+        bank: state.bank.as_deref(),
+        nacha_vault: state.nacha_vault.as_deref(),
+        auth: state.auth.as_deref(),
+        ledger: state.ledger.as_deref(),
+        ledger_oauth: &state.ledger_oauth,
+        hosted: state.hosted,
+        billing: state.billing.as_deref(),
+        txt_resolver: state.txt_resolver.as_ref(),
+        portal: state.portal.as_deref(),
+        scanner: state.scanner.as_deref(),
+        office_converter: state.office_converter.as_deref(),
+        confirm: &state.confirm,
+        app_state: state,
+        suite: state.suite.as_deref(),
+        directory: state.directory.as_deref(),
+        membership_cache: &state.membership_cache,
+    })
+}
+
+/// Runs the registered `suite.create_company` command for a verified shared
+/// sign-in person who does not belong to any Payvy company yet (after
+/// `/auth/suite/create-company` has atomically consumed their single-use choice
+/// ticket). Enforces the registry spec (`person_only`) and runs the exact same
+/// handler and event recording as `commands::run("suite.create_company")`.
+pub async fn run_suite_create_company(
+    state: &AppState,
+    actor: &Actor,
+    owner_email: &str,
+    owner_name: Option<&str>,
+    input: Value,
+) -> Result<Value, CommandError> {
+    let spec = commands::find("suite.create_company")
+        .ok_or_else(|| CommandError::Unknown("suite.create_company".to_owned()))?;
+    if spec.person_only && actor.kind != ActorKind::Person {
+        return Err(CommandError::PersonOnly(spec.name));
+    }
+    let parsed: suite::CreateCompany = parse(&input)?;
+    let (result, events) =
+        suite::execute_create_company(state, actor, owner_email, owner_name, parsed, false).await?;
+    Ok(json!({
+        "command": spec.name,
+        "mode": "commit",
+        "result": result,
+        "events": events,
+    }))
+}
+
 /// Runs one command. A commit returns the resulting state and the events it
 /// appended; a write that changes nothing is an error, never a bare success.
 pub async fn run(

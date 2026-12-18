@@ -14,9 +14,40 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::suite_auth::{self, CreateLinkedError};
+use crate::{Actor, AppState, suite_auth};
 
 use super::{CommandError, Cx, Empty};
+
+/// Maps directory errors to fixed Payvy wording so upstream error codes or
+/// messages never reach command results, events, or logs.
+fn map_directory_error(err: DirectoryError) -> CommandError {
+    match err {
+        DirectoryError::NotMember => CommandError::Forbidden(
+            "you are not a current member of this directory organisation".into(),
+        ),
+        DirectoryError::AppNotEnabled => {
+            CommandError::Forbidden("Payvy is not enabled for that directory organisation".into())
+        }
+        DirectoryError::Unauthorized => CommandError::Directory(
+            "the organisation directory rejected this server's credentials".into(),
+        ),
+        DirectoryError::SignInRequired => CommandError::Forbidden(
+            "verify your identity through shared sign-in and try again".into(),
+        ),
+        DirectoryError::Forbidden => {
+            CommandError::Directory("the organisation directory refused this request".into())
+        }
+        DirectoryError::SeatRefused(_) => CommandError::Directory(
+            "the organisation directory could not update seats for this organisation".into(),
+        ),
+        DirectoryError::RateLimited => CommandError::RateLimited(
+            "the organisation directory rate-limited this request; try again shortly".into(),
+        ),
+        DirectoryError::Unavailable => {
+            CommandError::Directory("the organisation directory is currently unavailable".into())
+        }
+    }
+}
 
 fn require_suite_and_directory<'a>(
     cx: &Cx<'a>,
@@ -187,17 +218,12 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         .await
     {
         Ok(o) => o,
-        Err(DirectoryError::NotMember | DirectoryError::NotFound) => {
+        Err(DirectoryError::NotMember) => {
             return Err(CommandError::Forbidden(
                 "only an owner of the directory organisation can link an existing company".into(),
             ));
         }
-        Err(DirectoryError::AppNotEnabled) => {
-            return Err(CommandError::Forbidden(
-                "Payvy is not enabled for that directory organisation".into(),
-            ));
-        }
-        Err(e) => return Err(CommandError::Directory(e.to_string())),
+        Err(e) => return Err(map_directory_error(e)),
     };
     if !dir_org.role.is_owner() {
         return Err(CommandError::Forbidden(
@@ -317,6 +343,124 @@ pub struct CreateCompany {
     time_zone: Tz,
 }
 
+/// Core `suite.create_company` implementation shared by `commands::run` (for
+/// signed-in people) and `commands::run_suite_create_company` (for verified
+/// shared sign-in people creating their first Payvy company after consuming a
+/// choice ticket).
+pub(crate) async fn execute_create_company(
+    state: &AppState,
+    actor: &Actor,
+    owner_email: &str,
+    owner_name: Option<&str>,
+    input: CreateCompany,
+    preview: bool,
+) -> Result<(Value, Vec<String>), CommandError> {
+    let suite = state.suite.as_deref().ok_or(CommandError::NotConfigured(
+        "shared sign-in is not configured on this server (set PAYVY_SUITE_ISSUER, PAYVY_SUITE_CLIENT_ID, and PAYVY_SUITE_CLIENT_SECRET)",
+    ))?;
+    let dir = state
+        .directory
+        .as_deref()
+        .ok_or(CommandError::NotConfigured(
+            "organisation directory is not configured on this server (set PAYVY_DIRECTORY_URL)",
+        ))?;
+
+    let owner_sub = actor.suite_sub.as_deref().ok_or_else(|| {
+        CommandError::Forbidden(
+            "verify your identity through shared sign-in before creating a linked company".into(),
+        )
+    })?;
+
+    let dir_org = match dir
+        .check_membership(owner_sub, input.directory_organisation_id)
+        .await
+    {
+        Ok(o) => o,
+        Err(DirectoryError::NotMember) => {
+            return Err(CommandError::Forbidden(
+                "only an owner of the directory organisation can create a company for it".into(),
+            ));
+        }
+        Err(e) => return Err(map_directory_error(e)),
+    };
+    if !dir_org.app_enabled {
+        return Err(CommandError::Forbidden(
+            "Payvy is not enabled for that directory organisation".into(),
+        ));
+    }
+    if !dir_org.role.is_owner() {
+        return Err(CommandError::Forbidden(
+            "only an owner of the directory organisation can create a company for it".into(),
+        ));
+    }
+
+    let raw_name = input.name.as_deref().unwrap_or(&dir_org.name);
+    let org_name = super::valid_org_name(raw_name)?;
+    let email = owner_email.trim().to_ascii_lowercase();
+    if email.is_empty() || !email.contains('@') || email.len() > 320 {
+        return Err(CommandError::Invalid("owner email is invalid".to_owned()));
+    }
+    let owner_actor = suite_auth::derive_owner_actor(&email);
+    let display_name = owner_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control))
+        .unwrap_or(&owner_actor)
+        .to_owned();
+
+    let now = (state.clock)();
+    let outcome = state
+        .store
+        .create_linked_organization(
+            &db::CreateLinkedOrgInput {
+                directory_organisation_id: input.directory_organisation_id,
+                issuer: &suite.issuer,
+                org_name: &org_name,
+                time_zone: input.time_zone.name(),
+                owner_sub,
+                owner_actor: &owner_actor,
+                owner_email: &email,
+                owner_name: &display_name,
+                now,
+            },
+            preview,
+        )
+        .await?;
+
+    let created = match outcome {
+        db::CreateLinkedOrgOutcome::Created(c) => {
+            if !preview {
+                state
+                    .membership_cache
+                    .put(c.organization.id, owner_sub, dir_org, now);
+            }
+            *c
+        }
+        db::CreateLinkedOrgOutcome::AlreadyLinked => {
+            return Err(CommandError::Conflict(
+                "that directory organisation is already linked to a Payvy company".into(),
+            ));
+        }
+    };
+
+    let events = vec![
+        "org.created".to_owned(),
+        "person.added".to_owned(),
+        "company.suite_linked".to_owned(),
+    ];
+
+    let mut admin_json = json!(created.admin);
+    admin_json["roles"] = json!([payvy_domain::permissions::Role::Admin]);
+
+    Ok((
+        json!({
+            "organization": created.organization,
+            "admin": admin_json,
+            "link": link_view(&created.link),
+        }),
+        events,
+    ))
+}
+
 /// Creates a new Payvy company linked to an unlinked directory organisation
 /// owned by the caller. The owner becomes the new company's first Admin.
 pub async fn create_company(cx: &mut Cx<'_>, input: CreateCompany) -> Result<Value, CommandError> {
@@ -333,50 +477,19 @@ pub async fn create_company(cx: &mut Cx<'_>, input: CreateCompany) -> Result<Val
         .ok_or_else(|| {
             CommandError::Forbidden("creating a linked company requires a person account".into())
         })?;
+    let actor = cx.actor.clone().with_suite_sub(caller_sub);
 
-    let created = suite_auth::create_linked_company(
+    let (result, events) = execute_create_company(
         cx.app_state,
-        input.directory_organisation_id,
-        &caller_sub,
+        &actor,
         &caller_person.email,
         Some(&caller_person.name),
-        input.name.as_deref(),
-        input.time_zone,
+        input,
         cx.preview,
     )
-    .await
-    .map_err(|e| match e {
-        CreateLinkedError::NotConfigured => {
-            CommandError::NotConfigured("shared sign-in is not configured on this server")
-        }
-        CreateLinkedError::NotOwner => CommandError::Forbidden(
-            "only an owner of the directory organisation can create a company for it".into(),
-        ),
-        CreateLinkedError::AppNotEnabled => {
-            CommandError::Forbidden("Payvy is not enabled for that directory organisation".into())
-        }
-        CreateLinkedError::AlreadyLinked => CommandError::Conflict(
-            "that directory organisation is already linked to a Payvy company".into(),
-        ),
-        CreateLinkedError::Invalid(msg) => CommandError::Invalid(msg),
-        CreateLinkedError::DirectoryUnavailable => {
-            CommandError::Directory("the organisation directory is currently unavailable".into())
-        }
-        CreateLinkedError::Internal(err) => CommandError::Internal(err),
-    })?;
-
-    cx.events.push("org.created".to_owned());
-    cx.events.push("person.added".to_owned());
-    cx.events.push("company.suite_linked".to_owned());
-
-    let mut admin_json = json!(created.admin);
-    admin_json["roles"] = json!([payvy_domain::permissions::Role::Admin]);
-
-    Ok(json!({
-        "organization": created.organization,
-        "admin": admin_json,
-        "link": link_view(&created.link),
-    }))
+    .await?;
+    cx.events.extend(events);
+    Ok(result)
 }
 
 /// Re-enables shared sign-in enforcement after break-glass recovery.
@@ -415,12 +528,7 @@ pub async fn enable(cx: &mut Cx<'_>, _: Empty) -> Result<Value, CommandError> {
                     "Payvy is not enabled for this directory organisation".into(),
                 ));
             }
-            Err(DirectoryError::NotMember | DirectoryError::NotFound) => {
-                return Err(CommandError::Forbidden(
-                    "you are not a current member of this directory organisation".into(),
-                ));
-            }
-            Err(e) => return Err(CommandError::Directory(e.to_string())),
+            Err(e) => return Err(map_directory_error(e)),
         }
     }
 
