@@ -31,6 +31,7 @@ pub async fn connect(
             provider: "netsuite",
             environment: "production",
             account_id: "1234567",
+            entity_name: None,
             subsidiary_id: Some("1"),
             subsidiary_name: Some("Main"),
             currency: "USD",

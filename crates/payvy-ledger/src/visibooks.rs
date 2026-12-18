@@ -1,7 +1,7 @@
 //! VisiBooks recording transport. No payment rail, credential logging, or redirects.
 use crate::{
-    BillBody, Catalog, CatalogAccount, CatalogPeriod, CatalogSegment, CatalogVendor, Code,
-    LEDGER_CALL_TIMEOUT, Ledger, LedgerError, PaymentBody, Posted,
+    BillBody, Capabilities, Catalog, CatalogAccount, CatalogPeriod, CatalogSegment, CatalogVendor,
+    Code, LEDGER_CALL_TIMEOUT, Ledger, LedgerError, PaymentBody, Posted, Provider,
 };
 use chrono::NaiveDate;
 use reqwest::{Client, Method, Url, header};
@@ -248,6 +248,10 @@ impl VisiBooks {
 }
 
 impl Ledger for VisiBooks {
+    fn capabilities(&self) -> Capabilities {
+        Provider::Visibooks.capabilities()
+    }
+
     fn post_credit_adjustment<'a>(
         &'a self,
         _body: &'a crate::CreditAdjustment,
@@ -404,6 +408,8 @@ impl Ledger for VisiBooks {
             vendors.extend(both);
             let (segments, segments_page) = self.read_all("/api/v1/books/segments").await?;
             Ok(Catalog {
+                home_currency: text(&periods_page, "currency"),
+                entity_name: text(&periods_page, "entity_name"),
                 accounts: accounts.iter().map(account).collect::<Result<_, _>>()?,
                 periods: periods.iter().map(period).collect::<Result<_, _>>()?,
                 ledger_start_date: match periods_page.get("ledger_start_date") {
@@ -614,6 +620,7 @@ mod tests {
         BillBody {
             external_key: "payvy:bill:example".into(),
             post_date: None,
+            ap_account_id: None,
             service_period: None,
             vendor_external_id: "38".into(),
             subsidiary_id: "12".into(),
@@ -795,6 +802,8 @@ mod tests {
             vendor_external_id: "38".into(),
             subsidiary_id: "12".into(),
             account_id: "600".into(),
+            ap_account_id: None,
+            bank_account_type: Some("bank".into()),
             tran_date: "2026-11-12".into(),
             memo: "ach".into(),
             currency: "USD".into(),
@@ -879,6 +888,8 @@ mod tests {
                 vendor_external_id: body.vendor_external_id.clone(),
                 subsidiary_id: body.subsidiary_id.clone(),
                 account_id: get("bank").into(),
+                ap_account_id: None,
+                bank_account_type: Some("bank".into()),
                 tran_date: body.invoice_date.clone(),
                 memo: method.into(),
                 currency: "USD".into(),

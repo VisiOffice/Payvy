@@ -64,19 +64,36 @@ pub async fn tick(state: &AppState) -> anyhow::Result<usize> {
                     store::defer_ledger_job(&mut tx, job.id, when, (state.clock)()).await?;
                     tx.commit().await?;
                 }
-                Err(e) => {
-                    let mut tx = state.store.begin(org).await?;
-                    let message = e.to_string();
+                Err(failure) => {
+                    let message = failure.error.to_string();
                     let message: String = message.chars().take(300).collect();
-                    store::fail_ledger_job(
-                        &mut tx,
-                        job.id,
-                        &message,
-                        (state.clock)(),
-                        transient(&e),
-                    )
-                    .await?;
-                    tx.commit().await?;
+                    if matches!(
+                        failure.error,
+                        commands::CommandError::Ledger {
+                            code: "needs_auth",
+                            ..
+                        }
+                    ) {
+                        commands::pause_on_auth_loss(
+                            state,
+                            org,
+                            job.id,
+                            failure.auth_snapshot.as_ref(),
+                            &message,
+                        )
+                        .await?;
+                    } else {
+                        let mut tx = state.store.begin(org).await?;
+                        store::fail_ledger_job(
+                            &mut tx,
+                            job.id,
+                            &message,
+                            (state.clock)(),
+                            transient(&failure.error),
+                        )
+                        .await?;
+                        tx.commit().await?;
+                    }
                 }
             }
         }

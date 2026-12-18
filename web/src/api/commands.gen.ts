@@ -4138,6 +4138,8 @@ export interface LedgerConnectInput {
 
 export interface LedgerSettingsInput {}
 
+export interface LedgerDisconnectInput {}
+
 export interface LedgerConfigureInput {
   post_when?: "approval" | "payment";
   ap_account_id?: string | null;
@@ -5442,6 +5444,7 @@ export interface CommandInputs {
   "email.get": EmailGetInput;
   "ledger.connect": LedgerConnectInput;
   "ledger.settings": LedgerSettingsInput;
+  "ledger.disconnect": LedgerDisconnectInput;
   "ledger.configure": LedgerConfigureInput;
   "ledger.sync": LedgerSyncInput;
   "ledger.vendor_matches": LedgerVendorMatchesInput;
@@ -5768,7 +5771,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "email.list": { tier: "read", personOnly: false, summary: "Emails received, newest first: sender, subject and what was skipped." },
   "email.get": { tier: "read", personOnly: false, summary: "One email: its details, the documents it brought in, and a 15-minute download link for the original message." },
   "ledger.connect": { tier: "confirmed", personOnly: true, summary: "Connect VisiBooks for this company (person only): its HTTPS origin, entity id and API key. The key is sealed at once and never read back; reconnecting updates the same connection, so its links stand. Confirmed, because it carries a credential." },
-  "ledger.settings": { tier: "read", personOnly: false, summary: "The company's ledger connection: provider, origin, entity, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false." },
+  "ledger.settings": { tier: "read", personOnly: false, summary: "The company's ledger connection: provider, capabilities, available providers, origin, entity, entity_name, currency, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false." },
+  "ledger.disconnect": { tier: "confirmed", personOnly: true, summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs while keeping audit history and prior links intact." },
   "ledger.configure": { tier: "confirmed", personOnly: true, summary: "Change how the connected ledger posts (person only, confirmed): post_when (approval or payment), the AP account, coding defaults, and the map from Payvy bank connections (or payment methods) to ledger bank accounts. Map keys are validated against the company's bank connections and methods. Asking for what is already set is refused." },
   "ledger.sync": { tier: "routine", personOnly: false, summary: "Read the connected ledger's accounts, periods, vendors and segments into Payvy, so bills are checked against the books before they are sent. Nothing is sent to the ledger and no vendor is linked: the result counts what changed and how many vendors are linked, have a suggested match, or have none." },
   "ledger.vendor_matches": { tier: "read", personOnly: false, summary: "Each vendor's ledger vendor: the link in force, or a suggestion (the same id in another system, such as an operations system's vendor id, else the same name). Also lists the ledger's active vendors and which Payvy vendor each is linked to." },

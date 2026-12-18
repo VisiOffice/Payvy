@@ -24,6 +24,20 @@ the AP account, coding defaults, and the bank account map (Payvy bank
 connection id → ledger bank account id, or a payment method like `ach`
 for bills paid outside Payvy). Map keys and a named AP account are
 validated against the company's bank connections and mirrored accounts.
+Like the bank account mapping on payments, `ap_account_id` is books
+configuration passed to adapters at post time and omitted from the stored
+request hash so existing posted bills keep replaying cleanly when the AP
+account is configured or changed (changing `ap_account_id` after a bill
+posts is therefore not detected as a changed bill).
+
+`ledger.disconnect` (Admin, person-only, confirmed) retires the active
+(or `needs_auth`) connection and stops queued posting jobs while keeping
+prior links and audit events intact.
+
+`ledger.settings` exposes `capabilities` for the connected provider and
+`available_providers` on the server so the UI and callers adapt without
+branching on provider names. Every provider is dispatched through
+`payvy_ledger::Provider`.
 
 ## The catalog and vendor links (`ledger.sync`, `ledger.link_vendor`)
 
@@ -98,7 +112,13 @@ A failure that says nothing about the job — the ledger unreachable, a
 call timed out — never counts toward the eight: an outage of any
 length retries with the same capped backoff and posts when the ledger
 returns, where a refusal (closed period, unmapped account) goes dead
-at eight for a person to sort out. No row lock is held across a ledger
+at eight for a person to sort out. An authentication refusal (`needs_auth`)
+marks the connection `needs_auth` (emitting `ledger.auth_lost`) and pauses
+queued jobs without spending retry attempts, only when the active connection
+still carries the exact `(connection_id, token_sealed)` snapshot the failing
+job ran against — so a stale failure from an old connection or rotated key
+never pauses a freshly connected or rotated ledger. Reconnecting with fresh
+credentials restores the connection and resumes paused jobs automatically. No row lock is held across a ledger
 call, including the document-link follow-up after a post. The manual
 commands remain the by-hand path and run at once: `ledger.post_bill`,
 `ledger.post_payment`, `ledger.void`.

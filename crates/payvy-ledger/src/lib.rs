@@ -26,6 +26,200 @@ use uuid::Uuid;
 
 pub use fake::FakeLedger;
 
+/// A ledger provider Payvy can connect to. Exhaustive matching on this enum
+/// guarantees every new provider answers at every dispatch site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Visibooks,
+    OpenHttp,
+    Qbo,
+    Xero,
+    Netsuite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    ApiKeyWithOrigin,
+    OAuth2AuthorizationCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoidMode {
+    Void,
+    Delete,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DimensionMode {
+    GenericSegments {
+        max_per_line: Option<u8>,
+    },
+    FixedSlots {
+        department: bool,
+        class: bool,
+        location: bool,
+    },
+    TrackingCategories {
+        max_per_line: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdempotencyMode {
+    NativeReceipt,
+    RequestHeader,
+    ClientLookup,
+}
+
+/// Declarative provider capabilities returned by `ledger.settings` and
+/// enforced by commands without branching on provider strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    pub provider: Provider,
+    pub display_name: &'static str,
+    pub auth_kind: AuthKind,
+    pub supports_sandbox: bool,
+    pub supports_ap_account: bool,
+    pub supports_void_bill: VoidMode,
+    pub supports_void_payment: VoidMode,
+    pub supports_credit_adjustment: bool,
+    pub supports_document_link: bool,
+    pub supports_file_attachment: bool,
+    pub supports_bank_reference: bool,
+    pub dimension_mode: DimensionMode,
+    pub idempotency_mode: IdempotencyMode,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 5] = [
+        Provider::Visibooks,
+        Provider::OpenHttp,
+        Provider::Qbo,
+        Provider::Xero,
+        Provider::Netsuite,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Visibooks => "visibooks",
+            Provider::OpenHttp => "open_http",
+            Provider::Qbo => "qbo",
+            Provider::Xero => "xero",
+            Provider::Netsuite => "netsuite",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Provider::Visibooks => "VisiBooks",
+            Provider::OpenHttp => "Open HTTP Ledger",
+            Provider::Qbo => "QuickBooks Online",
+            Provider::Xero => "Xero",
+            Provider::Netsuite => "NetSuite",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == value)
+    }
+
+    pub fn capabilities(self) -> Capabilities {
+        match self {
+            Provider::Visibooks => Capabilities {
+                provider: self,
+                display_name: self.display_name(),
+                auth_kind: AuthKind::ApiKeyWithOrigin,
+                supports_sandbox: false,
+                supports_ap_account: true,
+                supports_void_bill: VoidMode::Void,
+                supports_void_payment: VoidMode::Void,
+                supports_credit_adjustment: false,
+                supports_document_link: true,
+                supports_file_attachment: false,
+                supports_bank_reference: true,
+                dimension_mode: DimensionMode::GenericSegments {
+                    max_per_line: Some(1),
+                },
+                idempotency_mode: IdempotencyMode::NativeReceipt,
+            },
+            Provider::OpenHttp => Capabilities {
+                provider: self,
+                display_name: self.display_name(),
+                auth_kind: AuthKind::ApiKeyWithOrigin,
+                supports_sandbox: false,
+                supports_ap_account: true,
+                supports_void_bill: VoidMode::Void,
+                supports_void_payment: VoidMode::Void,
+                supports_credit_adjustment: true,
+                supports_document_link: true,
+                supports_file_attachment: true,
+                supports_bank_reference: true,
+                dimension_mode: DimensionMode::GenericSegments { max_per_line: None },
+                idempotency_mode: IdempotencyMode::NativeReceipt,
+            },
+            Provider::Qbo => Capabilities {
+                provider: self,
+                display_name: self.display_name(),
+                auth_kind: AuthKind::OAuth2AuthorizationCode,
+                supports_sandbox: true,
+                supports_ap_account: true,
+                supports_void_bill: VoidMode::Delete,
+                supports_void_payment: VoidMode::Void,
+                supports_credit_adjustment: true,
+                supports_document_link: false,
+                supports_file_attachment: true,
+                supports_bank_reference: true,
+                dimension_mode: DimensionMode::FixedSlots {
+                    department: true,
+                    class: true,
+                    location: false,
+                },
+                idempotency_mode: IdempotencyMode::ClientLookup,
+            },
+            Provider::Xero => Capabilities {
+                provider: self,
+                display_name: self.display_name(),
+                auth_kind: AuthKind::OAuth2AuthorizationCode,
+                supports_sandbox: false,
+                supports_ap_account: false,
+                supports_void_bill: VoidMode::Void,
+                supports_void_payment: VoidMode::Delete,
+                supports_credit_adjustment: true,
+                supports_document_link: false,
+                supports_file_attachment: true,
+                supports_bank_reference: true,
+                dimension_mode: DimensionMode::TrackingCategories { max_per_line: 2 },
+                idempotency_mode: IdempotencyMode::RequestHeader,
+            },
+            Provider::Netsuite => Capabilities {
+                provider: self,
+                display_name: self.display_name(),
+                auth_kind: AuthKind::OAuth2AuthorizationCode,
+                supports_sandbox: true,
+                supports_ap_account: true,
+                supports_void_bill: VoidMode::Void,
+                supports_void_payment: VoidMode::Void,
+                supports_credit_adjustment: true,
+                supports_document_link: true,
+                supports_file_attachment: true,
+                supports_bank_reference: true,
+                dimension_mode: DimensionMode::FixedSlots {
+                    department: true,
+                    class: true,
+                    location: true,
+                },
+                idempotency_mode: IdempotencyMode::NativeReceipt,
+            },
+        }
+    }
+}
+
 /// How many times a busy ledger is tried before the refusal is returned.
 pub const CONCURRENCY_ATTEMPTS: u32 = 3;
 
@@ -308,6 +502,10 @@ pub struct BillBody {
     /// date. Never serialized into the body or its hash.
     #[serde(skip)]
     pub post_date: Option<String>,
+    /// Optional AP account configured on the connection (e.g. QBO `APAccountRef`).
+    /// Books configuration, not part of the bill's canonical identity hash.
+    #[serde(skip)]
+    pub ap_account_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_period: Option<ServicePeriod>,
     pub vendor_external_id: String,
@@ -331,6 +529,14 @@ pub struct PaymentBody {
     pub vendor_external_id: String,
     pub subsidiary_id: String,
     pub account_id: String,
+    /// Optional AP account configured on the connection. Books configuration,
+    /// omitted from the stored payment identity hash.
+    #[serde(skip)]
+    pub ap_account_id: Option<String>,
+    /// Normalized type of `account_id` from synced accounts (e.g. `"bank"` or
+    /// `"credit_card"`), used by providers like QBO to choose `PayType`.
+    #[serde(skip)]
+    pub bank_account_type: Option<String>,
     pub tran_date: String,
     pub memo: String,
     pub currency: String,
@@ -396,9 +602,11 @@ pub struct AccountRec {
     /// asks for a line segment of that type (VisiBooks segmentation).
     pub requires: Vec<String>,
     /// The ledger's account type when the catalog says it ("expense",
-    /// "asset"...). A bill line posts only to an expense account; a
-    /// cache row without a type (older rows, tests) is not checked.
+    /// "cogs", "asset", "bank", "credit_card"...). A bill line posts only to
+    /// an expense or COGS account; a cache row without a type is not checked.
     pub account_type: Option<String>,
+    /// Optional provider sub-type ("bank", "cash", "credit_card", ...).
+    pub sub_type: Option<String>,
 }
 
 /// A segment a bill line can carry (VisiBooks: department, class,
@@ -415,6 +623,10 @@ pub struct SegmentRec {
 /// Payvy's cache so a bill is checked before it is sent. Ids are strings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Catalog {
+    /// Home ISO 4217 currency reported by the books, when published.
+    pub home_currency: Option<String>,
+    /// Display name of the company/entity in the books, when published.
+    pub entity_name: Option<String>,
     pub accounts: Vec<CatalogAccount>,
     pub periods: Vec<CatalogPeriod>,
     /// Nothing may post before this date.
@@ -483,6 +695,7 @@ pub struct PeriodRec {
 pub struct Books {
     pub currency: String,
     pub subsidiary_id: String,
+    pub ap_account_id: Option<String>,
     pub defaults: Defaults,
     pub accounts: Vec<AccountRec>,
     pub periods: Vec<PeriodRec>,
@@ -503,11 +716,13 @@ pub fn account_rec(external_id: String, inactive: bool, detail: &Value) -> Accou
         .unwrap_or_default();
     let account_type =
         string_field(detail, "account_type").or_else(|| string_field(detail, "type"));
+    let sub_type = string_field(detail, "sub_type");
     AccountRec {
         external_id,
         inactive,
         requires,
         account_type,
+        sub_type,
     }
 }
 
@@ -553,6 +768,8 @@ pub enum PrepareError {
 
 /// The id the ledger assigned, or the id already stored for this key.
 pub trait Ledger: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
+
     fn post_bill<'a>(
         &'a self,
         body: &'a BillBody,
@@ -774,7 +991,10 @@ enum Decision {
 
 enum DecisionPay {
     Replay(PostedOutcome),
-    Send { body: PaymentBody, hash: String },
+    Send {
+        body: Box<PaymentBody>,
+        hash: String,
+    },
 }
 
 fn decide_bill(
@@ -815,7 +1035,10 @@ fn decide_payment(
         })),
         Gate::Ready => {
             validate_payment(books, draft)?;
-            Ok(DecisionPay::Send { body, hash })
+            Ok(DecisionPay::Send {
+                body: Box::new(body),
+                hash,
+            })
         }
     }
 }
@@ -878,6 +1101,7 @@ fn compose_bill(books: &Books, draft: &BillDraft) -> (BillBody, String) {
     let body = BillBody {
         external_key: bill_key(draft.bill_id),
         post_date: draft.post_date.map(|d| d.to_string()),
+        ap_account_id: filled(&books.ap_account_id),
         service_period: draft.service_period.map(|(starts, ends)| ServicePeriod {
             starts_on: starts.to_string(),
             ends_on: ends.to_string(),
@@ -1012,6 +1236,25 @@ fn validate_bill(books: &Books, draft: &BillDraft, body: &BillBody) -> Result<()
     Ok(())
 }
 
+fn bank_account_type(books: &Books, account_id: &str) -> Option<String> {
+    let account = books
+        .accounts
+        .iter()
+        .find(|a| a.external_id == account_id)?;
+    let kind = account.account_type.as_deref();
+    let sub = account.sub_type.as_deref();
+    if kind == Some("credit_card") || sub == Some("credit_card") {
+        return Some("credit_card".into());
+    }
+    if kind == Some("bank") || matches!(sub, Some("bank" | "cash")) {
+        return Some("bank".into());
+    }
+    account
+        .account_type
+        .clone()
+        .or_else(|| account.sub_type.clone())
+}
+
 fn compose_payment(books: &Books, draft: &PaymentDraft) -> (PaymentBody, String) {
     let identity = PaymentIdentity {
         external_key: payment_key(draft.payment_id),
@@ -1024,12 +1267,15 @@ fn compose_payment(books: &Books, draft: &PaymentDraft) -> (PaymentBody, String)
         amount: minor_to_amount(draft.amount_cents, &draft.currency),
     };
     let hash = body_hash(&identity);
+    let account_id = draft.bank_account_id.trim().to_owned();
     let body = PaymentBody {
         external_key: identity.external_key.clone(),
         bill_external_id: identity.bill_external_id.clone(),
         vendor_external_id: identity.vendor_external_id.clone(),
         subsidiary_id: identity.subsidiary_id.clone(),
-        account_id: draft.bank_account_id.trim().to_owned(),
+        bank_account_type: bank_account_type(books, &account_id),
+        ap_account_id: filled(&books.ap_account_id),
+        account_id,
         tran_date: identity.tran_date,
         memo: identity.memo,
         currency: identity.currency,
@@ -1091,21 +1337,21 @@ fn period_closed(periods: &[PeriodRec], date: NaiveDate) -> bool {
 }
 
 fn check_books(books: &Books) -> Result<(), PrepareError> {
-    if books.currency != "USD" {
+    if books.currency.trim().is_empty() {
         return Err(ledger(
             Code::Currency,
-            format!(
-                "this connection's currency is {}, and Payvy posts USD only",
-                books.currency
-            ),
+            "this connection's currency is not set",
         ));
     }
     if let Some(currency) = &books.vendor_currency
-        && currency != "USD"
+        && currency != &books.currency
     {
         return Err(ledger(
             Code::Currency,
-            format!("this vendor's currency is {currency}, and Payvy posts USD only"),
+            format!(
+                "this vendor's currency is {currency} and the books are in {}; Payvy does not convert currencies",
+                books.currency
+            ),
         ));
     }
     if books.subsidiary_id.trim().is_empty() {
@@ -1142,7 +1388,10 @@ fn validate_line(books: &Books, line: &BillLineBody) -> Result<(), PrepareError>
         ));
     }
     if let Some(kind) = &account.account_type
-        && kind != "expense"
+        && !matches!(
+            kind.as_str(),
+            "expense" | "cogs" | "cost_of_goods_sold" | "other_expense"
+        )
     {
         return Err(ledger(
             Code::UnknownAccount,
@@ -1333,6 +1582,7 @@ mod tests {
         Books {
             currency: "USD".into(),
             subsidiary_id: "1".into(),
+            ap_account_id: None,
             defaults: Defaults {
                 expense_account_id: Some("65".into()),
                 ..Defaults::default()
@@ -1342,6 +1592,7 @@ mod tests {
                 inactive: false,
                 requires: vec![],
                 account_type: None,
+                sub_type: None,
             }],
             periods: vec![],
             vendor_currency: None,
@@ -1840,5 +2091,75 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(changed.code, Code::Conflict);
+    }
+
+    #[tokio::test]
+    async fn non_usd_same_currency_books_post_and_mismatches_refuse() {
+        let fake = FakeLedger::new();
+        let mut books = books();
+        books.currency = "EUR".into();
+        books.vendor_currency = Some("EUR".into());
+        let mut bill = draft("eur bill");
+        bill.currency = "EUR".into();
+        let posted = submit_bill(&fake, &books, &bill, None).await.unwrap();
+        assert_eq!(posted.posted.external_id, "fake-bill-1");
+
+        // Zero-decimal JPY books work without FX.
+        let mut jpy_books = books.clone();
+        jpy_books.currency = "JPY".into();
+        jpy_books.vendor_currency = Some("JPY".into());
+        let mut jpy_bill = draft("jpy bill");
+        jpy_bill.bill_id = Uuid::from_u128(8);
+        jpy_bill.currency = "JPY".into();
+        jpy_bill.amount_cents = 1500;
+        let jpy_posted = submit_bill(&fake, &jpy_books, &jpy_bill, None)
+            .await
+            .unwrap();
+        assert_eq!(jpy_posted.posted.external_id, "fake-bill-2");
+        assert_eq!(fake.last_bill().unwrap().lines[0].amount, "1500");
+
+        // Mismatched vendor currency or bill currency still refuses without calling the ledger.
+        books.vendor_currency = Some("USD".into());
+        let PrepareError::Ledger(err) = plan_bill(&books, &bill, None).unwrap_err() else {
+            panic!("vendor currency mismatch");
+        };
+        assert_eq!(err.code, Code::Currency);
+    }
+
+    #[tokio::test]
+    async fn ap_account_and_bank_account_type_pass_through_without_changing_hashes() {
+        let fake = FakeLedger::new();
+        let mut books = books();
+        books.accounts.push(AccountRec {
+            external_id: "cc-1".into(),
+            inactive: false,
+            requires: vec![],
+            account_type: Some("credit_card".into()),
+            sub_type: Some("credit_card".into()),
+        });
+        let (_, hash_without_ap) = compose_bill(&books, &draft("a"));
+        books.ap_account_id = Some("ap-25".into());
+        let (body_with_ap, hash_with_ap) = compose_bill(&books, &draft("a"));
+        assert_eq!(hash_without_ap, hash_with_ap);
+        assert_eq!(body_with_ap.ap_account_id.as_deref(), Some("ap-25"));
+
+        let bill = submit_bill(&fake, &books, &draft("a"), None).await.unwrap();
+        let mut pay = payment_draft(11, "cc-1");
+        pay.bill_external_id = bill.posted.external_id.clone();
+        submit_payment(&fake, &books, &pay, None).await.unwrap();
+        let sent = fake.last_payment().unwrap();
+        assert_eq!(sent.ap_account_id.as_deref(), Some("ap-25"));
+        assert_eq!(sent.bank_account_type.as_deref(), Some("credit_card"));
+    }
+
+    #[test]
+    fn provider_registry_round_trips_every_variant() {
+        for provider in Provider::ALL {
+            assert_eq!(Provider::parse(provider.as_str()), Some(provider));
+            let caps = provider.capabilities();
+            assert_eq!(caps.provider, provider);
+            assert!(!caps.display_name.is_empty());
+        }
+        assert_eq!(Provider::parse("unknown"), None);
     }
 }

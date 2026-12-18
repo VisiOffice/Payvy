@@ -29,11 +29,36 @@ interface Account {
   inactive: boolean;
 }
 
+interface LedgerCapabilities {
+  provider: string;
+  display_name: string;
+  auth_kind: 'api_key_with_origin' | 'o_auth2_authorization_code';
+  supports_sandbox: boolean;
+  supports_ap_account: boolean;
+  supports_void_bill: 'void' | 'delete' | 'unsupported';
+  supports_void_payment: 'void' | 'delete' | 'unsupported';
+  supports_credit_adjustment: boolean;
+  supports_document_link: boolean;
+  supports_file_attachment: boolean;
+  supports_bank_reference: boolean;
+}
+
+interface AvailableProvider {
+  provider: string;
+  display_name: string;
+  configured: boolean;
+  capabilities: LedgerCapabilities;
+}
+
 interface LedgerSettings {
   connected: boolean;
   provider?: string;
+  capabilities?: LedgerCapabilities | null;
+  available_providers?: AvailableProvider[];
   origin?: string | null;
   entity?: string;
+  entity_name?: string | null;
+  currency?: string;
   post_when?: 'approval' | 'payment';
   ap_account_id?: string | null;
   defaults?: Record<string, unknown>;
@@ -122,11 +147,22 @@ export function LedgerSettings() {
     } finally { setBusy(false); }
   }
 
+  async function disconnect() {
+    setBusy(true);
+    try {
+      await confirmed('ledger.disconnect', {} as never);
+      toast({ body: `${providerName} disconnected` });
+      await load();
+    } catch (e) {
+      toast({ body: message(e), type: 'error' });
+    } finally { setBusy(false); }
+  }
+
   async function sync() {
     setBusy(true);
     try {
       const r = (await run<{ counts: Record<string, { total: number }>; vendors: { linked: number; suggested: number; unmatched: number } }>('ledger.sync', {})).result;
-      toast({ body: `Synced ${r.counts.accounts?.total ?? 0} accounts and ${r.counts.vendors?.total ?? 0} vendors from VisiBooks` });
+      toast({ body: `Synced ${r.counts.accounts?.total ?? 0} accounts and ${r.counts.vendors?.total ?? 0} vendors from ${providerName}` });
       await load();
     } catch (e) {
       toast({ body: message(e), type: 'error' });
@@ -164,19 +200,35 @@ export function LedgerSettings() {
     } finally { setBusy(false); }
   }
 
+  const providerName = data?.capabilities?.display_name ?? data?.provider ?? 'Ledger';
+  const supportsApAccount = data?.capabilities?.supports_ap_account ?? true;
   const accounts = (data?.accounts ?? []).filter(a => !a.inactive);
   const option = (a: Account) => ({ value: a.id, label: a.name });
-  const expenseOptions = accounts.filter(a => !a.account_type || a.account_type === 'expense').map(option);
-  const apOptions = accounts.filter(a => !a.account_type || a.account_type === 'liability').map(option);
+  const expenseOptions = accounts
+    .filter(a => !a.account_type || a.account_type === 'expense' || a.account_type === 'cogs')
+    .map(option);
+  const apOptions = accounts
+    .filter(a => !a.account_type || a.account_type === 'liability' || a.account_type === 'accounts_payable')
+    .map(option);
   const bankOptions = accounts
-    .filter(a => !a.account_type || (a.account_type === 'asset' && (a.sub_type === 'bank' || a.sub_type === 'cash')))
+    .filter(a =>
+      !a.account_type
+      || a.account_type === 'bank'
+      || a.account_type === 'credit_card'
+      || (a.account_type === 'asset' && (a.sub_type === 'bank' || a.sub_type === 'cash'))
+      || a.sub_type === 'credit_card'
+    )
     .map(option);
   const free = (matches?.ledger_vendors ?? []).filter(v => !v.linked_to);
   const synced = data?.catalog_synced_at ? new Date(data.catalog_synced_at).toLocaleString() : null;
 
   return (
-    <Page title="Ledger" narrow description="Post bills and payments to the company's own books (VisiBooks). Payvy posts what the bank does; it never moves money.">
+    <Page title="Ledger" narrow description="Post bills and payments to the company's own books. Payvy initiates payments through your bank and records them in your ledger.">
       {error && <Banner status="error" title="Couldn't load ledger settings" description={error} />}
+      {data?.connected && data.status === 'needs_auth' && (
+        <Banner status="warning" title={`${providerName} needs authentication`}
+          description="Queued posts are paused until an Admin reconnects with fresh credentials. Existing vendor and bill links are preserved." />
+      )}
       {!data && !error && <Spinner label="Loading ledger settings" />}
       {data && !data.connected && (
         <Card>
@@ -200,15 +252,22 @@ export function LedgerSettings() {
             <VStack gap={3}>
               <HStack hAlign="between" vAlign="center">
                 <VStack gap={1}>
-                  <Text weight="semibold">VisiBooks · entity {data.entity}</Text>
-                  <Text type="supporting">{data.origin} · {data.status}</Text>
+                  <Text weight="semibold">
+                    {providerName} · {data.entity_name ? `${data.entity_name} (${data.entity})` : `entity ${data.entity}`}
+                  </Text>
+                  <Text type="supporting">
+                    {[data.origin, data.currency, data.status].filter(Boolean).join(' · ')}
+                  </Text>
                 </VStack>
-                <Button label={synced ? 'Sync now' : 'Sync accounts and vendors'} variant={synced ? 'secondary' : 'primary'} clickAction={sync} isDisabled={busy} />
+                <HStack gap={2}>
+                  <Button label={synced ? 'Sync now' : 'Sync accounts and vendors'} variant={synced ? 'secondary' : 'primary'} clickAction={sync} isDisabled={busy} />
+                  <Button label="Disconnect" variant="ghost" clickAction={disconnect} isDisabled={busy} />
+                </HStack>
               </HStack>
               <Text type="supporting">
                 {synced
-                  ? `Accounts, periods and vendors last read from VisiBooks ${synced}. Bills are checked against them before they post.`
-                  : 'Nothing has been read from VisiBooks yet. Sync before posting: bills are checked against its accounts, periods and vendors.'}
+                  ? `Accounts, periods and vendors last read from ${providerName} ${synced}. Bills are checked against them before they post.`
+                  : `Nothing has been read from ${providerName} yet. Sync before posting: bills are checked against its accounts, periods and vendors.`}
               </Text>
             </VStack>
           </Card>
@@ -227,15 +286,17 @@ export function LedgerSettings() {
               </Text>
               {accounts.length > 0 ? (
                 <>
-                  <Selector label="Accounts payable account" placeholder="Choose an account" options={apOptions} value={apAccount} onChange={setApAccount} />
+                  {supportsApAccount && (
+                    <Selector label="Accounts payable account" placeholder="Choose an account" options={apOptions} value={apAccount} onChange={setApAccount} />
+                  )}
                   <Selector label="Default expense account" placeholder="Choose an account" options={expenseOptions} value={expenseAccount} onChange={setExpenseAccount}
-                    description="For bill lines with no account, when the vendor has no default expense account in VisiBooks." />
+                    description={`For bill lines with no account, when the vendor has no default expense account in ${providerName}.`} />
                   {banks.map(b => (
-                    <Selector key={b.id} label={`${b.account_name} (${b.provider}) pays from`} placeholder="Choose a bank account in VisiBooks"
+                    <Selector key={b.id} label={`${b.account_name} (${b.provider}) pays from`} placeholder={`Choose an account in ${providerName}`}
                       options={bankOptions} value={bankMap[b.id] ?? ''} onChange={v => setBankMap(m => ({ ...m, [b.id]: v }))}
                       description="Payments sent through this bank post against this account. Without one, a payment waits until it is mapped." />
                   ))}
-                  {banks.length === 0 && <Text type="supporting">Connect the bank that pays (Settings → Bank) to map it to a VisiBooks bank account.</Text>}
+                  {banks.length === 0 && <Text type="supporting">Connect the bank that pays (Settings → Bank) to map it to a ledger bank account.</Text>}
                 </>
               ) : (
                 <Text type="supporting">Sync to choose the accounts payable, default expense and bank accounts by name.</Text>
@@ -246,9 +307,9 @@ export function LedgerSettings() {
 
           <Card>
             <VStack gap={3}>
-              <Text weight="semibold">Vendors in VisiBooks</Text>
+              <Text weight="semibold">Vendors in {providerName}</Text>
               <Text type="supporting">
-                Each vendor's bills post to the VisiBooks vendor linked here. Payvy suggests a match (the same vendor id from another system,
+                Each vendor's bills post to the {providerName} vendor linked here. Payvy suggests a match (the same vendor id from another system,
                 else the same name); a person links it. Once a bill has posted, the link can't change.
               </Text>
               {matches?.summary && (

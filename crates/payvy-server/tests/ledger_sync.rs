@@ -66,6 +66,7 @@ async fn connect(db: &TestDb, state: &payvy_server::AppState) {
             provider: "netsuite",
             environment: "production",
             account_id: "9",
+            entity_name: None,
             subsidiary_id: Some("9"),
             subsidiary_name: Some("Quarry LLC"),
             currency: "USD",
@@ -127,6 +128,8 @@ fn catalog() -> Catalog {
     let mut archived = vendor("41", "Old Hauler");
     archived.archived = true;
     Catalog {
+        home_currency: Some("USD".into()),
+        entity_name: Some("Quarry LLC".into()),
         accounts: vec![
             account("65", "expense", true),
             account("66", "expense", true),

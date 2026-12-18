@@ -46,7 +46,7 @@ async fn record_key_use(
 }
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
-pub(crate) use ledger::{JobOutcome, execute_job};
+pub use ledger::{AuthSnapshot, JobFailure, JobOutcome, execute_job, pause_on_auth_loss};
 pub(crate) use nacha::batch_file_purpose as nacha_batch_file_purpose;
 pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
@@ -786,6 +786,7 @@ where
         "po.allocation_reverse" => Box::pin(purchase_orders::allocation_reverse(cx, parse(input)?)),
         "event.list" => Box::pin(events::list(cx, parse(input)?)),
         "ledger.connect" => Box::pin(ledger::connect(cx, parse(input)?)),
+        "ledger.disconnect" => Box::pin(ledger::disconnect(cx, parse(input)?)),
         "ledger.settings" => Box::pin(ledger::settings(cx, parse(input)?)),
         "ledger.configure" => Box::pin(ledger::configure(cx, parse(input)?)),
         "ledger.post_bill" => Box::pin(ledger::post_bill(cx, parse(input)?)),

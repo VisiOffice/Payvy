@@ -443,6 +443,7 @@ async fn default_policy_blocks_until_other_person_confirms_and_person_releases()
             provider: "netsuite",
             environment: "production",
             account_id: "1234567",
+            entity_name: None,
             subsidiary_id: Some("1"),
             subsidiary_name: Some("Main"),
             currency: "USD",

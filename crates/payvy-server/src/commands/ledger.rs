@@ -7,6 +7,7 @@
 use payvy_domain::bills::State;
 use payvy_ledger::{
     self, Books, DraftLine, LedgerError, LinkStatus, LinkView, Plan, PostedOutcome, PrepareError,
+    Provider,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -140,6 +141,8 @@ async fn post_bill_at(
     // across this call.
     let document_link = if outcome.replay {
         "replay"
+    } else if !adapter.get().capabilities().supports_document_link {
+        "skipped"
     } else {
         match cx.auth() {
             Some(auth) => {
@@ -697,30 +700,72 @@ impl Adapter<'_> {
     }
 }
 
+fn provider_of(connection: &store::LedgerConnection) -> Result<Provider, CommandError> {
+    Provider::parse(&connection.provider).ok_or_else(|| {
+        CommandError::Internal(anyhow::anyhow!(
+            "unknown ledger provider {}",
+            connection.provider
+        ))
+    })
+}
+
+fn provider_configured(provider: Provider) -> bool {
+    match provider {
+        Provider::Visibooks => true,
+        Provider::OpenHttp | Provider::Qbo | Provider::Xero | Provider::Netsuite => false,
+    }
+}
+
+fn available_providers() -> Value {
+    let items: Vec<Value> = Provider::ALL
+        .into_iter()
+        .map(|p| {
+            let caps = p.capabilities();
+            json!({
+                "provider": p.as_str(),
+                "display_name": p.display_name(),
+                "configured": provider_configured(p),
+                "capabilities": caps,
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
 async fn adapter_for<'s>(
     cx: &Cx<'s>,
     connection: &store::LedgerConnection,
 ) -> Result<Adapter<'s>, CommandError> {
-    if connection.provider != "visibooks" {
-        return Ok(Adapter::Static(cx.ledger()?));
+    let provider = provider_of(connection)?;
+    match provider {
+        Provider::Visibooks => {
+            let origin = connection
+                .origin
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CommandError::NotConfigured(
+                        "the VisiBooks connection has no origin; an admin sets it in Settings → Ledger",
+                    )
+                })?;
+            let bank = cx.bank()?;
+            let token = bank.sealer.open(
+                cx.org,
+                &payvy_ledger::seal_purpose(provider.as_str()),
+                &connection.token_sealed,
+            )?;
+            let adapter = visibooks_at(origin, &connection.account_id, &token)?;
+            Ok(Adapter::Built(Box::new(adapter)))
+        }
+        Provider::OpenHttp | Provider::Qbo | Provider::Xero | Provider::Netsuite => {
+            if let Ok(static_adapter) = cx.ledger() {
+                return Ok(Adapter::Static(static_adapter));
+            }
+            Err(CommandError::NotConfigured(
+                "this ledger provider is not configured on this server yet",
+            ))
+        }
     }
-    let origin = connection
-        .origin
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            CommandError::NotConfigured(
-                "the VisiBooks connection has no origin; an admin sets it in Settings → Ledger",
-            )
-        })?;
-    let bank = cx.bank()?;
-    let token = bank.sealer.open(
-        cx.org,
-        &payvy_ledger::seal_purpose("visibooks"),
-        &connection.token_sealed,
-    )?;
-    let adapter = visibooks_at(origin, &connection.account_id, &token)?;
-    Ok(Adapter::Built(Box::new(adapter)))
 }
 
 /// The connection for posting: read without locking its row, so no
@@ -730,7 +775,11 @@ async fn adapter_for<'s>(
 /// A configured adapter without a connection (tests) still says
 /// "connect one"; no adapter at all says it isn't configured.
 async fn connection_read(cx: &mut Cx<'_>) -> Result<store::LedgerConnection, CommandError> {
-    match store::ledger_connection_read(&mut cx.tx).await? {
+    match store::live_ledger_connection_read(&mut cx.tx).await? {
+        Some(c) if c.status == "needs_auth" => Err(CommandError::Ledger {
+            code: "needs_auth",
+            detail: "Reconnect the ledger in Settings → Ledger before posting.".into(),
+        }),
         Some(c) => Ok(c),
         None if cx.ledger().is_ok() => Err(CommandError::Ledger {
             code: "needs_auth",
@@ -808,6 +857,7 @@ fn books_for(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| connection.account_id.clone()),
+        ap_account_id: connection.ap_account_id.clone(),
         defaults: payvy_ledger::Defaults::from_json(&connection.defaults),
         accounts,
         periods,
@@ -830,20 +880,30 @@ fn mapped_account(map: &Value, bank_id: Uuid) -> String {
 
 fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
     match connection {
-        Some(c) => json!({
-            "connected": true,
-            "provider": c.provider,
-            "origin": c.origin,
-            "entity": c.account_id,
-            "environment": c.environment,
-            "post_when": c.post_when,
-            "ap_account_id": c.ap_account_id,
-            "defaults": c.defaults,
-            "bank_account_map": c.bank_account_map,
-            "status": c.status,
-            "catalog_synced_at": c.catalog_synced_at,
+        Some(c) => {
+            let capabilities = Provider::parse(&c.provider).map(Provider::capabilities);
+            json!({
+                "connected": true,
+                "provider": c.provider,
+                "capabilities": capabilities,
+                "available_providers": available_providers(),
+                "origin": c.origin,
+                "entity": c.account_id,
+                "entity_name": c.entity_name,
+                "currency": c.currency,
+                "environment": c.environment,
+                "post_when": c.post_when,
+                "ap_account_id": c.ap_account_id,
+                "defaults": c.defaults,
+                "bank_account_map": c.bank_account_map,
+                "status": c.status,
+                "catalog_synced_at": c.catalog_synced_at,
+            })
+        }
+        None => json!({
+            "connected": false,
+            "available_providers": available_providers(),
         }),
-        None => json!({ "connected": false }),
     }
 }
 
@@ -852,7 +912,7 @@ fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
 pub struct Settings {}
 
 pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, CommandError> {
-    let connection = store::active_ledger_connection(&mut cx.tx).await?;
+    let connection = store::live_ledger_connection(&mut cx.tx).await?;
     let mut view = connection_view(connection.as_ref());
     // The synced accounts, so Settings can offer them by name.
     if let Some(c) = &connection {
@@ -1012,19 +1072,20 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
         &payvy_ledger::seal_purpose("visibooks"),
         input.api_key.trim(),
     )?;
-    let existing = store::active_ledger_connection(&mut cx.tx).await?;
+    let existing = store::live_ledger_connection(&mut cx.tx).await?;
     // A different entity or origin is a different set of books: the old
     // connection is retired and a new one starts, with no links carried
     // over. Only a key rotation (same entity and origin) keeps them.
     if let Some(c) = &existing
-        && c.provider == "visibooks"
+        && Provider::parse(&c.provider) == Some(Provider::Visibooks)
         && (c.account_id != entity || c.origin.as_deref() != Some(origin.as_str()))
     {
         store::disable_ledger_connection(&mut cx.tx, c.id).await?;
+        store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger connection replaced", cx.now).await?;
     }
-    let existing = store::active_ledger_connection(&mut cx.tx).await?;
-    let id = match &existing {
-        Some(c) if c.provider == "visibooks" => {
+    let existing = store::live_ledger_connection(&mut cx.tx).await?;
+    let (id, resumed_jobs) = match &existing {
+        Some(c) if Provider::parse(&c.provider) == Some(Provider::Visibooks) => {
             store::update_ledger_connection(
                 &mut cx.tx,
                 c.id,
@@ -1041,24 +1102,26 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
                 Some(&sealed),
             )
             .await?;
-            c.id
+            let resumed = store::resume_paused_ledger_jobs(&mut cx.tx, cx.now).await?;
+            (c.id, resumed)
         }
         Some(c) => {
             return Err(CommandError::Conflict(format!(
-                "a {} ledger is already connected for this company; this build connects VisiBooks",
+                "a {} ledger is already connected for this company; disconnect it before connecting VisiBooks",
                 c.provider
             )));
         }
         None => {
-            store::insert_ledger_connection(
+            let row = store::insert_ledger_connection(
                 &mut cx.tx,
                 cx.org,
                 &store::NewLedgerConnection {
                     id: Uuid::new_v4(),
                     origin: Some(&origin),
-                    provider: "visibooks",
+                    provider: Provider::Visibooks.as_str(),
                     environment: "production",
                     account_id: &entity,
+                    entity_name: None,
                     subsidiary_id: Some(&entity),
                     subsidiary_name: None,
                     currency: "USD",
@@ -1073,18 +1136,61 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
                     created_by: &cx.actor.name,
                 },
             )
-            .await?
-            .id
+            .await?;
+            (row.id, 0)
         }
     };
     cx.emit(
         "ledger.connected",
         id,
-        json!({ "provider": "visibooks", "origin": origin, "entity": entity, "post_when": post_when }),
+        json!({
+            "provider": Provider::Visibooks.as_str(),
+            "origin": origin,
+            "entity": entity,
+            "post_when": post_when,
+            "resumed_jobs": resumed_jobs,
+        }),
     )
     .await?;
-    let connection = store::active_ledger_connection(&mut cx.tx).await?;
+    let connection = store::live_ledger_connection(&mut cx.tx).await?;
     Ok(connection_view(connection.as_ref()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Disconnect {}
+
+/// Disconnect the active (or `needs_auth`) ledger connection (Admin, person
+/// only, confirmed). Prior links and events remain for audit history, while
+/// queued jobs stop so they never fire against a future connection.
+pub async fn disconnect(cx: &mut Cx<'_>, _input: Disconnect) -> Result<Value, CommandError> {
+    let connection = store::live_ledger_connection(&mut cx.tx)
+        .await?
+        .ok_or(CommandError::NotFound("ledger connection"))?;
+    store::disable_ledger_connection(&mut cx.tx, connection.id).await?;
+    let cancelled =
+        store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger was disconnected", cx.now).await?;
+    cx.emit(
+        "ledger.disconnected",
+        connection.id,
+        json!({
+            "connection_id": connection.id,
+            "provider": connection.provider,
+            "entity": connection.account_id,
+            "cancelled_jobs": cancelled,
+        }),
+    )
+    .await?;
+    let label = Provider::parse(&connection.provider)
+        .map(Provider::display_name)
+        .unwrap_or(connection.provider.as_str());
+    Ok(json!({
+        "disconnected": connection.id,
+        "provider": connection.provider,
+        "entity": connection.account_id,
+        "cancelled_jobs": cancelled,
+        "note": format!("{label} disconnected. Existing links and history are kept; queued posts were stopped."),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1099,7 +1205,7 @@ pub struct Configure {
 /// Change how the connected ledger posts (Admin, person only). Asking
 /// for what is already set is refused, never a bare success.
 pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, CommandError> {
-    let connection = store::active_ledger_connection(&mut cx.tx)
+    let connection = store::live_ledger_connection(&mut cx.tx)
         .await?
         .ok_or(CommandError::NotFound("ledger connection"))?;
     let post_when = match &input.post_when {
@@ -1192,7 +1298,7 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
         json!({ "post_when": post_when, "bank_account_map": map }),
     )
     .await?;
-    let connection = store::active_ledger_connection(&mut cx.tx).await?;
+    let connection = store::live_ledger_connection(&mut cx.tx).await?;
     Ok(connection_view(connection.as_ref()))
 }
 
@@ -1214,22 +1320,46 @@ async fn enqueue(
     payment_id: Option<Uuid>,
     payload: Value,
 ) -> Result<(), CommandError> {
+    enqueue_with_pause(cx, kind, bill_id, payment_id, payload, None).await
+}
+
+async fn enqueue_with_pause(
+    cx: &mut Cx<'_>,
+    kind: &str,
+    bill_id: Option<Uuid>,
+    payment_id: Option<Uuid>,
+    payload: Value,
+    paused_reason: Option<&str>,
+) -> Result<(), CommandError> {
     if cx.preview {
         return Ok(());
     }
-    store::enqueue_ledger_job(
-        &mut cx.tx, cx.org, kind, bill_id, payment_id, &payload, cx.now,
+    store::enqueue_ledger_job_with_pause(
+        &mut cx.tx,
+        cx.org,
+        kind,
+        bill_id,
+        payment_id,
+        &payload,
+        cx.now,
+        paused_reason,
     )
     .await?;
     Ok(())
 }
 
 /// The connection for a hook: read without locking, and errors surface.
+/// Includes `needs_auth` connections so approved/paid bills queue paused and
+/// post automatically once the company reconnects.
 async fn hook_connection(cx: &mut Cx<'_>) -> Result<Option<store::LedgerConnection>, CommandError> {
     if cx.preview {
         return Ok(None);
     }
-    Ok(store::ledger_connection_read(&mut cx.tx).await?)
+    Ok(store::live_ledger_connection_read(&mut cx.tx).await?)
+}
+
+fn pause_reason(connection: &store::LedgerConnection) -> Option<&'static str> {
+    (connection.status == "needs_auth").then_some("needs_auth")
 }
 
 /// A bill moved in its workflow (an approval landed, a signal
@@ -1240,7 +1370,15 @@ pub async fn on_bill_progressed(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<(), Co
         return Ok(());
     };
     if connection.post_when == "approval" {
-        enqueue(cx, "post_bill", Some(bill_id), None, json!({})).await?;
+        enqueue_with_pause(
+            cx,
+            "post_bill",
+            Some(bill_id),
+            None,
+            json!({}),
+            pause_reason(&connection),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1359,20 +1497,23 @@ pub async fn on_payment_sent(
         return Ok(());
     };
     let post_date = (connection.post_when == "payment").then_some(paid_on);
-    enqueue(
+    let pause = pause_reason(&connection);
+    enqueue_with_pause(
         cx,
         "post_bill",
         Some(bill.id),
         None,
         json!({ "post_date": post_date }),
+        pause,
     )
     .await?;
-    enqueue(
+    enqueue_with_pause(
         cx,
         "post_payment",
         Some(bill.id),
         Some(payment.id),
         json!({}),
+        pause,
     )
     .await?;
     Ok(())
@@ -1392,20 +1533,23 @@ pub async fn on_outside_payment(
         return Ok(());
     };
     let post_date = (connection.post_when == "payment").then_some(paid_on);
-    enqueue(
+    let pause = pause_reason(&connection);
+    enqueue_with_pause(
         cx,
         "post_bill",
         Some(bill.id),
         None,
         json!({ "post_date": post_date }),
+        pause,
     )
     .await?;
-    enqueue(
+    enqueue_with_pause(
         cx,
         "post_payment",
         Some(bill.id),
         Some(payment_id),
         json!({ "outside": true, "method": method, "tran_date": paid_on, "reference": reference }),
+        pause,
     )
     .await?;
     Ok(())
@@ -1429,12 +1573,13 @@ pub async fn on_bank_reference(
     if link.status != "posted" || link.bank_reference.as_deref() == Some(reference) {
         return Ok(());
     }
-    enqueue(
+    enqueue_with_pause(
         cx,
         "bank_reference",
         Some(payment.bill_id),
         Some(payment.id),
         json!({ "reference": reference }),
+        pause_reason(&connection),
     )
     .await?;
     Ok(())
@@ -1622,6 +1767,21 @@ async fn bill_posture(cx: &mut Cx<'_>, bill: &store::Bill) -> Result<Posture, Co
     })
 }
 
+/// The connection and sealed credential snapshot a job ran against. Used by
+/// `pause_on_auth_loss` so a stale failure from an old connection or rotated
+/// key never pauses a freshly connected or rotated ledger.
+#[derive(Clone)]
+pub struct AuthSnapshot {
+    pub connection_id: Uuid,
+    pub token_sealed: Vec<u8>,
+}
+
+/// A failed worker job along with the credential snapshot it ran against.
+pub struct JobFailure {
+    pub error: CommandError,
+    pub auth_snapshot: Option<AuthSnapshot>,
+}
+
 /// Run one queued job in a fresh command transaction (the worker's
 /// entry point). Commit completion with its receipts so a later bill replay
 /// can enqueue work as soon as it observes those receipts.
@@ -1629,11 +1789,39 @@ pub async fn execute_job(
     state: &crate::AppState,
     org: Uuid,
     job: &store::LedgerJob,
-) -> Result<JobOutcome, CommandError> {
+) -> Result<JobOutcome, JobFailure> {
     let actor = crate::Actor::agent(org, "ledger");
-    let mut tx = state.store.begin(org).await?;
-    let roles = crate::permissions::roles(&mut tx, &actor).await?;
-    let company = Cx::load_company(&mut tx, org, false).await?;
+    let mut tx = state.store.begin(org).await.map_err(|e| JobFailure {
+        error: CommandError::from(e),
+        auth_snapshot: None,
+    })?;
+    let roles = crate::permissions::roles(&mut tx, &actor)
+        .await
+        .map_err(|e| JobFailure {
+            error: CommandError::from(e),
+            auth_snapshot: None,
+        })?;
+    let company = Cx::load_company(&mut tx, org, false)
+        .await
+        .map_err(|e| JobFailure {
+            error: e,
+            auth_snapshot: None,
+        })?;
+    let auth_snapshot = match job.kind.as_str() {
+        // Credit reversals can target retired connections; never pause the
+        // current active connection if an old connection rejects credentials.
+        "reverse_credit_adjustment" => None,
+        _ => store::live_ledger_connection_read(&mut tx)
+            .await
+            .map_err(|e| JobFailure {
+                error: CommandError::from(e),
+                auth_snapshot: None,
+            })?
+            .map(|c| AuthSnapshot {
+                connection_id: c.id,
+                token_sealed: c.token_sealed,
+            }),
+    };
     let mut cx = Cx {
         company,
         card_updates: Default::default(),
@@ -1669,12 +1857,20 @@ pub async fn execute_job(
     };
     let result = run_job(&mut cx, job).await;
     if matches!(result, Ok(JobOutcome::Done)) {
-        store::finish_ledger_job(&mut cx.tx, job.id, cx.now).await?;
+        store::finish_ledger_job(&mut cx.tx, job.id, cx.now)
+            .await
+            .map_err(|e| JobFailure {
+                error: CommandError::from(e),
+                auth_snapshot: auth_snapshot.clone(),
+            })?;
     }
     let Cx { tx, .. } = cx;
     match result {
         Ok(outcome) => {
-            tx.commit().await.map_err(anyhow::Error::from)?;
+            tx.commit().await.map_err(|e| JobFailure {
+                error: CommandError::from(anyhow::Error::from(e)),
+                auth_snapshot,
+            })?;
             Ok(outcome)
         }
         Err(error) => {
@@ -1685,10 +1881,78 @@ pub async fn execute_job(
             } else {
                 tx.rollback().await
             };
-            finished.map_err(anyhow::Error::from)?;
-            Err(error)
+            finished.map_err(|e| JobFailure {
+                error: CommandError::from(anyhow::Error::from(e)),
+                auth_snapshot: auth_snapshot.clone(),
+            })?;
+            Err(JobFailure {
+                error,
+                auth_snapshot,
+            })
         }
     }
+}
+
+/// Pause queued posting work when the ledger refuses credentials (`needs_auth`)
+/// instead of burning the 8-attempt refusal cap. Checks the credential
+/// snapshot the job actually ran against so a stale failure from an old
+/// connection or rotated key cannot pause a fresh connection.
+pub async fn pause_on_auth_loss(
+    state: &crate::AppState,
+    org: Uuid,
+    job_id: Uuid,
+    snapshot: Option<&AuthSnapshot>,
+    error: &str,
+) -> anyhow::Result<()> {
+    let now = (state.clock)();
+    let actor = crate::Actor::agent(org, "ledger");
+    let mut tx = state.store.begin(org).await?;
+    let Some(snap) = snapshot else {
+        store::fail_ledger_job(&mut tx, job_id, error, now, false).await?;
+        tx.commit().await?;
+        return Ok(());
+    };
+    match store::live_ledger_connection(&mut tx).await? {
+        Some(conn) if conn.id == snap.connection_id && conn.token_sealed == snap.token_sealed => {
+            if conn.status == "active"
+                && store::set_ledger_connection_needs_auth(&mut tx, conn.id).await?
+            {
+                store::append_event(
+                    &mut tx,
+                    org,
+                    "ledger.auth_lost",
+                    Some(conn.id),
+                    &actor.name,
+                    &json!({
+                        "connection_id": conn.id,
+                        "provider": conn.provider,
+                        "detail": error,
+                    }),
+                    now,
+                )
+                .await?;
+            }
+            store::pause_ledger_jobs_for_auth(&mut tx, job_id, error, now).await?;
+        }
+        Some(conn) if conn.id == snap.connection_id => {
+            // Same connection, but credentials were rotated while this job was
+            // in flight: leave the fresh connection active and retry the job.
+            store::defer_ledger_job(&mut tx, job_id, now, now).await?;
+        }
+        _ => {
+            // The connection was replaced or disconnected while this job was
+            // in flight: leave any newer connection untouched and stop this job.
+            store::stop_stale_ledger_job(
+                &mut tx,
+                job_id,
+                "Ledger connection was replaced or disconnected",
+                now,
+            )
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// What a job did, for `execute_job` to record: posted, or not yet time
@@ -1796,7 +2060,7 @@ pub struct SyncInput {}
 /// ledger. A vendor is never linked here: `ledger.vendor_matches`
 /// suggests, and a person links with `ledger.link_vendor`.
 pub async fn sync(cx: &mut Cx<'_>, _input: SyncInput) -> Result<Value, CommandError> {
-    let connection = store::active_ledger_connection(&mut cx.tx)
+    let connection = store::live_ledger_connection(&mut cx.tx)
         .await?
         .ok_or_else(|| CommandError::Ledger {
             code: "needs_auth",
@@ -1807,7 +2071,13 @@ pub async fn sync(cx: &mut Cx<'_>, _input: SyncInput) -> Result<Value, CommandEr
         adapter.get().catalog().await.map_err(ledger_error)?
     };
     let counts = write_catalog(cx, connection.id, &catalog).await?;
-    store::set_catalog_synced(&mut cx.tx, connection.id, cx.now).await?;
+    store::set_catalog_synced(
+        &mut cx.tx,
+        connection.id,
+        cx.now,
+        catalog.entity_name.as_deref(),
+    )
+    .await?;
     let matches = vendor_matches_for(cx, &connection).await?;
     let summary = match_summary(&matches);
     cx.emit(
@@ -2058,7 +2328,7 @@ fn match_summary(matches: &[VendorMatch]) -> Value {
 pub struct VendorMatches {}
 
 pub async fn vendor_matches(cx: &mut Cx<'_>, _input: VendorMatches) -> Result<Value, CommandError> {
-    let Some(connection) = store::active_ledger_connection(&mut cx.tx).await? else {
+    let Some(connection) = store::live_ledger_connection(&mut cx.tx).await? else {
         return Ok(json!({ "connected": false, "vendors": [], "ledger_vendors": [] }));
     };
     let matches = vendor_matches_for(cx, &connection).await?;
@@ -2105,7 +2375,7 @@ pub struct LinkVendor {
 /// another vendor. Once a bill of the vendor is posted, the link stays:
 /// its payments must name the same contact as the bill.
 pub async fn link_vendor(cx: &mut Cx<'_>, input: LinkVendor) -> Result<Value, CommandError> {
-    let connection = store::active_ledger_connection(&mut cx.tx)
+    let connection = store::live_ledger_connection(&mut cx.tx)
         .await?
         .ok_or_else(|| CommandError::Ledger {
             code: "needs_auth",
