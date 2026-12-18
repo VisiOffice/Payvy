@@ -26,6 +26,7 @@ import {
 export interface VendorSummary extends Record<string, unknown> {
   id: string;
   name: string;
+  groups?: string[];
   open_bills: number;
   open_cents: number;
   own_workflow: boolean;
@@ -65,7 +66,14 @@ const columns: TableColumn<VendorSummary>[] = [
     key: 'name',
     header: 'Vendor',
     width: proportional(3),
-    renderCell: (row) => <Link href={`/vendors/${row.id}`}>{row.name}</Link>,
+    renderCell: (row) => (
+      <HStack gap={2} vAlign="center" wrap="wrap">
+        <Link href={`/vendors/${row.id}`}>{row.name}</Link>
+        {(row.groups ?? []).map((g) => (
+          <Badge key={g} label={g} variant="info" />
+        ))}
+      </HStack>
+    ),
   },
   {
     key: 'open_bills',

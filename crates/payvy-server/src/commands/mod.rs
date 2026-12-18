@@ -73,11 +73,13 @@ mod reader_key;
 mod remittances;
 mod request_notifications;
 mod requests;
+mod rules;
 mod sso;
 mod usage;
 mod vendor_api_keys;
 mod vendor_contacts;
 mod vendor_documents;
+mod vendor_groups;
 mod vendors;
 mod webhooks;
 mod workflows;
@@ -328,6 +330,7 @@ pub async fn run(
         extraction_claim: None,
         bill_inputs: None,
         auto_pay_holds: None,
+        rule_cache: None,
         preview,
         storage: state.storage.as_deref(),
         inbound_domain: state.inbound.as_ref().map(|i| i.domain.as_str()),
@@ -666,6 +669,20 @@ where
         "workflow.propose" => Box::pin(workflows::propose(cx, parse(input)?)),
         "workflow.accept" => Box::pin(workflows::decide(cx, parse(input)?, true)),
         "workflow.decline" => Box::pin(workflows::decide(cx, parse(input)?, false)),
+        "vendor_group.list" => Box::pin(vendor_groups::list(cx, parse(input)?)),
+        "vendor_group.define" => Box::pin(vendor_groups::define(cx, parse(input)?)),
+        "vendor_group.retire" => Box::pin(vendor_groups::retire(cx, parse(input)?)),
+        "vendor.group_add" => Box::pin(vendor_groups::add_vendor(cx, parse(input)?)),
+        "vendor.group_remove" => Box::pin(vendor_groups::remove_vendor(cx, parse(input)?)),
+        "rule.list" => {
+            let _: Empty = parse(input)?;
+            Box::pin(rules::list(cx))
+        }
+        "rule.get" => Box::pin(rules::get(cx, parse(input)?)),
+        "rule.history" => Box::pin(rules::history(cx, parse(input)?)),
+        "rule.propose" => Box::pin(rules::propose(cx, parse(input)?)),
+        "rule.accept" => Box::pin(rules::decide(cx, parse(input)?, true)),
+        "rule.decline" => Box::pin(rules::decide(cx, parse(input)?, false)),
         "credit.create" => Box::pin(credits::create(cx, parse(input)?)),
         "credit.get" => Box::pin(credits::get(cx, parse(input)?)),
         "credit.list" => Box::pin(credits::list(cx, parse(input)?)),
@@ -839,6 +856,9 @@ pub(crate) struct Cx<'a> {
     /// Lists preload, set-based, why each vendor's automatic pay step
     /// waits for a person over which bank pays (bills::auto_pay_holds).
     auto_pay_holds: Option<std::collections::HashMap<Uuid, Option<String>>>,
+    /// Lists preload, set-based, rule sets and bill/vendor/PO facts for
+    /// evaluating pinned workflow rules without N+1 queries.
+    rule_cache: Option<rules::RuleCache>,
     pub tx: Tx,
     pub roles: Vec<payvy_domain::permissions::Role>,
     pub store: &'a store::Store,

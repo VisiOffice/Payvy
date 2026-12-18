@@ -150,6 +150,10 @@ pub(super) async fn submit(
         within_auto_pay_limit(cx, bill).await?;
     }
     let payable_cents = amounts.payable_cents;
+    // Re-check pinned workflow rules under the payment advisory lock: honours
+    // wait_until, no_transfer, and (for auto-pay) hold_for_person / eval errors.
+    super::rules::check_payment_gate(cx, bill, payable_cents, authority == Authority::Workflow)
+        .await?;
     // Funding changes take the same advisory lock, so this re-check is
     // settled: a bill that stopped being customer funded after it was
     // evaluated (a withdrawal, or a full-to-partial correction) is not
@@ -272,6 +276,9 @@ pub(super) async fn submit_group(
         let payable = super::bills::payable(cx, bill.id, bill.amount_cents)
             .await?
             .payable_cents;
+        super::rules::check_payment_gate(cx, bill, payable, false)
+            .await
+            .map_err(|e| super::bills::named_refusal(bill, e))?;
         payables.push((bill.clone(), payable));
     }
     let anchor = &payables[0].0;

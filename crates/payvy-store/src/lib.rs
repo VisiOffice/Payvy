@@ -28,7 +28,7 @@ mod operator;
 mod columns {
     macro_rules! bill_cols {
         () => {
-            "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.invoice_number, b.invoice_key, b.invoice_date,
+            "b.id, b.vendor_id, v.name AS vendor_name, b.workflow_id, b.rule_set_version_id, b.invoice_number, b.invoice_key, b.invoice_date,
     b.due_date, b.amount_cents, b.currency, b.memo, b.external_ref, b.state, b.received_at, b.released_at, b.released_by, b.released_vendor_card_id,
     b.release_by_person, b.paid_on, b.paid_method, b.paid_reference, b.closed_reason, b.created_by, b.arrangement_id, b.policy_version_id,
     b.po_reference, b.service_address, b.custom"
@@ -45,7 +45,9 @@ mod roles;
 pub mod sso;
 pub mod vendor_api_keys;
 pub mod vendor_documents;
+pub mod vendor_groups;
 pub mod webhooks;
+pub mod workflow_rules;
 pub use notifications::*;
 pub use oauth::*;
 pub use operator::*;
@@ -929,6 +931,9 @@ pub struct Bill {
     pub vendor_id: Uuid,
     pub vendor_name: String,
     pub workflow_id: Option<Uuid>,
+    /// The company rule set version pinned when this bill was created; None
+    /// means no rules apply.
+    pub rule_set_version_id: Option<Uuid>,
     pub invoice_number: String,
     #[serde(skip)]
     pub invoice_key: String,
@@ -966,6 +971,10 @@ pub struct Bill {
     pub custom: serde_json::Value,
 }
 
+pub(crate) fn bill_from_row(r: &PgRow) -> anyhow::Result<Bill> {
+    bill(r)
+}
+
 fn bill(r: &PgRow) -> anyhow::Result<Bill> {
     let state: String = r.get("state");
     Ok(Bill {
@@ -973,6 +982,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
         vendor_id: r.get("vendor_id"),
         vendor_name: r.get("vendor_name"),
         workflow_id: r.get("workflow_id"),
+        rule_set_version_id: r.get("rule_set_version_id"),
         invoice_number: r.get("invoice_number"),
         invoice_key: r.get("invoice_key"),
         invoice_date: r.get("invoice_date"),
@@ -1003,6 +1013,7 @@ fn bill(r: &PgRow) -> anyhow::Result<Bill> {
 pub struct NewBill<'a> {
     pub vendor_id: Uuid,
     pub workflow_id: Option<Uuid>,
+    pub rule_set_version_id: Option<Uuid>,
     pub invoice_number: &'a str,
     pub invoice_key: &'a str,
     pub invoice_date: NaiveDate,
@@ -1060,15 +1071,16 @@ pub async fn insert_bill(
     };
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO bills (id, org_id, vendor_id, workflow_id, invoice_number, invoice_key, invoice_date, due_date,
+        "INSERT INTO bills (id, org_id, vendor_id, workflow_id, rule_set_version_id, invoice_number, invoice_key, invoice_date, due_date,
                             amount_cents, currency, memo, external_ref, created_by, received_at, arrangement_id, policy_version_id,
                             po_reference, service_address)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(id)
     .bind(org_id)
     .bind(new.vendor_id)
     .bind(new.workflow_id)
+    .bind(new.rule_set_version_id)
     .bind(new.invoice_number)
     .bind(key)
     .bind(new.invoice_date)

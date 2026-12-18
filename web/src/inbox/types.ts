@@ -126,6 +126,26 @@ export interface Inbox {
   bills: BillItem[];
   payee_changes: PayeeChange[];
   workflow_proposals: WorkflowProposal[];
+  rule_proposals?: {
+    proposal_id: string;
+    id: string;
+    reason: string | null;
+    proposed_by: string;
+    proposed_at: string;
+    rules: { name: string; description: string }[];
+  }[];
+  pay_by_notices?: {
+    bill_id: string;
+    vendor_id: string;
+    vendor_name: string;
+    invoice_number: string;
+    amount_cents: number;
+    payable_cents: number;
+    currency: string;
+    pay_by: string;
+    rule: string;
+    overdue: boolean;
+  }[];
   request_workflow_proposals: import('../requests/ProposalSummary').RequestProposalItem[];
   uncharged_bills?: {bill_id:string; vendor_name:string; invoice_number:string; last_four:string; funded_at:string}[];
   site_notices?: {site_id:string;vendor_id:string;name:string;period:import('../sites/period').SitePeriod}[];

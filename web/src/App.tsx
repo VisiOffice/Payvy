@@ -24,6 +24,7 @@ function MovedDocument() {
 
 const BillPage = lazy(() => import('./pages/Bill').then((m) => ({ default: m.BillPage })));
 const Workflows = lazy(() => import('./pages/Workflows').then((m) => ({ default: m.Workflows })));
+const RulesSettings = lazy(() => import('./pages/RulesSettings').then((m) => ({ default: m.RulesSettings })));
 const Preferences = lazy(() => import('./pages/Preferences').then((m) => ({ default: m.Preferences })));
 const Bank = lazy(() => import('./pages/Bank').then((m) => ({ default: m.Bank })));
 const EmailSettings = lazy(() => import('./pages/EmailSettings').then((m) => ({ default: m.EmailSettings })));
@@ -190,6 +191,14 @@ export function App() {
             element={
               <Suspense fallback={<Spinner label="Loading" />}>
                 <Workflows />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/settings/rules"
+            element={
+              <Suspense fallback={<Spinner label="Loading" />}>
+                <Access command="rule.list"><RulesSettings /></Access>
               </Suspense>
             }
           />

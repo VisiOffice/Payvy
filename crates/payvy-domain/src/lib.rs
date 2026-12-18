@@ -25,9 +25,11 @@ pub mod purchase_orders;
 pub mod quantity;
 pub mod requests;
 pub mod vendor_documents;
+pub mod vendor_groups;
 pub mod vendor_markers;
 pub mod webhooks;
 pub mod workflow;
+pub mod workflow_rules;
 
 /// Money is integer cents, always.
 pub type Cents = i64;

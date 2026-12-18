@@ -73,7 +73,8 @@ interface VendorMarker {
 }
 
 interface VendorDetail {
-  vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null };
+  vendor: { id: string; name: string; email: string | null; terms_days: number | null; remittance_email: string | null; remittance_mode: 'follow' | 'always' | 'never'; owner_actor?: string | null; groups?: string[] };
+  groups?: string[];
   documents?: VendorDocument[];
   document_requests?: VendorDocumentRequest[];
   document_expiry?: VendorDocumentExpiry;
@@ -192,6 +193,10 @@ function CompanyVendorPage() {
   const [location, setLocation] = useState('');
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [availableGroups, setAvailableGroups] = useState<{ id: string; name: string; description: string | null }[]>([]);
+  const [selectedGroup, setSelectedGroup] = useState('');
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupError, setGroupError] = useState<string | null>(null);
   const [decliningPayee, setDecliningPayee] = useState<VendorDetail['payees'][number] | null>(null);
   const [retiringMarker, setRetiringMarker] = useState<VendorMarker | null>(null);
   const [noNotice, setNoNotice] = useState<Set<string>>(() => new Set());
@@ -211,6 +216,9 @@ function CompanyVendorPage() {
       run<{ bills: Listed[] }>('bill.list', { vendor_id: id, limit: 100 }).then((r) => setBills(r.result.bills)),
       run<{ custom_fields: CustomFieldDef[] }>('custom_field.list', { include_retired: true, applies_to: 'vendor' })
         .then((r) => setCustomDefs(r.result.custom_fields))
+        .catch(() => {}),
+      run<{ groups: { id: string; name: string; description: string | null }[] }>('vendor_group.list', {})
+        .then((r) => setAvailableGroups(r.result.groups))
         .catch(() => {}),
       run<{ enabled: boolean }>('po.settings', {})
         .then((r) => setPoEnabled(r.result.enabled))
@@ -378,6 +386,96 @@ function CompanyVendorPage() {
                 }}
               />
             </div>
+
+            <VStack gap={3} maxWidth={560}>
+              <Heading level={2}>Groups</Heading>
+              <Card>
+                <VStack gap={3}>
+                  {(detail.groups ?? []).length === 0 ? (
+                    <Text type="supporting">
+                      Not in any group. Workflow rules can match vendors by group (for example <code>&quot;subcontractor&quot; in vendor.groups</code>).
+                    </Text>
+                  ) : (
+                    <HStack gap={2} wrap="wrap" vAlign="center">
+                      {(detail.groups ?? []).map((g) => (
+                        <HStack key={g} gap={1} vAlign="center">
+                          <Badge label={g} variant="info" />
+                          <Allowed command="vendor.group_remove">
+                            <Button
+                              label="Remove"
+                              aria-label={`Remove from group ${g}`}
+                              variant="ghost"
+                              size="sm"
+                              isDisabled={groupBusy}
+                              clickAction={async () => {
+                                setGroupBusy(true);
+                                setGroupError(null);
+                                try {
+                                  await run('vendor.group_remove', { vendor_id: vendor.id, group: g });
+                                  toast({ body: `Removed from group "${g}"` });
+                                  await loadVendor();
+                                } catch (e) {
+                                  setGroupError(e instanceof Error ? e.message : String(e));
+                                } finally {
+                                  setGroupBusy(false);
+                                }
+                              }}
+                            />
+                          </Allowed>
+                        </HStack>
+                      ))}
+                    </HStack>
+                  )}
+                  <Allowed command="vendor.group_add">
+                    {availableGroups.filter((g) => !(detail.groups ?? []).includes(g.name)).length > 0 ? (
+                      <HStack gap={2} wrap="wrap" vAlign="end">
+                        <Selector
+                          label="Add to group"
+                          value={selectedGroup}
+                          onChange={setSelectedGroup}
+                          isDisabled={groupBusy}
+                          options={[
+                            { value: '', label: 'Choose a group…' },
+                            ...availableGroups
+                              .filter((g) => !(detail.groups ?? []).includes(g.name))
+                              .map((g) => ({ value: g.name, label: g.name })),
+                          ]}
+                        />
+                        <Button
+                          label="Add to group"
+                          variant="secondary"
+                          isDisabled={groupBusy || !selectedGroup}
+                          clickAction={async () => {
+                            if (!selectedGroup) return;
+                            setGroupBusy(true);
+                            setGroupError(null);
+                            try {
+                              await run('vendor.group_add', { vendor_id: vendor.id, group: selectedGroup });
+                              toast({ body: `Added to group "${selectedGroup}"` });
+                              setSelectedGroup('');
+                              await loadVendor();
+                            } catch (e) {
+                              setGroupError(e instanceof Error ? e.message : String(e));
+                            } finally {
+                              setGroupBusy(false);
+                            }
+                          }}
+                        />
+                      </HStack>
+                    ) : (
+                      <Text type="supporting">
+                        {availableGroups.length === 0 ? (
+                          <>No vendor groups defined yet. An Admin can define groups in <Link href="/settings/rules">Settings › Rules</Link>.</>
+                        ) : (
+                          'This vendor belongs to every live group.'
+                        )}
+                      </Text>
+                    )}
+                  </Allowed>
+                  {groupError && <Banner status="error" title={groupError} />}
+                </VStack>
+              </Card>
+            </VStack>
 
             <VStack gap={3} maxWidth={560}>
               <Heading level={2}>Account numbers</Heading>

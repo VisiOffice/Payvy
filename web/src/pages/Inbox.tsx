@@ -24,7 +24,7 @@ import { METHOD, type Bill, type BillItem, type Inbox as InboxData, type PayeeCh
 import { ProposalSummary, ProposalHeadline, type RequestProposalItem } from '../requests/ProposalSummary';
 import { DueText } from '../Due';
 import { findings } from '../sites/period';
-import { date, money } from '../money';
+import { date, money, moneyIn } from '../money';
 import { describeStep, type Names } from '../workflow';
 import { loadPeople } from '../workflows/Builder';
 import { waitingOnOthers } from '../approval';
@@ -134,6 +134,31 @@ export function Inbox() {
 
       {queue('approve')}
       {queue('release')}
+      {data && (view === 'all' || view === 'release') && !!data.pay_by_notices?.length && (
+        <VStack gap={3}>
+          <Heading level={2}>Pay-by notices</Heading>
+          {data.pay_by_notices.map((n) => (
+            <Card key={n.bill_id}>
+              <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                <VStack gap={1}>
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Link href={`/bills/${n.bill_id}`}>
+                      {n.vendor_name} · {n.invoice_number}
+                    </Link>
+                    <Badge label={n.overdue ? 'Past pay-by' : 'Due today'} variant="warning" />
+                  </HStack>
+                  <Text type="supporting">
+                    Pay by {n.pay_by} (rule {n.rule}) — not yet released.
+                  </Text>
+                </VStack>
+                <Text hasTabularNumbers weight="semibold">
+                  {moneyIn(n.payable_cents, n.currency)}
+                </Text>
+              </HStack>
+            </Card>
+          ))}
+        </VStack>
+      )}
       {data && (view === 'all' || view === 'release') && !!data.uncharged_bills?.length && (
         <VStack gap={3}>
           <Heading level={2}>Waiting for a card charge</Heading>
@@ -328,6 +353,25 @@ export function Inbox() {
               }
               onDecline={() => setOpen({ kind: 'decline_workflow', proposal: w })}
             />
+          ))}
+        </VStack>
+      )}
+
+      {data && (view === 'all' || view === 'changes') && (data.rule_proposals?.length ?? 0) > 0 && (
+        <VStack gap={3}>
+          <Heading level={2}>Workflow rule proposals</Heading>
+          {data.rule_proposals!.map((rp) => (
+            <Card key={rp.id}>
+              <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                <VStack gap={1}>
+                  <Text weight="semibold">
+                    {rp.rules.length} {rp.rules.length === 1 ? 'rule' : 'rules'} proposed by {rp.proposed_by} on {date(rp.proposed_at)}
+                  </Text>
+                  {rp.reason && <Text type="supporting">{rp.reason}</Text>}
+                </VStack>
+                <Button label="Review replay & decide" variant="secondary" href="/settings/rules" />
+              </HStack>
+            </Card>
           ))}
         </VStack>
       )}
@@ -696,6 +740,8 @@ function changes(d: InboxData) {
   return (
     d.payee_changes.filter((c) => c.proposal.can_accept !== false).length +
     d.workflow_proposals.length +
+    (d.rule_proposals?.length ?? 0) +
+    (d.pay_by_notices?.length ?? 0) +
     (d.request_workflow_proposals?.length ?? 0) +
     (d.site_notices?.length ?? 0) +
     (d.portal_payment_details?.length ?? 0) +

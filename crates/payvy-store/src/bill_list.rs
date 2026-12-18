@@ -227,7 +227,7 @@ pub async fn releases_with_prerequisites(
             "SELECT m.*,m.received_at::text AS cursor_value FROM matches m
              LEFT JOIN workflows w ON w.id=m.workflow_id
              WHERE m.released_at IS NOT NULL AND NOT m.id=ANY($26::uuid[])
-             AND coalesce(jsonb_array_length(w.definition->'steps')>1,$27)"
+             AND (coalesce(jsonb_array_length(w.definition->'steps')>1,$27) OR m.rule_set_version_id IS NOT NULL)"
         )),
         f,
         Some(&["open".to_owned()][..]),

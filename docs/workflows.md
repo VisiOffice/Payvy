@@ -63,3 +63,7 @@ services, or containers where credits arrive during the period):
 ## Currency
 
 Approval thresholds (`min_amount_cents`) and auto-pay limits are USD amounts. They apply only to USD bills: a bill in another currency never skips an approval for being small and never pays automatically (it waits for a person at its pay step). See [bill-currencies.md](bill-currencies.md).
+
+## Workflow rules (CEL)
+
+Companies can layer company-wide CEL rules on top of their workflows (`rule.propose`, person-only Admin `rule.accept` / `rule.decline`) using person-only vendor groups (`vendor_group.*`, `vendor.group_*`). Rules only add requirements (`require_approval`, `wait_until`, `pay_by`, `hold_for_person`, `no_transfer`, `flag`) and can never weaken person sign-off, separation of duties, limits, or the payment gate. Proposals are statically type-checked against the fact schema and replayed read-only over the last 90 days of bills before acceptance, and bills pin their rule set version at creation (`bills.rule_set_version_id`). See [workflow-rules.md](workflow-rules.md).

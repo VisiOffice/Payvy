@@ -55,6 +55,7 @@ interface Step {
   state: 'done' | 'active' | 'pending' | 'skipped';
   at?: string;
   reason?: string;
+  rule_cause?: { rule: string; action: string } | null;
 }
 
 interface CheckedLocation {
@@ -94,7 +95,15 @@ interface Detail extends ReleaseContext, BillCredits {
   invoice_review?: { id:string; version:number; document_id:string; created_by:string; summary_reason:string | null; payload:ReviewPayload } | null;
   bill: BillT & { released_at: string | null; created_by: string; created_at: string };
   lines: BillLine[];
-  progress: ({ status: string; waiting_on?: string[]; steps?: Step[] } & Record<string, unknown>) | string | null;
+  progress: ({
+    status: string;
+    waiting_on?: string[];
+    steps?: Step[];
+    rule_cause?: { rule: string; action: string } | null;
+    flags?: { rule: string; reason: string }[];
+    pay_by?: { rule: string; date: string }[];
+    no_transfers?: { rule: string; reason: string }[];
+  } & Record<string, unknown>) | string | null;
   visible_to_vendor?: { status: string; label: string };
   approvals: { step_id: string; actor: string; at: string }[];
   /** While it waits for approval: whether you can give it, and who else can. */
@@ -461,7 +470,19 @@ export function BillPage() {
         </Text>
       </VStack>
 
-      {typeof p === 'object' && typeof p?.reason === 'string' && !detail.outside_payment && (
+      {typeof p === 'object' && p?.rule_cause && (
+        <Banner
+          status={status === 'awaiting_release' || status === 'awaiting_approval' ? 'warning' : 'info'}
+          title={
+            typeof p.reason === 'string' && p.reason
+              ? p.reason
+              : `Waiting on rule ${p.rule_cause.rule}`
+          }
+          description={`Applied by workflow rule "${p.rule_cause.rule}" (${p.rule_cause.action}).`}
+        />
+      )}
+
+      {typeof p === 'object' && !p?.rule_cause && typeof p?.reason === 'string' && !detail.outside_payment && (
         <Banner
           status={detail.card_funding_recall ? 'warning' : 'info'}
           title={p.reason}
@@ -470,6 +491,35 @@ export function BillPage() {
               ? "The card's room was lowered before the vendor charged. Review customer funding before releasing this bill again."
               : 'Its workflow pays automatically, but a person releases bills over the limit.'
           }
+        />
+      )}
+
+      {typeof p === 'object' && Array.isArray(p?.no_transfers) && p.no_transfers.length > 0 && !p.rule_cause && (
+        <Banner
+          status="info"
+          title={`No bank transfer (rule ${p.no_transfers[0]!.rule})`}
+          description={`${p.no_transfers[0]!.reason}. Releasing this bill sends no bank transfer; mark it paid after paying elsewhere.`}
+        />
+      )}
+
+      {typeof p === 'object' && Array.isArray(p?.flags) && p.flags.length > 0 && (
+        <VStack gap={2}>
+          {p.flags.map((fl, i) => (
+            <Banner
+              key={`${fl.rule}-${i}`}
+              status="warning"
+              title={`Flagged by rule ${fl.rule}`}
+              description={fl.reason}
+            />
+          ))}
+        </VStack>
+      )}
+
+      {typeof p === 'object' && Array.isArray(p?.pay_by) && p.pay_by.length > 0 && (
+        <Banner
+          status="info"
+          title={`Pay by ${p.pay_by[0]!.date} (rule ${p.pay_by[0]!.rule})`}
+          description="Target payment date from a workflow rule. Never pays automatically on its own."
         />
       )}
 

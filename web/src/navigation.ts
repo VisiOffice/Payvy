@@ -36,6 +36,7 @@ const SETTINGS: { title: string; items: { href: string; label: string; command?:
     title: 'Paying',
     items: [
       { href: '/settings/workflows', label: 'Workflows', command: 'workflow.get' },
+      { href: '/settings/rules', label: 'Rules', command: 'rule.list' },
       { href: '/settings/approvals', label: 'Approvals', command: 'approval_rules.set' },
       { href: '/settings/bank', label: 'Bank', command: 'bank.connect' },
       { href: '/settings/auto-pay', label: 'Auto-pay limit', command: 'auto_pay.raise_limit' },

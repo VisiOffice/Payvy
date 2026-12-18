@@ -42,10 +42,15 @@ async fn evaluate_with_outside(
     // A bill payable only by override waits for a person even at an
     // automatic pay step, so it is never ready_to_pay.
     let needs_bank_facts = automatic_step_can_apply(workflow, bill);
-    let amounts = if needs_bank_facts {
+    let amounts = if needs_bank_facts || bill.rule_set_version_id.is_some() {
         payable(cx, bill.id, bill.amount_cents).await?
     } else {
         store::payables::Payable::invoiced(bill.amount_cents)
+    };
+    let rule_effects = if bill.rule_set_version_id.is_some() {
+        super::rules::evaluate_for_bill(cx, bill, amounts.payable_cents).await?
+    } else {
+        payvy_domain::workflow_rules::RuleEffects::default()
     };
     let (payable_by_override, card_conflict, auto_pay_bank) = if needs_bank_facts {
         (
@@ -111,6 +116,7 @@ async fn evaluate_with_outside(
             today: cx.today(),
             time_zone: cx.company.time_zone,
             now: cx.now,
+            rule_effects: (!rule_effects.is_empty()).then_some(&rule_effects),
         },
     ))
 }
@@ -217,6 +223,7 @@ fn turn(
             uploaded_by: &uploaded_by,
             people: &d.people,
             rules: d.rules,
+            rule_approvals: &progress.rule_approvals,
         },
         &cx.actor.name,
         cx.actor.kind == ActorKind::Person,
@@ -804,6 +811,12 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     let workflow_id = store::effective_workflow(&mut cx.tx, vendor.id)
         .await?
         .map(|w| w.id);
+    // Pin the company's active workflow rule set version in force now, like
+    // the workflow and PO policy: a later rule change never rewrites a bill
+    // already in flight.
+    let rule_set_version_id = store::workflow_rules::active_rule_set(&mut cx.tx)
+        .await?
+        .map(|r| r.id);
     // Pin the effective PO policy version in force now (vendor's own, else
     // company default), like the workflow: a later policy change never
     // rewrites a bill already in flight.
@@ -865,6 +878,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
     let new = NewBill {
         vendor_id: vendor.id,
         workflow_id,
+        rule_set_version_id,
         invoice_number: &invoice_number,
         invoice_key: &key,
         invoice_date: input.invoice_date,
@@ -913,7 +927,7 @@ pub async fn create(cx: &mut Cx<'_>, mut input: Create) -> Result<Value, Command
         store::custom_fields::set_bill_custom(&mut cx.tx, id, &custom_outcome.merged).await?;
     }
     let mut created_payload = json!({ "bill_id": id, "vendor_id": vendor.id, "invoice_number": invoice_number,
-                "amount_cents": input.amount_cents, "currency": currency, "workflow_id": workflow_id, "duplicate_allowed": input.allow_duplicate,
+                "amount_cents": input.amount_cents, "currency": currency, "workflow_id": workflow_id, "rule_set_version_id": rule_set_version_id, "duplicate_allowed": input.allow_duplicate,
                 "extraction_id": input.extraction_id, "corrected": corrected, "review_id": input.review_id,
                 "arrangement_id": arrangement_id, "document_id": document_id,
                 "split_from": split_from });
@@ -1105,6 +1119,7 @@ async fn list_rows(
         Some(store::purchase_orders::bill_inputs::BillInputs::load(&mut cx.tx, &bills, &[]).await?);
     let vendor_ids: Vec<Uuid> = bills.iter().map(|b| b.vendor_id).collect();
     cx.auto_pay_holds = Some(auto_pay_holds(cx, &vendor_ids).await?);
+    cx.rule_cache = Some(super::rules::RuleCache::load(cx, &bills, &[]).await?);
     let (approvals, signals) = store::facts(&mut cx.tx, &open_ids).await?;
     let approvals = list::group_by_bill(approvals);
     let signals = list::group_by_bill(signals);
@@ -1215,7 +1230,20 @@ async fn list_rows(
         let funding_state = super::purchase_orders::bill_customer_funded(cx, bill)
             .await?
             .funding_state;
+        let rule_flags = progress
+            .as_ref()
+            .map(|p| p.flags.clone())
+            .unwrap_or_default();
+        let rule_pay_by = progress
+            .as_ref()
+            .map(|p| p.pay_by.clone())
+            .unwrap_or_default();
+        let rule_no_transfers = progress
+            .as_ref()
+            .map(|p| p.no_transfers.clone())
+            .unwrap_or_default();
         let mut item = json!({ "bill": bill_json, "progress": progress.map(|p| p.status),
+            "flags": rule_flags, "pay_by": rule_pay_by, "no_transfers": rule_no_transfers,
             "disputed_cents": amounts.disputed_cents, "credited_cents": amounts.credited_cents, "payable_cents": amounts.payable_cents,
             "credited_dispute": amounts.credited_dispute,
             "can_release": releaseable, "overridden_by": overridden_by,
@@ -2234,11 +2262,14 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     let (bill, _, progress) = open_bill(cx, input.bill_id).await?;
     check_pay_step(cx, &progress)?;
     check_release_duties(cx, &bill).await?;
+    let no_transfer_rule = progress.no_transfers.first().cloned();
     // With a paying bank connected, a release pays through it, to the payee a
     // person accepted for this vendor. With no paying bank — Rho connected
     // or none — a release records that it will be paid elsewhere, exactly
     // as it did before Rho existed. A vendor with a card on file charges it
     // itself: the release sends nothing, and the charge marks the bill paid.
+    // A rule's `no_transfer` action also sends no transfer: the bill is paid
+    // elsewhere and a person marks it paid.
     let connected = !store::live_paying_connections(&mut cx.tx).await?.is_empty();
     if input.connection_id.is_some() && input.pay_elsewhere {
         return Err(CommandError::Invalid(
@@ -2246,9 +2277,19 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
                 .into(),
         ));
     }
+    if let Some(nt) = &no_transfer_rule
+        && input.connection_id.is_some()
+    {
+        return Err(CommandError::Conflict(format!(
+            "rule {} sets no_transfer ({}); no bank transfer is sent",
+            nt.rule, nt.reason
+        )));
+    }
+    let effective_pay_elsewhere = input.pay_elsewhere || no_transfer_rule.is_some();
     let card = match super::cards::resolve_bill(cx, &bill).await? {
-        super::cards::Resolved::One(k) => Some(k),
-        super::cards::Resolved::Ambiguous(_) if input.pay_elsewhere => None,
+        super::cards::Resolved::One(k) if no_transfer_rule.is_none() => Some(k),
+        super::cards::Resolved::One(_) => None,
+        super::cards::Resolved::Ambiguous(_) if effective_pay_elsewhere => None,
         super::cards::Resolved::Ambiguous(_) => {
             let why = super::cards::card_conflict(cx, &bill)
                 .await?
@@ -2294,17 +2335,17 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         _ => (None, None),
     };
     if let Some(k) = &card
-        && !input.pay_elsewhere
+        && !effective_pay_elsewhere
         && outside_decl.is_none()
         && k.funding == "per_bill"
     {
         super::cards::limits::release_checks(cx, &bill, false).await?;
         super::cards::refresh_for_release(cx, k.id).await?;
     }
-    if !input.pay_elsewhere && outside_decl.is_none() && (connected || card.is_some()) {
+    if !effective_pay_elsewhere && outside_decl.is_none() && (connected || card.is_some()) {
         payments::require_usd_bill(&bill)?;
     }
-    let target = match (connected, input.pay_elsewhere, &card, &outside_decl) {
+    let target = match (connected, effective_pay_elsewhere, &card, &outside_decl) {
         (true, false, None, None) => {
             // A new payment through the bank needs the plan; releasing to pay
             // elsewhere doesn't.
@@ -2337,7 +2378,7 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     }
     let card_plan = match card
         .as_ref()
-        .filter(|_| !input.pay_elsewhere && outside_decl.is_none())
+        .filter(|_| !effective_pay_elsewhere && outside_decl.is_none())
     {
         Some(k) => Some(super::cards::limits::release_plan(cx, k, &bill, false).await?),
         None => None,
@@ -2349,7 +2390,7 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
         "bill.released",
         bill.id,
         json!({ "bill_id": bill.id, "amount_cents": bill.amount_cents, "payment": plan,
-                "card": card_plan, "outside_declaration": outside_plan }),
+                "card": card_plan, "outside_declaration": outside_plan, "no_transfer": no_transfer_rule }),
     )
     .await?;
     let suppressed = match input.send_remittance {
@@ -2395,9 +2436,15 @@ pub async fn release(cx: &mut Cx<'_>, input: Release) -> Result<Value, CommandEr
     out["card_plan"] = json!(card_plan);
     out["outside_declaration_plan"] = json!(outside_plan);
     out["outside_declaration_warning"] = json!(outside_warning);
+    out["no_transfer"] = json!(no_transfer_rule);
     if outside_plan.is_some() {
         out["next"] =
             json!("marked paid per the outside-payment declaration; no bank transfer was sent");
+    } else if let Some(nt) = &no_transfer_rule {
+        out["next"] = json!(format!(
+            "rule {} sends no bank transfer ({}); pay it elsewhere, then record it with bill.mark_paid",
+            nt.rule, nt.reason
+        ));
     } else if card_plan.is_some() {
         out["next"] = json!(
             "the vendor charges the card on file; Payvy marks the bill paid when the charge posts"
@@ -2468,6 +2515,10 @@ pub(super) async fn check_multi_bill_bank_release(
     if let Some(reason) = super::purchase_orders::funding_block_reason(cx, bill).await? {
         return Err(named_refusal(bill, CommandError::Conflict(reason)));
     }
+    let multi_payable = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
+    super::rules::check_payment_gate(cx, bill, multi_payable, false)
+        .await
+        .map_err(|e| named_refusal(bill, e))?;
     let earlier = store::bill_payments(&mut cx.tx, bill.id).await?;
     if let Some(live) = earlier.iter().find(|p| payments::is_live(&p.status)) {
         return Err(CommandError::Conflict(format!(
@@ -2887,6 +2938,10 @@ pub async fn auto_pay(cx: &mut Cx<'_>, input: AutoPay) -> Result<Value, CommandE
             status_name(&progress)
         )));
     }
+    // Re-check pinned rules under the payment advisory lock so concurrent
+    // payments or clock changes are always honoured before releasing.
+    let auto_payable_check = payable(cx, bill.id, bill.amount_cents).await?.payable_cents;
+    super::rules::check_payment_gate(cx, &bill, auto_payable_check, true).await?;
     // A vendor with a card on file charges it itself: the pay step clears
     // the bill for that charge and sends nothing.
     if let super::cards::Resolved::One(card) = super::cards::resolve_bill(cx, &bill).await? {
@@ -3204,6 +3259,7 @@ pub(super) async fn notification_targets(
                             uploaded_by: &uploaded_by,
                             people: &d.people,
                             rules: d.rules,
+                            rule_approvals: &progress.rule_approvals,
                         },
                         &person.actor,
                         true,
