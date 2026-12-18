@@ -71,17 +71,17 @@ pub fn is_vendor_owner_only(roles: &[Role]) -> bool {
     !roles.is_empty() && roles.iter().all(|r| *r == Role::VendorOwner)
 }
 
-/// Maximum number of bound people reconciliation may remove in one company in
-/// one pass before the proportional safety guard aborts the pass:
-/// `max(2, 20% of bound_people)`.
-pub fn removal_threshold(bound_people: usize) -> usize {
-    2usize.max(bound_people / 5)
+/// Maximum number of people reconciliation may remove or newly suspend in one
+/// company in one pass before the proportional safety guard aborts the pass:
+/// `max(2, 20% of covered_people)`.
+pub fn removal_threshold(covered_people: usize) -> usize {
+    2usize.max(covered_people / 5)
 }
 
-/// Returns `true` when removing `would_remove` bound people in a company with
-/// `bound_people` bound people exceeds `max(2, 20% of bound_people)`.
-pub fn exceeds_removal_threshold(would_remove: usize, bound_people: usize) -> bool {
-    would_remove > removal_threshold(bound_people)
+/// Returns `true` when removing/suspending `would_affect` people in a company
+/// with `covered_people` covered people exceeds `max(2, 20% of covered_people)`.
+pub fn exceeds_removal_threshold(would_affect: usize, covered_people: usize) -> bool {
+    would_affect > removal_threshold(covered_people)
 }
 
 /// Outcome of inviting an email address into an organisation through the
@@ -255,10 +255,10 @@ impl MembershipWebhookPayload {
         }
     }
 
-    /// Returns the trimmed, lowercase email when present and not explicitly
-    /// marked unverified (`email_verified: false`).
+    /// Returns the trimmed, lowercase email only when `email_verified` is
+    /// strictly `true`; absent or `false` counts as unverified, as at sign-in.
     pub fn verified_email(&self) -> Option<String> {
-        if self.email_verified == Some(false) {
+        if self.email_verified != Some(true) {
             return None;
         }
         self.email
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn webhook_verified_email_respects_email_verified_flag() {
+    fn webhook_verified_email_requires_email_verified_true() {
         let base = |extra: &str| -> MembershipWebhookPayload {
             serde_json::from_str(&format!(
                 r#"{{"id":"e1","type":"member.left","organisation_id":"11111111-2222-3333-4444-555555555555"{extra}}}"#
@@ -376,16 +376,17 @@ mod tests {
         };
         assert_eq!(
             base(r#","email":" Bob@Northwind.Example ""#).verified_email(),
-            Some("bob@northwind.example".to_owned())
+            None
         );
         assert_eq!(
-            base(r#","email":"bob@northwind.example","email_verified":true"#).verified_email(),
+            base(r#","email":" Bob@Northwind.Example ","email_verified":true"#).verified_email(),
             Some("bob@northwind.example".to_owned())
         );
         assert_eq!(
             base(r#","email":"bob@northwind.example","email_verified":false"#).verified_email(),
             None
         );
+        assert_eq!(base(r#","email_verified":true"#).verified_email(), None);
         assert_eq!(base("").verified_email(), None);
     }
 }

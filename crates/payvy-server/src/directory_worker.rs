@@ -14,10 +14,11 @@
 //! - Any paging failure (page error, mismatched `organisation_id`, missing
 //!   `next_cursor` mid-list, cursor loop, truncated total) aborts the pass for
 //!   that company without removing or suspending anyone.
-//! - Suspicious empty member lists and proportional mass-removal lists
-//!   (`would_remove > max(2, 20% of bound people)`) abort the pass without
-//!   removing anyone, record `directory.reconcile_guard_triggered` once per
-//!   state change, and surface a notice to Admins in Waiting on you.
+//! - Suspicious empty member lists and proportional mass-removal/suspension
+//!   lists (`would_remove + would_suspend > max(2, 20% of covered people)`)
+//!   abort the pass without removing or suspending anyone, record
+//!   `directory.reconcile_guard_triggered` once per state change, and surface
+//!   a notice to Admins in Waiting on you.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -202,6 +203,11 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
         let bound = db::list_bound_active_people(&mut tx, route.org_id, &suite.issuer).await?;
         let bound_by_person: HashMap<Uuid, String> =
             bound.into_iter().map(|b| (b.person_id, b.sub)).collect();
+        let already_suspended: HashSet<Uuid> = db::list_suspended_people(&mut tx, route.org_id)
+            .await?
+            .into_iter()
+            .map(|s| s.person_id)
+            .collect();
 
         // Filter out Vendor owner-only people (outside parties; never touched
         // by the directory).
@@ -217,6 +223,10 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
         let bound_directory_count = directory_people
             .iter()
             .filter(|p| bound_by_person.contains_key(&p.id))
+            .count();
+        let covered_people_count = directory_people
+            .iter()
+            .filter(|p| !already_suspended.contains(&p.id))
             .count();
 
         // Guard 1: treat an empty member list for a company with company people
@@ -272,19 +282,28 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
             }
         }
 
-        // Guard 2: proportional mass-removal guard. If reconciliation would
-        // remove more than max(2, 20% of bound people) in one company in one
-        // pass, remove/suspend no one, record one event per state change, and
+        // Guard 2: proportional mass-removal/suspension guard. If
+        // reconciliation would remove or newly suspend more than
+        // max(2, 20% of the people the pass covers) in one company in one pass,
+        // remove/suspend no one, record one event per state change, and
         // surface a notice to Admins in Waiting on you.
-        if exceeds_removal_threshold(bound_to_remove.len(), bound_directory_count) {
-            let threshold = removal_threshold(bound_directory_count);
+        let would_remove = bound_to_remove.len();
+        let would_suspend = unbound_to_suspend
+            .iter()
+            .filter(|p| !already_suspended.contains(&p.id))
+            .count();
+        let would_affect = would_remove + would_suspend;
+        if exceeds_removal_threshold(would_affect, covered_people_count) {
+            let threshold = removal_threshold(covered_people_count);
             tracing::warn!(
                 org = %route.org_id,
                 directory_org = %route.directory_organisation_id,
-                would_remove = bound_to_remove.len(),
+                would_remove = would_remove,
+                would_suspend = would_suspend,
+                covered_people = covered_people_count,
                 bound_people = bound_directory_count,
                 threshold = threshold,
-                "directory reconciliation exceeded proportional removal threshold; skipping without removing anyone"
+                "directory reconciliation exceeded proportional removal/suspension threshold; skipping without removing or suspending anyone"
             );
             record_reconcile_guard(
                 &mut tx,
@@ -293,7 +312,10 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                 &json!({
                     "reason": "removal_threshold_exceeded",
                     "directory_organisation_id": route.directory_organisation_id,
-                    "would_remove": bound_to_remove.len(),
+                    "would_remove": would_remove,
+                    "would_suspend": would_suspend,
+                    "would_affect": would_affect,
+                    "covered_people": covered_people_count,
                     "bound_people": bound_directory_count,
                     "threshold": threshold,
                 }),

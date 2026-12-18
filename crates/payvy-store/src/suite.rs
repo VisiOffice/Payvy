@@ -596,6 +596,26 @@ pub async fn clear_directory_suspension(
     Ok(res.rows_affected() > 0)
 }
 
+/// Returns `true` when `person_id` currently has a live directory suspension
+/// in `org_id` (caller's transaction must be scoped to `org_id`).
+pub async fn is_person_suspended(
+    tx: &mut Tx,
+    org_id: Uuid,
+    person_id: Uuid,
+) -> anyhow::Result<bool> {
+    let suspended: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM directory_suspensions
+              WHERE org_id = $1 AND person_id = $2
+         )",
+    )
+    .bind(org_id)
+    .bind(person_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(suspended)
+}
+
 /// Lists all active (non-removed) people currently suspended as not in the
 /// directory organisation.
 pub async fn list_suspended_people(

@@ -3887,7 +3887,7 @@ async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
     .unwrap();
     assert_eq!(prev2["result"]["requires_acknowledgement"], false);
     let acked_token = prev2["confirm_token"].as_str().unwrap().to_owned();
-    payvy_server::commands::run(
+    let linked = payvy_server::commands::run(
         &state,
         &alice,
         "suite.link",
@@ -3901,8 +3901,13 @@ async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
     )
     .await
     .unwrap();
+    assert_eq!(linked["result"]["suspended_count"], 1);
 
-    // Carol's emailed-link session was ended, while Vendor owner Dan's session survived.
+    // 5. IMMEDIATELY after `suite.link` commits (before any hourly reconciliation
+    //    pass), acknowledged Carol is suspended: her session, person API key,
+    //    and approved MCP agent connection fail at once, her roles are kept,
+    //    and she shows as `not_in_organisation`. Vendor owner-only Dan stays
+    //    completely untouched.
     assert!(
         state
             .store
@@ -3914,29 +3919,11 @@ async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
     assert!(
         state
             .store
-            .session(&payvy_server::hash_key(dan_sess_tok), now)
-            .await
-            .unwrap()
-            .is_some(),
-        "Vendor owner-only session must stay untouched on link"
-    );
-
-    // 5. Hourly reconciliation runs:
-    //    - Carol is suspended (key + MCP revoked), NOT deleted, roles preserved.
-    //    - Dan (Vendor owner-only) is completely untouched.
-    let rep1 = directory_worker::tick(&state).await.unwrap();
-    assert_eq!(rep1.companies_checked, 1);
-    assert_eq!(rep1.people_removed, 0);
-    assert_eq!(rep1.people_suspended, 1);
-
-    // Carol's person API key and MCP connection are revoked.
-    assert!(
-        state
-            .store
             .actor_for_key_hash(&payvy_server::hash_key(&carol_key))
             .await
             .unwrap()
-            .is_none()
+            .is_none(),
+        "acknowledged person's API key must fail immediately on suite.link commit"
     );
     let carol_mcp_res = app
         .clone()
@@ -3953,7 +3940,11 @@ async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
         )
         .await
         .unwrap();
-    assert_eq!(carol_mcp_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        carol_mcp_res.status(),
+        StatusCode::UNAUTHORIZED,
+        "acknowledged person's MCP connection must fail immediately on suite.link commit"
+    );
 
     // Dan's person API key and session are STILL active.
     assert!(
@@ -3971,7 +3962,8 @@ async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
             .session(&payvy_server::hash_key(dan_sess_tok), now)
             .await
             .unwrap()
-            .is_some()
+            .is_some(),
+        "Vendor owner-only session must stay untouched on link"
     );
 
     // Carol keeps her roles and shows as `not_in_organisation`; Dan is untouched.
@@ -3986,9 +3978,12 @@ async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
     assert!(dan_row.get("directory_status").is_none());
     assert_eq!(dan_row["roles"], json!(["vendor_owner"]));
 
-    // Running reconciliation a second hour does NOT duplicate `person.directory_suspended`.
-    let rep2 = directory_worker::tick(&state).await.unwrap();
-    assert_eq!(rep2.people_suspended, 0);
+    // Hourly reconciliation after linking sees Carol is already suspended and
+    // does NOT duplicate `person.directory_suspended` or touch Dan.
+    let rep1 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(rep1.companies_checked, 1);
+    assert_eq!(rep1.people_removed, 0);
+    assert_eq!(rep1.people_suspended, 0);
     {
         let mut tx = state.store.begin(org).await.unwrap();
         let susp_count: i64 = sqlx::query_scalar(
@@ -4577,31 +4572,40 @@ async fn webhook_member_left_revokes_unbound_person_and_skips_vendor_owner() {
     let (dan_key, _) = create_person_key_and_mcp_connection(&state, org, "dan").await;
     link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
 
-    // 1. Unverified email in `member.left` webhook is ignored.
-    let wh_unverified = send_webhook(
-        &app,
-        WEBHOOK_SECRET.as_bytes(),
-        now.timestamp(),
-        &json!({
-            "id": "evt-bob-unverified",
+    // 1. Unverified (`email_verified: false`) OR absent `email_verified` in
+    //    `member.left` webhook is ignored (as at sign-in).
+    for (evt_id, extra) in [
+        (
+            "evt-bob-unverified-false",
+            json!({ "email_verified": false }),
+        ),
+        ("evt-bob-unverified-absent", json!({})),
+    ] {
+        let mut payload = json!({
+            "id": evt_id,
             "type": "member.left",
             "organisation_id": dir_org_id,
             "sub": "sub-bob",
             "email": "bob@northwind.example",
-            "email_verified": false,
-        }),
-    )
-    .await;
-    assert_eq!(wh_unverified.status(), StatusCode::OK);
-    assert!(
-        state
-            .store
-            .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
-            .await
-            .unwrap()
-            .is_some(),
-        "unverified email must not revoke unbound person"
-    );
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                payload[k] = v.clone();
+            }
+        }
+        let wh_unverified =
+            send_webhook(&app, WEBHOOK_SECRET.as_bytes(), now.timestamp(), &payload).await;
+        assert_eq!(wh_unverified.status(), StatusCode::OK);
+        assert!(
+            state
+                .store
+                .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
+                .await
+                .unwrap()
+                .is_some(),
+            "unverified/absent email_verified ({evt_id}) must not revoke unbound person"
+        );
+    }
 
     // 2. `member.left` webhook matching a Vendor owner-only email leaves them untouched.
     let wh_vendor = send_webhook(
@@ -4614,6 +4618,7 @@ async fn webhook_member_left_revokes_unbound_person_and_skips_vendor_owner() {
             "organisation_id": dir_org_id,
             "sub": "sub-dan",
             "email": "dan@outside.example",
+            "email_verified": true,
         }),
     )
     .await;
@@ -4628,8 +4633,9 @@ async fn webhook_member_left_revokes_unbound_person_and_skips_vendor_owner() {
         "Vendor owner-only person must never be revoked by webhook"
     );
 
-    // 3. Verified `member.left` webhook for unbound Bob revokes his person API
-    //    key and approved MCP agent connection while suspending (not deleting) him.
+    // 3. Verified `member.left` webhook (`email_verified: true`) for unbound Bob
+    //    revokes his person API key and approved MCP agent connection while
+    //    suspending (not deleting) him.
     let wh_bob = send_webhook(
         &app,
         WEBHOOK_SECRET.as_bytes(),
@@ -4640,6 +4646,7 @@ async fn webhook_member_left_revokes_unbound_person_and_skips_vendor_owner() {
             "organisation_id": dir_org_id,
             "sub": "sub-bob",
             "email": "Bob@Northwind.Example",
+            "email_verified": true,
         }),
     )
     .await;
@@ -4707,6 +4714,818 @@ async fn webhook_member_left_revokes_unbound_person_and_skips_vendor_owner() {
         assert!(kinds.contains(&"person.directory_suspended".to_owned()));
         assert!(!kinds.contains(&"person.removed".to_owned()));
     }
+
+    db.drop().await;
+}
+
+fn extract_email_link_token(mail: &Mail) -> String {
+    let at = mail
+        .text
+        .find("#token=")
+        .expect("sign-in mail must contain #token=")
+        + "#token=".len();
+    mail.text[at..at + 64].to_owned()
+}
+
+async fn wait_for_mails(sent: &Arc<Mutex<Vec<Mail>>>, expected: usize) -> Vec<Mail> {
+    for _ in 0..100 {
+        if sent.lock().unwrap().len() >= expected {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sent.lock().unwrap().clone()
+}
+
+/// Round 3 #1: A live `directory_suspensions` row refuses emailed-link sign-in
+/// (even after break-glass `suite.disable`), link open, company choice, company
+/// switch, existing sessions, person API keys, and OAuth agent connections —
+/// using the exact same neutral refusals as a non-member.
+#[tokio::test]
+async fn suspended_person_refused_on_link_after_suite_disable_session_choice_switch_key_and_mcp() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, sent_mail) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org_a = payvy_store::DEFAULT_ORG;
+    let org_b = db.add_org().await;
+    let org_c = db.add_org().await;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice Admin",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+
+    add_person(
+        &state,
+        org_a,
+        "alice@northwind.example",
+        "Alice Admin",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    // Eve belongs only to org_a and is NOT in the directory.
+    add_person(
+        &state,
+        org_a,
+        "eve@northwind.example",
+        "Eve Suspended",
+        "eve",
+        &["approver", "admin"],
+    )
+    .await;
+    // Carol belongs to org_a (will be suspended), plus unlinked org_b & org_c (active).
+    add_person(
+        &state,
+        org_a,
+        "carol@northwind.example",
+        "Carol Multi",
+        "carol",
+        &["approver"],
+    )
+    .await;
+    add_person(
+        &state,
+        org_b,
+        "carol@northwind.example",
+        "Carol Multi",
+        "carol",
+        &["approver"],
+    )
+    .await;
+    add_person(
+        &state,
+        org_c,
+        "carol@northwind.example",
+        "Carol Multi",
+        "carol",
+        &["approver"],
+    )
+    .await;
+
+    // Link org_a acknowledging both Eve and Carol -> both are suspended immediately.
+    let alice = Actor::person(org_a, "alice").with_suite_sub("sub-alice");
+    let link_input = json!({
+        "directory_organisation_id": dir_org_id,
+        "acknowledge_unmatched_emails": ["carol@northwind.example", "eve@northwind.example"],
+    });
+    let prev = payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        link_input.clone(),
+        Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prev["result"]["requires_acknowledgement"], false);
+    let token = prev["confirm_token"].as_str().unwrap().to_owned();
+    let linked = payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        link_input,
+        Mode::Commit {
+            confirm_token: Some(token),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(linked["result"]["suspended_count"], 2);
+
+    // Operator runs break-glass `suite.disable` on org_a (IdP outage).
+    let disabled = payvy_server::operator::run(
+        &state,
+        "suite.disable",
+        json!({ "org_id": org_a, "reason": "identity provider outage" }),
+        Mode::Commit {
+            confirm_token: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled["result"]["link"]["enforced"], false);
+
+    // 1. Suspended Eve asks for an emailed sign-in link after `suite.disable`:
+    //    neutral 202 Accepted, NO email sent (same as a non-member).
+    sent_mail.lock().unwrap().clear();
+    let link_req = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "email": "eve@northwind.example" })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(link_req.status(), StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        sent_mail.lock().unwrap().is_empty(),
+        "suspended person must not receive an emailed sign-in link after suite.disable"
+    );
+
+    // 2. Even if an in-flight emailed link or legacy sign_in_link existed for Eve,
+    //    opening it via `POST /auth/session` is refused neutrally (401 link_expired).
+    let raw_inflight = "a".repeat(64);
+    state
+        .store
+        .insert_email_link(
+            &payvy_server::hash_key(&raw_inflight),
+            "eve@northwind.example",
+            Some(org_a),
+            now,
+            now + Duration::minutes(15),
+        )
+        .await
+        .unwrap();
+    let open_inflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "token": raw_inflight })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_inflight.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        read_json(open_inflight).await["error"]["code"],
+        "link_expired"
+    );
+
+    let eve_person = {
+        let mut tx = state.store.begin(org_a).await.unwrap();
+        let p = payvy_store::person_by_actor_in_org(&mut tx, org_a, "eve")
+            .await
+            .unwrap()
+            .unwrap();
+        tx.rollback().await.unwrap();
+        p
+    };
+    let raw_legacy = "b".repeat(64);
+    state
+        .store
+        .insert_sign_in_link(
+            &payvy_server::hash_key(&raw_legacy),
+            eve_person.id,
+            now,
+            now + Duration::minutes(15),
+        )
+        .await
+        .unwrap();
+    let open_legacy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "token": raw_legacy })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_legacy.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        read_json(open_legacy).await["error"]["code"],
+        "link_expired"
+    );
+
+    // 3. Real link sign-in for Carol (suspended in org_a, active in org_b & org_c):
+    //    - `POST /auth/session` lists ONLY org_b and org_c (never suspended org_a).
+    //    - `POST /auth/session/choose` for org_a returns 403 `not_member` (neutral).
+    //    - Choosing org_b succeeds; `POST /auth/session/switch` to org_a returns 403 `not_member`.
+    sent_mail.lock().unwrap().clear();
+    let carol_link_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "email": "carol@northwind.example" })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(carol_link_res.status(), StatusCode::ACCEPTED);
+    let carol_mails = wait_for_mails(&sent_mail, 1).await;
+    assert_eq!(carol_mails.len(), 1);
+    let carol_tok = extract_email_link_token(&carol_mails[0]);
+
+    let open_carol = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "token": carol_tok })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_carol.status(), StatusCode::OK);
+    let open_body = read_json(open_carol).await;
+    let choose_ids: Vec<String> = open_body["choose"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(choose_ids.len(), 2);
+    assert!(!choose_ids.contains(&org_a.to_string()));
+    assert!(choose_ids.contains(&org_b.to_string()));
+    assert!(choose_ids.contains(&org_c.to_string()));
+    let ticket = open_body["ticket"].as_str().unwrap().to_owned();
+
+    let choose_suspended = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session/choose")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "ticket": ticket, "org_id": org_a })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(choose_suspended.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json(choose_suspended).await["error"]["code"],
+        "not_member"
+    );
+
+    let choose_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session/choose")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "ticket": ticket, "org_id": org_b })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(choose_b.status(), StatusCode::OK);
+    let carol_b_cookie = extract_cookie(&choose_b, "payvy_session").unwrap();
+    let choose_b_body = read_json(choose_b).await;
+    let listed_companies: Vec<String> = choose_b_body["companies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!listed_companies.contains(&org_a.to_string()));
+
+    let switch_suspended = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session/switch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CLIENT_HEADER, "1")
+                .header(header::COOKIE, format!("payvy_session={carol_b_cookie}"))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "org_id": org_a })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(switch_suspended.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json(switch_suspended).await["error"]["code"],
+        "not_member"
+    );
+
+    // Non-suspended Admin Alice CAN still sign in to org_a by real emailed link after `suite.disable`.
+    sent_mail.lock().unwrap().clear();
+    let alice_link_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "email": "alice@northwind.example" })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_link_res.status(), StatusCode::ACCEPTED);
+    let alice_mails = wait_for_mails(&sent_mail, 1).await;
+    assert_eq!(alice_mails.len(), 1);
+    let alice_tok = extract_email_link_token(&alice_mails[0]);
+    let open_alice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "token": alice_tok })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_alice.status(), StatusCode::OK);
+    assert!(extract_cookie(&open_alice, "payvy_session").is_some());
+
+    // 4. Existing unrevoked session, person API key, and OAuth agent connection
+    //    are ALL refused by the live `directory_suspensions` row.
+    let eve_existing_sess = "eve-existing-unrevoked-session-token";
+    {
+        let mut tx = state.store.begin(org_a).await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, person_id, created_at, expires_at, auth_method)
+             VALUES ($1, $2, $3, $4, 'link')",
+        )
+        .bind(payvy_server::hash_key(eve_existing_sess))
+        .bind(eve_person.id)
+        .bind(now)
+        .bind(now + Duration::days(7))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (eve_existing_key, eve_existing_mcp) =
+        create_person_key_and_mcp_connection(&state, org_a, "eve").await;
+
+    // Session lookup + GET /auth/session + cookie API call + switch all refused.
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(eve_existing_sess), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let get_sess = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/auth/session")
+                .header(header::COOKIE, format!("payvy_session={eve_existing_sess}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_sess.status(), StatusCode::UNAUTHORIZED);
+
+    let api_with_sess = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/commands/person.list")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CLIENT_HEADER, "1")
+                .header(header::COOKIE, format!("payvy_session={eve_existing_sess}"))
+                .body(Body::from(r#"{"input":{}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_with_sess.status(), StatusCode::UNAUTHORIZED);
+
+    let switch_from_suspended = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/session/switch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CLIENT_HEADER, "1")
+                .header(header::COOKIE, format!("payvy_session={eve_existing_sess}"))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "org_id": org_b })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(switch_from_suspended.status(), StatusCode::UNAUTHORIZED);
+
+    // Person API key refused on store lookup, /api/commands, and /mcp.
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&eve_existing_key))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let api_with_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/commands/person.list")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {eve_existing_key}"))
+                .body(Body::from(r#"{"input":{}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_with_key.status(), StatusCode::UNAUTHORIZED);
+
+    let mcp_with_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {eve_existing_key}"))
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_with_key.status(), StatusCode::UNAUTHORIZED);
+
+    // OAuth agent connection approved by suspended Eve is refused on store lookup and /mcp.
+    assert!(
+        state
+            .store
+            .actor_for_access_token_hash(&payvy_server::hash_key(&eve_existing_mcp), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mcp_with_oauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {eve_existing_mcp}"))
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_with_oauth.status(), StatusCode::UNAUTHORIZED);
+
+    db.drop().await;
+}
+
+/// Round 3 #3: Suspensions count toward the proportional guard (`would_remove +
+/// would_suspend > max(2, 20% of covered people)`), and over the threshold
+/// nothing is removed or suspended. Already-suspended people from `suite.link`
+/// do not falsely trip the guard on subsequent healthy passes.
+#[tokio::test]
+async fn reconciliation_proportional_guard_counts_suspensions_and_blocks_all() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    for (sub, name, email, role) in [
+        (
+            "sub-alice",
+            "Alice",
+            "alice@northwind.example",
+            DirectoryRole::Owner,
+        ),
+        (
+            "sub-bob",
+            "Bob",
+            "bob@northwind.example",
+            DirectoryRole::Member,
+        ),
+        (
+            "sub-carol",
+            "Carol",
+            "carol@northwind.example",
+            DirectoryRole::Member,
+        ),
+        (
+            "sub-dan",
+            "Dan",
+            "dan@northwind.example",
+            DirectoryRole::Member,
+        ),
+        (
+            "sub-eve",
+            "Eve",
+            "eve@northwind.example",
+            DirectoryRole::Member,
+        ),
+    ] {
+        dir.add_member(dir_org_id, sub, name, email, role, now);
+    }
+
+    for (actor, email, name, role) in [
+        ("alice", "alice@northwind.example", "Alice", "admin"),
+        ("bob", "bob@northwind.example", "Bob", "approver"),
+        ("carol", "carol@northwind.example", "Carol", "approver"),
+        ("dan", "dan@northwind.example", "Dan", "approver"),
+        ("eve", "eve@northwind.example", "Eve", "approver"),
+    ] {
+        add_person(&state, org, email, name, actor, &[role]).await;
+    }
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+    // Bind ONLY Bob (Alice is already bound by link); Carol, Dan, Eve stay unbound.
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let bob = payvy_store::person_by_actor_in_org(&mut tx, org, "bob")
+            .await
+            .unwrap()
+            .unwrap();
+        payvy_store::suite::check_or_bind_subject(
+            &mut tx,
+            org,
+            &idp.issuer,
+            bob.id,
+            "sub-bob",
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Mixed removals + suspensions over threshold:
+    //    Remove Bob (bound -> would_remove = 1) and Carol + Dan (unbound -> would_suspend = 2).
+    //    Total = 3 > max(2, 20% of 5) = 2 -> GUARD TRIPS; NEITHER Bob is removed NOR Carol/Dan suspended.
+    dir.remove_member(dir_org_id, "sub-bob");
+    dir.remove_member(dir_org_id, "sub-carol");
+    dir.remove_member(dir_org_id, "sub-dan");
+
+    let r_mixed = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r_mixed.companies_skipped_on_guard, 1);
+    assert_eq!(r_mixed.people_removed, 0);
+    assert_eq!(r_mixed.people_suspended, 0);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(payvy_store::people(&mut tx, org).await.unwrap().len(), 5);
+        assert!(
+            payvy_store::suite::list_suspended_people(&mut tx, org)
+                .await
+                .unwrap()
+                .is_empty(),
+            "over threshold nothing may be suspended"
+        );
+        let guard_payload: Value = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE org_id = $1 AND kind = 'directory.reconcile_guard_triggered' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(guard_payload["would_remove"], 1);
+        assert_eq!(guard_payload["would_suspend"], 2);
+        assert_eq!(guard_payload["would_affect"], 3);
+        assert_eq!(guard_payload["covered_people"], 5);
+        assert_eq!(guard_payload["threshold"], 2);
+    }
+
+    // 2. Suspensions-only over threshold:
+    //    Restore Bob, remove Eve -> would_remove = 0, would_suspend = 3 (Carol, Dan, Eve) > 2 ->
+    //    GUARD TRIPS; nothing suspended.
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.remove_member(dir_org_id, "sub-eve");
+    let r_susp_only = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r_susp_only.companies_skipped_on_guard, 1);
+    assert_eq!(r_susp_only.people_removed, 0);
+    assert_eq!(r_susp_only.people_suspended, 0);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert!(
+            payvy_store::suite::list_suspended_people(&mut tx, org)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // 3. Within threshold (1 bound removal + 1 unbound suspension = 2 <= 2):
+    //    Restore Carol & Dan, drop Bob & Eve -> Bob is removed and Eve is suspended cleanly.
+    dir.add_member(
+        dir_org_id,
+        "sub-carol",
+        "Carol",
+        "carol@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-dan",
+        "Dan",
+        "dan@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.remove_member(dir_org_id, "sub-bob");
+    let r_ok = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r_ok.companies_skipped_on_guard, 0);
+    assert_eq!(r_ok.companies_checked, 1);
+    assert_eq!(r_ok.people_removed, 1);
+    assert_eq!(r_ok.people_suspended, 1);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(payvy_store::people(&mut tx, org).await.unwrap().len(), 4);
+        assert_eq!(
+            payvy_store::suite::list_suspended_people(&mut tx, org)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // 4. Already-suspended people (e.g. 3 acknowledged at `suite.link` time) do
+    //    NOT falsely trip the guard on subsequent healthy reconciliation passes.
+    let org2 = db.add_org().await;
+    let dir_org2 = Uuid::new_v4();
+    dir.add_org(dir_org2, "Timber Co", true);
+    dir.add_member(
+        dir_org2,
+        "sub-owner2",
+        "Owner Two",
+        "owner2@timber.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    add_person(
+        &state,
+        org2,
+        "owner2@timber.example",
+        "Owner Two",
+        "owner2",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org2,
+        "u1@timber.example",
+        "Unmatched One",
+        "u1",
+        &["approver"],
+    )
+    .await;
+    add_person(
+        &state,
+        org2,
+        "u2@timber.example",
+        "Unmatched Two",
+        "u2",
+        &["approver"],
+    )
+    .await;
+    add_person(
+        &state,
+        org2,
+        "u3@timber.example",
+        "Unmatched Three",
+        "u3",
+        &["approver"],
+    )
+    .await;
+
+    let owner2 = Actor::person(org2, "owner2").with_suite_sub("sub-owner2");
+    let link2_in = json!({
+        "directory_organisation_id": dir_org2,
+        "acknowledge_unmatched_emails": ["u1@timber.example", "u2@timber.example", "u3@timber.example"],
+    });
+    let p2 = payvy_server::commands::run(
+        &state,
+        &owner2,
+        "suite.link",
+        link2_in.clone(),
+        Mode::Preview,
+    )
+    .await
+    .unwrap();
+    let tok2 = p2["confirm_token"].as_str().unwrap().to_owned();
+    let l2 = payvy_server::commands::run(
+        &state,
+        &owner2,
+        "suite.link",
+        link2_in,
+        Mode::Commit {
+            confirm_token: Some(tok2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(l2["result"]["suspended_count"], 3);
+
+    let r_healthy = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(
+        r_healthy.companies_skipped_on_guard, 0,
+        "already-suspended people must not trip the proportional guard on healthy passes"
+    );
+    assert_eq!(r_healthy.companies_checked, 2);
+    assert_eq!(r_healthy.people_suspended, 0);
 
     db.drop().await;
 }

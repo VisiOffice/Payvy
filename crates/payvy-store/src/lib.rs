@@ -139,7 +139,9 @@ impl Store {
         Ok(())
     }
 
-    /// The organization, key id, name and kind for an API key. None if unknown or revoked.
+    /// The organization, key id, name and kind for an API key. None if unknown,
+    /// revoked, or (for person keys) the person currently has a live directory
+    /// suspension.
     pub async fn actor_for_key_hash(
         &self,
         key_hash: &str,
@@ -150,14 +152,50 @@ impl Store {
         .bind(key_hash)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| {
-            let kind = if r.get::<String, _>("kind") == "person" {
-                ActorKind::Person
-            } else {
-                ActorKind::Agent
-            };
-            (r.get("org_id"), r.get("id"), r.get("actor"), kind)
-        }))
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let org_id: Uuid = r.get("org_id");
+        let key_id: Uuid = r.get("id");
+        let actor: String = r.get("actor");
+        let kind = if r.get::<String, _>("kind") == "person" {
+            ActorKind::Person
+        } else {
+            ActorKind::Agent
+        };
+        if kind == ActorKind::Person && self.actor_has_live_suspension(org_id, &actor).await? {
+            return Ok(None);
+        }
+        Ok(Some((org_id, key_id, actor, kind)))
+    }
+
+    async fn actor_has_live_suspension(&self, org_id: Uuid, actor: &str) -> anyhow::Result<bool> {
+        let mut tx = self.begin(org_id).await?;
+        let suspended: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM directory_suspensions ds
+                   JOIN people p ON p.id = ds.person_id AND p.org_id = ds.org_id
+                  WHERE ds.org_id = $1 AND p.actor = $2 AND p.removed_at IS NULL
+             )",
+        )
+        .bind(org_id)
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        Ok(suspended)
+    }
+
+    async fn person_has_live_suspension(
+        &self,
+        org_id: Uuid,
+        person_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin(org_id).await?;
+        let suspended = suite::is_person_suspended(&mut tx, org_id, person_id).await?;
+        tx.rollback().await?;
+        Ok(suspended)
     }
 
     pub async fn insert_api_key(
@@ -4585,7 +4623,7 @@ impl Store {
     }
 
     /// Uses a sign-in link and starts a session, in one transaction. None if
-    /// the link is unknown, used, expired, or its person was removed.
+    /// the link is unknown, used, expired, or its person was removed or suspended.
     pub async fn redeem_sign_in_link(
         &self,
         link_hash: &str,
@@ -4594,7 +4632,7 @@ impl Store {
         session_expires_at: DateTime<Utc>,
     ) -> anyhow::Result<Option<SignedIn>> {
         let mut tx = self.pool.begin().await?;
-        let person_id: Option<Uuid> = sqlx::query_scalar(
+        let row = sqlx::query(
             "UPDATE sign_in_links l SET used_at = $2
              FROM people p
              WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > $2
@@ -4607,15 +4645,21 @@ impl Store {
                    SELECT 1 FROM suite_org_routes sr
                     WHERE sr.org_id = p.org_id AND sr.enforced = true
                )
-             RETURNING l.person_id",
+             RETURNING l.person_id, p.org_id",
         )
         .bind(link_hash)
         .bind(at)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(person_id) = person_id else {
+        let Some(row) = row else {
             return Ok(None);
         };
+        let person_id: Uuid = row.get("person_id");
+        let org_id: Uuid = row.get("org_id");
+        if person_is_suspended(&mut tx, org_id, person_id).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         sqlx::query(
             "INSERT INTO sessions (token_hash, person_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
         )
@@ -4646,7 +4690,8 @@ impl Store {
     }
 
     /// Who a session cookie belongs to; None if unknown, ended, expired,
-    /// past its SSO connection's `session_hours`, or the person was removed.
+    /// past its SSO connection's `session_hours`, or the person was removed or
+    /// currently has a live directory suspension.
     pub async fn session(
         &self,
         session_hash: &str,
@@ -4669,8 +4714,18 @@ impl Store {
         .bind(at)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| SignedIn {
-            person: person_from(&r),
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let person = person_from(&r);
+        if self
+            .person_has_live_suspension(person.org_id, person.id)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(SignedIn {
+            person,
             org_name: r.get("org_name"),
             auth_method: r.get("auth_method"),
             sso_connection_id: r.get("sso_connection_id"),
@@ -4728,8 +4783,70 @@ pub enum NotSignedIn {
     SuiteRequired,
 }
 
-/// The active person with this email in this company, locked against
-/// removal until the transaction ends.
+/// Checks whether `(org_id, person_id)` has a live row in the forced-RLS
+/// `directory_suspensions` table by setting transaction-local `payvy.org_id`.
+async fn person_is_suspended(
+    tx: &mut Transaction<'static, Postgres>,
+    org_id: Uuid,
+    person_id: Uuid,
+) -> anyhow::Result<bool> {
+    sqlx::query("SELECT set_config('payvy.org_id', $1, true)")
+        .bind(org_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    let suspended: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM directory_suspensions
+              WHERE org_id = $1 AND person_id = $2
+         )",
+    )
+    .bind(org_id)
+    .bind(person_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(suspended)
+}
+
+/// Companies an email address can sign in to by emailed link right now
+/// (excluding SSO-required, suite-enforced, and suspended memberships).
+async fn eligible_email_link_companies(
+    tx: &mut Transaction<'static, Postgres>,
+    email: &str,
+) -> anyhow::Result<Vec<Company>> {
+    let rows = sqlx::query(
+        "SELECT o.id, o.name, p.id AS person_id
+           FROM people p
+           JOIN organizations o ON o.id = p.org_id
+          WHERE p.email = $1 AND p.removed_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM sso_org_routes r
+                 WHERE r.org_id = p.org_id AND r.required = true
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM suite_org_routes sr
+                 WHERE sr.org_id = p.org_id AND sr.enforced = true
+            )
+          ORDER BY o.name, o.id",
+    )
+    .bind(email)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut companies = Vec::with_capacity(rows.len());
+    for r in rows {
+        let org_id: Uuid = r.get("id");
+        let person_id: Uuid = r.get("person_id");
+        if !person_is_suspended(tx, org_id, person_id).await? {
+            companies.push(Company {
+                id: org_id,
+                name: r.get("name"),
+            });
+        }
+    }
+    Ok(companies)
+}
+
+/// The active, unsuspended person with this email in this company, locked
+/// against removal/suspension until the transaction ends.
 async fn member(
     tx: &mut Transaction<'static, Postgres>,
     email: &str,
@@ -4747,8 +4864,15 @@ async fn member(
     .bind(org_id)
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(row.map(|r| SignedIn {
-        person: person_from(&r),
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let person = person_from(&r);
+    if person_is_suspended(tx, person.org_id, person.id).await? {
+        return Ok(None);
+    }
+    Ok(Some(SignedIn {
+        person,
         org_name: r.get("org_name"),
         auth_method: "link".to_owned(),
         sso_connection_id: None,
@@ -4867,31 +4991,13 @@ pub struct OpenLink<'a> {
 
 impl Store {
     /// The companies an email address can sign in to by emailed link now
-    /// (excluding companies that require SSO), by name.
+    /// (excluding companies that require SSO/shared sign-in or where the
+    /// person currently has a live directory suspension), by name.
     pub async fn companies_for_email_link(&self, email: &str) -> anyhow::Result<Vec<Company>> {
-        let rows = sqlx::query(
-            "SELECT o.id, o.name FROM people p JOIN organizations o ON o.id = p.org_id
-             WHERE p.email = $1 AND p.removed_at IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM sso_org_routes r
-                    WHERE r.org_id = p.org_id AND r.required = true
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM suite_org_routes sr
-                    WHERE sr.org_id = p.org_id AND sr.enforced = true
-               )
-             ORDER BY o.name, o.id",
-        )
-        .bind(email)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|r| Company {
-                id: r.get("id"),
-                name: r.get("name"),
-            })
-            .collect())
+        let mut tx = self.pool.begin().await?;
+        let companies = eligible_email_link_companies(&mut tx, email).await?;
+        tx.rollback().await?;
+        Ok(companies)
     }
 
     /// The companies an email address belongs to now, by name.
@@ -4978,30 +5084,22 @@ impl Store {
             }
             _ => None,
         };
+        let mut choices: Vec<Company> = Vec::new();
         if target.is_none() {
-            let companies: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT p.org_id FROM people p
-                  WHERE p.email = $1 AND p.removed_at IS NULL
-                    AND NOT EXISTS (
-                        SELECT 1 FROM sso_org_routes r
-                         WHERE r.org_id = p.org_id AND r.required = true
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM suite_org_routes sr
-                         WHERE sr.org_id = p.org_id AND sr.enforced = true
-                    )
-                  ORDER BY p.org_id",
-            )
-            .bind(&email)
-            .fetch_all(&mut *tx)
-            .await?;
-            match companies.as_slice() {
+            choices = eligible_email_link_companies(&mut tx, &email).await?;
+            match choices.as_slice() {
                 [] => {
                     // Used up all the same, so it can't be tried again later.
                     tx.commit().await?;
                     return Ok(OpenedLink::Invalid);
                 }
-                [only] => target = member(&mut tx, &email, *only).await?,
+                [only] => {
+                    target = member(&mut tx, &email, only.id).await?;
+                    if target.is_none() {
+                        tx.commit().await?;
+                        return Ok(OpenedLink::Invalid);
+                    }
+                }
                 _ => {}
             }
         }
@@ -5027,31 +5125,8 @@ impl Store {
         .bind(o.choice_expires_at)
         .execute(&mut *tx)
         .await?;
-        let rows = sqlx::query(
-            "SELECT o.id, o.name FROM people p JOIN organizations o ON o.id = p.org_id
-             WHERE p.email = $1 AND p.removed_at IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM sso_org_routes r
-                    WHERE r.org_id = p.org_id AND r.required = true
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM suite_org_routes sr
-                    WHERE sr.org_id = p.org_id AND sr.enforced = true
-               )
-             ORDER BY o.name, o.id",
-        )
-        .bind(&email)
-        .fetch_all(&mut *tx)
-        .await?;
         tx.commit().await?;
-        Ok(OpenedLink::Choose(
-            rows.iter()
-                .map(|r| Company {
-                    id: r.get("id"),
-                    name: r.get("name"),
-                })
-                .collect(),
-        ))
+        Ok(OpenedLink::Choose(choices))
     }
 
     /// Picks a company with a choice ticket. Membership and SSO requirement are
@@ -5118,10 +5193,11 @@ impl Store {
     ) -> anyhow::Result<Result<SignedIn, NotSignedIn>> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT p.email, s.auth_method FROM sessions s JOIN people p ON p.id = s.person_id
-             WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.expires_at > $2
-               AND p.removed_at IS NULL
-             FOR UPDATE OF s",
+            "SELECT p.id AS person_id, p.org_id AS current_org_id, p.email, s.auth_method
+               FROM sessions s JOIN people p ON p.id = s.person_id
+              WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.expires_at > $2
+                AND p.removed_at IS NULL
+              FOR UPDATE OF s",
         )
         .bind(session_hash)
         .bind(at)
@@ -5130,6 +5206,11 @@ impl Store {
         let Some(row) = row else {
             return Ok(Err(NotSignedIn::Expired));
         };
+        let current_person_id: Uuid = row.get("person_id");
+        let current_org_id: Uuid = row.get("current_org_id");
+        if person_is_suspended(&mut tx, current_org_id, current_person_id).await? {
+            return Ok(Err(NotSignedIn::Expired));
+        }
         let auth_method: String = row.get("auth_method");
         if auth_method != "link" {
             return Ok(Err(NotSignedIn::SsoSession));

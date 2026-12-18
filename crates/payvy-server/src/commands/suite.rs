@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::commands::people::{SuspendOutcome, suspend_unbound_person_in_cx};
 use crate::directory::{FetchMembersOutcome, fetch_all_members};
 use crate::{Actor, AppState, suite_auth};
 
@@ -428,6 +429,39 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
     cx.membership_cache
         .put(cx.org, &caller_sub, dir_org.clone(), cx.now);
 
+    let linked_by = cx.actor.name.clone();
+    let mut suspended_count = 0usize;
+    for (p, _) in &losing_access {
+        match suspend_unbound_person_in_cx(cx, &p.actor, &linked_by, "suite_linked").await? {
+            SuspendOutcome::Suspended {
+                newly_suspended,
+                revoked_connections,
+                ..
+            } => {
+                for _ in 0..revoked_connections {
+                    cx.events.push("connection.revoked".to_owned());
+                }
+                if newly_suspended {
+                    cx.events.push("person.directory_suspended".to_owned());
+                    suspended_count += 1;
+                }
+            }
+            SuspendOutcome::SkippedLastAdmin {
+                recorded_event: true,
+                ..
+            } => {
+                cx.events
+                    .push("directory.reconcile_skipped_last_admin".to_owned());
+            }
+            SuspendOutcome::SkippedLastAdmin {
+                recorded_event: false,
+                ..
+            }
+            | SuspendOutcome::SkippedVendorOwner { .. }
+            | SuspendOutcome::NotFound => {}
+        }
+    }
+
     cx.emit(
         "company.suite_linked",
         cx.org,
@@ -438,6 +472,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             "new_company": false,
             "ended_link_sessions": ended_link_sessions,
             "acknowledged_unmatched_count": losing_access.len(),
+            "suspended_count": suspended_count,
         }),
     )
     .await?;
@@ -447,6 +482,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         "organisation_name": dir_org.name,
         "ended_link_sessions": ended_link_sessions,
         "people_losing_access": people_losing_access_json,
+        "suspended_count": suspended_count,
     }))
 }
 
