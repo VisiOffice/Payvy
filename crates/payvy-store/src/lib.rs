@@ -44,6 +44,7 @@ mod reader_keys;
 pub mod requests;
 mod roles;
 pub mod sso;
+pub mod suite;
 pub mod vendor_api_keys;
 pub mod vendor_documents;
 pub mod vendor_groups;
@@ -4239,6 +4240,8 @@ pub struct SignedIn {
     pub org_name: String,
     pub auth_method: String,
     pub sso_connection_id: Option<Uuid>,
+    pub suite_sub: Option<String>,
+    pub suite_sid: Option<String>,
 }
 
 pub struct NewPerson<'a> {
@@ -4362,7 +4365,43 @@ pub async fn mark_person_invited(
     Ok(())
 }
 
-/// Removes a person and ends their sessions. None if there was no such person.
+/// Revokes a person's person API keys, browser sessions, and back-channel
+/// logout session routes in one company inside an active transaction.
+pub async fn revoke_person_credentials(
+    tx: &mut Tx,
+    org_id: Uuid,
+    person_id: Uuid,
+    actor: &str,
+    at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE api_keys SET revoked_at = $3
+          WHERE org_id = $1 AND actor = $2 AND kind = 'person' AND revoked_at IS NULL",
+    )
+    .bind(org_id)
+    .bind(actor)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM suite_session_routes
+          WHERE session_token_hash IN (
+              SELECT token_hash FROM sessions WHERE person_id = $1 AND ended_at IS NULL
+          )",
+    )
+    .bind(person_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE sessions SET ended_at = $2 WHERE person_id = $1 AND ended_at IS NULL")
+        .bind(person_id)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Removes a person and ends their sessions and person API keys. None if there
+/// was no such person.
 pub async fn remove_person(
     tx: &mut Tx,
     org_id: Uuid,
@@ -4386,12 +4425,7 @@ pub async fn remove_person(
             .bind(actor)
             .execute(&mut **tx)
             .await?;
-        sqlx::query("UPDATE api_keys SET revoked_at = $3 WHERE org_id = $1 AND actor = $2 AND kind = 'person' AND revoked_at IS NULL").bind(org_id).bind(actor).bind(at).execute(&mut **tx).await?;
-        sqlx::query("UPDATE sessions SET ended_at = $2 WHERE person_id = $1 AND ended_at IS NULL")
-            .bind(id)
-            .bind(at)
-            .execute(&mut **tx)
-            .await?;
+        revoke_person_credentials(tx, org_id, id, actor, at).await?;
     }
     Ok(id)
 }
@@ -4494,6 +4528,8 @@ impl Store {
                 org_name: r.get("org_name"),
                 auth_method: "link".to_owned(),
                 sso_connection_id: None,
+                suite_sub: None,
+                suite_sid: None,
             })
             .collect())
     }
@@ -4552,6 +4588,10 @@ impl Store {
                    SELECT 1 FROM sso_org_routes r
                     WHERE r.org_id = p.org_id AND r.required = true
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM suite_org_routes sr
+                    WHERE sr.org_id = p.org_id AND sr.enforced = true
+               )
              RETURNING l.person_id",
         )
         .bind(link_hash)
@@ -4585,6 +4625,8 @@ impl Store {
             org_name: row.get("org_name"),
             auth_method: "link".to_owned(),
             sso_connection_id: None,
+            suite_sub: None,
+            suite_sid: None,
         }))
     }
 
@@ -4598,14 +4640,15 @@ impl Store {
         let row = sqlx::query(concat!(
             "SELECT ",
             person_cols!(),
-            ", o.name AS org_name, s.auth_method, s.sso_connection_id FROM sessions s
-             JOIN people p ON p.id = s.person_id
-             JOIN organizations o ON o.id = p.org_id
-             LEFT JOIN sso_org_routes r ON r.connection_id = s.sso_connection_id
-             WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.expires_at > $2
-               AND p.removed_at IS NULL
-               AND (s.auth_method = 'link'
-                    OR s.created_at + make_interval(hours => COALESCE(r.session_hours, 12)) > $2)"
+            ", o.name AS org_name, s.auth_method, s.sso_connection_id, s.suite_sub, s.suite_sid
+              FROM sessions s
+              JOIN people p ON p.id = s.person_id
+              JOIN organizations o ON o.id = p.org_id
+              LEFT JOIN sso_org_routes r ON r.connection_id = s.sso_connection_id
+              WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.expires_at > $2
+                AND p.removed_at IS NULL
+                AND (s.auth_method IN ('link', 'suite')
+                     OR s.created_at + make_interval(hours => COALESCE(r.session_hours, 12)) > $2)"
         ))
         .bind(session_hash)
         .bind(at)
@@ -4616,15 +4659,23 @@ impl Store {
             org_name: r.get("org_name"),
             auth_method: r.get("auth_method"),
             sso_connection_id: r.get("sso_connection_id"),
+            suite_sub: r.get("suite_sub"),
+            suite_sid: r.get("suite_sid"),
         }))
     }
 
     pub async fn end_session(&self, session_hash: &str, at: DateTime<Utc>) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE sessions SET ended_at = $2 WHERE token_hash = $1 AND ended_at IS NULL")
             .bind(session_hash)
             .bind(at)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM suite_session_routes WHERE session_token_hash = $1")
+            .bind(session_hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -4640,7 +4691,7 @@ pub struct Company {
 #[derive(Debug, Clone)]
 pub enum OpenedLink {
     /// One company (or the one the link was sent for): signed in.
-    SignedIn(SignedIn),
+    SignedIn(Box<SignedIn>),
     /// Several: the person picks one with the choice ticket.
     Choose(Vec<Company>),
     /// Unknown, used, expired, or the address belongs to no company now.
@@ -4658,6 +4709,8 @@ pub enum NotSignedIn {
     SsoSession,
     /// The target company requires single sign-on.
     SsoRequired,
+    /// The target company uses shared sign-in (linked to an organisation directory).
+    SuiteRequired,
 }
 
 /// The active person with this email in this company, locked against
@@ -4684,7 +4737,28 @@ async fn member(
         org_name: r.get("org_name"),
         auth_method: "link".to_owned(),
         sso_connection_id: None,
+        suite_sub: None,
+        suite_sid: None,
     }))
+}
+
+/// Active people in `org_id` matching `email` (lowercase), inside an active tx.
+/// Returns all matches so callers can explicitly refuse ambiguous matches.
+pub async fn people_by_email_in_org(
+    tx: &mut Tx,
+    org_id: Uuid,
+    email: &str,
+) -> anyhow::Result<Vec<Person>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        person_cols!(),
+        " FROM people p WHERE p.org_id = $1 AND p.email = $2 AND p.removed_at IS NULL FOR SHARE"
+    ))
+    .bind(org_id)
+    .bind(email)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(person_from).collect())
 }
 
 /// Active person in `org_id` matching `email` (lowercase), inside an active tx.
@@ -4721,6 +4795,18 @@ pub async fn person_by_actor_in_org(
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.as_ref().map(person_from))
+}
+
+async fn org_requires_suite(
+    tx: &mut Transaction<'static, Postgres>,
+    org_id: Uuid,
+) -> anyhow::Result<bool> {
+    let enf: Option<bool> =
+        sqlx::query_scalar("SELECT enforced FROM suite_org_routes WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(enf.unwrap_or(false))
 }
 
 async fn org_requires_sso(
@@ -4774,6 +4860,10 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM sso_org_routes r
                     WHERE r.org_id = p.org_id AND r.required = true
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM suite_org_routes sr
+                    WHERE sr.org_id = p.org_id AND sr.enforced = true
                )
              ORDER BY o.name, o.id",
         )
@@ -4865,7 +4955,10 @@ impl Store {
         let email: String = row.get("email");
         let sent_for: Option<Uuid> = row.get("org_id");
         let mut target = match sent_for {
-            Some(org) if !org_requires_sso(&mut tx, org).await? => {
+            Some(org)
+                if !org_requires_sso(&mut tx, org).await?
+                    && !org_requires_suite(&mut tx, org).await? =>
+            {
                 member(&mut tx, &email, org).await?
             }
             _ => None,
@@ -4877,6 +4970,10 @@ impl Store {
                     AND NOT EXISTS (
                         SELECT 1 FROM sso_org_routes r
                          WHERE r.org_id = p.org_id AND r.required = true
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM suite_org_routes sr
+                         WHERE sr.org_id = p.org_id AND sr.enforced = true
                     )
                   ORDER BY p.org_id",
             )
@@ -4903,7 +5000,7 @@ impl Store {
             )
             .await?;
             tx.commit().await?;
-            return Ok(OpenedLink::SignedIn(signed_in));
+            return Ok(OpenedLink::SignedIn(Box::new(signed_in)));
         }
         sqlx::query(
             "INSERT INTO email_proofs (token_hash, kind, email, created_at, expires_at)
@@ -4921,6 +5018,10 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM sso_org_routes r
                     WHERE r.org_id = p.org_id AND r.required = true
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM suite_org_routes sr
+                    WHERE sr.org_id = p.org_id AND sr.enforced = true
                )
              ORDER BY o.name, o.id",
         )
@@ -4964,6 +5065,9 @@ impl Store {
         };
         if org_requires_sso(&mut tx, org_id).await? {
             return Ok(Err(NotSignedIn::SsoRequired));
+        }
+        if org_requires_suite(&mut tx, org_id).await? {
+            return Ok(Err(NotSignedIn::SuiteRequired));
         }
         let Some(signed_in) = member(&mut tx, &email, org_id).await? else {
             return Ok(Err(NotSignedIn::NotMember));
@@ -5017,6 +5121,9 @@ impl Store {
         }
         if org_requires_sso(&mut tx, org_id).await? {
             return Ok(Err(NotSignedIn::SsoRequired));
+        }
+        if org_requires_suite(&mut tx, org_id).await? {
+            return Ok(Err(NotSignedIn::SuiteRequired));
         }
         let email: String = row.get("email");
         let Some(signed_in) = member(&mut tx, &email, org_id).await? else {

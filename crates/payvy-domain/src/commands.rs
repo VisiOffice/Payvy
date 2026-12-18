@@ -2652,6 +2652,46 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum attempts to return (default 50)"}}}"#,
     },
     CommandSpec {
+        name: "suite.get",
+        summary: "Show this company's shared sign-in and organisation directory link status, break-glass state, bound people, and the caller's owned directory organisations when verified.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false}"#,
+    },
+    CommandSpec {
+        name: "suite.link",
+        summary: "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, and stops emailed links for this company.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["directory_organisation_id"],"properties":{"directory_organisation_id":{"type":"string","format":"uuid","description":"The directory organisation UUID to link this company to"}}}"#,
+    },
+    CommandSpec {
+        name: "suite.create_company",
+        summary: "Create a new Payvy company linked to an unlinked directory organisation that the caller owns. The organisation owner becomes the new company's first Admin.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["directory_organisation_id"],"properties":{"directory_organisation_id":{"type":"string","format":"uuid","description":"The directory organisation UUID to create a linked company for"},"name":{"type":"string","minLength":1,"maxLength":100,"description":"Optional company name override; defaults to the directory organisation's name"},"time_zone":{"type":"string","description":"Company IANA time zone, default UTC"}}}"#,
+    },
+    CommandSpec {
+        name: "suite.enable",
+        summary: "Re-enable shared sign-in for a linked company after break-glass recovery, turning emailed sign-in links off again and ending emailed-link sessions.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false}"#,
+    },
+    CommandSpec {
+        name: "suite.reset_person",
+        summary: "Clear a person's recorded shared sign-in subject binding in this company so their next shared sign-in binds a new subject.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["actor"],"properties":{"actor":{"type":"string","description":"The person's actor handle in this company"}}}"#,
+    },
+    CommandSpec {
         name: "custom_field.list",
         summary: "List company-defined custom fields in display order. Vendor owners see only vendor custom fields.",
         tier: RiskTier::Read,
@@ -2738,6 +2778,12 @@ pub const OPERATOR_COMMANDS: &[OperatorCommandSpec] = &[
     OperatorCommandSpec {
         name: "sso.disable",
         summary: "Break-glass recovery: disable single sign-on and turn off SSO requirement for a company so an Admin can sign in with an emailed link again.",
+        tier: RiskTier::Routine,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["org_id"],"properties":{"org_id":{"type":"string","format":"uuid","description":"The company"},"reason":{"type":"string","maxLength":500,"description":"Optional reason recorded in the audit event"}}}"#,
+    },
+    OperatorCommandSpec {
+        name: "suite.disable",
+        summary: "Break-glass recovery: temporarily disable shared sign-in enforcement for a linked company so an Admin can sign in with an emailed link again.",
         tier: RiskTier::Routine,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["org_id"],"properties":{"org_id":{"type":"string","format":"uuid","description":"The company"},"reason":{"type":"string","maxLength":500,"description":"Optional reason recorded in the audit event"}}}"#,
     },
@@ -2889,6 +2935,7 @@ mod tests {
                         | "webhook.deliveries"
                         | "sso.get"
                         | "sso.history"
+                        | "suite.get"
                 ),
                 "{}",
                 c.name

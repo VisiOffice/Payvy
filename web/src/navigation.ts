@@ -15,7 +15,7 @@ export interface Destination {
 export const settingsHome = { href: '/settings', label: 'Settings' } as const;
 
 /** Settings are grouped by task. Each command gates the corresponding page. */
-const SETTINGS: { title: string; items: { href: string; label: string; command?: CommandName; hostedOnly?: boolean }[] }[] = [
+const SETTINGS: { title: string; items: { href: string; label: string; command?: CommandName; hostedOnly?: boolean; suiteOnly?: boolean }[] }[] = [
   { title: 'Personal', items: [{ href: '/settings/preferences', label: 'Preferences' }] },
   {
     title: 'Company',
@@ -28,6 +28,7 @@ const SETTINGS: { title: string; items: { href: string; label: string; command?:
       { href: '/settings/vendor-portal', label: 'Vendor portal', command: 'vendor_portal.configure' },
       { href: '/settings/webhooks', label: 'Webhooks', command: 'webhook.list' },
       { href: '/settings/sso', label: 'Single sign-on', command: 'sso.get' },
+      { href: '/settings/shared-sign-in', label: 'Shared sign-in', command: 'suite.get', suiteOnly: true },
       { href: '/settings/custom-fields', label: 'Custom fields', command: 'custom_field.define' },
     ],
   },
@@ -83,7 +84,12 @@ export function useNavigation() {
   ] as const;
   const settings = SETTINGS.map(group => ({
     ...group,
-    items: group.items.filter(item => (!item.command || can(item.command)) && (!item.hostedOnly || me.plan?.billing)),
+    items: group.items.filter(
+      item =>
+        (!item.command || can(item.command))
+        && (!item.hostedOnly || me.plan?.billing)
+        && (!item.suiteOnly || me.suite?.configured || me.suite?.linked),
+    ),
   })).filter(group => group.items.length);
   return { main: main.filter(item => item.visible), settings };
 }

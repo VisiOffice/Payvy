@@ -46,7 +46,9 @@ export interface Me {
    *  Optional: a server older than the app doesn't send it. */
   companies?: Company[];
   /** How this browser session was authenticated. */
-  session?: { auth_method: 'link' | 'sso'; sso_connection_id: string | null };
+  session?: { auth_method: 'link' | 'sso' | 'suite'; sso_connection_id: string | null };
+  /** Shared sign-in and organisation directory state for this server/company. */
+  suite?: { configured: boolean; linked: boolean; enforced: boolean };
   /** What the company's plan includes. Self-hosted: everything. Optional:
    *  a server older than the app doesn't send it, which means everything on. */
   plan?: { hosted: boolean; provisional?: boolean; reader: boolean; payments: boolean; sso?: boolean; billing?: boolean; own_reader_key?: boolean };
@@ -73,6 +75,23 @@ export function isSsoRedirect(r: LinkResponse): r is { sso_redirect: string } {
   return 'sso_redirect' in r;
 }
 
+export interface SuiteConfig {
+  enabled: boolean;
+  start_url?: string;
+  apps_url?: string;
+}
+
+export interface SuiteChoiceInfo {
+  email: string;
+  companies: Company[];
+  creatable_organisations: { directory_organisation_id: string; name: string }[];
+  return_to: string;
+}
+
+export interface SignOutResult {
+  sign_out_url?: string;
+}
+
 export const auth = {
   requestLink: (email: string, return_to?: string, by_link = false) =>
     request<LinkResponse>('POST', '/auth/link', { email, return_to, ...(by_link && { by_link }) }),
@@ -80,7 +99,12 @@ export const auth = {
   choose: (ticket: string, org_id: string) => request<Me>('POST', '/auth/session/choose', { ticket, org_id }),
   switchTo: (org_id: string) => request<Me>('POST', '/auth/session/switch', { org_id }),
   me: () => request<Me>('GET', '/auth/session'),
-  signOut: () => request<null>('DELETE', '/auth/session'),
+  signOut: () => request<SignOutResult | null>('DELETE', '/auth/session'),
+  suiteConfig: () => request<SuiteConfig>('GET', '/auth/suite/config'),
+  suiteChoiceInfo: (ticket: string) => request<SuiteChoiceInfo>('POST', '/auth/suite/choice-info', { ticket }),
+  suiteChoose: (ticket: string, org_id: string) => request<Me>('POST', '/auth/suite/choose', { ticket, org_id }),
+  suiteCreateCompany: (ticket: string, directory_organisation_id: string, name?: string) =>
+    request<Me>('POST', '/auth/suite/create-company', { ticket, directory_organisation_id, ...(name && { name }) }),
 };
 
 export function isChoice(r: Me | Choice): r is Choice {

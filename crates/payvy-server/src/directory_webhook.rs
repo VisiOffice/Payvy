@@ -1,0 +1,310 @@
+//! Signed organisation directory membership webhook (`POST /webhooks/directory`).
+//!
+//! Signature verification:
+//! - Timestamp header (`{prefix}-Timestamp`, default `X-Webhook-Timestamp`):
+//!   Unix seconds, within 5 minutes of Payvy's clock in either direction.
+//! - Signature header (`{prefix}-Signature`, default `X-Webhook-Signature`):
+//!   `v1=` followed by lowercase hex HMAC-SHA256 over `"{timestamp}.{raw_body}"`,
+//!   compared in constant time.
+//! - Unknown organisation receives the exact same 400 refusal as a bad signature
+//!   and changes nothing.
+//! - Verified event IDs are deduplicated per company in `directory_webhook_events`
+//!   inside the same transaction that performs the revocation.
+
+use std::fmt;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use hmac::{Hmac, Mac};
+use payvy_domain::directory::{
+    MembershipEventKind, MembershipWebhookPayload, WEBHOOK_TOLERANCE_SECS, check_webhook_timestamp,
+};
+use payvy_store::suite as db;
+use serde_json::json;
+use sha2::Sha256;
+
+use crate::AppState;
+use crate::commands::people::{revoke_company_access, revoke_person_access};
+
+pub const DEFAULT_HEADER_PREFIX: &str = "X-Webhook";
+
+#[derive(Clone)]
+pub struct MembershipWebhookConfig {
+    secret: Arc<str>,
+    timestamp_header: String,
+    signature_header: String,
+}
+
+impl fmt::Debug for MembershipWebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MembershipWebhookConfig")
+            .field("secret", &"<redacted>")
+            .field("timestamp_header", &self.timestamp_header)
+            .field("signature_header", &self.signature_header)
+            .finish()
+    }
+}
+
+impl MembershipWebhookConfig {
+    pub fn new(secret: &str, header_prefix: Option<&str>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !secret.is_empty()
+                && !secret.contains('\0')
+                && !secret.contains('\r')
+                && !secret.contains('\n'),
+            "PAYVY_MEMBERSHIP_WEBHOOK_SECRET must not be empty or contain line breaks"
+        );
+        let prefix = header_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_HEADER_PREFIX)
+            .to_ascii_lowercase();
+        Ok(Self {
+            secret: secret.into(),
+            timestamp_header: format!("{prefix}-timestamp"),
+            signature_header: format!("{prefix}-signature"),
+        })
+    }
+
+    pub fn secret_bytes(&self) -> &[u8] {
+        self.secret.as_bytes()
+    }
+
+    pub fn timestamp_header(&self) -> &str {
+        &self.timestamp_header
+    }
+
+    pub fn signature_header(&self) -> &str {
+        &self.signature_header
+    }
+}
+
+/// Computes `v1=<lowercase hex HMAC-SHA256(secret, "{timestamp}.{body}")>`.
+pub fn sign(secret: &[u8], timestamp: i64, body: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC takes any key length");
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    format!("v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Verifies a membership webhook delivery's timestamp (5-minute tolerance) and
+/// HMAC-SHA256 signature in constant time.
+pub fn verify(
+    secret: &[u8],
+    raw_timestamp: &str,
+    body: &[u8],
+    signature_header: &str,
+    now_unix: i64,
+) -> bool {
+    let Some(ts) = check_webhook_timestamp(raw_timestamp, now_unix, WEBHOOK_TOLERANCE_SECS) else {
+        return false;
+    };
+    let Some(sig_hex) = signature_header.trim().strip_prefix("v1=") else {
+        return false;
+    };
+    let Ok(given_bytes) = hex::decode(sig_hex) else {
+        return false;
+    };
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC takes any key length");
+    mac.update(ts.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    mac.verify_slice(&given_bytes).is_ok()
+}
+
+fn refused() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "message": "refused" })),
+    )
+        .into_response()
+}
+
+fn received() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "message": "received" })),
+    )
+        .into_response()
+}
+
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "message": "try again later" })),
+    )
+        .into_response()
+}
+
+pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let (Some(cfg), Some(suite)) = (state.membership_webhook.clone(), state.suite.clone()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "not_configured", "message": "membership webhook is not configured" } })),
+        )
+            .into_response();
+    };
+    let (Some(raw_ts), Some(raw_sig)) = (
+        headers
+            .get(cfg.timestamp_header())
+            .and_then(|v| v.to_str().ok()),
+        headers
+            .get(cfg.signature_header())
+            .and_then(|v| v.to_str().ok()),
+    ) else {
+        return refused();
+    };
+    let now = (state.clock)();
+    if !verify(cfg.secret_bytes(), raw_ts, &body, raw_sig, now.timestamp()) {
+        tracing::warn!("directory membership webhook refused");
+        return refused();
+    }
+
+    let Ok(payload) = serde_json::from_slice::<MembershipWebhookPayload>(&body) else {
+        return refused();
+    };
+    let event_id = payload.id.trim();
+    if event_id.is_empty() || event_id.len() > 255 {
+        return refused();
+    }
+
+    // Look up linked Payvy company. An unknown organisation gets the EXACT same
+    // refusal response as a bad signature and writes nothing.
+    let route = match state
+        .store
+        .suite_route_for_directory_org(payload.organisation_id)
+        .await
+    {
+        Ok(Some(r)) if r.issuer == suite.issuer => r,
+        Ok(_) => return refused(),
+        Err(e) => {
+            tracing::error!("directory webhook route lookup: {e:#}");
+            return unavailable();
+        }
+    };
+
+    let mut tx = match state.store.begin(route.org_id).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!("directory webhook tx begin: {e:#}");
+            return unavailable();
+        }
+    };
+
+    let first =
+        match db::record_webhook_event(&mut tx, route.org_id, event_id, &payload.event_type, now)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!("directory webhook dedupe: {e:#}");
+                return unavailable();
+            }
+        };
+    if !first {
+        let _ = tx.rollback().await;
+        return received();
+    }
+
+    match payload.kind() {
+        MembershipEventKind::MemberLeft => {
+            if let Some(sub) = payload
+                .sub
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match db::active_person_by_subject(&mut tx, route.org_id, &suite.issuer, sub).await
+                {
+                    Ok(Some(person)) => {
+                        if let Err(e) = revoke_person_access(
+                            &mut tx,
+                            route.org_id,
+                            &person.actor,
+                            now,
+                            "system:directory",
+                            Some("directory_member_left"),
+                        )
+                        .await
+                        {
+                            tracing::error!("directory webhook revoke person: {e:#}");
+                            return unavailable();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!("directory webhook lookup person: {e:#}");
+                        return unavailable();
+                    }
+                }
+                state.membership_cache.invalidate_person(route.org_id, sub);
+            }
+        }
+        MembershipEventKind::AppDisabled => {
+            if let Err(e) = revoke_company_access(
+                &mut tx,
+                route.org_id,
+                now,
+                "system:directory",
+                "directory_app_disabled",
+            )
+            .await
+            {
+                tracing::error!("directory webhook revoke company: {e:#}");
+                return unavailable();
+            }
+            state.membership_cache.invalidate_org(route.org_id);
+        }
+        MembershipEventKind::MemberJoined => {
+            // PR 2 seam: claim any matching pending role grants and add a paid
+            // seat through `OrganisationDirectory::add_seat`.
+            if let Some(sub) = payload.sub.as_deref() {
+                state.membership_cache.invalidate_person(route.org_id, sub);
+            }
+        }
+        MembershipEventKind::MemberRoleChanged => {
+            if let Some(sub) = payload.sub.as_deref() {
+                state.membership_cache.invalidate_person(route.org_id, sub);
+            }
+        }
+        MembershipEventKind::AppEnabled => {
+            state.membership_cache.invalidate_org(route.org_id);
+        }
+        MembershipEventKind::Other => {}
+    }
+
+    if let Err(e) = tx.commit().await {
+        tracing::error!("directory webhook commit: {e:#}");
+        return unavailable();
+    }
+    received()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_signature_verifies_and_rejects_tampering_or_stale_timestamp() {
+        let secret = b"test-membership-webhook-secret-32-bytes";
+        let now = 1_797_600_000i64;
+        let body = br#"{"id":"evt-1","type":"member.left","organisation_id":"11111111-2222-3333-4444-555555555555","sub":"sub-1"}"#;
+        let sig = sign(secret, now, body);
+        assert!(verify(secret, &now.to_string(), body, &sig, now));
+        assert!(verify(secret, &now.to_string(), body, &sig, now + 300));
+        assert!(verify(secret, &now.to_string(), body, &sig, now - 300));
+        assert!(!verify(secret, &now.to_string(), body, &sig, now + 301));
+        assert!(!verify(secret, &now.to_string(), body, &sig, now - 301));
+        assert!(!verify(secret, &now.to_string(), b"{}", &sig, now));
+        assert!(!verify(b"wrong-secret", &now.to_string(), body, &sig, now));
+        assert!(!verify(secret, &now.to_string(), body, "bad-format", now));
+    }
+}

@@ -5,6 +5,9 @@ pub mod billing;
 pub mod commands;
 pub mod confirm;
 pub mod convert;
+pub mod directory;
+pub mod directory_webhook;
+pub mod directory_worker;
 pub mod dns;
 pub mod emails;
 pub mod entitlements;
@@ -29,6 +32,7 @@ pub mod secrets;
 pub mod sigv4;
 pub mod source_text;
 pub mod sso_auth;
+pub mod suite_auth;
 pub mod webhook_delivery;
 pub mod webhook_worker;
 pub mod xero;
@@ -71,6 +75,8 @@ pub struct Actor {
     pub scopes: Option<Vec<String>>,
     /// Set when this caller's current browser session came from an SSO connection.
     pub sso_connection_id: Option<Uuid>,
+    /// Set when this caller has verified their identity via shared OIDC sign-in.
+    pub suite_sub: Option<String>,
     /// Set only for a vendor contact signed in to the vendor portal: the
     /// vendor and contact its session carries (`ActorKind::VendorContact`).
     pub portal: Option<PortalAccess>,
@@ -102,6 +108,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            suite_sub: None,
             portal: None,
             vendor_key_id: None,
             preview_vendor: None,
@@ -118,6 +125,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            suite_sub: None,
             portal: None,
             vendor_key_id: None,
             preview_vendor: None,
@@ -134,6 +142,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            suite_sub: None,
             portal: None,
             vendor_key_id: None,
             preview_vendor: None,
@@ -156,6 +165,7 @@ impl Actor {
             connection_id: Some(connection_id),
             scopes: Some(scopes),
             sso_connection_id: None,
+            suite_sub: None,
             portal: None,
             vendor_key_id: None,
             preview_vendor: None,
@@ -175,6 +185,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            suite_sub: None,
             portal: Some(PortalAccess {
                 vendor_id,
                 contact_id,
@@ -197,6 +208,7 @@ impl Actor {
             connection_id: None,
             scopes: None,
             sso_connection_id: None,
+            suite_sub: None,
             portal: Some(PortalAccess {
                 vendor_id,
                 contact_id,
@@ -235,6 +247,12 @@ impl Actor {
     /// Marks this person caller as authenticated via the given SSO connection.
     pub fn with_sso_connection(mut self, sso_connection_id: Uuid) -> Self {
         self.sso_connection_id = Some(sso_connection_id);
+        self
+    }
+
+    /// Attaches a verified shared sign-in OIDC subject to this person caller.
+    pub fn with_suite_sub(mut self, suite_sub: impl Into<String>) -> Self {
+        self.suite_sub = Some(suite_sub.into());
         self
     }
 
@@ -312,6 +330,16 @@ pub struct AppState {
     pub oauth_limiter: Arc<oauth::RateLimiter>,
     /// Bounded JWKS cache for OIDC single sign-on ID token verification.
     pub jwks_cache: oidc::JwksCache,
+    /// Server-wide shared OIDC sign-in configuration (`PAYVY_SUITE_*`).
+    /// `None` leaves self-hosted behaviour completely unchanged.
+    pub suite: Option<Arc<suite_auth::SuiteConfig>>,
+    /// Upstream organisation directory (`PAYVY_DIRECTORY_URL`).
+    /// `None` when shared sign-in is unset.
+    pub directory: Option<Arc<dyn directory::OrganisationDirectory>>,
+    /// Signed directory membership webhook (`PAYVY_MEMBERSHIP_WEBHOOK_SECRET`).
+    pub membership_webhook: Option<Arc<directory_webhook::MembershipWebhookConfig>>,
+    /// Bounded 5-minute cache of positive directory membership checks.
+    pub membership_cache: directory::MembershipCache,
     /// Injectable DNS TXT resolver for `sso.domain_verify`.
     pub txt_resolver: Arc<dyn dns::TxtResolver>,
     /// None when the vendor portal is off on this server (`PAYVY_PORTAL=off`,
@@ -471,6 +499,10 @@ impl AppState {
             ),
             oauth_limiter: Arc::new(oauth::RateLimiter::default()),
             jwks_cache: oidc::JwksCache::new(),
+            suite: None,
+            directory: None,
+            membership_webhook: None,
+            membership_cache: directory::MembershipCache::new(),
             txt_resolver: Arc::new(dns::SystemTxtResolver),
             portal: None,
             scanner: None,
@@ -567,6 +599,24 @@ impl AppState {
         self
     }
 
+    pub fn with_suite(mut self, suite: suite_auth::SuiteConfig) -> Self {
+        self.suite = Some(Arc::new(suite));
+        self
+    }
+
+    pub fn with_directory(mut self, directory: Arc<dyn directory::OrganisationDirectory>) -> Self {
+        self.directory = Some(directory);
+        self
+    }
+
+    pub fn with_membership_webhook(
+        mut self,
+        webhook: directory_webhook::MembershipWebhookConfig,
+    ) -> Self {
+        self.membership_webhook = Some(Arc::new(webhook));
+        self
+    }
+
     pub fn with_operator_key(mut self, key: &str) -> Self {
         assert!(
             key.len() >= 32,
@@ -642,7 +692,7 @@ pub fn vendor_key_org(token: &str) -> Option<Uuid> {
 pub const VENDOR_KEY_LIMIT: usize = 600;
 
 pub(crate) enum VendorKeyLookup {
-    Actor(Actor),
+    Actor(Box<Actor>),
     RateLimited,
     Refused,
 }
@@ -672,12 +722,12 @@ pub(crate) async fn actor_for_vendor_key(state: &AppState, token: &str) -> Vendo
             ) {
                 return VendorKeyLookup::RateLimited;
             }
-            VendorKeyLookup::Actor(Actor::vendor_key(
+            VendorKeyLookup::Actor(Box::new(Actor::vendor_key(
                 org,
                 auth.vendor_id,
                 auth.contact_id,
                 auth.key_id,
-            ))
+            )))
         }
         Ok(None) => VendorKeyLookup::Refused,
         Err(e) => {
@@ -721,6 +771,7 @@ pub fn router(state: AppState) -> Router {
             "/webhooks/airwallex/{connection}",
             post(airwallex_webhook::webhook),
         )
+        .route("/webhooks/directory", post(directory_webhook::webhook))
         .layer(axum::extract::DefaultBodyLimit::max(
             email::MAX_RAW_BYTES + 1024,
         ));
@@ -744,6 +795,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(portal::routes())
         .merge(sso_auth::routes())
+        .merge(suite_auth::routes())
         .merge(oauth::routes())
         .with_state(state);
     match web_dir {
@@ -870,7 +922,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
     if crate::vendor_key_org(&token).is_some() {
         return match crate::actor_for_vendor_key(&state, &token).await {
             crate::VendorKeyLookup::Actor(actor) => {
-                req.extensions_mut().insert(actor);
+                req.extensions_mut().insert(*actor);
                 next.run(req).await
             }
             crate::VendorKeyLookup::RateLimited => (
@@ -897,6 +949,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
                 connection_id: None,
                 scopes: None,
                 sso_connection_id: None,
+                suite_sub: None,
                 portal: None,
                 vendor_key_id: None,
                 preview_vendor: None,
@@ -992,6 +1045,7 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 connection_id: None,
                 scopes: None,
                 sso_connection_id: None,
+                suite_sub: None,
                 portal: None,
                 vendor_key_id: None,
                 preview_vendor: None,
@@ -1009,6 +1063,9 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                     let mut a = Actor::person(s.person.org_id, s.person.actor);
                     if let Some(cid) = s.sso_connection_id {
                         a = a.with_sso_connection(cid);
+                    }
+                    if let Some(sub) = s.suite_sub {
+                        a = a.with_suite_sub(sub);
                     }
                     a
                 }),

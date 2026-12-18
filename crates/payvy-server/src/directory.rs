@@ -1,0 +1,630 @@
+//! Organisation directory client trait, HTTP implementation, in-memory fake
+//! for tests, and bounded membership-check cache.
+//!
+//! The directory is the upstream source of truth for organisation membership,
+//! whether this application is enabled for an organisation, member lists, and
+//! (in a follow-up) organisation invitations and seats.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, Utc};
+use payvy_domain::directory::{
+    DirectoryError, DirectoryMember, DirectoryMembersPage, DirectoryOrganisation, DirectoryRole,
+    InviteOutcome, SeatOutcome,
+};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::oidc;
+
+/// How long a positive membership check is cached (5 minutes).
+pub const MEMBERSHIP_CACHE_TTL_SECS: i64 = 5 * 60;
+const MEMBERSHIP_CACHE_MAX_ENTRIES: usize = 4096;
+const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+pub type DirFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DirectoryError>> + Send + 'a>>;
+
+/// Generic upstream organisation directory interface.
+pub trait OrganisationDirectory: Send + Sync {
+    /// Lists every organisation a subject belongs to (with role and `app_enabled`).
+    fn list_organisations<'a>(&'a self, sub: &'a str) -> DirFuture<'a, Vec<DirectoryOrganisation>>;
+
+    /// Confirms whether `sub` is currently a member of `organisation_id`, returning
+    /// their role and whether this application is enabled for the organisation.
+    fn check_membership<'a>(
+        &'a self,
+        sub: &'a str,
+        organisation_id: Uuid,
+    ) -> DirFuture<'a, DirectoryOrganisation>;
+
+    /// Pages through the active, email-verified members of `organisation_id`.
+    fn list_members<'a>(
+        &'a self,
+        organisation_id: Uuid,
+        cursor: Option<&'a str>,
+        limit: u32,
+    ) -> DirFuture<'a, DirectoryMembersPage>;
+
+    /// Seam for directory-backed invitations: invites `email` into `organisation_id`
+    /// on behalf of `inviter_sub`.
+    fn invite_member<'a>(
+        &'a self,
+        organisation_id: Uuid,
+        inviter_sub: &'a str,
+        email: &'a str,
+        open_url: Option<&'a str>,
+    ) -> DirFuture<'a, InviteOutcome>;
+
+    /// Seam for directory-backed seats: adds a paid seat for `sub` in `organisation_id`
+    /// when the organisation's seat count does not already cover its members.
+    fn add_seat<'a>(&'a self, organisation_id: Uuid, sub: &'a str) -> DirFuture<'a, SeatOutcome>;
+}
+
+// ── HTTP implementation ─────────────────────────────────────────────────────
+
+/// HTTP implementation of [`OrganisationDirectory`].
+///
+/// Authenticates every call with HTTP Basic using the configured client ID and
+/// secret, enforces HTTPS (loopback HTTP allowed in debug builds), resolves and
+/// checks target IPs before connecting, never follows redirects, and bounds
+/// response sizes. Never logs credentials or upstream response bodies.
+#[derive(Clone)]
+pub struct HttpOrganisationDirectory {
+    base_url: String,
+    basic_auth: Arc<str>,
+}
+
+impl HttpOrganisationDirectory {
+    pub fn new(base_url: &str, client_id: &str, client_secret: &str) -> anyhow::Result<Self> {
+        let base_url = base_url.trim().trim_end_matches('/').to_owned();
+        oidc::validate_endpoint_url(&base_url, cfg!(debug_assertions))
+            .map_err(|e| anyhow::anyhow!("invalid directory URL: {e}"))?;
+        let basic = STANDARD.encode(format!("{client_id}:{client_secret}"));
+        Ok(Self {
+            base_url,
+            basic_auth: format!("Basic {basic}").into(),
+        })
+    }
+
+    async fn get_json(&self, url: &str) -> Result<(reqwest::StatusCode, Vec<u8>), DirectoryError> {
+        let (shape, addr) = oidc::resolve_checked_url(url)
+            .await
+            .map_err(|_| DirectoryError::Unavailable)?;
+        let client = oidc::pinned_client(&shape, addr).map_err(|_| DirectoryError::Unavailable)?;
+        let resp = client
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.basic_auth.as_ref())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|_| DirectoryError::Unavailable)?;
+        read_directory_response(resp).await
+    }
+
+    async fn post_json<B: serde::Serialize + ?Sized>(
+        &self,
+        url: &str,
+        body: &B,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), DirectoryError> {
+        let (shape, addr) = oidc::resolve_checked_url(url)
+            .await
+            .map_err(|_| DirectoryError::Unavailable)?;
+        let client = oidc::pinned_client(&shape, addr).map_err(|_| DirectoryError::Unavailable)?;
+        let resp = client
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, self.basic_auth.as_ref())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| DirectoryError::Unavailable)?;
+        read_directory_response(resp).await
+    }
+}
+
+async fn read_directory_response(
+    mut resp: reqwest::Response,
+) -> Result<(reqwest::StatusCode, Vec<u8>), DirectoryError> {
+    let status = resp.status();
+    if resp
+        .content_length()
+        .is_some_and(|len| len as usize > MAX_DIRECTORY_RESPONSE_BYTES)
+    {
+        return Err(DirectoryError::Unavailable);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| DirectoryError::Unavailable)?
+    {
+        if buf.len() + chunk.len() > MAX_DIRECTORY_RESPONSE_BYTES {
+            return Err(DirectoryError::Unavailable);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((status, buf))
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn map_error(status: reqwest::StatusCode, body: &[u8]) -> DirectoryError {
+    let code = serde_json::from_slice::<ErrorBody>(body)
+        .ok()
+        .and_then(|e| e.error)
+        .unwrap_or_default();
+    match status.as_u16() {
+        401 => DirectoryError::Unauthorized,
+        403 => match code.as_str() {
+            "not_a_member" => DirectoryError::NotMember,
+            "app_not_enabled" => DirectoryError::AppNotEnabled,
+            "signin_required" => DirectoryError::SignInRequired,
+            "seats_not_allowed" => DirectoryError::SeatRefused("seats_not_allowed".into()),
+            other => DirectoryError::Forbidden(if other.is_empty() {
+                "forbidden".into()
+            } else {
+                other.to_owned()
+            }),
+        },
+        404 => DirectoryError::NotFound,
+        409 => match code.as_str() {
+            "seat_limit_reached"
+            | "no_payment_method"
+            | "no_subscription"
+            | "subscription_past_due" => DirectoryError::SeatRefused(code),
+            _ => DirectoryError::Unavailable,
+        },
+        429 => DirectoryError::RateLimited,
+        _ => DirectoryError::Unavailable,
+    }
+}
+
+#[derive(Deserialize)]
+struct OrganisationsResponse {
+    #[serde(default)]
+    organisations: Vec<DirectoryOrganisation>,
+}
+
+#[derive(Deserialize)]
+struct MembersResponse {
+    organisation_id: Uuid,
+    #[serde(default)]
+    members: Vec<DirectoryMember>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+impl OrganisationDirectory for HttpOrganisationDirectory {
+    fn list_organisations<'a>(&'a self, sub: &'a str) -> DirFuture<'a, Vec<DirectoryOrganisation>> {
+        Box::pin(async move {
+            let mut url = reqwest::Url::parse(&format!("{}/api/apps/organisations", self.base_url))
+                .map_err(|_| DirectoryError::Unavailable)?;
+            url.query_pairs_mut().append_pair("sub", sub);
+            let (status, body) = self.get_json(url.as_str()).await?;
+            if !status.is_success() {
+                return Err(map_error(status, &body));
+            }
+            let parsed: OrganisationsResponse =
+                serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)?;
+            Ok(parsed.organisations)
+        })
+    }
+
+    fn check_membership<'a>(
+        &'a self,
+        sub: &'a str,
+        organisation_id: Uuid,
+    ) -> DirFuture<'a, DirectoryOrganisation> {
+        Box::pin(async move {
+            let mut url = reqwest::Url::parse(&format!("{}/api/apps/organisations", self.base_url))
+                .map_err(|_| DirectoryError::Unavailable)?;
+            url.query_pairs_mut()
+                .append_pair("sub", sub)
+                .append_pair("organisation_id", &organisation_id.to_string());
+            let (status, body) = self.get_json(url.as_str()).await?;
+            if !status.is_success() {
+                return Err(map_error(status, &body));
+            }
+            let parsed: OrganisationsResponse =
+                serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)?;
+            parsed
+                .organisations
+                .into_iter()
+                .find(|o| o.organisation_id == organisation_id)
+                .ok_or(DirectoryError::NotMember)
+        })
+    }
+
+    fn list_members<'a>(
+        &'a self,
+        organisation_id: Uuid,
+        cursor: Option<&'a str>,
+        limit: u32,
+    ) -> DirFuture<'a, DirectoryMembersPage> {
+        Box::pin(async move {
+            let mut url = reqwest::Url::parse(&format!(
+                "{}/api/apps/organisations/{organisation_id}/members",
+                self.base_url
+            ))
+            .map_err(|_| DirectoryError::Unavailable)?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("limit", &limit.clamp(1, 500).to_string());
+                if let Some(c) = cursor {
+                    q.append_pair("cursor", c);
+                }
+            }
+            let (status, body) = self.get_json(url.as_str()).await?;
+            if !status.is_success() {
+                return Err(map_error(status, &body));
+            }
+            let parsed: MembersResponse =
+                serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)?;
+            Ok(DirectoryMembersPage {
+                organisation_id: parsed.organisation_id,
+                members: parsed.members,
+                next_cursor: parsed.next_cursor,
+            })
+        })
+    }
+
+    fn invite_member<'a>(
+        &'a self,
+        organisation_id: Uuid,
+        inviter_sub: &'a str,
+        email: &'a str,
+        open_url: Option<&'a str>,
+    ) -> DirFuture<'a, InviteOutcome> {
+        Box::pin(async move {
+            let url = format!("{}/api/apps/organisation-invitations", self.base_url);
+            let payload = serde_json::json!({
+                "organisation_id": organisation_id,
+                "inviter_sub": inviter_sub,
+                "email": email,
+                "role": "member",
+                "open_url": open_url,
+            });
+            let (status, body) = self.post_json(&url, &payload).await?;
+            if !status.is_success() {
+                return Err(map_error(status, &body));
+            }
+            serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)
+        })
+    }
+
+    fn add_seat<'a>(&'a self, organisation_id: Uuid, sub: &'a str) -> DirFuture<'a, SeatOutcome> {
+        Box::pin(async move {
+            let url = format!("{}/api/apps/organisation-seats", self.base_url);
+            let payload = serde_json::json!({
+                "organisation_id": organisation_id,
+                "sub": sub,
+            });
+            let (status, body) = self.post_json(&url, &payload).await?;
+            if !status.is_success() {
+                return Err(map_error(status, &body));
+            }
+            serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)
+        })
+    }
+}
+
+// ── Membership re-check cache (5-minute TTL) ────────────────────────────────
+
+#[derive(Clone)]
+struct CachedMembership {
+    org: DirectoryOrganisation,
+    checked_at: DateTime<Utc>,
+}
+
+/// Bounded in-memory cache of positive `(payvy_org_id, sub)` directory
+/// membership checks. Entries expire after 5 minutes (evaluated against the
+/// injected clock) and are invalidated immediately on membership webhooks or
+/// revocations.
+#[derive(Clone, Default)]
+pub struct MembershipCache {
+    inner: Arc<Mutex<HashMap<(Uuid, String), CachedMembership>>>,
+}
+
+impl MembershipCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(
+        &self,
+        org_id: Uuid,
+        sub: &str,
+        now: DateTime<Utc>,
+    ) -> Option<DirectoryOrganisation> {
+        let guard = self.inner.lock().unwrap();
+        let entry = guard.get(&(org_id, sub.to_owned()))?;
+        if (now - entry.checked_at).num_seconds() < MEMBERSHIP_CACHE_TTL_SECS {
+            Some(entry.org.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn put(&self, org_id: Uuid, sub: &str, org: DirectoryOrganisation, now: DateTime<Utc>) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.len() >= MEMBERSHIP_CACHE_MAX_ENTRIES
+            && !guard.contains_key(&(org_id, sub.to_owned()))
+        {
+            guard.clear();
+        }
+        guard.insert(
+            (org_id, sub.to_owned()),
+            CachedMembership {
+                org,
+                checked_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate_person(&self, org_id: Uuid, sub: &str) {
+        self.inner.lock().unwrap().remove(&(org_id, sub.to_owned()));
+    }
+
+    pub fn invalidate_org(&self, org_id: Uuid) {
+        self.inner
+            .lock()
+            .unwrap()
+            .retain(|(oid, _), _| *oid != org_id);
+    }
+}
+
+// ── In-memory fake directory for tests ──────────────────────────────────────
+
+#[derive(Clone)]
+struct FakeOrg {
+    name: String,
+    app_enabled: bool,
+    members: Vec<DirectoryMember>,
+}
+
+#[derive(Default)]
+struct FakeDirectoryState {
+    orgs: HashMap<Uuid, FakeOrg>,
+    outage: bool,
+    page_size: Option<usize>,
+    check_calls: usize,
+    list_members_calls: usize,
+}
+
+/// In-memory fake [`OrganisationDirectory`] for unit and integration tests.
+/// Never talks to a real identity provider or directory.
+#[derive(Clone, Default)]
+pub struct FakeOrganisationDirectory {
+    state: Arc<Mutex<FakeDirectoryState>>,
+}
+
+impl FakeOrganisationDirectory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_org(&self, org_id: Uuid, name: &str, app_enabled: bool) {
+        self.state.lock().unwrap().orgs.insert(
+            org_id,
+            FakeOrg {
+                name: name.to_owned(),
+                app_enabled,
+                members: Vec::new(),
+            },
+        );
+    }
+
+    pub fn set_app_enabled(&self, org_id: Uuid, enabled: bool) {
+        if let Some(o) = self.state.lock().unwrap().orgs.get_mut(&org_id) {
+            o.app_enabled = enabled;
+        }
+    }
+
+    pub fn add_member(
+        &self,
+        org_id: Uuid,
+        sub: &str,
+        name: &str,
+        email: &str,
+        role: DirectoryRole,
+        joined_at: DateTime<Utc>,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        let org = guard
+            .orgs
+            .get_mut(&org_id)
+            .expect("add_org before add_member");
+        org.members.retain(|m| m.sub != sub);
+        org.members.push(DirectoryMember {
+            sub: sub.to_owned(),
+            name: name.to_owned(),
+            email: email.trim().to_ascii_lowercase(),
+            role,
+            joined_at,
+        });
+    }
+
+    pub fn remove_member(&self, org_id: Uuid, sub: &str) {
+        if let Some(o) = self.state.lock().unwrap().orgs.get_mut(&org_id) {
+            o.members.retain(|m| m.sub != sub);
+        }
+    }
+
+    pub fn set_outage(&self, outage: bool) {
+        self.state.lock().unwrap().outage = outage;
+    }
+
+    pub fn set_page_size(&self, size: Option<usize>) {
+        self.state.lock().unwrap().page_size = size;
+    }
+
+    pub fn check_calls(&self) -> usize {
+        self.state.lock().unwrap().check_calls
+    }
+
+    pub fn list_members_calls(&self) -> usize {
+        self.state.lock().unwrap().list_members_calls
+    }
+}
+
+impl OrganisationDirectory for FakeOrganisationDirectory {
+    fn list_organisations<'a>(&'a self, sub: &'a str) -> DirFuture<'a, Vec<DirectoryOrganisation>> {
+        let state = self.state.clone();
+        let sub = sub.to_owned();
+        Box::pin(async move {
+            let guard = state.lock().unwrap();
+            if guard.outage {
+                return Err(DirectoryError::Unavailable);
+            }
+            let mut out = Vec::new();
+            for (&org_id, org) in &guard.orgs {
+                if let Some(m) = org.members.iter().find(|m| m.sub == sub) {
+                    out.push(DirectoryOrganisation {
+                        organisation_id: org_id,
+                        name: org.name.clone(),
+                        role: m.role,
+                        app_enabled: org.app_enabled,
+                    });
+                }
+            }
+            out.sort_by_key(|a| a.name.to_lowercase());
+            Ok(out)
+        })
+    }
+
+    fn check_membership<'a>(
+        &'a self,
+        sub: &'a str,
+        organisation_id: Uuid,
+    ) -> DirFuture<'a, DirectoryOrganisation> {
+        let state = self.state.clone();
+        let sub = sub.to_owned();
+        Box::pin(async move {
+            let mut guard = state.lock().unwrap();
+            guard.check_calls += 1;
+            if guard.outage {
+                return Err(DirectoryError::Unavailable);
+            }
+            let Some(org) = guard.orgs.get(&organisation_id) else {
+                return Err(DirectoryError::NotMember);
+            };
+            let Some(m) = org.members.iter().find(|m| m.sub == sub) else {
+                return Err(DirectoryError::NotMember);
+            };
+            Ok(DirectoryOrganisation {
+                organisation_id,
+                name: org.name.clone(),
+                role: m.role,
+                app_enabled: org.app_enabled,
+            })
+        })
+    }
+
+    fn list_members<'a>(
+        &'a self,
+        organisation_id: Uuid,
+        cursor: Option<&'a str>,
+        limit: u32,
+    ) -> DirFuture<'a, DirectoryMembersPage> {
+        let state = self.state.clone();
+        let cursor = cursor.map(str::to_owned);
+        Box::pin(async move {
+            let mut guard = state.lock().unwrap();
+            guard.list_members_calls += 1;
+            if guard.outage {
+                return Err(DirectoryError::Unavailable);
+            }
+            let Some(org) = guard.orgs.get(&organisation_id) else {
+                return Err(DirectoryError::NotFound);
+            };
+            if !org.app_enabled {
+                return Err(DirectoryError::AppNotEnabled);
+            }
+            let start = cursor
+                .as_deref()
+                .and_then(|c| c.parse::<usize>().ok())
+                .unwrap_or(0);
+            let page_cap = guard
+                .page_size
+                .unwrap_or(limit as usize)
+                .min(limit.max(1) as usize);
+            let total = org.members.len();
+            let end = (start + page_cap).min(total);
+            let members = if start < total {
+                org.members[start..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            let next_cursor = (end < total).then(|| end.to_string());
+            Ok(DirectoryMembersPage {
+                organisation_id,
+                members,
+                next_cursor,
+            })
+        })
+    }
+
+    fn invite_member<'a>(
+        &'a self,
+        organisation_id: Uuid,
+        _inviter_sub: &'a str,
+        email: &'a str,
+        _open_url: Option<&'a str>,
+    ) -> DirFuture<'a, InviteOutcome> {
+        let state = self.state.clone();
+        let email = email.trim().to_ascii_lowercase();
+        Box::pin(async move {
+            let guard = state.lock().unwrap();
+            if guard.outage {
+                return Err(DirectoryError::Unavailable);
+            }
+            let Some(org) = guard.orgs.get(&organisation_id) else {
+                return Err(DirectoryError::NotFound);
+            };
+            if !org.app_enabled {
+                return Err(DirectoryError::AppNotEnabled);
+            }
+            if let Some(m) = org.members.iter().find(|m| m.email == email) {
+                return Ok(InviteOutcome::AlreadyMember { sub: m.sub.clone() });
+            }
+            Ok(InviteOutcome::Invited {
+                invitation_id: Uuid::new_v4(),
+                expires_at: Utc::now() + chrono::Duration::days(7),
+                email_sent: true,
+            })
+        })
+    }
+
+    fn add_seat<'a>(&'a self, organisation_id: Uuid, sub: &'a str) -> DirFuture<'a, SeatOutcome> {
+        let state = self.state.clone();
+        let sub = sub.to_owned();
+        Box::pin(async move {
+            let guard = state.lock().unwrap();
+            if guard.outage {
+                return Err(DirectoryError::Unavailable);
+            }
+            let Some(org) = guard.orgs.get(&organisation_id) else {
+                return Err(DirectoryError::NotMember);
+            };
+            if !org.members.iter().any(|m| m.sub == sub) {
+                return Err(DirectoryError::NotMember);
+            }
+            let used = org.members.len() as i64;
+            Ok(SeatOutcome {
+                added: true,
+                seat_count: used,
+                seats_used: used,
+                max_seats: None,
+            })
+        })
+    }
+}

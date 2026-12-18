@@ -210,6 +210,109 @@ pub struct Remove {
     actor: String,
 }
 
+/// Single shared removal path used by `person.remove` and by organisation
+/// directory revocations (membership webhook, sign-in membership re-check,
+/// and hourly reconciliation).
+///
+/// Marks the person removed, deletes their roles, revokes their person API
+/// keys, ends their sessions (and logout routing entries), revokes any OAuth
+/// agent connections they approved, and appends `connection.revoked` +
+/// `person.removed` events — all inside the caller's single transaction.
+pub(crate) async fn revoke_person_access(
+    tx: &mut store::Tx,
+    org_id: uuid::Uuid,
+    actor: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    removed_by: &str,
+    reason: Option<&str>,
+) -> anyhow::Result<Option<(uuid::Uuid, Vec<String>)>> {
+    let Some(id) = store::remove_person(tx, org_id, actor, now, removed_by).await? else {
+        return Ok(None);
+    };
+    let conn_by = match reason {
+        Some(r) => format!("system:{r}"),
+        None => "system:approver_removed".to_owned(),
+    };
+    let conn_reason = reason.unwrap_or("approver_removed");
+    let revoked_conns =
+        store::revoke_connections_approved_by(tx, org_id, actor, &conn_by, now).await?;
+    let mut emitted = Vec::with_capacity(revoked_conns.len() + 1);
+    for conn_id in revoked_conns {
+        store::append_event(
+            tx,
+            org_id,
+            "connection.revoked",
+            Some(conn_id),
+            removed_by,
+            &json!({ "connection_id": conn_id, "reason": conn_reason, "approver": actor }),
+            now,
+        )
+        .await?;
+        emitted.push("connection.revoked".to_owned());
+    }
+    let payload = match reason {
+        Some(r) => json!({ "actor": actor, "reason": r }),
+        None => json!({ "actor": actor }),
+    };
+    store::append_event(
+        tx,
+        org_id,
+        "person.removed",
+        Some(id),
+        removed_by,
+        &payload,
+        now,
+    )
+    .await?;
+    emitted.push("person.removed".to_owned());
+    Ok(Some((id, emitted)))
+}
+
+/// Revokes sessions, person API keys, and approved OAuth agent connections for
+/// every active person in a linked company (used when the directory disables
+/// this application for the organisation). Preserves `people` and `actor_roles`
+/// so re-enabling the app does not lose company role configuration.
+pub(crate) async fn revoke_company_access(
+    tx: &mut store::Tx,
+    org_id: uuid::Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+    by: &str,
+    reason: &str,
+) -> anyhow::Result<usize> {
+    let people = store::people(tx, org_id).await?;
+    let mut revoked_people = 0usize;
+    let conn_by = format!("system:{reason}");
+    for p in &people {
+        store::revoke_person_credentials(tx, org_id, p.id, &p.actor, now).await?;
+        let revoked_conns =
+            store::revoke_connections_approved_by(tx, org_id, &p.actor, &conn_by, now).await?;
+        for conn_id in revoked_conns {
+            store::append_event(
+                tx,
+                org_id,
+                "connection.revoked",
+                Some(conn_id),
+                by,
+                &json!({ "connection_id": conn_id, "reason": reason, "approver": p.actor }),
+                now,
+            )
+            .await?;
+        }
+        revoked_people += 1;
+    }
+    store::append_event(
+        tx,
+        org_id,
+        "company.suite_app_disabled",
+        Some(org_id),
+        by,
+        &json!({ "reason": reason, "affected_people": revoked_people }),
+        now,
+    )
+    .await?;
+    Ok(revoked_people)
+}
+
 pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandError> {
     let actor = input.actor.trim().to_lowercase();
     let people = store::lock_people(&mut cx.tx, cx.org).await?;
@@ -228,27 +331,11 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
     }
     protect_last_admin(cx, &actor).await?;
     approver_strand_refusal(cx, &actor).await?;
-    let id = store::remove_person(&mut cx.tx, cx.org, &actor, cx.now, &cx.actor.name)
-        .await?
-        .ok_or(CommandError::NotFound("person"))?;
-    let revoked_conns = store::revoke_connections_approved_by(
-        &mut cx.tx,
-        cx.org,
-        &actor,
-        "system:approver_removed",
-        cx.now,
-    )
-    .await?;
-    for conn_id in revoked_conns {
-        cx.emit(
-            "connection.revoked",
-            conn_id,
-            json!({ "connection_id": conn_id, "reason": "approver_removed", "approver": actor }),
-        )
-        .await?;
-    }
-    cx.emit("person.removed", id, json!({ "actor": actor }))
-        .await?;
+    let (_, emitted) =
+        revoke_person_access(&mut cx.tx, cx.org, &actor, cx.now, &cx.actor.name, None)
+            .await?
+            .ok_or(CommandError::NotFound("person"))?;
+    cx.events.extend(emitted);
     Ok(
         json!({ "removed": actor, "note": "signed out everywhere; their past actions stay on the record" }),
     )

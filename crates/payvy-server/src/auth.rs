@@ -279,15 +279,19 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
     } else {
         None
     };
+    let suite_link = payvy_store::suite::get_link(&mut tx).await?;
     let own_reader_key = payvy_store::reader_key(&mut tx, actor.org_id)
         .await?
         .is_some();
     tx.rollback().await?;
     // The other companies this address can switch to. An SSO session vouches
-    // only for its own company and cannot switch; companies requiring SSO
-    // cannot be switched into from a link session.
+    // only for its own company and cannot switch; a suite session switches
+    // between linked companies the person belongs to; a link session switches
+    // only between companies allowing emailed links.
     let companies = if s.auth_method == "sso" {
         Vec::new()
+    } else if s.auth_method == "suite" {
+        crate::suite_auth::companies_for_suite_session(state, s).await?
     } else {
         state
             .store
@@ -301,6 +305,11 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
     }
     // Whether Settings > Billing can work here (hosted, with the settings).
     plan["billing"] = json!(state.hosted && state.billing.is_some());
+    let suite_info = json!({
+        "configured": state.suite.is_some(),
+        "linked": suite_link.is_some(),
+        "enforced": suite_link.as_ref().is_some_and(|l| l.enforced()),
+    });
     Ok(json!({
         "roles": roles, "commands": commands,
         "person": { "actor": s.person.actor, "name": s.person.name, "email": s.person.email },
@@ -311,6 +320,7 @@ async fn me(state: &AppState, s: &SignedIn) -> anyhow::Result<Value> {
             "auth_method": s.auth_method,
             "sso_connection_id": s.sso_connection_id,
         },
+        "suite": suite_info,
         "features": { "purchase_orders": purchase_orders },
         "plan": plan,
         "office_converter_available": state.office_converter.is_some(),
@@ -324,7 +334,33 @@ async fn signed_in_response(
     session: &str,
     signed_in: &SignedIn,
 ) -> Response {
-    let max_age = Duration::days(SESSION_DAYS).num_seconds();
+    signed_in_response_with_max_age(
+        state,
+        auth,
+        session,
+        signed_in,
+        Duration::days(SESSION_DAYS).num_seconds(),
+    )
+    .await
+}
+
+pub(crate) async fn suite_signed_in_response(
+    state: &AppState,
+    auth: &Auth,
+    session: &str,
+    signed_in: &SignedIn,
+    max_age_secs: i64,
+) -> Response {
+    signed_in_response_with_max_age(state, auth, session, signed_in, max_age_secs).await
+}
+
+async fn signed_in_response_with_max_age(
+    state: &AppState,
+    auth: &Auth,
+    session: &str,
+    signed_in: &SignedIn,
+    max_age: i64,
+) -> Response {
     let cookie = format!(
         "{COOKIE}={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
         if auth.secure() { "; Secure" } else { "" }
@@ -444,6 +480,7 @@ async fn choose(State(state): State<AppState>, Json(body): Json<ChooseRequest>) 
         ),
         Ok(Err(NotSignedIn::NotMember)) => not_member(),
         Ok(Err(NotSignedIn::SsoRequired)) => sso_required(),
+        Ok(Err(NotSignedIn::SuiteRequired)) => suite_required(),
         Ok(Err(NotSignedIn::SsoSession)) => sso_session(),
         Err(e) => internal(e),
     }
@@ -462,6 +499,14 @@ fn sso_required() -> Response {
         StatusCode::FORBIDDEN,
         "sso_required",
         "That company requires single sign-on. Sign in through your company's provider.",
+    )
+}
+
+fn suite_required() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "suite_required",
+        "That company uses shared sign-in. Sign in through your shared account.",
     )
 }
 
@@ -504,10 +549,49 @@ async fn switch(
         Ok(t) => t,
         Err(e) => return internal(e),
     };
+    let current_hash = hash_key(&current);
+    // If the active session came from shared sign-in, switch via the directory
+    // and per-company subject binding rules.
+    if let Ok(Some(cur_signed)) = state.store.session(&current_hash, now).await
+        && cur_signed.auth_method == "suite"
+    {
+        return match crate::suite_auth::switch_suite_company(
+            &state,
+            &current_hash,
+            &cur_signed,
+            body.org_id,
+            &session,
+        )
+        .await
+        {
+            Ok(Ok(s)) => {
+                suite_signed_in_response(
+                    &state,
+                    &auth,
+                    &session,
+                    &s,
+                    crate::suite_auth::SUITE_SESSION_HOURS * 3600,
+                )
+                .await
+            }
+            Ok(Err("app_not_enabled")) => error(
+                StatusCode::FORBIDDEN,
+                "app_not_enabled",
+                "Payvy isn't switched on for that organisation.",
+            ),
+            Ok(Err("directory_unavailable")) => error(
+                StatusCode::BAD_GATEWAY,
+                "directory_unavailable",
+                "Could not verify organisation membership. Try again shortly.",
+            ),
+            Ok(Err(_)) => not_member(),
+            Err(e) => internal(e),
+        };
+    }
     match state
         .store
         .switch_company(
-            &hash_key(&current),
+            &current_hash,
             body.org_id,
             &hash_key(&session),
             now,
@@ -521,6 +605,7 @@ async fn switch(
         }
         Ok(Err(NotSignedIn::NotMember)) => not_member(),
         Ok(Err(NotSignedIn::SsoRequired)) => sso_required(),
+        Ok(Err(NotSignedIn::SuiteRequired)) => suite_required(),
         Ok(Err(NotSignedIn::SsoSession)) => sso_session(),
         Err(e) => internal(e),
     }
@@ -561,18 +646,40 @@ async fn current(State(state): State<AppState>, headers: HeaderMap) -> Response 
 }
 
 async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(token) = session_cookie(&headers)
-        && let Err(e) = state
-            .store
-            .end_session(&hash_key(&token), (state.clock)())
-            .await
+    let now = (state.clock)();
+    let mut was_suite = false;
+    if let Some(token) = session_cookie(&headers) {
+        let token_hash = hash_key(&token);
+        if let Ok(Some(s)) = state.store.session(&token_hash, now).await
+            && (s.auth_method == "suite" || s.suite_sub.is_some())
+        {
+            was_suite = true;
+        }
+        if let Err(e) = state.store.end_session(&token_hash, now).await {
+            return internal(e);
+        }
+    }
+    let clear_cookie =
+        HeaderValue::from_static("payvy_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    if was_suite
+        && let (Some(suite), Some(auth_cfg)) = (state.suite.as_deref(), state.auth.as_deref())
     {
-        return internal(e);
+        let end_session_endpoint = crate::oidc::fetch_discovery(&suite.issuer)
+            .await
+            .ok()
+            .and_then(|d| d.end_session_endpoint);
+        let sign_out_url =
+            suite.upstream_signout_url(&auth_cfg.public_url, end_session_endpoint.as_deref());
+        let mut res = (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "sign_out_url": sign_out_url })),
+        )
+            .into_response();
+        res.headers_mut().insert(header::SET_COOKIE, clear_cookie);
+        return res;
     }
     let mut res = StatusCode::NO_CONTENT.into_response();
-    res.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("payvy_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
-    );
+    res.headers_mut().insert(header::SET_COOKIE, clear_cookie);
     res
 }

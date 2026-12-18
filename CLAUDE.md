@@ -37,6 +37,28 @@ Conventions follow Visirent (`~/Code/visirent`).
   tables (`sso_org_routes`, `sso_domain_routes`, `sso_attempt_routes`) hold only opaque lookup keys
   to `org_id`. Hosted `sso` entitlement gates `sso.configure`/`sso.activate`, and a lapse
   automatically clears `required` without blocking sign-in or `sso.disable`. See `docs/sso.md`.
+- **Shared OIDC sign-in and an organisation directory stay generic in core and opt-in by env**
+  (`payvy_domain::directory`, `directory.rs`, `suite_auth.rs`, `directory_webhook.rs`,
+  `directory_worker.rs`, `commands/suite.rs`, migration 0097). Configured only when
+  `PAYVY_SUITE_ISSUER`, `PAYVY_SUITE_CLIENT_ID`, and `PAYVY_SUITE_CLIENT_SECRET` (plus optional
+  `PAYVY_DIRECTORY_URL` and `PAYVY_MEMBERSHIP_WEBHOOK_SECRET`) are set; unset leaves self-hosted
+  behaviour unchanged. Uses its own callback (`/auth/suite/callback`), state, and OIDC Back-Channel
+  Logout 1.0 (`/auth/suite/backchannel-logout`, `jti` replay cache, narrow pre-auth
+  `suite_session_routes` of opaque hashes ending sessions only across every company), signs out
+  upstream, strictly requires `email_verified === true`, and shows a plain page with no session
+  when the app isn't enabled. Never creates people on sign-in into a company; roles stay in Payvy.
+  Linking (`suite.create_company` makes the organisation owner first Admin; `suite.link` requires an
+  existing Payvy Admin who owns the organisation, grants no role, refuses while per-company SSO is
+  on, and stops emailed links for that company) is person-only Confirmed with events. Per-company
+  subject bindings (`suite_subjects`, forced RLS) bind by verified email only on an exact single
+  match and refuse a changed `sub` until `suite.reset_person`. Leaving ends sessions, person API
+  keys, and approved MCP agent connections in one transaction via the single shared removal path
+  (`commands::people::revoke_person_access`) from the signed membership webhook (`POST /webhooks/directory`,
+  HMAC-SHA256 over `"<timestamp>.<body>"`, 5-minute tolerance, constant-time compare, deduped in
+  `directory_webhook_events`, unknown org refused identically), the ~5-minute cached sign-in
+  membership re-check, and the hourly reconciliation worker (a directory outage removes no one).
+  Break-glass recovery is operator `suite.disable` / `payvy suite disable --org <uuid> --reason …`;
+  switching back is confirmed Admin `suite.enable`. See `docs/shared-sign-in.md`.
 - **Confirmed tier** (release, mark paid, void): preview → single-use token bound to the input →
   commit. A preview runs the real command and rolls back.
 - **A supporting document sits beside a bill, never inside what was approved.** Attach and detach

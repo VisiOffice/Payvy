@@ -60,7 +60,7 @@ mod notifications;
 mod org;
 mod payee_invites;
 mod payments;
-mod people;
+pub(crate) mod people;
 mod portal_commands;
 mod portal_preview;
 pub use portal_preview::{PREVIEW_HEADER, preview_actor};
@@ -77,6 +77,7 @@ mod request_notifications;
 mod requests;
 mod rules;
 mod sso;
+mod suite;
 mod usage;
 mod vendor_api_keys;
 mod vendor_contacts;
@@ -133,6 +134,9 @@ pub enum CommandError {
     /// The hosted management app refused or didn't answer (`billing.*`).
     #[error("{0}")]
     Billing(String),
+    /// The organisation directory refused or didn't answer (`suite.*`).
+    #[error("{0}")]
+    Directory(String),
     /// A ledger refusal with the stable code a person acts on. The link row
     /// is kept: `run` commits this error instead of rolling it back.
     #[error("{detail}")]
@@ -158,6 +162,7 @@ impl CommandError {
             CommandError::RateLimited(_) => "rate_limited",
             CommandError::Bank(_) => "bank_error",
             CommandError::Billing(_) => "billing_error",
+            CommandError::Directory(_) => "directory_error",
             CommandError::Ledger { code, .. } => code,
             CommandError::Internal(_) => "internal",
         }
@@ -182,7 +187,9 @@ impl CommandError {
             | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
             CommandError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
             CommandError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-            CommandError::Bank(_) | CommandError::Billing(_) => StatusCode::BAD_GATEWAY,
+            CommandError::Bank(_) | CommandError::Billing(_) | CommandError::Directory(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             CommandError::Ledger { code, .. } => match *code {
                 "conflict" => StatusCode::CONFLICT,
                 "needs_auth" | "concurrency" | "timeout" => StatusCode::SERVICE_UNAVAILABLE,
@@ -351,6 +358,10 @@ pub async fn run(
         scanner: state.scanner.as_deref(),
         office_converter: state.office_converter.as_deref(),
         confirm: &state.confirm,
+        app_state: state,
+        suite: state.suite.as_deref(),
+        directory: state.directory.as_deref(),
+        membership_cache: &state.membership_cache,
     };
     // Serialize credit balance decisions and release before locking bill rows.
     if matches!(
@@ -860,6 +871,11 @@ where
         "sso.reset_person" => Box::pin(sso::reset_person(cx, parse(input)?)),
         "sso.disable" => Box::pin(sso::disable(cx, parse(input)?)),
         "sso.history" => Box::pin(sso::history(cx, parse(input)?)),
+        "suite.get" => Box::pin(suite::get(cx, parse(input)?)),
+        "suite.link" => Box::pin(suite::link(cx, parse(input)?)),
+        "suite.create_company" => Box::pin(suite::create_company(cx, parse(input)?)),
+        "suite.enable" => Box::pin(suite::enable(cx, parse(input)?)),
+        "suite.reset_person" => Box::pin(suite::reset_person(cx, parse(input)?)),
         "custom_field.list" => Box::pin(custom_fields::list(cx, parse(input)?)),
         "custom_field.define" => Box::pin(custom_fields::define(cx, parse(input)?)),
         "custom_field.update" => Box::pin(custom_fields::update(cx, parse(input)?)),
@@ -920,6 +936,14 @@ pub(crate) struct Cx<'a> {
     pub office_converter: Option<&'a dyn crate::convert::OfficeConverter>,
     /// Signs the ticket `vendor.portal_preview` hands out.
     confirm: &'a crate::confirm::Confirmer,
+    /// Full server state for cross-org provisioning (`suite.create_company`).
+    app_state: &'a AppState,
+    /// Shared OIDC sign-in configuration (None when unset).
+    suite: Option<&'a crate::suite_auth::SuiteConfig>,
+    /// Upstream organisation directory client (None when unset).
+    directory: Option<&'a dyn crate::directory::OrganisationDirectory>,
+    /// Shared 5-minute directory membership check cache.
+    membership_cache: &'a crate::directory::MembershipCache,
 }
 
 impl<'a> Cx<'a> {

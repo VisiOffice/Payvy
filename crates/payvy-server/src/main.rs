@@ -90,6 +90,8 @@ enum Command {
         outbound_ip: Option<String>,
         #[command(flatten)]
         web: WebArgs,
+        #[command(flatten)]
+        suite: SuiteArgs,
     },
     /// Score the configured extraction model against sample documents with
     /// known answers, e.g. fixtures/invoices. Sends each one to the model.
@@ -130,6 +132,14 @@ enum Command {
         org: uuid::Uuid,
         #[command(subcommand)]
         command: SsoCommand,
+    },
+    /// Break-glass shared sign-in recovery for linked companies.
+    Suite {
+        /// Organization UUID.
+        #[arg(long, global = true, default_value_t = payvy_store::DEFAULT_ORG)]
+        org: uuid::Uuid,
+        #[command(subcommand)]
+        command: SuiteCommand,
     },
 }
 
@@ -328,6 +338,39 @@ impl WebArgs {
     }
 }
 
+/// Server-wide shared OIDC sign-in and organisation directory. Leave all
+/// unset for self-hosted behaviour (emailed links and per-company SSO).
+#[derive(clap::Args)]
+struct SuiteArgs {
+    /// HTTPS issuer URL of the shared OpenID Connect provider.
+    #[arg(long, env = "PAYVY_SUITE_ISSUER")]
+    suite_issuer: Option<String>,
+    /// OIDC client ID registered at the shared provider.
+    #[arg(long, env = "PAYVY_SUITE_CLIENT_ID")]
+    suite_client_id: Option<String>,
+    /// OIDC client secret registered at the shared provider (never logged).
+    #[arg(long, env = "PAYVY_SUITE_CLIENT_SECRET", hide_env_values = true)]
+    suite_client_secret: Option<String>,
+    /// Base URL of the upstream organisation directory API (defaults to
+    /// PAYVY_SUITE_ISSUER when shared sign-in is configured).
+    #[arg(long, env = "PAYVY_DIRECTORY_URL")]
+    directory_url: Option<String>,
+    /// Shared HMAC-SHA256 secret verifying signed directory membership webhooks
+    /// at `/webhooks/directory` (never logged).
+    #[arg(long, env = "PAYVY_MEMBERSHIP_WEBHOOK_SECRET", hide_env_values = true)]
+    membership_webhook_secret: Option<String>,
+    /// Optional ID token claim listing enabled app keys (defaults to `apps`).
+    #[arg(long, env = "PAYVY_SUITE_APPS_CLAIM")]
+    suite_apps_claim: Option<String>,
+    /// Optional application key checked in the enabled-apps claim (defaults to `payvy`).
+    #[arg(long, env = "PAYVY_SUITE_APP_KEY")]
+    suite_app_key: Option<String>,
+    /// Optional header prefix for membership webhook timestamp/signature headers
+    /// (defaults to `X-Webhook`).
+    #[arg(long, env = "PAYVY_MEMBERSHIP_WEBHOOK_HEADER_PREFIX")]
+    membership_webhook_header_prefix: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum OrgCommand {
     /// Create a company, its first Admin person, and built-in defaults in one transaction.
@@ -419,6 +462,17 @@ enum SsoCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum SuiteCommand {
+    /// Temporarily disable shared sign-in enforcement for a linked company so
+    /// an Admin can sign back in with an emailed link (break-glass).
+    Disable {
+        /// Optional reason recorded in the audit event.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Kind {
     Person,
@@ -470,6 +524,7 @@ async fn main() -> anyhow::Result<()> {
             ref webhook_url,
             ref outbound_ip,
             ref web,
+            ref suite,
         } => {
             let api_key = api_key.clone();
             anyhow::ensure!(
@@ -723,10 +778,67 @@ async fn main() -> anyhow::Result<()> {
                     tracing::warn!("PAYVY_PUBLIC_URL not set; nobody can sign in to the web app")
                 }
             }
+            let mut suite_enabled = false;
+            match (
+                &suite.suite_issuer,
+                &suite.suite_client_id,
+                &suite.suite_client_secret,
+            ) {
+                (Some(issuer), Some(client_id), Some(client_secret)) => {
+                    anyhow::ensure!(
+                        web.public_url.is_some(),
+                        "shared sign-in (PAYVY_SUITE_ISSUER) requires PAYVY_PUBLIC_URL"
+                    );
+                    let suite_cfg = payvy_server::suite_auth::SuiteConfig::new(
+                        issuer,
+                        client_id,
+                        client_secret,
+                        suite.suite_apps_claim.as_deref(),
+                        suite.suite_app_key.as_deref(),
+                    )?;
+                    let dir_url = suite.directory_url.as_deref().unwrap_or(&suite_cfg.issuer);
+                    let directory = payvy_server::directory::HttpOrganisationDirectory::new(
+                        dir_url,
+                        &suite_cfg.client_id,
+                        client_secret,
+                    )?;
+                    tracing::info!(issuer = %suite_cfg.issuer, directory = %dir_url, "shared OIDC sign-in and organisation directory enabled");
+                    state = state
+                        .with_suite(suite_cfg)
+                        .with_directory(std::sync::Arc::new(directory));
+                    suite_enabled = true;
+                }
+                (None, None, None) => {
+                    anyhow::ensure!(
+                        suite.directory_url.is_none(),
+                        "PAYVY_DIRECTORY_URL requires PAYVY_SUITE_ISSUER, PAYVY_SUITE_CLIENT_ID and PAYVY_SUITE_CLIENT_SECRET"
+                    );
+                }
+                _ => {
+                    anyhow::bail!(
+                        "set PAYVY_SUITE_ISSUER, PAYVY_SUITE_CLIENT_ID and PAYVY_SUITE_CLIENT_SECRET together, or none"
+                    );
+                }
+            }
+            if let Some(secret) = &suite.membership_webhook_secret {
+                anyhow::ensure!(
+                    suite_enabled,
+                    "PAYVY_MEMBERSHIP_WEBHOOK_SECRET requires shared sign-in (PAYVY_SUITE_ISSUER)"
+                );
+                let wh = payvy_server::directory_webhook::MembershipWebhookConfig::new(
+                    secret,
+                    suite.membership_webhook_header_prefix.as_deref(),
+                )?;
+                state = state.with_membership_webhook(wh);
+                tracing::info!("directory membership webhook enabled at /webhooks/directory");
+            }
             // Queued ledger posts drain whether or not anyone can sign
             // in; without this they would pile up silently.
             tokio::spawn(payvy_server::ledger_worker::run(state.clone()));
             tokio::spawn(payvy_server::ledger_oauth_worker::run(state.clone()));
+            if suite_enabled {
+                tokio::spawn(payvy_server::directory_worker::run(state.clone()));
+            }
             if reading && state.storage.is_some() {
                 if extract_auto {
                     tokio::spawn(payvy_server::extract_worker::run(state.clone()));
@@ -900,6 +1012,24 @@ async fn main() -> anyhow::Result<()> {
             let out = payvy_server::operator::run(
                 &state,
                 "sso.disable",
+                serde_json::json!({ "org_id": org, "reason": reason }),
+                payvy_server::commands::Mode::Commit {
+                    confirm_token: None,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out["result"])?);
+        }
+        Command::Suite {
+            org,
+            command: SuiteCommand::Disable { reason },
+        } => {
+            let store = payvy_store::Store::connect(&database_url()?).await?;
+            let (unused, _) = payvy_server::new_api_key()?;
+            let state = payvy_server::AppState::new(store, &unused);
+            let out = payvy_server::operator::run(
+                &state,
+                "suite.disable",
                 serde_json::json!({ "org_id": org, "reason": reason }),
                 payvy_server::commands::Mode::Commit {
                     confirm_token: None,
