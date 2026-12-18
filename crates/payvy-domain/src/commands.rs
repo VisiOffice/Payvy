@@ -2210,11 +2210,59 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ledger.disconnect",
-        summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs while keeping audit history and prior links intact.",
+        summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs and revokes OAuth credentials best-effort while keeping audit history and prior links intact.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Admin,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+    },
+    CommandSpec {
+        name: "ledger.authorize",
+        summary: "Begin OAuth 2.0 authorization for an accounting ledger (QuickBooks Online or Xero). Person-only Admin; returns a consent URL while keeping any active connection untouched. Authorization expires after ten minutes.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["provider"],"properties":{"provider":{"type":"string","enum":["qbo","xero","netsuite"]}}}"#,
+    },
+    CommandSpec {
+        name: "ledger.complete_authorization",
+        summary: "Complete a ledger OAuth 2.0 callback for the same person and company. Consumes the single-use state before exchanging the code, seals credentials, and discovers accessible companies or tenants without activating a connection.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["provider","state","code"],"properties":{"provider":{"type":"string","enum":["qbo","xero","netsuite"]},"state":{"type":"string"},"code":{"type":"string"},"realm_id":{"type":["string","null"]}}}"#,
+    },
+    CommandSpec {
+        name: "ledger.authorization",
+        summary: "Inspect a staged ledger OAuth authorization: provider, environment, discovered companies or tenants, and any current connection that would be replaced or rotated. Never returns tokens.",
+        tier: RiskTier::Read,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["authorization_id"],"properties":{"authorization_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "ledger.activate",
+        summary: "Activate a staged ledger OAuth authorization for a chosen company or tenant (person only, confirmed). Requires explicit replacing_connection_id (null if none). Re-authorizing the same provider and entity rotates credentials in place so links stand and paused jobs resume.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["authorization_id","entity_id","replacing_connection_id"],"properties":{"authorization_id":{"type":"string","format":"uuid"},"entity_id":{"type":"string"},"post_when":{"type":"string","enum":["approval","payment"]},"replacing_connection_id":{"type":["string","null"],"format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "ledger.maintain",
+        summary: "Check an active OAuth ledger connection and renew expiring credentials atomically under a per-connection advisory lock. Used by the background checker; cannot authorize, activate, or change books.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["connection_id"],"properties":{"connection_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "ledger.renew",
+        summary: "Manually check and renew an active OAuth ledger connection (person-only Admin). Respects provider rate-limit cooldowns.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["connection_id"],"properties":{"connection_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
         name: "ledger.configure",
@@ -2836,6 +2884,7 @@ mod tests {
                 matches!(
                     c.name,
                     "bank.authorization"
+                        | "ledger.authorization"
                         | "webhook.list"
                         | "webhook.deliveries"
                         | "sso.get"

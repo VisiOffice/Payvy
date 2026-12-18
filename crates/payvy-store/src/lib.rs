@@ -14,6 +14,7 @@ pub use ledger::*;
 pub mod credits;
 pub mod custom_fields;
 mod disputes;
+pub mod ledger_oauth;
 pub mod payables;
 pub use disputes::*;
 pub mod nacha;

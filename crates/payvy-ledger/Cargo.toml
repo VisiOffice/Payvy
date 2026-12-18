@@ -9,6 +9,7 @@ publish.workspace = true
 # approved the bill and, when it pays, already sent the money through the
 # customer's own bank. A ledger never holds or moves that money.
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 hex.workspace = true

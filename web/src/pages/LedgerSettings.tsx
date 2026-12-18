@@ -18,6 +18,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Page } from '../Page';
+import { LedgerOAuthPanel, type OAuthProviderOption } from './LedgerOAuthPanel';
 import { preview, run } from '../api/client';
 import type { CommandName } from '../api/commands.gen';
 
@@ -50,8 +51,20 @@ interface AvailableProvider {
   capabilities: LedgerCapabilities;
 }
 
+interface LedgerHealth {
+  status: 'connected' | 'retrying' | 'paused' | 'needs_auth';
+  reason?: string | null;
+  access_expired: boolean;
+  access_expires_at?: string | null;
+  refresh_expires_at?: string | null;
+  last_checked_at?: string | null;
+  next_check_at?: string | null;
+  failures: number;
+}
+
 interface LedgerSettings {
   connected: boolean;
+  connection_id?: string;
   provider?: string;
   capabilities?: LedgerCapabilities | null;
   available_providers?: AvailableProvider[];
@@ -64,6 +77,7 @@ interface LedgerSettings {
   defaults?: Record<string, unknown>;
   bank_account_map?: Record<string, string>;
   status?: string;
+  health?: LedgerHealth | null;
   catalog_synced_at?: string | null;
   accounts?: Account[];
 }
@@ -147,6 +161,33 @@ export function LedgerSettings() {
     } finally { setBusy(false); }
   }
 
+  async function reconnectOAuth() {
+    if (!data?.provider) return;
+    setBusy(true);
+    try {
+      const r = await run<{ authorize_url: string }>('ledger.authorize', {
+        provider: data.provider as 'qbo' | 'xero' | 'netsuite',
+      });
+      sessionStorage.setItem('payvy:ledger-oauth-provider', data.provider);
+      window.location.assign(r.result.authorize_url);
+    } catch (e) {
+      toast({ body: message(e), type: 'error' });
+      setBusy(false);
+    }
+  }
+
+  async function renewOAuth() {
+    if (!data?.connection_id) return;
+    setBusy(true);
+    try {
+      await run('ledger.renew', { connection_id: data.connection_id });
+      toast({ body: `${providerName} connection checked` });
+      await load();
+    } catch (e) {
+      toast({ body: message(e), type: 'error' });
+    } finally { setBusy(false); }
+  }
+
   async function disconnect() {
     setBusy(true);
     try {
@@ -202,6 +243,14 @@ export function LedgerSettings() {
 
   const providerName = data?.capabilities?.display_name ?? data?.provider ?? 'Ledger';
   const supportsApAccount = data?.capabilities?.supports_ap_account ?? true;
+  const isOAuth = data?.capabilities?.auth_kind === 'o_auth2_authorization_code';
+  const oauthProviders: OAuthProviderOption[] = (data?.available_providers ?? [])
+    .filter(p => p.capabilities.auth_kind === 'o_auth2_authorization_code')
+    .map(p => ({
+      provider: p.provider as 'qbo' | 'xero' | 'netsuite',
+      display_name: p.display_name,
+      configured: p.configured,
+    }));
   const accounts = (data?.accounts ?? []).filter(a => !a.inactive);
   const option = (a: Account) => ({ value: a.id, label: a.name });
   const expenseOptions = accounts
@@ -230,6 +279,15 @@ export function LedgerSettings() {
           description="Queued posts are paused until an Admin reconnects with fresh credentials. Existing vendor and bill links are preserved." />
       )}
       {!data && !error && <Spinner label="Loading ledger settings" />}
+      {data && (
+        <LedgerOAuthPanel
+          providers={oauthProviders}
+          connected={data.connected}
+          onActivated={async () => {
+            await load();
+          }}
+        />
+      )}
       {data && !data.connected && (
         <Card>
           <VStack gap={3}>
@@ -260,6 +318,12 @@ export function LedgerSettings() {
                   </Text>
                 </VStack>
                 <HStack gap={2}>
+                  {isOAuth && data.status === 'needs_auth' && (
+                    <Button label={`Reconnect ${providerName}`} variant="primary" clickAction={reconnectOAuth} isDisabled={busy} />
+                  )}
+                  {isOAuth && data.status === 'active' && (
+                    <Button label="Check access" variant="secondary" clickAction={renewOAuth} isDisabled={busy} />
+                  )}
                   <Button label={synced ? 'Sync now' : 'Sync accounts and vendors'} variant={synced ? 'secondary' : 'primary'} clickAction={sync} isDisabled={busy} />
                   <Button label="Disconnect" variant="ghost" clickAction={disconnect} isDisabled={busy} />
                 </HStack>

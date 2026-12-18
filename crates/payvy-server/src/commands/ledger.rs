@@ -709,14 +709,17 @@ fn provider_of(connection: &store::LedgerConnection) -> Result<Provider, Command
     })
 }
 
-fn provider_configured(provider: Provider) -> bool {
+fn provider_configured(cx: &Cx<'_>, provider: Provider) -> bool {
     match provider {
         Provider::Visibooks => true,
-        Provider::OpenHttp | Provider::Qbo | Provider::Xero | Provider::Netsuite => false,
+        Provider::OpenHttp => false,
+        Provider::Qbo | Provider::Xero | Provider::Netsuite => {
+            cx.ledger_oauth.is_configured(provider)
+        }
     }
 }
 
-fn available_providers() -> Value {
+fn available_providers(cx: &Cx<'_>) -> Value {
     let items: Vec<Value> = Provider::ALL
         .into_iter()
         .map(|p| {
@@ -724,7 +727,7 @@ fn available_providers() -> Value {
             json!({
                 "provider": p.as_str(),
                 "display_name": p.display_name(),
-                "configured": provider_configured(p),
+                "configured": provider_configured(cx, p),
                 "capabilities": caps,
             })
         })
@@ -878,15 +881,18 @@ fn mapped_account(map: &Value, bank_id: Uuid) -> String {
 
 // ── Connection settings (Settings → Ledger) ──────────────────────────────
 
-fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
+pub(super) fn connection_view(cx: &Cx<'_>, connection: Option<&store::LedgerConnection>) -> Value {
     match connection {
         Some(c) => {
             let capabilities = Provider::parse(&c.provider).map(Provider::capabilities);
+            let health = (c.auth_kind == "authorization_code")
+                .then(|| super::ledger_oauth::health_view(c, cx.now));
             json!({
                 "connected": true,
+                "connection_id": c.id,
                 "provider": c.provider,
                 "capabilities": capabilities,
-                "available_providers": available_providers(),
+                "available_providers": available_providers(cx),
                 "origin": c.origin,
                 "entity": c.account_id,
                 "entity_name": c.entity_name,
@@ -897,12 +903,13 @@ fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
                 "defaults": c.defaults,
                 "bank_account_map": c.bank_account_map,
                 "status": c.status,
+                "health": health,
                 "catalog_synced_at": c.catalog_synced_at,
             })
         }
         None => json!({
             "connected": false,
-            "available_providers": available_providers(),
+            "available_providers": available_providers(cx),
         }),
     }
 }
@@ -913,7 +920,7 @@ pub struct Settings {}
 
 pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, CommandError> {
     let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    let mut view = connection_view(connection.as_ref());
+    let mut view = connection_view(cx, connection.as_ref());
     // The synced accounts, so Settings can offer them by name.
     if let Some(c) = &connection {
         let accounts: Vec<Value> = store::ledger_records(&mut cx.tx, c.id)
@@ -1153,7 +1160,7 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
     )
     .await?;
     let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    Ok(connection_view(connection.as_ref()))
+    Ok(connection_view(cx, connection.as_ref()))
 }
 
 #[derive(Deserialize, Default)]
@@ -1170,6 +1177,7 @@ pub async fn disconnect(cx: &mut Cx<'_>, _input: Disconnect) -> Result<Value, Co
     store::disable_ledger_connection(&mut cx.tx, connection.id).await?;
     let cancelled =
         store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger was disconnected", cx.now).await?;
+    super::ledger_oauth::best_effort_revoke(cx, &connection).await;
     cx.emit(
         "ledger.disconnected",
         connection.id,
@@ -1299,7 +1307,7 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     )
     .await?;
     let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    Ok(connection_view(connection.as_ref()))
+    Ok(connection_view(cx, connection.as_ref()))
 }
 
 // ── Automatic posting: queued jobs, never in the caller's transaction ────
@@ -1847,6 +1855,7 @@ pub async fn execute_job(
         nacha_vault: state.nacha_vault.as_deref(),
         auth: state.auth.as_deref(),
         ledger: state.ledger.as_deref(),
+        ledger_oauth: &state.ledger_oauth,
         hosted: state.hosted,
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),

@@ -47,6 +47,8 @@ async fn record_key_use(
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
 pub use ledger::{AuthSnapshot, JobFailure, JobOutcome, execute_job, pause_on_auth_loss};
+mod ledger_oauth;
+pub use ledger_oauth::Registry as LedgerOAuthRegistry;
 pub(crate) use nacha::batch_file_purpose as nacha_batch_file_purpose;
 pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
@@ -340,6 +342,7 @@ pub async fn run(
         nacha_vault: state.nacha_vault.as_deref(),
         auth: state.auth.as_deref(),
         ledger: state.ledger.as_deref(),
+        ledger_oauth: &state.ledger_oauth,
         hosted: state.hosted,
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
@@ -787,6 +790,14 @@ where
         "event.list" => Box::pin(events::list(cx, parse(input)?)),
         "ledger.connect" => Box::pin(ledger::connect(cx, parse(input)?)),
         "ledger.disconnect" => Box::pin(ledger::disconnect(cx, parse(input)?)),
+        "ledger.authorize" => Box::pin(ledger_oauth::authorize(cx, parse(input)?)),
+        "ledger.complete_authorization" => {
+            Box::pin(ledger_oauth::complete_authorization(cx, parse(input)?))
+        }
+        "ledger.authorization" => Box::pin(ledger_oauth::authorization(cx, parse(input)?)),
+        "ledger.activate" => Box::pin(ledger_oauth::activate(cx, parse(input)?)),
+        "ledger.maintain" => Box::pin(ledger_oauth::maintain(cx, parse(input)?, false)),
+        "ledger.renew" => Box::pin(ledger_oauth::renew(cx, parse(input)?)),
         "ledger.settings" => Box::pin(ledger::settings(cx, parse(input)?)),
         "ledger.configure" => Box::pin(ledger::configure(cx, parse(input)?)),
         "ledger.post_bill" => Box::pin(ledger::post_bill(cx, parse(input)?)),
@@ -884,6 +895,7 @@ pub(crate) struct Cx<'a> {
     nacha_vault: Option<&'a dyn crate::secrets::BankVault>,
     auth: Option<&'a crate::auth::Auth>,
     ledger: Option<&'a (dyn payvy_ledger::Ledger + Send + Sync)>,
+    ledger_oauth: &'a LedgerOAuthRegistry,
     hosted: bool,
     billing: Option<&'a crate::billing::Billing>,
     txt_resolver: &'a dyn crate::dns::TxtResolver,
