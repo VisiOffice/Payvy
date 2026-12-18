@@ -54,12 +54,13 @@ test('a person defines a group, assigns a vendor, accepts a proposed rule after 
   // 4. Person reviews the CEL, plain-English reading, and 90-day replay, then clicks Accept.
   // The old #rules address opens the Rules tab.
   await page.goto('/settings/workflows#rules');
-  await expect(page.getByRole('tab', { name: 'Rules', selected: true })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Rules', exact: true, selected: true })).toBeVisible();
   await expect(page.getByText('Proposed changes')).toBeVisible();
   await expect(page.getByText('when: "subcontractor" in vendor.groups')).toBeVisible();
   await expect(page.getByText('Subcontractor bills wait 5 days before becoming payable')).toBeVisible();
   await expect(page.getByText(/the vendor is in group "subcontractor"/)).toBeVisible();
   await expect(page.getByText(/would have waited 1 bill/)).toBeVisible();
+  await page.getByRole('tab', { name: /^Replay \(/ }).click();
   await expect(page.getByRole('link', { name: /Juniper Concrete · JC-PRIOR-1/ })).toBeVisible();
 
   await page.getByRole('button', { name: 'Accept', exact: true }).click();
@@ -111,11 +112,13 @@ test('an agent proposes a new vendor group and members with a rule, a person acc
 
   // 2. Person opens Settings › Workflows › Rules, sees proposed group + vendor name + replay, and accepts.
   await page.goto('/settings/workflows#rules');
-  await expect(page.getByRole('tab', { name: 'Rules', selected: true })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Rules', exact: true, selected: true })).toBeVisible();
+  await page.getByRole('tab', { name: /^Vendor groups \(/ }).click();
   await expect(page.getByText('Proposed vendor groups')).toBeVisible();
   await expect(page.getByText('Container rentals')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Alder Rentals', exact: true })).toBeVisible();
   await expect(page.getByText(/would have waited 1 bill/)).toBeVisible();
+  await page.getByRole('tab', { name: /^Replay \(/ }).click();
   await expect(page.getByRole('link', { name: /Alder Rentals · AR-PRIOR-1/ })).toBeVisible();
 
   await page.getByRole('button', { name: 'Accept', exact: true }).click();
@@ -176,7 +179,7 @@ test('a stale proposal shows rules unchanged against its base, a warning banner,
       `This proposal was made against version ${baseVersion}; version ${baseVersion + 1} is now active. Decline it and ask for a new proposal.`,
     ),
   ).toBeVisible();
-  await expect(page.getByText(/Rules unchanged/)).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Rules (unchanged)' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Accept', exact: true })).toBeDisabled();
 
   await page.getByRole('button', { name: 'Decline', exact: true }).click();
