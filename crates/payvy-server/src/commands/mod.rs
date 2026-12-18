@@ -47,6 +47,8 @@ async fn record_key_use(
 
 /// The ledger worker runs queued posting jobs (see `ledger_jobs`).
 pub use ledger::{AuthSnapshot, JobFailure, JobOutcome, execute_job, pause_on_auth_loss};
+mod ledger_oauth;
+pub use ledger_oauth::{FreshAccess, Registry as LedgerOAuthRegistry, access_token_for_connection};
 pub(crate) use nacha::batch_file_purpose as nacha_batch_file_purpose;
 pub(crate) use org::valid_name as valid_org_name;
 pub(crate) use people::valid_actor;
@@ -327,6 +329,7 @@ pub async fn run(
         events: Vec::new(),
         card_updates: Default::default(),
         mail_after_commit: Vec::new(),
+        ledger_oauth_revokes_after_commit: Vec::new(),
         extraction_claim: None,
         bill_inputs: None,
         auto_pay_holds: None,
@@ -340,6 +343,7 @@ pub async fn run(
         nacha_vault: state.nacha_vault.as_deref(),
         auth: state.auth.as_deref(),
         ledger: state.ledger.as_deref(),
+        ledger_oauth: &state.ledger_oauth,
         hosted: state.hosted,
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
@@ -385,6 +389,7 @@ pub async fn run(
         events,
         extraction_claim,
         mail_after_commit,
+        ledger_oauth_revokes_after_commit,
         ..
     } = cx;
     let result = match result {
@@ -427,6 +432,15 @@ pub async fn run(
                 }
             });
         }
+    }
+    // Revoke disconnected OAuth ledger grants only after the disconnect has
+    // committed and all database locks are released.
+    if !preview && !ledger_oauth_revokes_after_commit.is_empty() {
+        ledger_oauth::run_post_commit_revokes(
+            &state.ledger_oauth,
+            ledger_oauth_revokes_after_commit,
+        )
+        .await;
     }
     // A new batch: wake the worker rather than wait for its next pass.
     if !preview && spec.name == "document.create_bills" {
@@ -787,6 +801,14 @@ where
         "event.list" => Box::pin(events::list(cx, parse(input)?)),
         "ledger.connect" => Box::pin(ledger::connect(cx, parse(input)?)),
         "ledger.disconnect" => Box::pin(ledger::disconnect(cx, parse(input)?)),
+        "ledger.authorize" => Box::pin(ledger_oauth::authorize(cx, parse(input)?)),
+        "ledger.complete_authorization" => {
+            Box::pin(ledger_oauth::complete_authorization(cx, parse(input)?))
+        }
+        "ledger.authorization" => Box::pin(ledger_oauth::authorization(cx, parse(input)?)),
+        "ledger.activate" => Box::pin(ledger_oauth::activate(cx, parse(input)?)),
+        "ledger.maintain" => Box::pin(ledger_oauth::maintain(cx, parse(input)?, false)),
+        "ledger.renew" => Box::pin(ledger_oauth::renew(cx, parse(input)?)),
         "ledger.settings" => Box::pin(ledger::settings(cx, parse(input)?)),
         "ledger.configure" => Box::pin(ledger::configure(cx, parse(input)?)),
         "ledger.post_bill" => Box::pin(ledger::post_bill(cx, parse(input)?)),
@@ -873,6 +895,8 @@ pub(crate) struct Cx<'a> {
     card_updates: std::collections::BTreeMap<Uuid, cards::limits::Change>,
     /// Sent in the background after a commit, never in preview or after an error.
     mail_after_commit: Vec<crate::mailer::Mail>,
+    /// OAuth ledger revocations run after commit with no DB lock held.
+    ledger_oauth_revokes_after_commit: Vec<ledger_oauth::PendingRevoke>,
     /// Rolled back at the end. Commands with effects outside the database
     /// (writing to storage) skip them in preview.
     pub preview: bool,
@@ -884,6 +908,7 @@ pub(crate) struct Cx<'a> {
     nacha_vault: Option<&'a dyn crate::secrets::BankVault>,
     auth: Option<&'a crate::auth::Auth>,
     ledger: Option<&'a (dyn payvy_ledger::Ledger + Send + Sync)>,
+    ledger_oauth: &'a LedgerOAuthRegistry,
     hosted: bool,
     billing: Option<&'a crate::billing::Billing>,
     txt_resolver: &'a dyn crate::dns::TxtResolver,

@@ -709,6 +709,7 @@ async fn main() -> anyhow::Result<()> {
             // Queued ledger posts drain whether or not anyone can sign
             // in; without this they would pile up silently.
             tokio::spawn(payvy_server::ledger_worker::run(state.clone()));
+            tokio::spawn(payvy_server::ledger_oauth_worker::run(state.clone()));
             if reading && state.storage.is_some() {
                 if extract_auto {
                     tokio::spawn(payvy_server::extract_worker::run(state.clone()));

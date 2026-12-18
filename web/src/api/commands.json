@@ -2141,8 +2141,56 @@
       "name": "ledger.disconnect",
       "permission": "admin",
       "person_only": true,
-      "summary": "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs while keeping audit history and prior links intact.",
+      "summary": "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs and revokes OAuth credentials best-effort while keeping audit history and prior links intact.",
       "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"provider\"],\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"qbo\",\"xero\",\"netsuite\"]}}}",
+      "name": "ledger.authorize",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Begin OAuth 2.0 authorization for an accounting ledger (QuickBooks Online or Xero). Person-only Admin; returns a consent URL while keeping any active connection untouched. Authorization expires after ten minutes.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"provider\",\"state\",\"code\"],\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"qbo\",\"xero\",\"netsuite\"]},\"state\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"realm_id\":{\"type\":[\"string\",\"null\"]}}}",
+      "name": "ledger.complete_authorization",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Complete a ledger OAuth 2.0 callback for the same person and company. Consumes the single-use state before exchanging the code, seals credentials, and discovers accessible companies or tenants without activating a connection.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"authorization_id\"],\"properties\":{\"authorization_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "ledger.authorization",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Inspect a staged ledger OAuth authorization: provider, environment, discovered companies or tenants, and any current connection that would be replaced or rotated. Never returns tokens.",
+      "tier": "read"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"authorization_id\",\"entity_id\",\"replacing_connection_id\"],\"properties\":{\"authorization_id\":{\"type\":\"string\",\"format\":\"uuid\"},\"entity_id\":{\"type\":\"string\"},\"post_when\":{\"type\":\"string\",\"enum\":[\"approval\",\"payment\"]},\"replacing_connection_id\":{\"type\":[\"string\",\"null\"],\"format\":\"uuid\"}}}",
+      "name": "ledger.activate",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Activate a staged ledger OAuth authorization for a chosen company or tenant (person only, confirmed). Requires explicit replacing_connection_id (null if none). Re-authorizing the same provider and entity rotates credentials in place so links stand and paused jobs resume.",
+      "tier": "confirmed"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"connection_id\"],\"properties\":{\"connection_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "ledger.maintain",
+      "permission": "prepare",
+      "person_only": false,
+      "summary": "Check an active OAuth ledger connection and renew expiring credentials atomically under a per-connection advisory lock. Used by the background checker; cannot authorize, activate, or change books.",
+      "tier": "routine"
+    },
+    {
+      "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"connection_id\"],\"properties\":{\"connection_id\":{\"type\":\"string\",\"format\":\"uuid\"}}}",
+      "name": "ledger.renew",
+      "permission": "admin",
+      "person_only": true,
+      "summary": "Manually check and renew an active OAuth ledger connection (person-only Admin). Respects provider rate-limit cooldowns.",
+      "tier": "routine"
     },
     {
       "input_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"post_when\":{\"type\":\"string\",\"enum\":[\"approval\",\"payment\"]},\"ap_account_id\":{\"type\":[\"string\",\"null\"]},\"defaults\":{\"type\":\"object\"},\"bank_account_map\":{\"type\":\"object\"}}}",

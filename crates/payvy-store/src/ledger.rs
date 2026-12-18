@@ -32,6 +32,7 @@ pub struct LedgerConnection {
     pub created_by: String,
     /// When `ledger.sync` last read the whole catalog. None: never.
     pub catalog_synced_at: Option<DateTime<Utc>>,
+    pub oauth_client_id: Option<String>,
 }
 
 impl std::fmt::Debug for LedgerConnection {
@@ -56,6 +57,7 @@ impl std::fmt::Debug for LedgerConnection {
             .field("created_at", &self.created_at)
             .field("created_by", &self.created_by)
             .field("catalog_synced_at", &self.catalog_synced_at)
+            .field("oauth_client_id", &self.oauth_client_id)
             .finish()
     }
 }
@@ -102,12 +104,13 @@ fn connection(row: &sqlx::postgres::PgRow) -> LedgerConnection {
         created_at: row.get("created_at"),
         created_by: row.get("created_by"),
         catalog_synced_at: row.get("catalog_synced_at"),
+        oauth_client_id: row.get("oauth_client_id"),
     }
 }
 
 macro_rules! connection_cols {
     () => {
-"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at"
+"id, origin, provider, environment, account_id, entity_name, subsidiary_id, subsidiary_name, currency, status, auth_kind, token_sealed, post_when, ap_account_id, defaults, bank_account_map, created_at, created_by, catalog_synced_at, oauth_client_id"
     };
 }
 
@@ -895,6 +898,25 @@ pub async fn pause_ledger_jobs_for_auth(
     .await?
     .rows_affected();
     Ok(1 + others)
+}
+
+/// Pause every pending or failed job in this org when background OAuth
+/// maintenance detects `invalid_grant` / revoked credentials.
+pub async fn pause_org_ledger_jobs_for_auth(
+    tx: &mut Tx,
+    error: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<u64> {
+    let done = sqlx::query(
+        "UPDATE ledger_jobs
+         SET status = 'paused', paused_reason = 'needs_auth', last_error = $1, updated_at = $2
+         WHERE status IN ('pending', 'failed')",
+    )
+    .bind(error)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// Resume jobs that were paused while the ledger awaited re-authentication.

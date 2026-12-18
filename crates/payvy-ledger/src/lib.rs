@@ -10,6 +10,7 @@
 //! [`VisiBooks`] records over HTTPS, and unit tests supply [`FakeLedger`].
 
 mod fake;
+pub mod oauth;
 mod visibooks;
 pub use visibooks::VisiBooks;
 
@@ -28,7 +29,7 @@ pub use fake::FakeLedger;
 
 /// A ledger provider Payvy can connect to. Exhaustive matching on this enum
 /// guarantees every new provider answers at every dispatch site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Visibooks,

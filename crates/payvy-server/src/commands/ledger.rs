@@ -709,14 +709,17 @@ fn provider_of(connection: &store::LedgerConnection) -> Result<Provider, Command
     })
 }
 
-fn provider_configured(provider: Provider) -> bool {
+fn provider_configured(cx: &Cx<'_>, provider: Provider) -> bool {
     match provider {
         Provider::Visibooks => true,
-        Provider::OpenHttp | Provider::Qbo | Provider::Xero | Provider::Netsuite => false,
+        Provider::OpenHttp => false,
+        Provider::Qbo | Provider::Xero | Provider::Netsuite => {
+            cx.ledger_oauth.is_configured(provider)
+        }
     }
 }
 
-fn available_providers() -> Value {
+fn available_providers(cx: &Cx<'_>) -> Value {
     let items: Vec<Value> = Provider::ALL
         .into_iter()
         .map(|p| {
@@ -724,7 +727,7 @@ fn available_providers() -> Value {
             json!({
                 "provider": p.as_str(),
                 "display_name": p.display_name(),
-                "configured": provider_configured(p),
+                "configured": provider_configured(cx, p),
                 "capabilities": caps,
             })
         })
@@ -780,6 +783,17 @@ async fn connection_read(cx: &mut Cx<'_>) -> Result<store::LedgerConnection, Com
             code: "needs_auth",
             detail: "Reconnect the ledger in Settings → Ledger before posting.".into(),
         }),
+        Some(c)
+            if c.auth_kind == "authorization_code"
+                && store::ledger_oauth::get_oauth_tokens(&mut cx.tx, c.id)
+                    .await?
+                    .is_some_and(|t| t.needs_reauth) =>
+        {
+            Err(CommandError::Ledger {
+                code: "needs_auth",
+                detail: "Reconnect the ledger in Settings → Ledger before posting.".into(),
+            })
+        }
         Some(c) => Ok(c),
         None if cx.ledger().is_ok() => Err(CommandError::Ledger {
             code: "needs_auth",
@@ -878,15 +892,28 @@ fn mapped_account(map: &Value, bank_id: Uuid) -> String {
 
 // ── Connection settings (Settings → Ledger) ──────────────────────────────
 
-fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
+pub(super) fn connection_view(
+    cx: &Cx<'_>,
+    connection: Option<&store::LedgerConnection>,
+    oauth_tokens: Option<&store::ledger_oauth::OAuthTokenRow>,
+) -> Value {
     match connection {
         Some(c) => {
             let capabilities = Provider::parse(&c.provider).map(Provider::capabilities);
+            let is_oauth = c.auth_kind == "authorization_code";
+            let health =
+                is_oauth.then(|| super::ledger_oauth::health_view(c, oauth_tokens, cx.now));
+            let effective_status = if is_oauth && oauth_tokens.is_some_and(|t| t.needs_reauth) {
+                "needs_auth"
+            } else {
+                c.status.as_str()
+            };
             json!({
                 "connected": true,
+                "connection_id": c.id,
                 "provider": c.provider,
                 "capabilities": capabilities,
-                "available_providers": available_providers(),
+                "available_providers": available_providers(cx),
                 "origin": c.origin,
                 "entity": c.account_id,
                 "entity_name": c.entity_name,
@@ -896,13 +923,14 @@ fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
                 "ap_account_id": c.ap_account_id,
                 "defaults": c.defaults,
                 "bank_account_map": c.bank_account_map,
-                "status": c.status,
+                "status": effective_status,
+                "health": health,
                 "catalog_synced_at": c.catalog_synced_at,
             })
         }
         None => json!({
             "connected": false,
-            "available_providers": available_providers(),
+            "available_providers": available_providers(cx),
         }),
     }
 }
@@ -912,8 +940,14 @@ fn connection_view(connection: Option<&store::LedgerConnection>) -> Value {
 pub struct Settings {}
 
 pub async fn settings(cx: &mut Cx<'_>, _input: Settings) -> Result<Value, CommandError> {
-    let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    let mut view = connection_view(connection.as_ref());
+    let connection = store::live_ledger_connection_read(&mut cx.tx).await?;
+    let oauth_tokens = match &connection {
+        Some(c) if c.auth_kind == "authorization_code" => {
+            store::ledger_oauth::get_oauth_tokens(&mut cx.tx, c.id).await?
+        }
+        _ => None,
+    };
+    let mut view = connection_view(cx, connection.as_ref(), oauth_tokens.as_ref());
     // The synced accounts, so Settings can offer them by name.
     if let Some(c) = &connection {
         let accounts: Vec<Value> = store::ledger_records(&mut cx.tx, c.id)
@@ -1153,7 +1187,7 @@ pub async fn connect(cx: &mut Cx<'_>, input: Connect) -> Result<Value, CommandEr
     )
     .await?;
     let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    Ok(connection_view(connection.as_ref()))
+    Ok(connection_view(cx, connection.as_ref(), None))
 }
 
 #[derive(Deserialize, Default)]
@@ -1162,11 +1196,15 @@ pub struct Disconnect {}
 
 /// Disconnect the active (or `needs_auth`) ledger connection (Admin, person
 /// only, confirmed). Prior links and events remain for audit history, while
-/// queued jobs stop so they never fire against a future connection.
+/// queued jobs stop so they never fire against a future connection. Any OAuth
+/// grant revocation runs AFTER the transaction commits, with no lock held.
 pub async fn disconnect(cx: &mut Cx<'_>, _input: Disconnect) -> Result<Value, CommandError> {
     let connection = store::live_ledger_connection(&mut cx.tx)
         .await?
         .ok_or(CommandError::NotFound("ledger connection"))?;
+    // Read the refresh token before disabling; actual HTTP revocation executes
+    // only after tx.commit() succeeds in commands::run.
+    super::ledger_oauth::queue_revoke_after_commit(cx, &connection).await;
     store::disable_ledger_connection(&mut cx.tx, connection.id).await?;
     let cancelled =
         store::cancel_queued_ledger_jobs(&mut cx.tx, "Ledger was disconnected", cx.now).await?;
@@ -1299,7 +1337,17 @@ pub async fn configure(cx: &mut Cx<'_>, input: Configure) -> Result<Value, Comma
     )
     .await?;
     let connection = store::live_ledger_connection(&mut cx.tx).await?;
-    Ok(connection_view(connection.as_ref()))
+    let oauth_tokens = match &connection {
+        Some(c) if c.auth_kind == "authorization_code" => {
+            store::ledger_oauth::get_oauth_tokens(&mut cx.tx, c.id).await?
+        }
+        _ => None,
+    };
+    Ok(connection_view(
+        cx,
+        connection.as_ref(),
+        oauth_tokens.as_ref(),
+    ))
 }
 
 // ── Automatic posting: queued jobs, never in the caller's transaction ────
@@ -1811,21 +1859,38 @@ pub async fn execute_job(
         // Credit reversals can target retired connections; never pause the
         // current active connection if an old connection rejects credentials.
         "reverse_credit_adjustment" => None,
-        _ => store::live_ledger_connection_read(&mut tx)
+        _ => match store::live_ledger_connection_read(&mut tx)
             .await
             .map_err(|e| JobFailure {
                 error: CommandError::from(e),
                 auth_snapshot: None,
-            })?
-            .map(|c| AuthSnapshot {
+            })? {
+            Some(c) if c.auth_kind == "authorization_code" => {
+                let creds = store::ledger_oauth::get_oauth_tokens(&mut tx, c.id)
+                    .await
+                    .map_err(|e| JobFailure {
+                        error: CommandError::from(e),
+                        auth_snapshot: None,
+                    })?
+                    .map(|t| t.credentials_sealed)
+                    .unwrap_or(c.token_sealed);
+                Some(AuthSnapshot {
+                    connection_id: c.id,
+                    token_sealed: creds,
+                })
+            }
+            Some(c) => Some(AuthSnapshot {
                 connection_id: c.id,
                 token_sealed: c.token_sealed,
             }),
+            None => None,
+        },
     };
     let mut cx = Cx {
         company,
         card_updates: Default::default(),
         mail_after_commit: Vec::new(),
+        ledger_oauth_revokes_after_commit: Vec::new(),
         tx,
         roles,
         store: &state.store,
@@ -1847,6 +1912,7 @@ pub async fn execute_job(
         nacha_vault: state.nacha_vault.as_deref(),
         auth: state.auth.as_deref(),
         ledger: state.ledger.as_deref(),
+        ledger_oauth: &state.ledger_oauth,
         hosted: state.hosted,
         billing: state.billing.as_deref(),
         txt_resolver: state.txt_resolver.as_ref(),
@@ -1913,31 +1979,50 @@ pub async fn pause_on_auth_loss(
         return Ok(());
     };
     match store::live_ledger_connection(&mut tx).await? {
-        Some(conn) if conn.id == snap.connection_id && conn.token_sealed == snap.token_sealed => {
-            if conn.status == "active"
-                && store::set_ledger_connection_needs_auth(&mut tx, conn.id).await?
-            {
-                store::append_event(
-                    &mut tx,
-                    org,
-                    "ledger.auth_lost",
-                    Some(conn.id),
-                    &actor.name,
-                    &json!({
-                        "connection_id": conn.id,
-                        "provider": conn.provider,
-                        "detail": error,
-                    }),
-                    now,
-                )
-                .await?;
-            }
-            store::pause_ledger_jobs_for_auth(&mut tx, job_id, error, now).await?;
-        }
         Some(conn) if conn.id == snap.connection_id => {
-            // Same connection, but credentials were rotated while this job was
-            // in flight: leave the fresh connection active and retry the job.
-            store::defer_ledger_job(&mut tx, job_id, now, now).await?;
+            let current_token = if conn.auth_kind == "authorization_code" {
+                store::ledger_oauth::get_oauth_tokens(&mut tx, conn.id)
+                    .await?
+                    .map(|t| t.credentials_sealed)
+                    .unwrap_or_else(|| conn.token_sealed.clone())
+            } else {
+                conn.token_sealed.clone()
+            };
+            if current_token == snap.token_sealed {
+                if conn.status == "active"
+                    && store::set_ledger_connection_needs_auth(&mut tx, conn.id).await?
+                {
+                    if conn.auth_kind == "authorization_code" {
+                        store::ledger_oauth::mark_oauth_needs_auth(
+                            &mut tx,
+                            conn.id,
+                            &current_token,
+                            now,
+                            "authorization_rejected",
+                        )
+                        .await?;
+                    }
+                    store::append_event(
+                        &mut tx,
+                        org,
+                        "ledger.auth_lost",
+                        Some(conn.id),
+                        &actor.name,
+                        &json!({
+                            "connection_id": conn.id,
+                            "provider": conn.provider,
+                            "detail": error,
+                        }),
+                        now,
+                    )
+                    .await?;
+                }
+                store::pause_ledger_jobs_for_auth(&mut tx, job_id, error, now).await?;
+            } else {
+                // Same connection, but credentials were rotated while this job was
+                // in flight: leave the fresh connection active and retry the job.
+                store::defer_ledger_job(&mut tx, job_id, now, now).await?;
+            }
         }
         _ => {
             // The connection was replaced or disconnected while this job was
@@ -2059,8 +2144,11 @@ pub struct SyncInput {}
 /// cache that every post is checked against. Nothing is sent to the
 /// ledger. A vendor is never linked here: `ledger.vendor_matches`
 /// suggests, and a person links with `ledger.link_vendor`.
+///
+/// Uses the non-locking connection read so no row lock is held on
+/// `ledger_connections` across the outbound catalog call or any OAuth refresh.
 pub async fn sync(cx: &mut Cx<'_>, _input: SyncInput) -> Result<Value, CommandError> {
-    let connection = store::live_ledger_connection(&mut cx.tx)
+    let connection = store::live_ledger_connection_read(&mut cx.tx)
         .await?
         .ok_or_else(|| CommandError::Ledger {
             code: "needs_auth",

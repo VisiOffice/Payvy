@@ -11,6 +11,7 @@ pub mod entitlements;
 pub mod eval;
 pub mod extract_worker;
 pub mod inbound;
+pub mod ledger_oauth_worker;
 pub mod ledger_worker;
 pub mod mailer;
 pub mod mcp;
@@ -295,6 +296,9 @@ pub struct AppState {
     /// None until a ledger adapter is configured. Posting then says so.
     /// Tests pass a fake. Production does not talk to a ledger yet.
     pub ledger: Option<Arc<dyn payvy_ledger::Ledger + Send + Sync>>,
+    /// Configured OAuth 2.0 ledger providers (QBO, Xero, etc.). Empty when none
+    /// are configured on this server.
+    pub ledger_oauth: Arc<commands::LedgerOAuthRegistry>,
     /// Hosted only: the management app's billing API (PAYVY_BILLING_URL and
     /// PAYVY_BILLING_KEY), behind Settings > Billing. None: billing.* say
     /// billing isn't available here.
@@ -455,6 +459,7 @@ impl AppState {
             card_window_changed: Arc::new(tokio::sync::Notify::new()),
             web_dir: None,
             ledger: None,
+            ledger_oauth: Arc::new(commands::LedgerOAuthRegistry::new()),
             billing: None,
             mcp_allowed_origins: Arc::new(
                 oauth::DEFAULT_MCP_ALLOWED_ORIGINS
@@ -542,6 +547,16 @@ impl AppState {
 
     pub fn with_ledger(mut self, ledger: impl payvy_ledger::Ledger + 'static) -> Self {
         self.ledger = Some(Arc::new(ledger));
+        self
+    }
+
+    pub fn with_ledger_oauth(
+        mut self,
+        provider: impl payvy_ledger::oauth::LedgerOAuthProvider + 'static,
+    ) -> Self {
+        let mut reg = (*self.ledger_oauth).clone();
+        reg.insert(Arc::new(provider));
+        self.ledger_oauth = Arc::new(reg);
         self
     }
 

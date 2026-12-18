@@ -4140,6 +4140,36 @@ export interface LedgerSettingsInput {}
 
 export interface LedgerDisconnectInput {}
 
+export interface LedgerAuthorizeInput {
+  provider: "qbo" | "xero" | "netsuite";
+}
+
+export interface LedgerCompleteAuthorizationInput {
+  provider: "qbo" | "xero" | "netsuite";
+  state: string;
+  code: string;
+  realm_id?: string | null;
+}
+
+export interface LedgerAuthorizationInput {
+  authorization_id: string;
+}
+
+export interface LedgerActivateInput {
+  authorization_id: string;
+  entity_id: string;
+  post_when?: "approval" | "payment";
+  replacing_connection_id: string | null;
+}
+
+export interface LedgerMaintainInput {
+  connection_id: string;
+}
+
+export interface LedgerRenewInput {
+  connection_id: string;
+}
+
 export interface LedgerConfigureInput {
   post_when?: "approval" | "payment";
   ap_account_id?: string | null;
@@ -5445,6 +5475,12 @@ export interface CommandInputs {
   "ledger.connect": LedgerConnectInput;
   "ledger.settings": LedgerSettingsInput;
   "ledger.disconnect": LedgerDisconnectInput;
+  "ledger.authorize": LedgerAuthorizeInput;
+  "ledger.complete_authorization": LedgerCompleteAuthorizationInput;
+  "ledger.authorization": LedgerAuthorizationInput;
+  "ledger.activate": LedgerActivateInput;
+  "ledger.maintain": LedgerMaintainInput;
+  "ledger.renew": LedgerRenewInput;
   "ledger.configure": LedgerConfigureInput;
   "ledger.sync": LedgerSyncInput;
   "ledger.vendor_matches": LedgerVendorMatchesInput;
@@ -5772,7 +5808,13 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "email.get": { tier: "read", personOnly: false, summary: "One email: its details, the documents it brought in, and a 15-minute download link for the original message." },
   "ledger.connect": { tier: "confirmed", personOnly: true, summary: "Connect VisiBooks for this company (person only): its HTTPS origin, entity id and API key. The key is sealed at once and never read back; reconnecting updates the same connection, so its links stand. Confirmed, because it carries a credential." },
   "ledger.settings": { tier: "read", personOnly: false, summary: "The company's ledger connection: provider, capabilities, available providers, origin, entity, entity_name, currency, when it posts (post_when), the AP account, coding defaults, the bank account map, when the catalog was last synced and the synced accounts. Never the credential. Disconnected companies read connected: false." },
-  "ledger.disconnect": { tier: "confirmed", personOnly: true, summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs while keeping audit history and prior links intact." },
+  "ledger.disconnect": { tier: "confirmed", personOnly: true, summary: "Disconnect the company's ledger (person only, confirmed). Stops queued posting jobs and revokes OAuth credentials best-effort while keeping audit history and prior links intact." },
+  "ledger.authorize": { tier: "routine", personOnly: true, summary: "Begin OAuth 2.0 authorization for an accounting ledger (QuickBooks Online or Xero). Person-only Admin; returns a consent URL while keeping any active connection untouched. Authorization expires after ten minutes." },
+  "ledger.complete_authorization": { tier: "routine", personOnly: true, summary: "Complete a ledger OAuth 2.0 callback for the same person and company. Consumes the single-use state before exchanging the code, seals credentials, and discovers accessible companies or tenants without activating a connection." },
+  "ledger.authorization": { tier: "read", personOnly: true, summary: "Inspect a staged ledger OAuth authorization: provider, environment, discovered companies or tenants, and any current connection that would be replaced or rotated. Never returns tokens." },
+  "ledger.activate": { tier: "confirmed", personOnly: true, summary: "Activate a staged ledger OAuth authorization for a chosen company or tenant (person only, confirmed). Requires explicit replacing_connection_id (null if none). Re-authorizing the same provider and entity rotates credentials in place so links stand and paused jobs resume." },
+  "ledger.maintain": { tier: "routine", personOnly: false, summary: "Check an active OAuth ledger connection and renew expiring credentials atomically under a per-connection advisory lock. Used by the background checker; cannot authorize, activate, or change books." },
+  "ledger.renew": { tier: "routine", personOnly: true, summary: "Manually check and renew an active OAuth ledger connection (person-only Admin). Respects provider rate-limit cooldowns." },
   "ledger.configure": { tier: "confirmed", personOnly: true, summary: "Change how the connected ledger posts (person only, confirmed): post_when (approval or payment), the AP account, coding defaults, and the map from Payvy bank connections (or payment methods) to ledger bank accounts. Map keys are validated against the company's bank connections and methods. Asking for what is already set is refused." },
   "ledger.sync": { tier: "routine", personOnly: false, summary: "Read the connected ledger's accounts, periods, vendors and segments into Payvy, so bills are checked against the books before they are sent. Nothing is sent to the ledger and no vendor is linked: the result counts what changed and how many vendors are linked, have a suggested match, or have none." },
   "ledger.vendor_matches": { tier: "read", personOnly: false, summary: "Each vendor's ledger vendor: the link in force, or a suggestion (the same id in another system, such as an operations system's vendor id, else the same name). Also lists the ledger's active vendors and which Payvy vendor each is linked to." },
