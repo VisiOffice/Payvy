@@ -465,7 +465,7 @@ function CompanyVendorPage() {
                     ) : (
                       <Text type="supporting">
                         {availableGroups.length === 0 ? (
-                          <>No vendor groups defined yet. An Admin can define groups in <Link href="/settings/workflows#rules">Settings › Workflows</Link>.</>
+                          <>No vendor groups defined yet. An Admin can define groups in <Link href="/settings/workflows?tab=groups">Settings › Workflows › Vendor groups</Link>.</>
                         ) : (
                           'This vendor belongs to every live group.'
                         )}

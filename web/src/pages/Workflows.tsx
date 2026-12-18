@@ -12,7 +12,7 @@ import { Table, type TableColumn } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { Page } from '../Page';
-import { Allowed } from '../permissions';
+import { useCan } from '../permissions';
 import { RulesPanel } from './RulesSettings';
 import { run } from '../api/client';
 import type { Current } from '../workflow';
@@ -29,12 +29,22 @@ const columns: TableColumn<VendorSummary>[] = [
   { key: 'own_workflow', header: 'Workflow', renderCell: (row) => <WorkflowCell v={row} /> },
 ];
 
+type WorkflowTab = 'bills' | 'rules' | 'groups' | 'requests';
+const TABS: WorkflowTab[] = ['bills', 'rules', 'groups', 'requests'];
+
 export function Workflows() {
+  const can = useCan();
   const [params, setParams] = useSearchParams();
-  const tab = params.get('tab') === 'requests' ? 'requests' : 'bills';
+  const showRules = can('rule.list');
+  // Old links (#rules) open the Rules tab.
+  const asked = params.get('tab') ?? (window.location.hash === '#rules' ? 'rules' : 'bills');
+  let tab: WorkflowTab = TABS.includes(asked as WorkflowTab) ? (asked as WorkflowTab) : 'bills';
+  if (!showRules && (tab === 'rules' || tab === 'groups')) tab = 'bills';
   const tabs = (
     <TabList value={tab} onChange={v => setParams(v === 'bills' ? {} : { tab: v }, { replace: true })} hasDivider role="tablist">
-      <Tab value="bills" label="Bill workflows" panelId="workflows-bills" />
+      <Tab value="bills" label="Default workflow" panelId="workflows-bills" />
+      {showRules && <Tab value="rules" label="Rules" panelId="workflows-rules" />}
+      {showRules && <Tab value="groups" label="Vendor groups" panelId="workflows-groups" />}
       <Tab value="requests" label="Request workflows" panelId="workflows-requests" />
     </TabList>
   );
@@ -45,8 +55,19 @@ export function Workflows() {
       description="The path each bill takes before it's paid. Every vendor follows the default unless it has its own, which you set on the vendor's page. A bill keeps the workflow it arrived under."
     >
       {tabs}
-      <div role="tabpanel" id="workflows-bills">
-        <BillWorkflows />
+      <div role="tabpanel" id={`workflows-${tab}`}>
+        {tab === 'bills' && <BillWorkflows />}
+        {tab === 'rules' && (
+          <VStack gap={4}>
+            <Text type="supporting">
+              Company-wide rules that add approvals, waits, holds, no-transfer handling or flags to
+              every bill workflow. A rule only adds requirements: it never skips a step, a person's
+              sign-off or a limit. A bill keeps the rules in force when it arrived.
+            </Text>
+            <RulesPanel section="rules" />
+          </VStack>
+        )}
+        {tab === 'groups' && <RulesPanel section="groups" />}
       </div>
     </Page>
   );
@@ -79,7 +100,6 @@ function BillWorkflows() {
 
       {base && people && (
         <VStack gap={3}>
-          <Heading level={2}>Default</Heading>
           <Builder current={base} people={people} onSaved={loadBase} />
         </VStack>
       )}
@@ -97,17 +117,6 @@ function BillWorkflows() {
         </VStack>
       )}
 
-      <Allowed command="rule.list">
-        <VStack gap={3} id="rules">
-          <Heading level={2}>Rules</Heading>
-          <Text type="supporting">
-            Company-wide rules that add approvals, waits, holds, no-transfer handling or flags to
-            every workflow above. A rule only adds requirements: it never skips a step, a person's
-            sign-off or a limit. A bill keeps the rules in force when it arrived.
-          </Text>
-          <RulesPanel />
-        </VStack>
-      </Allowed>
     </VStack>
   );
 }

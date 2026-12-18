@@ -193,7 +193,7 @@ export function App() {
               </Suspense>
             }
           />
-          <Route path="/settings/rules" element={<Navigate to="/settings/workflows#rules" replace />} />
+          <Route path="/settings/rules" element={<Navigate to="/settings/workflows?tab=rules" replace />} />
           <Route path="/workflows/:key" element={<OldWorkflowLink />} />
           <Route path="/vendors/:id/sites/:siteId" element={<Suspense fallback={<Spinner label="Loading site"/>}><SitePage/></Suspense>} />
           <Route path="/vendors" element={<Vendors />} />
