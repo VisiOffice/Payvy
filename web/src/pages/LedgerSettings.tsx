@@ -39,6 +39,7 @@ interface LedgerCapabilities {
   supports_void_bill: 'void' | 'delete' | 'unsupported';
   supports_void_payment: 'void' | 'delete' | 'unsupported';
   supports_credit_adjustment: boolean;
+  reverse_credit_before_void?: boolean;
   supports_document_link: boolean;
   supports_file_attachment: boolean;
   supports_bank_reference: boolean;

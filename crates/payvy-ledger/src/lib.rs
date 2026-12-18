@@ -97,6 +97,10 @@ pub struct Capabilities {
     pub supports_void_bill: VoidMode,
     pub supports_void_payment: VoidMode,
     pub supports_credit_adjustment: bool,
+    /// Whether `ledger.void` must reverse any posted credit adjustment before
+    /// voiding/deleting the bill (true for QBO, Xero, and Open HTTP; false when
+    /// credit adjustments are unsupported or cascade with the bill void).
+    pub reverse_credit_before_void: bool,
     pub supports_document_link: bool,
     pub supports_file_attachment: bool,
     pub supports_bank_reference: bool,
@@ -148,6 +152,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: false,
+                reverse_credit_before_void: false,
                 supports_document_link: true,
                 supports_file_attachment: false,
                 supports_bank_reference: true,
@@ -165,6 +170,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: true,
                 supports_document_link: true,
                 supports_file_attachment: true,
                 supports_bank_reference: true,
@@ -180,6 +186,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Delete,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: true,
                 supports_document_link: false,
                 supports_file_attachment: true,
                 supports_bank_reference: true,
@@ -199,6 +206,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Delete,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: true,
                 supports_document_link: false,
                 supports_file_attachment: true,
                 supports_bank_reference: false,
@@ -214,6 +222,7 @@ impl Provider {
                 supports_void_bill: VoidMode::Void,
                 supports_void_payment: VoidMode::Void,
                 supports_credit_adjustment: true,
+                reverse_credit_before_void: false,
                 supports_document_link: true,
                 supports_file_attachment: true,
                 supports_bank_reference: true,
@@ -2186,5 +2195,47 @@ mod tests {
             assert!(!caps.display_name.is_empty());
         }
         assert_eq!(Provider::parse("unknown"), None);
+    }
+
+    #[test]
+    fn every_provider_explicitly_decides_reverse_credit_before_void() {
+        // Exhaustive match (no wildcard arm): adding a new Provider variant
+        // forces an explicit decision on whether `ledger.void` must reverse
+        // posted credit adjustments before voiding/deleting the bill.
+        for provider in Provider::ALL {
+            let caps = provider.capabilities();
+            let expected = match provider {
+                // QBO, Xero, and Open HTTP track credit adjustments separately
+                // and require explicit reversal before voiding/deleting the bill.
+                Provider::Qbo | Provider::Xero | Provider::OpenHttp => true,
+                // VisiBooks does not support credit adjustments yet
+                // (`supports_credit_adjustment == false`), so no posted
+                // adjustment can exist to reverse.
+                Provider::Visibooks => {
+                    assert!(!caps.supports_credit_adjustment);
+                    false
+                }
+                // NetSuite / FakeLedger cascades bill voids to adjustments.
+                Provider::Netsuite => false,
+            };
+            assert_eq!(
+                caps.reverse_credit_before_void, expected,
+                "{provider:?} reverse_credit_before_void mismatch"
+            );
+        }
+        // Open HTTP disables reverse_credit_before_void when the remote server
+        // advertises `credit_adjustments: false`, and enables it when `true`.
+        let off = OpenHttpFeatures {
+            credit_adjustments: false,
+            ..OpenHttpFeatures::default()
+        }
+        .to_capabilities();
+        assert!(!off.reverse_credit_before_void);
+        let on = OpenHttpFeatures {
+            credit_adjustments: true,
+            ..OpenHttpFeatures::default()
+        }
+        .to_capabilities();
+        assert!(on.reverse_credit_before_void);
     }
 }

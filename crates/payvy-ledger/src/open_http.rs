@@ -94,6 +94,7 @@ impl OpenHttpFeatures {
             supports_void_bill: self.void_bill,
             supports_void_payment: self.void_payment,
             supports_credit_adjustment: self.credit_adjustments,
+            reverse_credit_before_void: self.credit_adjustments,
             supports_document_link: self.document_link,
             supports_file_attachment: self.attachments,
             supports_bank_reference: self.bank_reference,

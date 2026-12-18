@@ -575,15 +575,11 @@ pub async fn void(cx: &mut Cx<'_>, input: BillId) -> Result<Value, CommandError>
             }
             let payment_ids: Vec<&str> =
                 posted_payments.iter().map(|(_, id)| id.as_str()).collect();
-            // Providers whose bill delete/void or payment delete requires
-            // unlinking credits first (QBO, Xero, Open HTTP) must reverse any
-            // posted credit adjustment before voiding/deleting the bill.
+            // Providers whose capabilities declare `reverse_credit_before_void`
+            // must reverse any posted credit adjustment before voiding/deleting
+            // the bill.
             let caps = adapter.get().capabilities();
-            let posted_credit_external = if caps.supports_void_bill
-                == payvy_ledger::VoidMode::Delete
-                || caps.supports_void_payment == payvy_ledger::VoidMode::Delete
-                || caps.provider == Provider::OpenHttp
-            {
+            let posted_credit_external = if caps.reverse_credit_before_void {
                 store::ledger_link_read(&mut cx.tx, connection.id, "credit_adjustment", bill.id)
                     .await?
                     .filter(|link| link.status == "posted")
