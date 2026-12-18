@@ -308,6 +308,21 @@ pub async fn run(
     {
         ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     }
+    if name == "suite.link"
+        && let Some(emails) = input
+            .get_mut("acknowledge_unmatched_emails")
+            .and_then(|v| v.as_array_mut())
+    {
+        let mut normalized: Vec<String> = emails
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        *emails = normalized.into_iter().map(Value::String).collect();
+    }
     let Some(spec) = commands::find(name) else {
         if commands::find_operator(name).is_some() {
             return Err(CommandError::Forbidden(format!(

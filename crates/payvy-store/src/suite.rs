@@ -101,6 +101,24 @@ pub struct BoundPersonSubject {
     pub bound_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectorySuspension {
+    pub person_id: Uuid,
+    pub suspended_at: DateTime<Utc>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryNotice {
+    pub org_id: Uuid,
+    pub kind: String,
+    pub subject_key: String,
+    pub person_id: Option<Uuid>,
+    pub details: serde_json::Value,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
 /// Serializes shared sign-in link and binding changes within one company.
 pub async fn lock_suite(tx: &mut Tx, org_id: Uuid) -> anyhow::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('payvy.suite.' || $1::text, 0))")
@@ -289,7 +307,13 @@ pub async fn enforce_suite_sessions(
           WHERE s.person_id = p.id
             AND p.org_id = $1
             AND s.auth_method = 'link'
-            AND s.ended_at IS NULL",
+            AND s.ended_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM actor_roles ar
+                 WHERE ar.org_id = p.org_id
+                   AND ar.actor = p.actor
+                   AND ar.roles = ARRAY['vendor_owner']::text[]
+            )",
     )
     .bind(org_id)
     .bind(now)
@@ -395,11 +419,15 @@ pub async fn check_or_bind_subject(
     .await?;
 
     if let Some(existing) = existing_for_person {
-        return Ok(if existing == sub {
-            SubjectCheck::Matched
-        } else {
-            SubjectCheck::Conflict
-        });
+        if existing == sub {
+            sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
+                .bind(org_id)
+                .bind(person_id)
+                .execute(&mut **tx)
+                .await?;
+            return Ok(SubjectCheck::Matched);
+        }
+        return Ok(SubjectCheck::Conflict);
     }
 
     let existing_for_sub: Option<Uuid> = sqlx::query_scalar(
@@ -428,6 +456,11 @@ pub async fn check_or_bind_subject(
     .bind(now)
     .execute(&mut **tx)
     .await?;
+    sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
+        .bind(org_id)
+        .bind(person_id)
+        .execute(&mut **tx)
+        .await?;
     Ok(SubjectCheck::Bound)
 }
 
@@ -518,6 +551,180 @@ pub async fn list_bound_active_people(
             actor: r.get("actor"),
             sub: r.get("sub"),
             bound_at: r.get("bound_at"),
+        })
+        .collect())
+}
+
+// ── Directory suspensions (unbound people not in the organisation) ──────────
+
+/// Marks an active unbound person as suspended ("Not in the organisation").
+/// Returns `true` on the initial state transition and `false` if already
+/// recorded as suspended.
+pub async fn record_directory_suspension(
+    tx: &mut Tx,
+    org_id: Uuid,
+    person_id: Uuid,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "INSERT INTO directory_suspensions (org_id, person_id, suspended_at, reason)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (org_id, person_id) DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(person_id)
+    .bind(now)
+    .bind(reason)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Clears a person's directory suspension (when they bind or appear in the
+/// directory member list). Returns `true` if a suspension row was removed.
+pub async fn clear_directory_suspension(
+    tx: &mut Tx,
+    org_id: Uuid,
+    person_id: Uuid,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
+        .bind(org_id)
+        .bind(person_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Lists all active (non-removed) people currently suspended as not in the
+/// directory organisation.
+pub async fn list_suspended_people(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> anyhow::Result<Vec<DirectorySuspension>> {
+    let rows = sqlx::query(
+        "SELECT ds.person_id, ds.suspended_at, ds.reason
+           FROM directory_suspensions ds
+           JOIN people p ON p.id = ds.person_id
+          WHERE ds.org_id = $1 AND p.removed_at IS NULL",
+    )
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| DirectorySuspension {
+            person_id: r.get("person_id"),
+            suspended_at: r.get("suspended_at"),
+            reason: r.get("reason"),
+        })
+        .collect())
+}
+
+// ── Active directory notices (Waiting on you + once-per-state-change events) ──
+
+/// Upserts an active directory notice. Returns `true` on the initial state
+/// transition (inserted), and `false` when the notice was already active
+/// (updated `details` and `last_seen_at` only).
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_directory_notice(
+    tx: &mut Tx,
+    org_id: Uuid,
+    kind: &str,
+    subject_key: &str,
+    person_id: Option<Uuid>,
+    details: &serde_json::Value,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO directory_notices (
+            org_id, kind, subject_key, person_id, details, first_seen_at, last_seen_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $6)
+         ON CONFLICT (org_id, kind, subject_key) DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(subject_key)
+    .bind(person_id)
+    .bind(details)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() > 0 {
+        return Ok(true);
+    }
+    sqlx::query(
+        "UPDATE directory_notices
+            SET person_id = $4,
+                details = $5,
+                last_seen_at = $6
+          WHERE org_id = $1 AND kind = $2 AND subject_key = $3",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(subject_key)
+    .bind(person_id)
+    .bind(details)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(false)
+}
+
+pub async fn clear_directory_notice(
+    tx: &mut Tx,
+    org_id: Uuid,
+    kind: &str,
+    subject_key: &str,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "DELETE FROM directory_notices
+          WHERE org_id = $1 AND kind = $2 AND subject_key = $3",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(subject_key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn clear_directory_notices_of_kind(
+    tx: &mut Tx,
+    org_id: Uuid,
+    kind: &str,
+) -> anyhow::Result<u64> {
+    let res = sqlx::query("DELETE FROM directory_notices WHERE org_id = $1 AND kind = $2")
+        .bind(org_id)
+        .bind(kind)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn list_directory_notices(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> anyhow::Result<Vec<DirectoryNotice>> {
+    let rows = sqlx::query(
+        "SELECT org_id, kind, subject_key, person_id, details, first_seen_at, last_seen_at
+           FROM directory_notices
+          WHERE org_id = $1
+          ORDER BY first_seen_at ASC, kind ASC, subject_key ASC",
+    )
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| DirectoryNotice {
+            org_id: r.get("org_id"),
+            kind: r.get("kind"),
+            subject_key: r.get("subject_key"),
+            person_id: r.get("person_id"),
+            details: r.get("details"),
+            first_seen_at: r.get("first_seen_at"),
+            last_seen_at: r.get("last_seen_at"),
         })
         .collect())
 }

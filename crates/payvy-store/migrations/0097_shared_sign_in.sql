@@ -1,8 +1,8 @@
 -- Shared OIDC sign-in and organisation directory linking (docs/shared-sign-in.md).
 --
--- Tenant tables (`suite_links`, `suite_subjects`, `directory_webhook_events`)
--- carry `org_id`, `ENABLE` + `FORCE ROW LEVEL SECURITY`, and the strict
--- `org_isolation` policy.
+-- Tenant tables (`suite_links`, `suite_subjects`, `directory_webhook_events`,
+-- `directory_suspensions`, `directory_notices`) carry `org_id`, `ENABLE` +
+-- `FORCE ROW LEVEL SECURITY`, and the strict `org_isolation` policy.
 --
 -- Pre-authentication routing and protocol tables (`suite_org_routes`,
 -- `suite_attempts`, `suite_choice_tickets`, `suite_session_routes`,
@@ -45,10 +45,40 @@ CREATE TABLE directory_webhook_events (
 
 CREATE INDEX directory_webhook_events_received ON directory_webhook_events (org_id, received_at);
 
+-- Unbound active people in a linked company who do not match any directory
+-- member: their credentials and agent connections are revoked while their
+-- Payvy roles stay intact until an Admin removes them or they bind.
+CREATE TABLE directory_suspensions (
+    org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    person_id uuid NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    suspended_at timestamptz NOT NULL,
+    reason text NOT NULL,
+    PRIMARY KEY (org_id, person_id)
+);
+
+-- Active directory alerts surfaced to Admins in Waiting on you (`inbox.get`)
+-- and used to record guard / last-admin skip events once per state change.
+CREATE TABLE directory_notices (
+    org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('last_admin_removal_blocked', 'reconcile_guard_triggered')),
+    subject_key text NOT NULL CHECK (length(subject_key) BETWEEN 1 AND 255),
+    person_id uuid REFERENCES people(id) ON DELETE CASCADE,
+    details jsonb NOT NULL DEFAULT '{}'::jsonb,
+    first_seen_at timestamptz NOT NULL,
+    last_seen_at timestamptz NOT NULL,
+    PRIMARY KEY (org_id, kind, subject_key)
+);
+
 DO $$
 DECLARE t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['suite_links', 'suite_subjects', 'directory_webhook_events'] LOOP
+    FOREACH t IN ARRAY ARRAY[
+        'suite_links',
+        'suite_subjects',
+        'directory_webhook_events',
+        'directory_suspensions',
+        'directory_notices'
+    ] LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
         EXECUTE format(

@@ -2661,11 +2661,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "suite.link",
-        summary: "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, and stops emailed links for this company.",
+        summary: "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, stops emailed links for this company, lists unbound non-matching people in preview, and requires explicit acknowledgement of those emails to commit.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["directory_organisation_id"],"properties":{"directory_organisation_id":{"type":"string","format":"uuid","description":"The directory organisation UUID to link this company to"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["directory_organisation_id"],"properties":{"directory_organisation_id":{"type":"string","format":"uuid","description":"The directory organisation UUID to link this company to"},"acknowledge_unmatched_emails":{"type":"array","items":{"type":"string"},"description":"Emails of unbound company people not matching any directory member (listed by preview) that the Admin explicitly acknowledges will lose access"}}}"#,
     },
     CommandSpec {
         name: "suite.create_company",

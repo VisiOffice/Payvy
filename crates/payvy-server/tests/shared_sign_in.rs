@@ -405,14 +405,48 @@ async fn link_existing_company(
     dir_org_id: Uuid,
 ) {
     let who = Actor::person(org, admin_actor).with_suite_sub(owner_sub);
-    confirm(
+    let p = payvy_server::commands::run(
         state,
         &who,
         "suite.link",
         json!({ "directory_organisation_id": dir_org_id }),
+        Mode::Preview,
     )
     .await
     .unwrap();
+    let losing: Vec<String> = p["result"]["people_losing_access"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v["email"].as_str().map(str::to_owned))
+        .collect();
+    if losing.is_empty() {
+        let token = p["confirm_token"].as_str().unwrap().to_owned();
+        payvy_server::commands::run(
+            state,
+            &who,
+            "suite.link",
+            json!({ "directory_organisation_id": dir_org_id }),
+            Mode::Commit {
+                confirm_token: Some(token),
+            },
+        )
+        .await
+        .unwrap();
+    } else {
+        confirm(
+            state,
+            &who,
+            "suite.link",
+            json!({
+                "directory_organisation_id": dir_org_id,
+                "acknowledge_unmatched_emails": losing,
+            }),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 async fn create_person_key_and_mcp_connection(
@@ -2279,11 +2313,13 @@ async fn unbound_person_with_mcp_connection_revoked_by_reconciliation() {
     assert_eq!(mcp_ok.status(), StatusCode::OK);
 
     // Bob leaves the directory organisation; reconciliation matches unbound Bob by
-    // verified email, sees he is absent, and revokes his person API key + MCP connection.
+    // verified email, sees he is absent, and suspends him (revoking his person API
+    // key + MCP connection while keeping his Payvy roles intact).
     dir.remove_member(dir_org_id, "sub-bob");
     let rep2 = directory_worker::tick(&state).await.unwrap();
     assert_eq!(rep2.companies_checked, 1);
-    assert_eq!(rep2.people_removed, 1);
+    assert_eq!(rep2.people_removed, 0);
+    assert_eq!(rep2.people_suspended, 1);
 
     assert!(
         state
@@ -2315,10 +2351,21 @@ async fn unbound_person_with_mcp_connection_revoked_by_reconciliation() {
         "unbound person's MCP connection must be revoked"
     );
 
-    // Both `connection.revoked` and `person.removed` were recorded.
+    // Bob is suspended (not deleted): roles stay intact, `connection.revoked` and
+    // `person.directory_suspended` were recorded (no `person.removed`), and
+    // `person.list` shows him as `not_in_organisation`.
     let mut tx = state.store.begin(org).await.unwrap();
+    let bob_still_there = payvy_store::person_by_actor_in_org(&mut tx, org, "bob")
+        .await
+        .unwrap();
+    assert!(
+        bob_still_there.is_some(),
+        "unbound person must be suspended, not deleted"
+    );
+    let bob_roles = payvy_store::actor_roles(&mut tx, org, "bob").await.unwrap();
+    assert_eq!(bob_roles, vec![payvy_domain::permissions::Role::Approver]);
     let kinds: Vec<String> = sqlx::query_scalar(
-        "SELECT kind FROM events WHERE org_id = $1 AND kind IN ('connection.revoked', 'person.removed')",
+        "SELECT kind FROM events WHERE org_id = $1 AND kind IN ('connection.revoked', 'person.directory_suspended', 'person.removed')",
     )
     .bind(org)
     .fetch_all(&mut *tx)
@@ -2326,7 +2373,24 @@ async fn unbound_person_with_mcp_connection_revoked_by_reconciliation() {
     .unwrap();
     tx.rollback().await.unwrap();
     assert!(kinds.contains(&"connection.revoked".to_owned()));
-    assert!(kinds.contains(&"person.removed".to_owned()));
+    assert!(kinds.contains(&"person.directory_suspended".to_owned()));
+    assert!(!kinds.contains(&"person.removed".to_owned()));
+
+    let people_res = commit(
+        &state,
+        &Actor::person(org, "alice"),
+        "person.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let bob_row = people_res["result"]["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["actor"] == "bob")
+        .unwrap();
+    assert_eq!(bob_row["directory_status"], "not_in_organisation");
 
     db.drop().await;
 }
@@ -2529,47 +2593,73 @@ async fn http_404_is_unavailable_and_only_explicit_not_a_member_revokes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
-    let fake_http = Router::new().route(
-        "/organisations",
-        get(move |Query(q): Query<HashMap<String, String>>| {
-            let cur = *mode_ref.lock().unwrap();
-            async move {
-                if q.get("sub").map(String::as_str) == Some("sub-alice") {
-                    return Json(json!({
-                        "organisations": [{
-                            "organisation_id": dir_org_id,
-                            "name": "Northwind",
+    let now = *db.clock.lock().unwrap();
+    let fake_http = Router::new()
+        .route(
+            "/organisations/{id}/members",
+            get(move || async move {
+                Json(json!({
+                    "organisation_id": dir_org_id,
+                    "members": [
+                        {
+                            "sub": "sub-alice",
+                            "name": "Alice",
+                            "email": "alice@northwind.example",
                             "role": "owner",
-                            "app_enabled": true
-                        }]
-                    }))
-                    .into_response();
-                }
-                match cur {
-                    Mode404::OkMember => Json(json!({
-                        "organisations": [{
-                            "organisation_id": dir_org_id,
-                            "name": "Northwind",
+                            "joined_at": now
+                        },
+                        {
+                            "sub": "sub-bob",
+                            "name": "Bob",
+                            "email": "bob@northwind.example",
                             "role": "member",
-                            "app_enabled": true
-                        }]
-                    }))
-                    .into_response(),
-                    Mode404::Bare404 => (StatusCode::NOT_FOUND, "Not Found").into_response(),
-                    Mode404::Json404 => {
-                        (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
-                            .into_response()
+                            "joined_at": now
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/organisations",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let cur = *mode_ref.lock().unwrap();
+                async move {
+                    if q.get("sub").map(String::as_str) == Some("sub-alice") {
+                        return Json(json!({
+                            "organisations": [{
+                                "organisation_id": dir_org_id,
+                                "name": "Northwind",
+                                "role": "owner",
+                                "app_enabled": true
+                            }]
+                        }))
+                        .into_response();
                     }
-                    Mode404::Empty200 => Json(json!({ "organisations": [] })).into_response(),
-                    Mode404::ExplicitNotMember => (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({ "error": "not_a_member" })),
-                    )
+                    match cur {
+                        Mode404::OkMember => Json(json!({
+                            "organisations": [{
+                                "organisation_id": dir_org_id,
+                                "name": "Northwind",
+                                "role": "member",
+                                "app_enabled": true
+                            }]
+                        }))
                         .into_response(),
+                        Mode404::Bare404 => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+                        Mode404::Json404 => {
+                            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" })))
+                                .into_response()
+                        }
+                        Mode404::Empty200 => Json(json!({ "organisations": [] })).into_response(),
+                        Mode404::ExplicitNotMember => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "error": "not_a_member" })),
+                        )
+                            .into_response(),
+                    }
                 }
-            }
-        }),
-    );
+            }),
+        );
     let _srv = tokio::spawn(async move {
         let _ = axum::serve(listener, fake_http).await;
     });
@@ -3616,6 +3706,1007 @@ async fn directory_removal_records_stranded_approvals_warning_event() {
         "INV-STRAND-99"
     );
     assert_eq!(stranded_events[0]["bills"][0]["step_id"], "bob_signoff");
+
+    db.drop().await;
+}
+
+/// Review #1: `suite.link` preview lists every unbound non-matching company
+/// person by name and email (excluding Vendor owner-only outside parties),
+/// commit requires explicit acknowledgement bound into the confirm token,
+/// Vendor owner-only people are untouched by linking & reconciliation, and
+/// unbound alias people are suspended (credentials & agent connections revoked)
+/// rather than deleted (keeping their roles and shown as "Not in the
+/// organisation" until they bind or an Admin removes them).
+#[tokio::test]
+async fn link_preview_ack_vendor_owner_untouched_and_alias_suspended() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+    // Carol's Payvy email is an alias that does not match any directory member.
+    add_person(
+        &state,
+        org,
+        "carol+ap@northwind.example",
+        "Carol Alias",
+        "carol",
+        &["ap_clerk", "approver"],
+    )
+    .await;
+    // Dan is Vendor owner-only (an outside party, see #289).
+    add_person(
+        &state,
+        org,
+        "dan@outside-vendor.example",
+        "Dan Vendor",
+        "dan",
+        &["vendor_owner"],
+    )
+    .await;
+
+    let (carol_key, carol_mcp) = create_person_key_and_mcp_connection(&state, org, "carol").await;
+    let (dan_key, _) = create_person_key_and_mcp_connection(&state, org, "dan").await;
+
+    // Create active emailed-link sessions for both Carol and Dan before linking.
+    let carol_sess_tok = "carol-link-sess-token";
+    let dan_sess_tok = "dan-link-sess-token";
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let carol_p = payvy_store::person_by_actor_in_org(&mut tx, org, "carol")
+            .await
+            .unwrap()
+            .unwrap();
+        let dan_p = payvy_store::person_by_actor_in_org(&mut tx, org, "dan")
+            .await
+            .unwrap()
+            .unwrap();
+        for (tok, pid) in [(carol_sess_tok, carol_p.id), (dan_sess_tok, dan_p.id)] {
+            sqlx::query(
+                "INSERT INTO sessions (token_hash, person_id, created_at, expires_at, auth_method)
+                 VALUES ($1, $2, $3, $4, 'link')",
+            )
+            .bind(payvy_server::hash_key(tok))
+            .bind(pid)
+            .bind(now)
+            .bind(now + Duration::days(7))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    let alice = Actor::person(org, "alice").with_suite_sub("sub-alice");
+
+    // 1. Preview `suite.link`: lists ONLY Carol by name and email (not Alice,
+    //    not matched Bob, and NOT Vendor owner-only Dan).
+    let prev1 = payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        json!({ "directory_organisation_id": dir_org_id }),
+        Mode::Preview,
+    )
+    .await
+    .unwrap();
+    let losing = prev1["result"]["people_losing_access"].as_array().unwrap();
+    assert_eq!(losing.len(), 1, "only Carol should be listed: {losing:?}");
+    assert_eq!(losing[0]["name"], "Carol Alias");
+    assert_eq!(losing[0]["email"], "carol+ap@northwind.example");
+    assert_eq!(prev1["result"]["requires_acknowledgement"], true);
+    let unacked_token = prev1["confirm_token"].as_str().unwrap().to_owned();
+
+    // 2. Committing without acknowledgement is refused.
+    let err_no_ack = payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        json!({ "directory_organisation_id": dir_org_id }),
+        Mode::Commit {
+            confirm_token: Some(unacked_token.clone()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_no_ack, CommandError::Conflict(_)));
+
+    // 3. Reusing the unacknowledged preview's confirm token with acknowledgement
+    //    added is refused (`BadToken` — acknowledgement is bound into the token).
+    let err_mismatched_tok = payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        json!({
+            "directory_organisation_id": dir_org_id,
+            "acknowledge_unmatched_emails": ["carol+ap@northwind.example"],
+        }),
+        Mode::Commit {
+            confirm_token: Some(unacked_token),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_mismatched_tok, CommandError::BadToken(_)));
+
+    // 4. Preview + commit with explicit acknowledgement bound into the token
+    //    (case-insensitive canonicalization) succeeds.
+    let prev2 = payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        json!({
+            "directory_organisation_id": dir_org_id,
+            "acknowledge_unmatched_emails": ["CAROL+AP@Northwind.Example"],
+        }),
+        Mode::Preview,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prev2["result"]["requires_acknowledgement"], false);
+    let acked_token = prev2["confirm_token"].as_str().unwrap().to_owned();
+    payvy_server::commands::run(
+        &state,
+        &alice,
+        "suite.link",
+        json!({
+            "directory_organisation_id": dir_org_id,
+            "acknowledge_unmatched_emails": ["carol+ap@northwind.example"],
+        }),
+        Mode::Commit {
+            confirm_token: Some(acked_token),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Carol's emailed-link session was ended, while Vendor owner Dan's session survived.
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(carol_sess_tok), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(dan_sess_tok), now)
+            .await
+            .unwrap()
+            .is_some(),
+        "Vendor owner-only session must stay untouched on link"
+    );
+
+    // 5. Hourly reconciliation runs:
+    //    - Carol is suspended (key + MCP revoked), NOT deleted, roles preserved.
+    //    - Dan (Vendor owner-only) is completely untouched.
+    let rep1 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(rep1.companies_checked, 1);
+    assert_eq!(rep1.people_removed, 0);
+    assert_eq!(rep1.people_suspended, 1);
+
+    // Carol's person API key and MCP connection are revoked.
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&carol_key))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let carol_mcp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {carol_mcp}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(carol_mcp_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Dan's person API key and session are STILL active.
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&dan_key))
+            .await
+            .unwrap()
+            .is_some(),
+        "Vendor owner-only person API key must stay untouched"
+    );
+    assert!(
+        state
+            .store
+            .session(&payvy_server::hash_key(dan_sess_tok), now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Carol keeps her roles and shows as `not_in_organisation`; Dan is untouched.
+    let listed = commit(&state, &alice, "person.list", json!({}))
+        .await
+        .unwrap();
+    let people = listed["result"]["people"].as_array().unwrap();
+    let carol_row = people.iter().find(|p| p["actor"] == "carol").unwrap();
+    assert_eq!(carol_row["directory_status"], "not_in_organisation");
+    assert_eq!(carol_row["roles"], json!(["ap_clerk", "approver"]));
+    let dan_row = people.iter().find(|p| p["actor"] == "dan").unwrap();
+    assert!(dan_row.get("directory_status").is_none());
+    assert_eq!(dan_row["roles"], json!(["vendor_owner"]));
+
+    // Running reconciliation a second hour does NOT duplicate `person.directory_suspended`.
+    let rep2 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(rep2.people_suspended, 0);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let susp_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE org_id = $1 AND kind = 'person.directory_suspended'",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let removed_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE org_id = $1 AND kind = 'person.removed'",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(susp_count, 1);
+        assert_eq!(removed_count, 0);
+    }
+
+    // 6. Once Carol is added to the directory with matching email and binds via
+    //    shared sign-in, her suspension clears and her roles are still intact.
+    dir.add_member(
+        dir_org_id,
+        "sub-carol",
+        "Carol Alias",
+        "carol+ap@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    idp.set_user(NextUser {
+        sub: "sub-carol".to_owned(),
+        email: "carol+ap@northwind.example".to_owned(),
+        email_verified: Some(true),
+        name: Some("Carol Alias".to_owned()),
+        sid: Some("sid-carol".to_owned()),
+        apps: Some(vec!["payvy".to_owned()]),
+    });
+    let (_, _, carol_cookie) = drive_suite_browser_flow(&app, "/auth/suite/start", None).await;
+    assert!(carol_cookie.is_some());
+    let listed_after = commit(&state, &alice, "person.list", json!({}))
+        .await
+        .unwrap();
+    let carol_after = listed_after["result"]["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["actor"] == "carol")
+        .unwrap();
+    assert!(carol_after.get("directory_status").is_none());
+    assert_eq!(carol_after["roles"], json!(["ap_clerk", "approver"]));
+
+    db.drop().await;
+}
+
+/// Review #2 & #5: last-Admin protection lives in `remove_person_in_cx` for
+/// every directory-driven removal (webhook, sign-in re-check, reconciliation),
+/// records `directory.reconcile_skipped_last_admin` once per state change (not
+/// every hour), and surfaces it to Admins in Waiting on you (`inbox.get`).
+#[tokio::test]
+async fn webhook_and_recheck_protect_last_admin_once_per_state_change_and_surface_in_inbox() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice Admin",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob Clerk",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice Admin",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob Clerk",
+        "bob",
+        &["ap_clerk"],
+    )
+    .await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // 1. Signed `member.left` webhook for the LAST Admin (Alice): skipped,
+    //    one event recorded, surfaced in Waiting on you for Admins only.
+    dir.remove_member(dir_org_id, "sub-alice");
+    let wh = send_webhook(
+        &app,
+        WEBHOOK_SECRET.as_bytes(),
+        now.timestamp(),
+        &json!({
+            "id": "evt-last-admin-left-1",
+            "type": "member.left",
+            "organisation_id": dir_org_id,
+            "sub": "sub-alice",
+        }),
+    )
+    .await;
+    assert_eq!(wh.status(), StatusCode::OK);
+
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let admins = payvy_store::sign_in_admins(&mut tx, org).await.unwrap();
+        assert_eq!(admins, vec!["alice"]);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE org_id = $1 AND kind = 'directory.reconcile_skipped_last_admin'",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // Surfaced in `inbox.get` ("Waiting on you") for Admin Alice, hidden from AP clerk Bob.
+    let alice_inbox = commit(&state, &Actor::person(org, "alice"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    let notices = alice_inbox["result"]["directory_notices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["kind"], "last_admin_removal_blocked");
+    assert_eq!(notices[0]["subject_key"], "alice");
+    assert!(alice_inbox["result"]["count"].as_u64().unwrap() >= 1);
+
+    let bob_inbox = commit(&state, &Actor::person(org, "bob"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        bob_inbox["result"]["directory_notices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Sign-in membership re-check also protects the last Admin and does NOT
+    //    duplicate the event.
+    let recheck = payvy_server::suite_auth::check_and_enforce_membership(
+        &state,
+        org,
+        dir_org_id,
+        "sub-alice",
+    )
+    .await;
+    assert_eq!(
+        recheck,
+        Err(payvy_server::suite_auth::MembershipCheckError::NotMember)
+    );
+
+    // 3. Two consecutive hourly reconciliation passes also skip Alice and do
+    //    NOT emit additional `directory.reconcile_skipped_last_admin` events.
+    let r1 = directory_worker::tick(&state).await.unwrap();
+    let r2 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r1.last_admins_skipped, 1);
+    assert_eq!(r2.last_admins_skipped, 1);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(
+            payvy_store::sign_in_admins(&mut tx, org).await.unwrap(),
+            vec!["alice"]
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE org_id = $1 AND kind = 'directory.reconcile_skipped_last_admin'",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(count, 1, "event must be recorded once per state change");
+    }
+
+    // 4. Alice returns to the directory -> reconciliation clears the notice;
+    //    if Alice leaves again later, a NEW state-change event is recorded (count == 2).
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice Admin",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    directory_worker::tick(&state).await.unwrap();
+    let inbox_cleared = commit(&state, &Actor::person(org, "alice"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        inbox_cleared["result"]["directory_notices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    dir.remove_member(dir_org_id, "sub-alice");
+    directory_worker::tick(&state).await.unwrap();
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE org_id = $1 AND kind = 'directory.reconcile_skipped_last_admin'",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(count, 2, "new state change must record a new event");
+    }
+
+    // 5. Promote Bob to Admin -> notice clears, and next reconciliation removes Alice.
+    commit(
+        &state,
+        &Actor::person(org, "alice"),
+        "person.set_roles",
+        json!({ "actor": "bob", "roles": ["admin"] }),
+    )
+    .await
+    .unwrap();
+    let r3 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r3.people_removed, 1);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(
+            payvy_store::sign_in_admins(&mut tx, org).await.unwrap(),
+            vec!["bob"]
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    db.drop().await;
+}
+
+/// Review #3 & #5: proportional guard (`max(2, 20% of bound people)`) stops a
+/// truncated member list from removing anyone, records
+/// `directory.reconcile_guard_triggered` once per state change, surfaces it to
+/// Admins in Waiting on you, and clears once healthy; paging failures (missing
+/// `next_cursor` mid-list, page-2 error, cursor loop) abort the whole pass for
+/// that company without removing anyone.
+#[tokio::test]
+async fn reconciliation_proportional_guard_and_paging_failures_remove_no_one() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+
+    #[derive(Clone)]
+    enum PageMode {
+        Full,
+        TruncatedTwoOfFive,
+        MissingNextCursorMidList,
+        SecondPageError,
+        CursorLoop,
+        ThreeOfFive,
+    }
+
+    let mode: Arc<Mutex<PageMode>> = Arc::new(Mutex::new(PageMode::Full));
+    let mode_ref = mode.clone();
+    let all_members = vec![
+        json!({ "sub": "sub-alice", "name": "Alice", "email": "alice@northwind.example", "role": "owner", "joined_at": now }),
+        json!({ "sub": "sub-bob", "name": "Bob", "email": "bob@northwind.example", "role": "member", "joined_at": now }),
+        json!({ "sub": "sub-carol", "name": "Carol", "email": "carol@northwind.example", "role": "member", "joined_at": now }),
+        json!({ "sub": "sub-dan", "name": "Dan", "email": "dan@northwind.example", "role": "member", "joined_at": now }),
+        json!({ "sub": "sub-eve", "name": "Eve", "email": "eve@northwind.example", "role": "member", "joined_at": now }),
+    ];
+    let members_ref = all_members.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let fake_http = Router::new()
+        .route(
+            "/organisations",
+            get(move || async move {
+                Json(json!({
+                    "organisations": [{
+                        "organisation_id": dir_org_id,
+                        "name": "Northwind",
+                        "role": "owner",
+                        "app_enabled": true
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/organisations/{id}/members",
+            get(
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let m = mode_ref.lock().unwrap().clone();
+                    let list = members_ref.clone();
+                    async move {
+                        let cursor = q.get("cursor").map(String::as_str);
+                        match m {
+                            PageMode::Full => match cursor {
+                                None => (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "organisation_id": dir_org_id,
+                                        "members": &list[0..3],
+                                        "next_cursor": "p2"
+                                    })),
+                                ),
+                                Some("p2") => (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "organisation_id": dir_org_id,
+                                        "members": &list[3..5],
+                                        "next_cursor": null
+                                    })),
+                                ),
+                                _ => (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({ "error": "bad_cursor" })),
+                                ),
+                            },
+                            PageMode::TruncatedTwoOfFive => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "organisation_id": dir_org_id,
+                                    "members": &list[0..2],
+                                    "next_cursor": null
+                                })),
+                            ),
+                            PageMode::MissingNextCursorMidList => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "organisation_id": dir_org_id,
+                                    "members": &list[0..3],
+                                    "has_more": true,
+                                    "next_cursor": null
+                                })),
+                            ),
+                            PageMode::SecondPageError => match cursor {
+                                None => (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "organisation_id": dir_org_id,
+                                        "members": &list[0..3],
+                                        "next_cursor": "p2"
+                                    })),
+                                ),
+                                Some(_) => (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({ "error": "boom" })),
+                                ),
+                            },
+                            PageMode::CursorLoop => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "organisation_id": dir_org_id,
+                                    "members": &list[0..3],
+                                    "next_cursor": "same-cursor"
+                                })),
+                            ),
+                            PageMode::ThreeOfFive => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "organisation_id": dir_org_id,
+                                    "members": &list[0..3],
+                                    "next_cursor": null
+                                })),
+                            ),
+                        }
+                    }
+                },
+            ),
+        );
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_http).await;
+    });
+
+    let http_dir =
+        Arc::new(HttpOrganisationDirectory::new(&base_url, CLIENT_ID, CLIENT_SECRET).unwrap());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, http_dir);
+
+    for (actor, email, name, role) in [
+        ("alice", "alice@northwind.example", "Alice", "admin"),
+        ("bob", "bob@northwind.example", "Bob", "approver"),
+        ("carol", "carol@northwind.example", "Carol", "approver"),
+        ("dan", "dan@northwind.example", "Dan", "approver"),
+        ("eve", "eve@northwind.example", "Eve", "approver"),
+    ] {
+        add_person(&state, org, email, name, actor, &[role]).await;
+    }
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+    // Bind all 5 people.
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        for (actor, sub) in [
+            ("bob", "sub-bob"),
+            ("carol", "sub-carol"),
+            ("dan", "sub-dan"),
+            ("eve", "sub-eve"),
+        ] {
+            let p = payvy_store::person_by_actor_in_org(&mut tx, org, actor)
+                .await
+                .unwrap()
+                .unwrap();
+            payvy_store::suite::check_or_bind_subject(&mut tx, org, &idp.issuer, p.id, sub, now)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Truncated list (2 of 5 returned -> would remove 3 > max(2, 20% of 5 = 1)):
+    //    removes NO ONE, records one event, surfaces in Waiting on you for Admins.
+    *mode.lock().unwrap() = PageMode::TruncatedTwoOfFive;
+    let r1 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r1.companies_skipped_on_guard, 1);
+    assert_eq!(r1.people_removed, 0);
+
+    // Second pass in the same state does NOT emit a second guard event.
+    let r2 = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r2.companies_skipped_on_guard, 1);
+    assert_eq!(r2.people_removed, 0);
+
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(payvy_store::people(&mut tx, org).await.unwrap().len(), 5);
+        let guard_events: Vec<Value> = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE org_id = $1 AND kind = 'directory.reconcile_guard_triggered'",
+        )
+        .bind(org)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(guard_events.len(), 1);
+        assert_eq!(guard_events[0]["reason"], "removal_threshold_exceeded");
+        assert_eq!(guard_events[0]["would_remove"], 3);
+        assert_eq!(guard_events[0]["bound_people"], 5);
+        assert_eq!(guard_events[0]["threshold"], 2);
+    }
+
+    let inbox = commit(&state, &Actor::person(org, "alice"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    let notices = inbox["result"]["directory_notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["kind"], "reconcile_guard_triggered");
+
+    // 2. Paging failures: missing `next_cursor` when `has_more: true`, page-2 HTTP
+    //    error, and cursor loop ALL abort the whole pass without removing anyone.
+    for bad_mode in [
+        PageMode::MissingNextCursorMidList,
+        PageMode::SecondPageError,
+        PageMode::CursorLoop,
+    ] {
+        *mode.lock().unwrap() = bad_mode;
+        let rep = directory_worker::tick(&state).await.unwrap();
+        assert_eq!(rep.companies_skipped_on_error, 1);
+        assert_eq!(rep.people_removed, 0);
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(payvy_store::people(&mut tx, org).await.unwrap().len(), 5);
+        tx.rollback().await.unwrap();
+    }
+
+    // 3. Full member list returns across 2 pages -> clears the guard notice.
+    *mode.lock().unwrap() = PageMode::Full;
+    let r_ok = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r_ok.companies_checked, 1);
+    assert_eq!(r_ok.people_removed, 0);
+    let inbox_ok = commit(&state, &Actor::person(org, "alice"), "inbox.get", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        inbox_ok["result"]["directory_notices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Within threshold (2 of 5 left -> 2 <= max(2, 1)): removes those 2 cleanly.
+    *mode.lock().unwrap() = PageMode::ThreeOfFive;
+    let r_two = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(r_two.companies_checked, 1);
+    assert_eq!(r_two.people_removed, 2);
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert_eq!(payvy_store::people(&mut tx, org).await.unwrap().len(), 3);
+        tx.rollback().await.unwrap();
+    }
+
+    db.drop().await;
+}
+
+/// Review #4: `member.left` webhook matches unbound people by verified email
+/// with the same rules as (1): revokes their person API keys, sessions, and
+/// approved MCP agent connections while keeping their roles and marking them
+/// suspended ("Not in the organisation"); ignores `email_verified: false` and
+/// leaves Vendor owner-only people untouched.
+#[tokio::test]
+async fn webhook_member_left_revokes_unbound_person_and_skips_vendor_owner() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let idp = FakeSuiteIdp::start(db.clock.clone()).await;
+    let dir = Arc::new(FakeOrganisationDirectory::new());
+    let (state, _) = with_suite_stack(db.state.clone(), &idp, dir.clone());
+    let app = payvy_server::router(state.clone());
+
+    let org = payvy_store::DEFAULT_ORG;
+    let dir_org_id = Uuid::new_v4();
+    let now = *db.clock.lock().unwrap();
+    dir.add_org(dir_org_id, "Northwind", true);
+    dir.add_member(
+        dir_org_id,
+        "sub-alice",
+        "Alice",
+        "alice@northwind.example",
+        DirectoryRole::Owner,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-bob",
+        "Bob",
+        "bob@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    add_person(
+        &state,
+        org,
+        "alice@northwind.example",
+        "Alice",
+        "alice",
+        &["admin"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "bob@northwind.example",
+        "Bob",
+        "bob",
+        &["approver"],
+    )
+    .await;
+    add_person(
+        &state,
+        org,
+        "dan@outside.example",
+        "Dan Vendor",
+        "dan",
+        &["vendor_owner"],
+    )
+    .await;
+
+    let (bob_key, bob_mcp) = create_person_key_and_mcp_connection(&state, org, "bob").await;
+    let (dan_key, _) = create_person_key_and_mcp_connection(&state, org, "dan").await;
+    link_existing_company(&state, org, "alice", "sub-alice", dir_org_id).await;
+
+    // 1. Unverified email in `member.left` webhook is ignored.
+    let wh_unverified = send_webhook(
+        &app,
+        WEBHOOK_SECRET.as_bytes(),
+        now.timestamp(),
+        &json!({
+            "id": "evt-bob-unverified",
+            "type": "member.left",
+            "organisation_id": dir_org_id,
+            "sub": "sub-bob",
+            "email": "bob@northwind.example",
+            "email_verified": false,
+        }),
+    )
+    .await;
+    assert_eq!(wh_unverified.status(), StatusCode::OK);
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
+            .await
+            .unwrap()
+            .is_some(),
+        "unverified email must not revoke unbound person"
+    );
+
+    // 2. `member.left` webhook matching a Vendor owner-only email leaves them untouched.
+    let wh_vendor = send_webhook(
+        &app,
+        WEBHOOK_SECRET.as_bytes(),
+        now.timestamp(),
+        &json!({
+            "id": "evt-dan-vendor-left",
+            "type": "member.left",
+            "organisation_id": dir_org_id,
+            "sub": "sub-dan",
+            "email": "dan@outside.example",
+        }),
+    )
+    .await;
+    assert_eq!(wh_vendor.status(), StatusCode::OK);
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&dan_key))
+            .await
+            .unwrap()
+            .is_some(),
+        "Vendor owner-only person must never be revoked by webhook"
+    );
+
+    // 3. Verified `member.left` webhook for unbound Bob revokes his person API
+    //    key and approved MCP agent connection while suspending (not deleting) him.
+    let wh_bob = send_webhook(
+        &app,
+        WEBHOOK_SECRET.as_bytes(),
+        now.timestamp(),
+        &json!({
+            "id": "evt-bob-unbound-left",
+            "type": "member.left",
+            "organisation_id": dir_org_id,
+            "sub": "sub-bob",
+            "email": "Bob@Northwind.Example",
+        }),
+    )
+    .await;
+    assert_eq!(wh_bob.status(), StatusCode::OK);
+
+    assert!(
+        state
+            .store
+            .actor_for_key_hash(&payvy_server::hash_key(&bob_key))
+            .await
+            .unwrap()
+            .is_none(),
+        "unbound Bob's person API key must be revoked by webhook"
+    );
+    let mcp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_mcp}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mcp_res.status(),
+        StatusCode::UNAUTHORIZED,
+        "unbound Bob's MCP connection must be revoked by webhook"
+    );
+
+    // Bob keeps his roles and shows as `not_in_organisation` in `person.list`.
+    let listed = commit(
+        &state,
+        &Actor::person(org, "alice"),
+        "person.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let bob_row = listed["result"]["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["actor"] == "bob")
+        .unwrap();
+    assert_eq!(bob_row["directory_status"], "not_in_organisation");
+    assert_eq!(bob_row["roles"], json!(["approver"]));
+
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let kinds: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM events WHERE org_id = $1 AND kind IN ('connection.revoked', 'person.directory_suspended', 'person.removed')",
+        )
+        .bind(org)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert!(kinds.contains(&"connection.revoked".to_owned()));
+        assert!(kinds.contains(&"person.directory_suspended".to_owned()));
+        assert!(!kinds.contains(&"person.removed".to_owned()));
+    }
 
     db.drop().await;
 }

@@ -23,11 +23,13 @@ use hmac::{Hmac, Mac};
 use payvy_domain::directory::{
     MembershipEventKind, MembershipWebhookPayload, WEBHOOK_TOLERANCE_SECS, check_webhook_timestamp,
 };
-use payvy_store::suite as db;
+use payvy_store::{self as store, suite as db};
 use serde_json::json;
 use sha2::Sha256;
 
-use crate::commands::people::{remove_person_in_cx, revoke_company_access};
+use crate::commands::people::{
+    remove_person_in_cx, revoke_company_access, suspend_unbound_person_in_cx,
+};
 use crate::{Actor, AppState, commands};
 
 pub const DEFAULT_HEADER_PREFIX: &str = "X-Webhook";
@@ -216,15 +218,17 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
 
     match payload.kind() {
         MembershipEventKind::MemberLeft => {
-            if let Some(sub) = payload
+            let sub = payload
                 .sub
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            let mut handled_bound = false;
+            if let Some(sub) = sub {
                 match db::active_person_by_subject(&mut tx, route.org_id, &suite.issuer, sub).await
                 {
                     Ok(Some(person)) => {
+                        handled_bound = true;
                         let sys_actor = Actor::agent(route.org_id, "system:directory");
                         let mut cx =
                             match commands::system_cx(&state, tx, route.org_id, &sys_actor, now)
@@ -256,6 +260,66 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
                     }
                 }
                 state.membership_cache.invalidate_person(route.org_id, sub);
+            }
+
+            // If no bound person matched `sub`, match unbound active people by
+            // verified email using the exact same rules as reconciliation
+            // (Vendor owner-only untouched, last Admin protected, unbound
+            // people suspended rather than deleted).
+            if !handled_bound && let Some(email) = payload.verified_email() {
+                let candidates =
+                    match store::people_by_email_in_org(&mut tx, route.org_id, &email).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::error!("directory webhook lookup person by email: {e:#}");
+                            return unavailable();
+                        }
+                    };
+                let mut unbound = Vec::new();
+                for candidate in candidates {
+                    match db::subject_for_person(&mut tx, route.org_id, &suite.issuer, candidate.id)
+                        .await
+                    {
+                        Ok(None) => unbound.push(candidate),
+                        Ok(Some(_)) => {}
+                        Err(e) => {
+                            tracing::error!("directory webhook check subject binding: {e:#}");
+                            return unavailable();
+                        }
+                    }
+                }
+                if !unbound.is_empty() {
+                    let sys_actor = Actor::agent(route.org_id, "system:directory");
+                    let mut cx = match commands::system_cx(
+                        &state,
+                        tx,
+                        route.org_id,
+                        &sys_actor,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(cx) => cx,
+                        Err(e) => {
+                            tracing::error!("directory webhook system cx: {e:#}");
+                            return unavailable();
+                        }
+                    };
+                    for person in unbound {
+                        if let Err(e) = suspend_unbound_person_in_cx(
+                            &mut cx,
+                            &person.actor,
+                            "system:directory",
+                            "directory_member_left",
+                        )
+                        .await
+                        {
+                            tracing::error!("directory webhook suspend unbound person: {e:#}");
+                            return unavailable();
+                        }
+                    }
+                    tx = cx.tx;
+                }
             }
         }
         MembershipEventKind::AppDisabled => {

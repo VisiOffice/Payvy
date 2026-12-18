@@ -8,12 +8,13 @@
 use std::collections::{HashMap, HashSet};
 
 use payvy_domain::calendar::Tz;
-use payvy_domain::directory::DirectoryError;
+use payvy_domain::directory::{DirectoryError, is_vendor_owner_only};
 use payvy_store::{self as store, sso as sso_db, suite as db};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::directory::{FetchMembersOutcome, fetch_all_members};
 use crate::{Actor, AppState, suite_auth};
 
 use super::{CommandError, Cx, Empty};
@@ -194,14 +195,19 @@ fn link_view(l: &db::SuiteLink) -> Value {
 #[serde(deny_unknown_fields)]
 pub struct Link {
     directory_organisation_id: Uuid,
+    #[serde(default)]
+    acknowledge_unmatched_emails: Vec<String>,
 }
 
 /// Links this existing Payvy company to an organisation in the directory.
 ///
 /// Requires an existing Payvy Admin (`Permission::Admin`, `person_only: true`)
 /// who is also an `Owner` of `directory_organisation_id`. Grants no roles,
-/// refuses while per-company SSO is on, and stops emailed sign-in links for
-/// this company.
+/// refuses while per-company SSO is on, stops emailed sign-in links for this
+/// company, lists every unbound company person who would lose access in
+/// preview (excluding Vendor owner-only outside parties), and requires
+/// explicit acknowledgement of those emails (bound into the confirm token)
+/// before committing.
 pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
     let (suite, dir) = require_suite_and_directory(cx)?;
     let issuer = suite.issuer.clone();
@@ -212,7 +218,8 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         )
     })?;
 
-    // Check directory ownership before taking DB locks.
+    // Check directory ownership and fetch the current member list before
+    // taking DB locks.
     let dir_org = match dir
         .check_membership(&caller_sub, input.directory_organisation_id)
         .await
@@ -236,9 +243,34 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         ));
     }
 
-    // Lock SSO first, then suite, to avoid deadlocks with `sso.activate`.
+    let dir_members = match fetch_all_members(dir, input.directory_organisation_id).await {
+        FetchMembersOutcome::Members(m) => m,
+        FetchMembersOutcome::AppNotEnabled => {
+            return Err(CommandError::Forbidden(
+                "Payvy is not enabled for that directory organisation".into(),
+            ));
+        }
+        FetchMembersOutcome::PagingError(_) => {
+            return Err(CommandError::Directory(
+                "the organisation directory returned an incomplete member list; try again shortly"
+                    .into(),
+            ));
+        }
+        FetchMembersOutcome::DirectoryError(e) => return Err(map_directory_error(e)),
+    };
+    let live_subs: HashSet<String> = dir_members.iter().map(|m| m.sub.clone()).collect();
+    let live_emails: HashSet<String> = dir_members
+        .iter()
+        .map(|m| m.email.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    // Lock SSO first, then suite, then roles/people, to avoid deadlocks with
+    // `sso.activate` and concurrent person/role changes.
     sso_db::lock_sso(&mut cx.tx, cx.org).await?;
     db::lock_suite(&mut cx.tx, cx.org).await?;
+    store::lock_roles(&mut cx.tx, cx.org).await?;
+    store::lock_people(&mut cx.tx, cx.org).await?;
 
     if db::get_link_for_update(&mut cx.tx).await?.is_some() {
         return Err(CommandError::Conflict(
@@ -275,6 +307,68 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         ));
     }
 
+    // Determine every active unbound company person who would lose access
+    // (not Vendor owner-only, not bound to a live member, and email not
+    // matching any directory member).
+    let active_people = store::people(&mut cx.tx, cx.org).await?;
+    let bound_map: HashMap<Uuid, String> =
+        db::list_bound_active_people(&mut cx.tx, cx.org, &issuer)
+            .await?
+            .into_iter()
+            .map(|b| (b.person_id, b.sub))
+            .collect();
+    let caller_person_id = caller_person.as_ref().map(|p| p.id);
+
+    let mut losing_access: Vec<(store::Person, Vec<payvy_domain::permissions::Role>)> = Vec::new();
+    for p in active_people {
+        if caller_person_id == Some(p.id) {
+            continue;
+        }
+        let roles = store::actor_roles(&mut cx.tx, cx.org, &p.actor).await?;
+        if is_vendor_owner_only(&roles) {
+            continue;
+        }
+        let matched = match bound_map.get(&p.id) {
+            Some(sub) => live_subs.contains(sub),
+            None => live_emails.contains(&p.email.trim().to_ascii_lowercase()),
+        };
+        if !matched {
+            losing_access.push((p, roles));
+        }
+    }
+    losing_access.sort_by(|(a, _), (b, _)| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.email.cmp(&b.email))
+            .then_with(|| a.actor.cmp(&b.actor))
+    });
+
+    let acknowledged: HashSet<String> = input
+        .acknowledge_unmatched_emails
+        .iter()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let missing_ack: Vec<&store::Person> = losing_access
+        .iter()
+        .map(|(p, _)| p)
+        .filter(|p| !acknowledged.contains(&p.email.trim().to_ascii_lowercase()))
+        .collect();
+
+    let people_losing_access_json: Vec<Value> = losing_access
+        .iter()
+        .map(|(p, roles)| {
+            json!({
+                "person_id": p.id,
+                "actor": p.actor,
+                "name": p.name,
+                "email": p.email,
+                "roles": roles,
+            })
+        })
+        .collect();
+
     if cx.preview {
         return Ok(json!({
             "action": "link",
@@ -283,7 +377,27 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             "issuer": issuer,
             "grants_roles": false,
             "will_stop_email_links": true,
+            "people_losing_access": people_losing_access_json,
+            "requires_acknowledgement": !missing_ack.is_empty(),
         }));
+    }
+
+    if !missing_ack.is_empty() {
+        let names_and_emails: Vec<String> = missing_ack
+            .iter()
+            .map(|p| format!("{} ({})", p.name, p.email))
+            .collect();
+        return Err(CommandError::Conflict(format!(
+            "linking would suspend {} {} not found in {}: {}. Preview again with acknowledge_unmatched_emails listing those addresses to confirm.",
+            missing_ack.len(),
+            if missing_ack.len() == 1 {
+                "person"
+            } else {
+                "people"
+            },
+            dir_org.name,
+            names_and_emails.join(", "),
+        )));
     }
 
     let Some(created_link) = db::insert_link(
@@ -323,6 +437,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
             "linked_by": cx.actor.name,
             "new_company": false,
             "ended_link_sessions": ended_link_sessions,
+            "acknowledged_unmatched_count": losing_access.len(),
         }),
     )
     .await?;
@@ -331,6 +446,7 @@ pub async fn link(cx: &mut Cx<'_>, input: Link) -> Result<Value, CommandError> {
         "link": link_view(&created_link),
         "organisation_name": dir_org.name,
         "ended_link_sessions": ended_link_sessions,
+        "people_losing_access": people_losing_access_json,
     }))
 }
 
@@ -601,4 +717,56 @@ pub async fn reset_person(cx: &mut Cx<'_>, input: ResetPerson) -> Result<Value, 
         "actor": person.actor,
         "person_id": person.id,
     }))
+}
+
+/// Active directory alerts surfaced to Admins in Waiting on you (`inbox.get`).
+pub(crate) async fn directory_notices_for_inbox(
+    cx: &mut Cx<'_>,
+) -> Result<Vec<Value>, CommandError> {
+    let notices = db::list_directory_notices(&mut cx.tx, cx.org).await?;
+    let mut out = Vec::with_capacity(notices.len());
+    for n in notices {
+        let message = match n.kind.as_str() {
+            "last_admin_removal_blocked" => {
+                let name = n.details["name"]
+                    .as_str()
+                    .or_else(|| n.details["actor"].as_str())
+                    .unwrap_or(&n.subject_key);
+                let email = n.details["email"].as_str().unwrap_or("");
+                if email.is_empty() {
+                    format!(
+                        "{name} left the directory organisation, but couldn't be removed because they are the last Admin. Assign another Admin so Payvy can remove them."
+                    )
+                } else {
+                    format!(
+                        "{name} ({email}) left the directory organisation, but couldn't be removed because they are the last Admin. Assign another Admin so Payvy can remove them."
+                    )
+                }
+            }
+            "reconcile_guard_triggered" => match n.details["reason"].as_str() {
+                Some("empty_member_list") => {
+                    "The organisation directory returned an empty member list while this company has active people, so reconciliation removed no one. Check the directory link in Settings → Shared sign-in.".to_owned()
+                }
+                _ => {
+                    let would_remove = n.details["would_remove"].as_u64().unwrap_or(0);
+                    let bound_people = n.details["bound_people"].as_u64().unwrap_or(0);
+                    let threshold = n.details["threshold"].as_u64().unwrap_or(2);
+                    format!(
+                        "Directory reconciliation paused without removing anyone: the returned member list would have removed {would_remove} of {bound_people} bound people (above the safety limit of {threshold}). Check the directory before removing people."
+                    )
+                }
+            },
+            _ => "A directory check needs an Admin's attention.".to_owned(),
+        };
+        out.push(json!({
+            "kind": n.kind,
+            "subject_key": n.subject_key,
+            "person_id": n.person_id,
+            "details": n.details,
+            "message": message,
+            "first_seen_at": n.first_seen_at,
+            "last_seen_at": n.last_seen_at,
+        }));
+    }
+    Ok(out)
 }

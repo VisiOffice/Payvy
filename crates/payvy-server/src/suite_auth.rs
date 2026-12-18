@@ -36,7 +36,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::commands::people::remove_person_in_cx;
+use crate::commands::people::{remove_person_in_cx, suspend_unbound_person_in_cx};
 use crate::commands::{self, CommandError};
 use crate::secrets::Sealer;
 use crate::{Actor, AppState, auth, hash_key, oidc, permissions};
@@ -339,6 +339,19 @@ pub async fn check_and_enforce_membership(
     directory_org_id: Uuid,
     sub: &str,
 ) -> Result<DirectoryOrganisation, MembershipCheckError> {
+    check_and_enforce_membership_with_email(state, org_id, directory_org_id, sub, None).await
+}
+
+/// Same as [`check_and_enforce_membership`], also matching an unbound active
+/// person by verified email on `NotMember` (suspending rather than deleting,
+/// respecting Vendor owner-only and last-Admin protection).
+async fn check_and_enforce_membership_with_email(
+    state: &AppState,
+    org_id: Uuid,
+    directory_org_id: Uuid,
+    sub: &str,
+    verified_email: Option<&str>,
+) -> Result<DirectoryOrganisation, MembershipCheckError> {
     let (Some(suite), Some(dir)) = (state.suite.as_deref(), state.directory.as_deref()) else {
         return Err(MembershipCheckError::Unavailable);
     };
@@ -381,6 +394,41 @@ pub async fn check_and_enforce_membership(
                         )
                         .await;
                         let _ = cx.tx.commit().await;
+                    }
+                } else if let Some(email) = verified_email
+                    .map(|e| e.trim().to_ascii_lowercase())
+                    .filter(|e| !e.is_empty())
+                {
+                    let candidates = store::people_by_email_in_org(&mut tx, org_id, &email)
+                        .await
+                        .unwrap_or_default();
+                    let mut unbound = Vec::new();
+                    for c in candidates {
+                        if matches!(
+                            db::subject_for_person(&mut tx, org_id, &suite.issuer, c.id).await,
+                            Ok(None)
+                        ) {
+                            unbound.push(c);
+                        }
+                    }
+                    if unbound.is_empty() {
+                        let _ = tx.rollback().await;
+                    } else {
+                        let sys_actor = Actor::agent(org_id, "system:directory");
+                        if let Ok(mut cx) =
+                            commands::system_cx(state, tx, org_id, &sys_actor, now).await
+                        {
+                            for p in unbound {
+                                let _ = suspend_unbound_person_in_cx(
+                                    &mut cx,
+                                    &p.actor,
+                                    "system:directory",
+                                    "directory_not_a_member",
+                                )
+                                .await;
+                            }
+                            let _ = cx.tx.commit().await;
+                        }
                     }
                 } else {
                     let _ = tx.rollback().await;
@@ -531,8 +579,14 @@ pub async fn switch_suite_company(
     if route.issuer != suite.issuer {
         return Ok(Err("not_member"));
     }
-    match check_and_enforce_membership(state, target_org_id, route.directory_organisation_id, sub)
-        .await
+    match check_and_enforce_membership_with_email(
+        state,
+        target_org_id,
+        route.directory_organisation_id,
+        sub,
+        Some(&current.person.email),
+    )
+    .await
     {
         Ok(_) => {}
         Err(MembershipCheckError::NotMember) => return Ok(Err("not_member")),
@@ -1077,9 +1131,15 @@ async fn callback(
     // Single linked company and nothing to create -> sign straight in!
     if enterable_orgs.len() == 1 && owned_unlinked.is_empty() {
         let (org_id, dir_org_id) = enterable_orgs[0];
-        if check_and_enforce_membership(&state, org_id, dir_org_id, &claims.sub)
-            .await
-            .is_err()
+        if check_and_enforce_membership_with_email(
+            &state,
+            org_id,
+            dir_org_id,
+            &claims.sub,
+            Some(&claims.email),
+        )
+        .await
+        .is_err()
         {
             return failure_redirect("account", secure);
         }
@@ -1375,11 +1435,12 @@ async fn choose(State(state): State<AppState>, Json(body): Json<SuiteChooseReque
         );
     };
 
-    match check_and_enforce_membership(
+    match check_and_enforce_membership_with_email(
         &state,
         body.org_id,
         route.directory_organisation_id,
         &ticket.sub,
+        Some(&ticket.email),
     )
     .await
     {

@@ -4430,6 +4430,16 @@ pub async fn remove_person(
             .bind(id)
             .execute(&mut **tx)
             .await?;
+        sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
+            .bind(org_id)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM directory_notices WHERE org_id = $1 AND person_id = $2")
+            .bind(org_id)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
         revoke_person_credentials(tx, org_id, id, actor, at).await?;
     }
     Ok(id)

@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::permissions::Role;
+
 /// A person's role in an upstream directory organisation.
 ///
 /// Directory roles govern organisation membership and company linking (only an
@@ -59,6 +61,27 @@ pub struct DirectoryMembersPage {
     pub organisation_id: Uuid,
     pub members: Vec<DirectoryMember>,
     pub next_cursor: Option<String>,
+    pub has_more: Option<bool>,
+    pub total: Option<usize>,
+}
+
+/// Vendor owner-only people are outside parties (see #289) and are never
+/// removed or suspended by the organisation directory.
+pub fn is_vendor_owner_only(roles: &[Role]) -> bool {
+    !roles.is_empty() && roles.iter().all(|r| *r == Role::VendorOwner)
+}
+
+/// Maximum number of bound people reconciliation may remove in one company in
+/// one pass before the proportional safety guard aborts the pass:
+/// `max(2, 20% of bound_people)`.
+pub fn removal_threshold(bound_people: usize) -> usize {
+    2usize.max(bound_people / 5)
+}
+
+/// Returns `true` when removing `would_remove` bound people in a company with
+/// `bound_people` bound people exceeds `max(2, 20% of bound_people)`.
+pub fn exceeds_removal_threshold(would_remove: usize, bound_people: usize) -> bool {
+    would_remove > removal_threshold(bound_people)
 }
 
 /// Outcome of inviting an email address into an organisation through the
@@ -200,6 +223,10 @@ pub struct MembershipWebhookPayload {
     #[serde(default)]
     pub sub: Option<String>,
     #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: Option<bool>,
+    #[serde(default)]
     pub role: Option<DirectoryRole>,
     #[serde(default)]
     pub old_role: Option<DirectoryRole>,
@@ -226,6 +253,18 @@ impl MembershipWebhookPayload {
             "app.disabled" => MembershipEventKind::AppDisabled,
             _ => MembershipEventKind::Other,
         }
+    }
+
+    /// Returns the trimmed, lowercase email when present and not explicitly
+    /// marked unverified (`email_verified: false`).
+    pub fn verified_email(&self) -> Option<String> {
+        if self.email_verified == Some(false) {
+            return None;
+        }
+        self.email
+            .as_deref()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
     }
 }
 
@@ -293,5 +332,60 @@ mod tests {
             check_webhook_timestamp("not-a-number", now, WEBHOOK_TOLERANCE_SECS),
             None
         );
+    }
+
+    #[test]
+    fn vendor_owner_only_distinguishes_outside_parties() {
+        assert!(is_vendor_owner_only(&[Role::VendorOwner]));
+        assert!(!is_vendor_owner_only(&[]));
+        assert!(!is_vendor_owner_only(&[Role::Admin]));
+        assert!(!is_vendor_owner_only(&[Role::VendorOwner, Role::Approver]));
+        assert!(!is_vendor_owner_only(&[Role::VendorOwner, Role::Admin]));
+    }
+
+    #[test]
+    fn proportional_removal_threshold_enforces_max_two_or_twenty_percent() {
+        // <= 10 bound people -> max(2, 20%) = 2, so 2 allowed, 3 blocked.
+        for bound in [0, 1, 2, 5, 10] {
+            assert_eq!(removal_threshold(bound), 2);
+            assert!(!exceeds_removal_threshold(2, bound));
+            assert!(exceeds_removal_threshold(3, bound));
+        }
+        // 11..14 bound people -> floor(bound / 5) = 2 (20% is 2.2..2.8), so 2 allowed, 3 blocked.
+        for bound in 11..=14 {
+            assert!(!exceeds_removal_threshold(2, bound));
+            assert!(exceeds_removal_threshold(3, bound));
+        }
+        // 15 bound people -> 20% = 3, so 3 allowed, 4 blocked.
+        assert_eq!(removal_threshold(15), 3);
+        assert!(!exceeds_removal_threshold(3, 15));
+        assert!(exceeds_removal_threshold(4, 15));
+        // 25 bound people -> 20% = 5, so 5 allowed, 6 blocked.
+        assert_eq!(removal_threshold(25), 5);
+        assert!(!exceeds_removal_threshold(5, 25));
+        assert!(exceeds_removal_threshold(6, 25));
+    }
+
+    #[test]
+    fn webhook_verified_email_respects_email_verified_flag() {
+        let base = |extra: &str| -> MembershipWebhookPayload {
+            serde_json::from_str(&format!(
+                r#"{{"id":"e1","type":"member.left","organisation_id":"11111111-2222-3333-4444-555555555555"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            base(r#","email":" Bob@Northwind.Example ""#).verified_email(),
+            Some("bob@northwind.example".to_owned())
+        );
+        assert_eq!(
+            base(r#","email":"bob@northwind.example","email_verified":true"#).verified_email(),
+            Some("bob@northwind.example".to_owned())
+        );
+        assert_eq!(
+            base(r#","email":"bob@northwind.example","email_verified":false"#).verified_email(),
+            None
+        );
+        assert_eq!(base("").verified_email(), None);
     }
 }

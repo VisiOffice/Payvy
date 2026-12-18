@@ -47,26 +47,40 @@ Conventions follow Visirent (`~/Code/visirent`).
   `suite_session_routes` of opaque hashes ending sessions only across every company), signs out
   upstream, strictly requires `email_verified === true`, and shows a plain page with no session
   when the app isn't enabled. Never creates people on sign-in into a company; roles stay in Payvy.
-  Linking (`suite.create_company` makes the organisation owner first Admin — including from
-  `/auth/suite/create-company` after atomically consuming a single-use choice ticket; `suite.link`
+  Linking (`suite.create_company` makes the organisation owner first Admin — signed-in callers use
+  Confirmed preview → token → commit, while `/auth/suite/create-company` is a deliberate pre-auth
+  exception to the Confirmed tier because a first-time owner has no Payvy session or `org_id` yet,
+  so atomically consuming the single-use `suite_choice_tickets` token after OIDC sign-in is the
+  confirmation while running the same `person_only` command handler and events; `suite.link`
   requires an existing Payvy Admin who owns the organisation, grants no role, refuses while
-  per-company SSO is on, and stops emailed links for that company) is person-only Confirmed with
-  events, and upstream directory errors map to fixed Payvy wording. Per-company subject bindings
-  (`suite_subjects`, forced RLS, also enforced on `intent=link` callbacks and cleared when a person
-  is removed so leave → re-add → sign-in works) bind by verified email only on an exact single
-  match and refuse a changed `sub` until `suite.reset_person`. Leaving ends sessions, person API
-  keys, and approved MCP agent connections in one transaction via the single shared removal path
-  (`commands::people::remove_person_in_cx`, which warns and records `person.removal_stranded_approvals`
-  when a directory removal strands an approval step) from the signed membership webhook
-  (`POST /webhooks/directory`, HMAC-SHA256 over `"<timestamp>.<body>"`, 5-minute tolerance,
-  constant-time compare, deduped in `directory_webhook_events`, unknown org refused identically),
-  the ~5-minute cached sign-in membership re-check (only explicit `403 not_a_member` revokes; bare
-  404 or unexpected responses are `Unavailable` and remove no one; per-person `app_not_enabled`
-  refuses only that sign-in and never wipes the company), and the hourly reconciliation worker
-  (matches bound people by `sub` and unbound people by verified email against the member list,
-  requires `members` and matching `organisation_id`, skips suspicious empty lists, never removes
-  the last Admin — recording `directory.reconcile_skipped_last_admin` instead — and removes no one
-  on outage). Directory paths and upstream RP-Initiated Logout (`post_logout_redirect_uri`,
+  per-company SSO is on, stops emailed links for that company, lists every unbound non-matching
+  company person by name and email in preview, and requires explicit `acknowledge_unmatched_emails`
+  bound into the confirm token) is person-only with events, and upstream directory errors map to
+  fixed Payvy wording. Vendor owner-only people are outside parties and are never removed or
+  suspended by the directory. Unbound people who match no directory member are suspended
+  (`directory_suspensions`, forced RLS: sessions ended, person API keys and approved MCP agent
+  connections revoked, roles kept until removed or bound, `person.directory_suspended` recorded
+  once per state change, shown as "Not in the organisation" in Settings → People), not deleted.
+  Per-company subject bindings (`suite_subjects`, forced RLS, also enforced on `intent=link`
+  callbacks, clearing any suspension on bind and cleared when a person is removed so leave → re-add
+  → sign-in works) bind by verified email only on an exact single match and refuse a changed `sub`
+  until `suite.reset_person`. Leaving ends sessions, person API keys, and approved MCP agent
+  connections in one transaction via the single shared removal path
+  (`commands::people::remove_person_in_cx`, which enforces last-Admin protection — skipping removal,
+  recording `directory.reconcile_skipped_last_admin` once per state change via `directory_notices`,
+  and surfacing it in Waiting on you — plus Vendor owner-only skip, and warns/records
+  `person.removal_stranded_approvals` when a directory removal strands an approval step) from the
+  signed membership webhook (`POST /webhooks/directory`, HMAC-SHA256 over `"<timestamp>.<body>"`,
+  5-minute tolerance, constant-time compare, deduped in `directory_webhook_events`, unknown org
+  refused identically; `member.left` matches bound people by `sub` and unbound people by verified
+  email with the same suspension/Vendor-owner/last-Admin rules), the ~5-minute cached sign-in
+  membership re-check (only explicit `403 not_a_member` revokes; bare 404 or unexpected responses
+  are `Unavailable` and remove no one; per-person `app_not_enabled` refuses only that sign-in and
+  never wipes the company), and the hourly reconciliation worker (strict paging validation aborts
+  the company pass on any page error or missing `next_cursor` mid-list; proportional guard aborts
+  if a pass would remove more than `max(2, 20% of bound people)`, plus empty-list guard — removing
+  no one, recording `directory.reconcile_guard_triggered` once per state change via
+  `directory_notices`, and surfacing it to Admins in Waiting on you; removes no one on outage). Directory paths and upstream RP-Initiated Logout (`post_logout_redirect_uri`,
   `client_id`) / apps admin URLs are configurable with no private defaults in core. Break-glass
   recovery is operator `suite.disable` / `payvy suite disable --org <uuid> --reason …`; switching
   back is confirmed Admin `suite.enable`. See `docs/shared-sign-in.md`.

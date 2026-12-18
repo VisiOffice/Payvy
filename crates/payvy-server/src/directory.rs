@@ -5,7 +5,7 @@
 //! whether this application is enabled for an organisation, member lists, and
 //! (in a follow-up) organisation invitations and seats.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -273,6 +273,10 @@ struct MembersResponse {
     members: Vec<DirectoryMember>,
     #[serde(default)]
     next_cursor: Option<String>,
+    #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default)]
+    total: Option<usize>,
 }
 
 impl OrganisationDirectory for HttpOrganisationDirectory {
@@ -354,6 +358,8 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
                 organisation_id: parsed.organisation_id,
                 members: parsed.members,
                 next_cursor: parsed.next_cursor,
+                has_more: parsed.has_more,
+                total: parsed.total,
             })
         })
     }
@@ -396,6 +402,94 @@ impl OrganisationDirectory for HttpOrganisationDirectory {
             serde_json::from_slice(&body).map_err(|_| DirectoryError::Unavailable)
         })
     }
+}
+
+// ── Complete member-list paging helper ──────────────────────────────────────
+
+pub const MEMBERS_PAGE_LIMIT: u32 = 200;
+const MAX_MEMBER_PAGES: usize = 1000;
+
+/// Result of paging through every member of a directory organisation.
+#[derive(Debug)]
+pub enum FetchMembersOutcome {
+    Members(Vec<DirectoryMember>),
+    AppNotEnabled,
+    PagingError(&'static str),
+    DirectoryError(DirectoryError),
+}
+
+/// Pages through every active member of `directory_org_id`, aborting on any
+/// page error, mismatched `organisation_id`, missing `next_cursor` when
+/// `has_more` is true, empty cursor, empty intermediate page, cursor loop,
+/// truncated `total`, or exceeding the page cap.
+pub async fn fetch_all_members(
+    dir: &dyn OrganisationDirectory,
+    directory_org_id: Uuid,
+) -> FetchMembersOutcome {
+    let mut members = Vec::new();
+    let mut seen_subs = HashSet::new();
+    let mut seen_cursors = HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut expected_total: Option<usize> = None;
+    let mut pages = 0usize;
+
+    loop {
+        pages += 1;
+        if pages > MAX_MEMBER_PAGES {
+            return FetchMembersOutcome::PagingError("max_pages_exceeded");
+        }
+        match dir
+            .list_members(directory_org_id, cursor.as_deref(), MEMBERS_PAGE_LIMIT)
+            .await
+        {
+            Ok(page) => {
+                if page.organisation_id != directory_org_id {
+                    return FetchMembersOutcome::PagingError("mismatched_organisation_id");
+                }
+                if let Some(total) = page.total {
+                    expected_total = Some(expected_total.map_or(total, |prev| prev.max(total)));
+                }
+                if page.has_more == Some(true)
+                    && page
+                        .next_cursor
+                        .as_deref()
+                        .is_none_or(|c| c.trim().is_empty())
+                {
+                    return FetchMembersOutcome::PagingError("missing_next_cursor");
+                }
+                if let Some(ref raw_next) = page.next_cursor {
+                    if raw_next.trim().is_empty() {
+                        return FetchMembersOutcome::PagingError("empty_cursor");
+                    }
+                    if page.members.is_empty() {
+                        return FetchMembersOutcome::PagingError("empty_intermediate_page");
+                    }
+                    if !seen_cursors.insert(raw_next.clone()) {
+                        return FetchMembersOutcome::PagingError("cursor_loop");
+                    }
+                }
+                for m in page.members {
+                    if seen_subs.insert(m.sub.clone()) {
+                        members.push(m);
+                    }
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            Err(DirectoryError::AppNotEnabled) => return FetchMembersOutcome::AppNotEnabled,
+            Err(e) => return FetchMembersOutcome::DirectoryError(e),
+        }
+    }
+
+    if let Some(total) = expected_total
+        && seen_subs.len() < total
+    {
+        return FetchMembersOutcome::PagingError("truncated_total");
+    }
+
+    FetchMembersOutcome::Members(members)
 }
 
 // ── Membership re-check cache (5-minute TTL) ────────────────────────────────
@@ -478,6 +572,11 @@ struct FakeDirectoryState {
     per_sub_app_enabled: HashMap<(Uuid, String), bool>,
     outage: bool,
     page_size: Option<usize>,
+    /// Optional fault injection: omit `next_cursor` (while optionally setting
+    /// `has_more`) after returning `n` pages.
+    truncate_after_pages: Option<(usize, bool)>,
+    /// Optional fault injection: fail with `Unavailable` on page `n + 1`.
+    fail_after_pages: Option<usize>,
     check_calls: usize,
     list_members_calls: usize,
 }
@@ -557,6 +656,18 @@ impl FakeOrganisationDirectory {
 
     pub fn set_page_size(&self, size: Option<usize>) {
         self.state.lock().unwrap().page_size = size;
+    }
+
+    /// Fault injection for tests: stop emitting `next_cursor` after `pages`
+    /// pages (optionally still advertising `has_more: true`).
+    pub fn set_truncate_after_pages(&self, spec: Option<(usize, bool)>) {
+        self.state.lock().unwrap().truncate_after_pages = spec;
+    }
+
+    /// Fault injection for tests: return `Unavailable` once `pages` pages have
+    /// already been served (e.g. `Some(1)` fails on page 2).
+    pub fn set_fail_after_pages(&self, pages: Option<usize>) {
+        self.state.lock().unwrap().fail_after_pages = pages;
     }
 
     pub fn check_calls(&self) -> usize {
@@ -659,6 +770,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
                 .page_size
                 .unwrap_or(limit as usize)
                 .min(limit.max(1) as usize);
+            let page_index = start.checked_div(page_cap).unwrap_or(0);
+            if let Some(fail_after) = guard.fail_after_pages
+                && page_index >= fail_after
+            {
+                return Err(DirectoryError::Unavailable);
+            }
             let total = org.members.len();
             let end = (start + page_cap).min(total);
             let members = if start < total {
@@ -666,11 +783,22 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
             } else {
                 Vec::new()
             };
-            let next_cursor = (end < total).then(|| end.to_string());
+            let more_exist = end < total;
+            let (next_cursor, has_more) = if let Some((trunc_pages, report_has_more)) =
+                guard.truncate_after_pages
+                && more_exist
+                && page_index + 1 >= trunc_pages
+            {
+                (None, report_has_more.then_some(true))
+            } else {
+                (more_exist.then(|| end.to_string()), None)
+            };
             Ok(DirectoryMembersPage {
                 organisation_id,
                 members,
                 next_cursor,
+                has_more,
+                total: None,
             })
         })
     }

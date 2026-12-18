@@ -6,8 +6,11 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
+import { List, ListItem } from '@astryxdesign/core/List';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -16,6 +19,21 @@ import { VStack } from '@astryxdesign/core/VStack';
 import { preview, run } from '../api/client';
 import { Page } from '../Page';
 import { useSession } from '../session';
+
+interface PersonLosingAccess {
+  person_id: string;
+  actor: string;
+  name: string;
+  email: string;
+  roles: string[];
+}
+
+interface LinkPreview {
+  directory_organisation_id: string;
+  organisation_name: string;
+  people_losing_access: PersonLosingAccess[];
+  requires_acknowledgement: boolean;
+}
 
 interface SuiteLink {
   org_id: string;
@@ -77,6 +95,9 @@ export function SharedSignInSettings() {
   const [data, setData] = useState<SuiteState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [manualOrgId, setManualOrgId] = useState('');
+  const [pendingLink, setPendingLink] = useState<LinkPreview | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [committingLink, setCommittingLink] = useState(false);
 
   const load = useCallback(() => {
     run<SuiteState>('suite.get', {})
@@ -95,10 +116,19 @@ export function SharedSignInSettings() {
 
   async function linkOrganisation(directoryOrgId: string) {
     try {
-      const r = await confirmed<{ organisation_name: string; ended_link_sessions: number }>(
-        'suite.link',
-        { directory_organisation_id: directoryOrgId },
-      );
+      const p = await preview<LinkPreview>('suite.link', { directory_organisation_id: directoryOrgId });
+      if (p.result.people_losing_access.length > 0) {
+        setAcknowledged(false);
+        setPendingLink(p.result);
+        return;
+      }
+      const r = (
+        await run<{ organisation_name: string; ended_link_sessions: number }>(
+          'suite.link',
+          { directory_organisation_id: directoryOrgId },
+          p.confirm_token,
+        )
+      ).result;
       setManualOrgId('');
       toast({
         body: `Linked to ${r.organisation_name}. Emailed sign-in links are now disabled for this company.`,
@@ -106,6 +136,46 @@ export function SharedSignInSettings() {
       load();
     } catch (e) {
       toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    }
+  }
+
+  async function confirmPendingLink() {
+    if (!pendingLink) return;
+    setCommittingLink(true);
+    try {
+      const emails = pendingLink.people_losing_access.map((p) => p.email);
+      const input = {
+        directory_organisation_id: pendingLink.directory_organisation_id,
+        acknowledge_unmatched_emails: emails,
+      };
+      const p = await preview<LinkPreview>('suite.link', input);
+      if (p.result.requires_acknowledgement) {
+        setAcknowledged(false);
+        setPendingLink(p.result);
+        toast({
+          body: 'The list of people not in the directory changed. Review the updated list and confirm again.',
+          type: 'error',
+        });
+        return;
+      }
+      const r = (
+        await run<{ organisation_name: string; ended_link_sessions: number }>(
+          'suite.link',
+          input,
+          p.confirm_token,
+        )
+      ).result;
+      setPendingLink(null);
+      setAcknowledged(false);
+      setManualOrgId('');
+      toast({
+        body: `Linked to ${r.organisation_name}. Emailed sign-in links are now disabled for this company.`,
+      });
+      load();
+    } catch (e) {
+      toast({ body: e instanceof Error ? e.message : String(e), type: 'error' });
+    } finally {
+      setCommittingLink(false);
     }
   }
 
@@ -321,6 +391,73 @@ export function SharedSignInSettings() {
             </Card>
           )}
         </VStack>
+      )}
+      {pendingLink && (
+        <Dialog
+          isOpen
+          onOpenChange={(open) => {
+            if (!open && !committingLink) {
+              setPendingLink(null);
+              setAcknowledged(false);
+            }
+          }}
+          width={540}
+          purpose="form"
+        >
+          <DialogHeader
+            title={`Link to ${pendingLink.organisation_name}?`}
+            onOpenChange={(open) => {
+              if (!open && !committingLink) {
+                setPendingLink(null);
+                setAcknowledged(false);
+              }
+            }}
+          />
+          <VStack gap={4} padding={4}>
+            <Banner
+              status="warning"
+              title={`${pendingLink.people_losing_access.length} ${pendingLink.people_losing_access.length === 1 ? 'person is' : 'people are'} not in ${pendingLink.organisation_name}`}
+              description="Their sessions, person API keys, and approved agent connections will be suspended until they join the organisation or an Admin removes them. Their Payvy roles stay intact. Vendor owner-only accounts are not affected."
+              collapsible={false}
+            />
+            <Card>
+              <List hasDividers edge="bleed">
+                {pendingLink.people_losing_access.map((p) => (
+                  <ListItem
+                    key={p.person_id}
+                    itemKey={p.person_id}
+                    label={<Text weight="semibold">{p.name}</Text>}
+                    description={p.email}
+                  />
+                ))}
+              </List>
+            </Card>
+            <CheckboxInput
+              label="I understand these people will lose access until matched in the directory"
+              value={acknowledged}
+              onChange={setAcknowledged}
+              isDisabled={committingLink}
+            />
+            <HStack gap={2} hAlign="end">
+              <Button
+                label="Cancel"
+                variant="ghost"
+                isDisabled={committingLink}
+                onClick={() => {
+                  setPendingLink(null);
+                  setAcknowledged(false);
+                }}
+              />
+              <Button
+                label="Link company"
+                variant="primary"
+                isDisabled={!acknowledged || committingLink}
+                isLoading={committingLink}
+                clickAction={confirmPendingLink}
+              />
+            </HStack>
+          </VStack>
+        </Dialog>
       )}
     </Page>
   );

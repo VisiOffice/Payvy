@@ -23,7 +23,7 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "rule_proposals": [], "pay_by_notices": [],
             "request_workflow_proposals": [],
             "uncharged_bills":[],"site_notices":[],"funding_withdrawn": [],
-            "stale_nacha_batches": [], "bank_notices": [], "ledger_notices": [], "portal_payment_details": [],
+            "stale_nacha_batches": [], "bank_notices": [], "ledger_notices": [], "directory_notices": [], "portal_payment_details": [],
             "vendor_payee_changes": [],
             "requests": requests, "requests_sent_back": requests_sent_back,
             "count": request_count,
@@ -182,6 +182,14 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         Vec::new()
     };
 
+    // Active organisation directory alerts (last-Admin removal blocked, or
+    // reconciliation safety guard tripped) surfaced to Admins.
+    let directory_notices = if cx.can("suite.get") {
+        super::suite::directory_notices_for_inbox(cx).await?
+    } else {
+        Vec::new()
+    };
+
     let uncharged_bills = if cx.can("bill.release") {
         store::cards::funding::overdue(&mut cx.tx, cx.org, cx.now).await?
     } else {
@@ -204,13 +212,14 @@ pub async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "stale_nacha_batches": stale_nacha_batches,
             "bank_notices": bank_notices,
             "ledger_notices": ledger_notices,
+            "directory_notices": directory_notices,
             "portal_payment_details": portal_payment_details,
             "vendor_payee_changes": vendor_payee_changes,
             "requests": requests,
             "requests_sent_back": requests_sent_back,
             "count": yours + actionable_payees + workflows.len() + rule_proposals.len() + pay_by_notices.len()
                 + request_workflow_proposals.len() + funding_withdrawn.len()
-                + stale_nacha_batches.len() + bank_notices.len() + ledger_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + vendor_payee_changes.len() + request_count,
+                + stale_nacha_batches.len() + bank_notices.len() + ledger_notices.len() + directory_notices.len() + uncharged_bills.len() + site_notices.len() + portal_payment_details.len() + vendor_payee_changes.len() + request_count,
         }),
     )
 }

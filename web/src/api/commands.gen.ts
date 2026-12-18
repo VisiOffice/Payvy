@@ -5132,6 +5132,10 @@ export interface SuiteLinkInput {
    * The directory organisation UUID to link this company to
    */
   directory_organisation_id: string;
+  /**
+   * Emails of unbound company people not matching any directory member (listed by preview) that the Admin explicitly acknowledges will lose access
+   */
+  acknowledge_unmatched_emails?: string[];
 }
 
 export interface SuiteCreateCompanyInput {
@@ -5902,7 +5906,7 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "sso.disable": { tier: "confirmed", personOnly: true, summary: "Disable single sign-on for this company and turn off SSO requirement while keeping the saved configuration." },
   "sso.history": { tier: "read", personOnly: true, summary: "Recent single sign-on attempts for this company, with coarse outcome word, email address, and timestamp (never tokens)." },
   "suite.get": { tier: "read", personOnly: true, summary: "Show this company's shared sign-in and organisation directory link status, break-glass state, bound people, and the caller's owned directory organisations when verified." },
-  "suite.link": { tier: "confirmed", personOnly: true, summary: "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, and stops emailed links for this company." },
+  "suite.link": { tier: "confirmed", personOnly: true, summary: "Link this existing company to an organisation in the shared directory. Requires a Payvy Admin who is also an owner of that directory organisation; grants no roles, refuses while per-company SSO is on, stops emailed links for this company, lists unbound non-matching people in preview, and requires explicit acknowledgement of those emails to commit." },
   "suite.create_company": { tier: "confirmed", personOnly: true, summary: "Create a new Payvy company linked to an unlinked directory organisation that the caller owns. The organisation owner becomes the new company's first Admin." },
   "suite.enable": { tier: "confirmed", personOnly: true, summary: "Re-enable shared sign-in for a linked company after break-glass recovery, turning emailed sign-in links off again and ending emailed-link sessions." },
   "suite.reset_person": { tier: "routine", personOnly: true, summary: "Clear a person's recorded shared sign-in subject binding in this company so their next shared sign-in binds a new subject." },

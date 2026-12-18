@@ -37,10 +37,16 @@ interface Person {
   /** When they were last emailed an invitation, if ever. */
   invited_at?: string | null;
   last_signed_in_at?: string | null;
+  /** Set when an unbound person in a linked company matches no directory member. */
+  directory_status?: 'not_in_organisation' | null;
+  directory_suspended_at?: string | null;
 }
 
 /** Where someone stands on signing in, in a few words. */
 function access(p: Person): string {
+  if (p.directory_status === 'not_in_organisation') {
+    return 'Not in the organisation — access suspended; roles kept until removed or signed in';
+  }
   if (p.last_signed_in_at) return `Last signed in ${date(p.last_signed_in_at)}`;
   return p.invited_at ? `Invited ${date(p.invited_at)}, hasn't signed in yet` : "Hasn't signed in yet";
 }
@@ -136,6 +142,9 @@ export function PeopleSettings() {
                     <HStack gap={2} vAlign="center" wrap="wrap">
                       <Text weight="semibold">{p.name}</Text>
                       {you && <Badge label="You" variant="info" />}
+                      {p.directory_status === 'not_in_organisation' && (
+                        <Badge label="Not in the organisation" variant="warning" />
+                      )}
                       {(p.roles ?? []).map(role => <Badge key={role} label={ROLES.find(r => r.value === role)?.label ?? role} variant="neutral" />)}
                     </HStack>
                   }
