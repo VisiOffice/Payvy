@@ -1214,7 +1214,7 @@ fn compute_drift_warnings(
                 "name": Value::Null,
                 "reason": "missing",
                 "message": format!(
-                    "Accounts payable account {ap_id} is no longer in {provider_label}; choose an active account."
+                    "Accounts payable account {ap_id} isn't in the synced {provider_label} catalog; choose an active account."
                 ),
             })),
             Some(_) => {}
@@ -1246,7 +1246,7 @@ fn compute_drift_warnings(
                     "name": Value::Null,
                     "reason": "missing",
                     "message": format!(
-                        "Default expense account {exp_id} is no longer in {provider_label}; choose an active account."
+                        "Default expense account {exp_id} isn't in the synced {provider_label} catalog; choose an active account."
                     ),
                 })),
                 Some(_) => {}
@@ -1262,25 +1262,38 @@ fn compute_drift_warnings(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && let Some(seg) = find_segment(seg_id)
             {
-                let accepts = seg
-                    .detail
-                    .get("accepts_postings")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                if seg.inactive || !accepts {
-                    warnings.push(json!({
+                match find_segment(seg_id) {
+                    Some(seg) => {
+                        let accepts = seg
+                            .detail
+                            .get("accepts_postings")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if seg.inactive || !accepts {
+                            warnings.push(json!({
+                                "kind": "default_segment",
+                                "field": field,
+                                "external_id": seg_id,
+                                "name": seg.name,
+                                "reason": "inactive",
+                                "message": format!(
+                                    "Default {label} {} ({seg_id}) is inactive in {provider_label}; update your coding defaults.",
+                                    seg.name
+                                ),
+                            }));
+                        }
+                    }
+                    None => warnings.push(json!({
                         "kind": "default_segment",
                         "field": field,
                         "external_id": seg_id,
-                        "name": seg.name,
-                        "reason": "inactive",
+                        "name": Value::Null,
+                        "reason": "missing",
                         "message": format!(
-                            "Default {label} {} ({seg_id}) is inactive in {provider_label}; update your coding defaults.",
-                            seg.name
+                            "Default {label} {seg_id} isn't in the synced {provider_label} catalog; update your coding defaults."
                         ),
-                    }));
+                    })),
                 }
             }
         }
@@ -1325,7 +1338,7 @@ fn compute_drift_warnings(
                     "name": Value::Null,
                     "reason": "missing",
                     "message": format!(
-                        "Mapped payment account {acct_id} for {bank_label} is no longer in {provider_label}; remap it before posting payments."
+                        "Mapped payment account {acct_id} for {bank_label} isn't in the synced {provider_label} catalog; remap it before posting payments."
                     ),
                 })),
                 Some(_) => {}
@@ -1374,7 +1387,7 @@ fn compute_drift_warnings(
                 "name": Value::Null,
                 "reason": "missing",
                 "message": format!(
-                    "Vendor {vendor_name} is linked to {ext_id}, which is no longer in {provider_label}."
+                    "Vendor {vendor_name} is linked to {ext_id}, which isn't in the synced {provider_label} catalog."
                 ),
             })),
             Some(_) => {}

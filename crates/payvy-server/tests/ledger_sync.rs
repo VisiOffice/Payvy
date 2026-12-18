@@ -546,12 +546,94 @@ async fn drift_warnings_flag_archived_accounts_segments_bank_map_and_linked_vend
     assert_eq!(warnings[3]["external_id"], "10");
     assert_eq!(warnings[4]["vendor_id"], acme.to_string());
     assert_eq!(warnings[4]["reason"], "archived");
+
+    // Also test the "missing" drift reason for configured IDs that were never
+    // in the synced catalog (including a missing default segment).
+    {
+        let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
+        let conn = store::live_ledger_connection(&mut tx)
+            .await
+            .unwrap()
+            .unwrap();
+        store::update_ledger_connection(
+            &mut tx,
+            conn.id,
+            conn.origin.as_deref(),
+            &conn.account_id,
+            &conn.post_when,
+            Some("never-ap"),
+            &json!({ "expense_account_id": "never-exp", "class_id": "never-seg" }),
+            &json!({ "ach": "never-bank" }),
+            None,
+        )
+        .await
+        .unwrap();
+        let ghost_vendor = Uuid::new_v4();
+        store::put_ledger_link(
+            &mut tx,
+            DEFAULT_ORG,
+            &store::PutLedgerLink {
+                connection_id: conn.id,
+                entity: "vendor",
+                payvy_id: ghost_vendor,
+                external_id: Some("never-vendor"),
+                external_key: &payvy_ledger::vendor_key(ghost_vendor),
+                status: "linked",
+                error_code: None,
+                error_detail: None,
+                request_hash: None,
+                posted_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let missing_view = commit(&state, &agent("claude-ap"), "ledger.settings", json!({}))
+        .await
+        .unwrap();
+    let missing = missing_view["result"]["drift_warnings"].as_array().unwrap();
+    let missing_pairs: Vec<(&str, &str)> = missing
+        .iter()
+        .map(|w| (w["kind"].as_str().unwrap(), w["reason"].as_str().unwrap()))
+        .collect();
+    assert!(
+        missing_pairs.contains(&("ap_account", "missing")),
+        "{missing:?}"
+    );
+    assert!(
+        missing_pairs.contains(&("default_expense_account", "missing")),
+        "{missing:?}"
+    );
+    assert!(
+        missing_pairs.contains(&("default_segment", "missing")),
+        "{missing:?}"
+    );
+    assert!(
+        missing_pairs.contains(&("bank_account_map", "missing")),
+        "{missing:?}"
+    );
+    assert!(
+        missing_pairs.contains(&("linked_vendor", "missing")),
+        "{missing:?}"
+    );
+    for w in missing.iter().filter(|w| w["reason"] == "missing") {
+        assert!(
+            w["message"]
+                .as_str()
+                .unwrap()
+                .contains("isn't in the synced"),
+            "{w:?}"
+        );
+    }
     db.drop().await;
 }
 
 #[tokio::test]
 async fn scheduled_catalog_sync_refreshes_due_connections_and_backs_off_failures() {
-    use payvy_server::ledger_sync_worker::{LedgerSyncScheduler, parse_interval};
+    use payvy_server::ledger_sync_worker::{
+        LedgerSyncScheduler, MAX_INTERVAL_SECS, parse_interval,
+    };
     use std::time::Duration;
 
     assert!(parse_interval(None).unwrap().is_none());
@@ -561,6 +643,12 @@ async fn scheduled_catalog_sync_refreshes_due_connections_and_backs_off_failures
         parse_interval(Some(300)).unwrap(),
         Some(Duration::from_secs(300))
     );
+    assert_eq!(
+        parse_interval(Some(MAX_INTERVAL_SECS)).unwrap(),
+        Some(Duration::from_secs(MAX_INTERVAL_SECS))
+    );
+    assert!(parse_interval(Some(MAX_INTERVAL_SECS + 1)).is_err());
+    assert!(parse_interval(Some(u64::MAX)).is_err());
 
     let Some(db) = TestDb::new().await else {
         return;
@@ -612,7 +700,22 @@ async fn scheduled_catalog_sync_refreshes_due_connections_and_backs_off_failures
     *db.clock.lock().unwrap() += chrono::Duration::minutes(11);
     assert_eq!(scheduler.tick(&state).await.unwrap(), 1);
 
-    // A connection in needs_auth is never synced on schedule.
+    // A needs_auth error during sync enters full-interval cooldown (1 hour),
+    // not just the 15-minute transient cooldown.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(1);
+    fake.script_err(payvy_ledger::LedgerError::new(
+        payvy_ledger::Code::NeedsAuth,
+        "expired key",
+    ));
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 0);
+    // 20 minutes later (past the 15m transient backoff): still skipped!
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(20);
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 0);
+    // 41 more minutes later (61 total, past full 1h interval): retries and succeeds.
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(41);
+    assert_eq!(scheduler.tick(&state).await.unwrap(), 1);
+
+    // A connection in needs_auth status is never synced on schedule.
     {
         let mut tx = state.store.begin(DEFAULT_ORG).await.unwrap();
         let conn = store::live_ledger_connection(&mut tx)

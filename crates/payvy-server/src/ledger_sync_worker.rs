@@ -24,15 +24,16 @@ const EVERY: Duration = Duration::from_secs(60);
 const PER_TICK: usize = 10;
 const FAILURE_COOLDOWN_SECS: i64 = 15 * 60;
 pub const MIN_INTERVAL_SECS: u64 = 300;
+pub const MAX_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Validate `PAYVY_LEDGER_SYNC_INTERVAL_SECS`. `None` or `Some(0)` disables
-/// scheduled background catalog sync; positive values below 300 seconds are
-/// refused so an install cannot accidentally hammer provider rate limits.
+/// scheduled background catalog sync; values below 300 seconds or above 7 days
+/// (604,800 seconds) are refused at startup.
 pub fn parse_interval(seconds: Option<u64>) -> anyhow::Result<Option<Duration>> {
     match seconds {
         None | Some(0) => Ok(None),
-        Some(s) if s < MIN_INTERVAL_SECS => anyhow::bail!(
-            "PAYVY_LEDGER_SYNC_INTERVAL_SECS must be at least {MIN_INTERVAL_SECS} seconds (or 0/unset to disable)"
+        Some(s) if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&s) => anyhow::bail!(
+            "PAYVY_LEDGER_SYNC_INTERVAL_SECS must be between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS} seconds (or 0/unset to disable)"
         ),
         Some(s) => Ok(Some(Duration::from_secs(s))),
     }

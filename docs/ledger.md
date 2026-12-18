@@ -111,7 +111,7 @@ periods (and a closed span before the books' start date), vendors
 (archived, default expense account, and their id in another system) and
 segments. For every provider (VisiBooks, QuickBooks Online, Xero, and Open HTTP), `ledger.sync` also updates the connection's `entity_name` and `currency` from the remote books' reported home currency when a valid 3-letter ISO 4217 code is published. Nothing is sent to the ledger. A row that leaves the books is
 marked inactive, never deleted. Settings → Ledger runs it after connecting
-and on **Sync now**.
+and on **Sync now**. Note that `ledger.sync` holds no row locks on `ledger_connections`, but the outbound catalog fetch runs inside the command's database transaction (keeping one pooled Postgres connection open for the duration of the fetch), and scheduled sync's failure cooldowns are per process (so running multiple replicas with `PAYVY_LEDGER_SYNC_INTERVAL_SECS` set lets each replica sync independently).
 
 The checks it feeds, in `payvy-ledger`: a bill line's account must be in
 the catalog, active, and an expense account; it must carry a segment of

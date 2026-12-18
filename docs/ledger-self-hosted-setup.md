@@ -117,12 +117,16 @@ The standalone script below implements the core `v1` endpoints (`GET /v1/capabil
 #!/usr/bin/env python3
 """Minimal Open Accounting HTTP Protocol v1 reference bridge (Python 3 stdlib)."""
 
+import hmac
 import json
 import os
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-TOKEN = os.environ.get("BRIDGE_TOKEN", "dev-bridge-token")
+TOKEN = os.environ.get("BRIDGE_TOKEN", "").strip()
+if not TOKEN:
+    sys.exit("BRIDGE_TOKEN must be set to a strong secret before starting the bridge")
 ENTITY = os.environ.get("BRIDGE_ENTITY", "acme-us")
 
 ACCOUNTS = [
@@ -161,10 +165,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _authorized(self):
-        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+        auth = self.headers.get("Authorization") or ""
+        if not hmac.compare_digest(auth, f"Bearer {TOKEN}"):
             self._send(401, {"error": {"code": "UNAUTHORIZED"}})
             return False
-        if self.headers.get("X-Ledger-Entity-Id") != ENTITY:
+        entity = self.headers.get("X-Ledger-Entity-Id") or ""
+        if not hmac.compare_digest(entity, ENTITY):
             self._send(403, {"error": {"code": "NEEDS_AUTH"}})
             return False
         return True
@@ -260,7 +266,7 @@ See [open-accounting-protocol.md](open-accounting-protocol.md) for the full spec
 By default, Payvy refreshes the ledger catalog only when someone clicks **Sync now** or runs `ledger.sync`. To keep accounts, periods, vendors, and segments fresh automatically for all active connections, set:
 
 ```env
-PAYVY_LEDGER_SYNC_INTERVAL_SECS=21600   # 6 hours (minimum 300 seconds; unset or 0 disables)
+PAYVY_LEDGER_SYNC_INTERVAL_SECS=21600   # 6 hours (min 300, max 604800 / 7 days; unset or 0 disables)
 ```
 
 When enabled:
@@ -268,6 +274,11 @@ When enabled:
 - Only `active` connections (excluding `needs_auth` / `needs_reauth` connections) whose `catalog_synced_at` is older than the interval are refreshed.
 - Failing connections enter a cooldown (`min(interval, 15 minutes)` for transient errors, or full `interval` for `needs_auth`) instead of retrying every minute.
 - Manual **Sync now** and `ledger.sync` remain available at any time.
+
+#### Known limits
+
+- **Pooled connection during catalog fetch:** `ledger.sync` reads the connection without row locks (`live_ledger_connection_read`), but the outbound catalog fetch runs inside the command's database transaction, so one pooled Postgres connection stays checked out for the duration of the sync (bounded by the 2-minute catalog timeout).
+- **Per-process cooldowns across replicas:** `ledger_sync_worker` keeps its failure cooldown map in memory per server process. If you run multiple Payvy replicas with `PAYVY_LEDGER_SYNC_INTERVAL_SECS` enabled, each replica schedules syncs and tracks failure cooldowns independently (safe because `ledger.sync` is read-only/idempotent, though it can duplicate sync traffic).
 
 ### Mapping drift warnings
 
