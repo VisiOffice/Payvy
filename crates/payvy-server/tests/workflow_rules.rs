@@ -1108,3 +1108,508 @@ async fn group_limit_flag_nonblocking_and_rls_isolation() {
         .unwrap();
     assert_eq!(other_rules["result"]["rules"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn agent_proposes_vendor_groups_and_members_with_replay_accept_decline_and_group_only() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    set_clock(&db, "2027-02-10T12:00:00Z");
+
+    // Auto-pay default workflow so rules clearly change status from ready_to_pay.
+    set_workflow(
+        &db.state,
+        &person("alice"),
+        None,
+        json!([{ "id": "pay", "type": "pay", "release": "auto" }]),
+    )
+    .await;
+
+    let v_rental = vendor(&db.state, &person("alice"), "Alder Equipment").await;
+    let v_other = vendor(&db.state, &person("alice"), "Birch Hardware").await;
+    let v_extra = vendor(&db.state, &person("alice"), "Maple Containers").await;
+
+    // Prior bills within 90 days so the replay has bills to evaluate.
+    let prior_rental = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "bill.create",
+        json!({
+            "vendor_id": v_rental,
+            "invoice_number": "AE-100",
+            "invoice_date": "2027-02-01",
+            "amount_cents": 200_000
+        }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _prior_other = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "bill.create",
+        json!({
+            "vendor_id": v_other,
+            "invoice_number": "BH-100",
+            "invoice_date": "2027-02-01",
+            "amount_cents": 200_000
+        }),
+    )
+    .await
+    .unwrap();
+    let prior_extra = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "bill.create",
+        json!({
+            "vendor_id": v_extra,
+            "invoice_number": "MC-100",
+            "invoice_date": "2027-02-01",
+            "amount_cents": 200_000
+        }),
+    )
+    .await
+    .unwrap()["result"]["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Agent proposes a rule plus a new group and member.
+    let prop = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "reason": "Hold rental bills for 5 days",
+            "rules": [{
+                "name": "rental_wait",
+                "description": "Rental bills wait 5 days",
+                "when": "\"rental\" in vendor.groups",
+                "then": [{ "action": "wait_until", "date": "today + days(5)" }]
+            }],
+            "groups": {
+                "define": [{ "name": "rental", "description": "Container rentals" }],
+                "add": [{ "group": "rental", "vendor_ids": [v_rental] }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let prop_id = prop["result"]["proposal_id"].as_str().unwrap().to_owned();
+
+    // Proposal view shows proposed group changes with vendor names.
+    assert_eq!(
+        prop["result"]["groups"]["define"],
+        json!([{ "name": "rental", "description": "Container rentals" }])
+    );
+    assert_eq!(
+        prop["result"]["groups"]["add"],
+        json!([{
+            "group": "rental",
+            "vendor_ids": [v_rental],
+            "vendors": [{ "id": v_rental, "name": "Alder Equipment" }]
+        }])
+    );
+
+    // Replay evaluates WITH the proposed group and member applied (only Alder Equipment changes).
+    assert_eq!(prop["result"]["replay"]["checked_bills"], 3);
+    assert_eq!(prop["result"]["replay"]["changed_count"], 1);
+    assert_eq!(prop["result"]["replay"]["would_wait_count"], 1);
+    assert_eq!(
+        prop["result"]["replay"]["changes"][0]["bill_id"],
+        prior_rental
+    );
+    assert_eq!(
+        prop["result"]["replay"]["changes"][0]["with_status"],
+        "waiting_until"
+    );
+
+    // Nothing changed before accept: no group exists and vendor has no groups.
+    let groups_before = commit(&db.state, &agent("ap-bot"), "vendor_group.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        groups_before["result"]["groups"].as_array().unwrap().len(),
+        0
+    );
+    let vendor_before = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "vendor.get",
+        json!({ "vendor_id": v_rental }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(vendor_before["result"]["groups"], json!([]));
+
+    // 2. Decline leaves no group and no members.
+    let declined = commit(
+        &db.state,
+        &person("alice"),
+        "rule.decline",
+        json!({ "proposal_id": prop_id, "reason": "not yet" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(declined["events"], json!(["rule.declined"]));
+    let groups_after_decline = commit(&db.state, &agent("ap-bot"), "vendor_group.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        groups_after_decline["result"]["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 3. Re-propose and accept: creates group, member, and rule version in one transaction with events.
+    let prop2 = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "reason": "Hold rental bills for 5 days",
+            "rules": [{
+                "name": "rental_wait",
+                "description": "Rental bills wait 5 days",
+                "when": "\"rental\" in vendor.groups",
+                "then": [{ "action": "wait_until", "date": "today + days(5)" }]
+            }],
+            "groups": {
+                "define": [{ "name": "rental", "description": "Container rentals" }],
+                "add": [{ "group": "rental", "vendor_ids": [v_rental] }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let prop2_id = prop2["result"]["proposal_id"].as_str().unwrap().to_owned();
+
+    let accepted = commit(
+        &db.state,
+        &person("alice"),
+        "rule.accept",
+        json!({ "proposal_id": prop2_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["result"]["version"], 1);
+    assert_eq!(
+        accepted["events"],
+        json!([
+            "vendor_group.defined",
+            "vendor.group_added",
+            "rule.accepted"
+        ])
+    );
+
+    // Verify events carry accepting person as actor and the proposal_id.
+    let evs = commit(
+        &db.state,
+        &person("alice"),
+        "event.list",
+        json!({ "limit": 20 }),
+    )
+    .await
+    .unwrap()["result"]["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let ev_defined = evs
+        .iter()
+        .find(|e| e["kind"] == "vendor_group.defined")
+        .unwrap();
+    assert_eq!(ev_defined["actor"], "alice");
+    assert_eq!(ev_defined["payload"]["name"], "rental");
+    assert_eq!(ev_defined["payload"]["proposal_id"], prop2_id);
+
+    let ev_added = evs
+        .iter()
+        .find(|e| e["kind"] == "vendor.group_added")
+        .unwrap();
+    assert_eq!(ev_added["actor"], "alice");
+    assert_eq!(ev_added["payload"]["vendor_id"], v_rental);
+    assert_eq!(ev_added["payload"]["group"], "rental");
+    assert_eq!(ev_added["payload"]["proposal_id"], prop2_id);
+
+    let vendor_after = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "vendor.get",
+        json!({ "vendor_id": v_rental }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(vendor_after["result"]["groups"], json!(["rental"]));
+
+    // 4. Group-only proposal (rules unchanged) adding Maple Containers (and re-listing Alder Equipment
+    //    to verify idempotency on accept!).
+    let rules_v1 = accepted["result"]["rules"].clone();
+    let grp_prop = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "reason": "Add Maple Containers to rental",
+            "rules": rules_v1,
+            "groups": {
+                "add": [{ "group": "rental", "vendor_ids": [v_rental, v_extra] }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let grp_prop_id = grp_prop["result"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Replay shows Maple Containers's bill would now wait!
+    assert_eq!(grp_prop["result"]["replay"]["changed_count"], 1);
+    assert_eq!(
+        grp_prop["result"]["replay"]["changes"][0]["bill_id"],
+        prior_extra
+    );
+
+    // Accepting creates NO new rule version (stays v1), skips already-present v_rental, adds v_extra.
+    let grp_acc = commit(
+        &db.state,
+        &person("alice"),
+        "rule.accept",
+        json!({ "proposal_id": grp_prop_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(grp_acc["result"]["version"], 1);
+    assert_eq!(
+        grp_acc["events"],
+        json!(["vendor.group_added", "rule.accepted"])
+    );
+
+    let extra_vendor = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "vendor.get",
+        json!({ "vendor_id": v_extra }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(extra_vendor["result"]["groups"], json!(["rental"]));
+
+    // History records the group-only proposal as status="accepted" with version=null.
+    let hist = commit(
+        &db.state,
+        &person("alice"),
+        "rule.history",
+        json!({ "limit": 10 }),
+    )
+    .await
+    .unwrap();
+    let grp_hist = hist["result"]["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == grp_prop_id)
+        .unwrap();
+    assert_eq!(grp_hist["status"], "accepted");
+    assert!(grp_hist["version"].is_null());
+    assert_eq!(grp_hist["decided_by"], "alice");
+
+    // 5. Agent still cannot call remove or retire directly, or pass remove/retire in rule.propose.
+    for (cmd, input) in [
+        ("vendor_group.retire", json!({ "name": "rental" })),
+        (
+            "vendor.group_remove",
+            json!({ "vendor_id": v_rental, "group": "rental" }),
+        ),
+    ] {
+        let err = commit(&db.state, &agent("ap-bot"), cmd, input)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CommandError::PersonOnly(_)),
+            "{cmd}: expected PersonOnly, got {err:?}"
+        );
+    }
+    let bad_remove = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "rules": rules_v1,
+            "groups": { "remove": [{ "group": "rental", "vendor_ids": [v_rental] }] }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_remove, CommandError::Invalid(_)));
+}
+
+#[tokio::test]
+async fn rule_group_proposal_validation_and_accept_revalidation() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    set_clock(&db, "2027-02-10T12:00:00Z");
+
+    let vid = vendor(&db.state, &person("alice"), "Cedar Freight").await;
+
+    // 1. A rule naming a group that neither exists nor is proposed is refused at propose.
+    let err = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "rules": [{
+                "name": "missing_group_rule",
+                "description": "References undefined group",
+                "when": "\"ghost_group\" in vendor.groups",
+                "then": [{ "action": "flag", "reason": "test" }]
+            }]
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::Invalid(_)), "got {err:?}");
+    assert!(err.to_string().contains("ghost_group"));
+
+    // 2. Bad slug in groups.define refused at propose.
+    let bad_slug = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "rules": [],
+            "groups": { "define": [{ "name": "Bad Group" }] }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_slug, CommandError::Invalid(_)));
+
+    // 3. Nonexistent vendor (and vendor in another org under RLS) refused at propose.
+    let other_org = db.add_org().await;
+    let other_alice = payvy_server::Actor::administrator(other_org, "alice");
+    let other_vid = vendor(&db.state, &other_alice, "Foreign Vendor").await;
+    for missing_vid in [uuid::Uuid::new_v4().to_string(), other_vid] {
+        let err = commit(
+            &db.state,
+            &agent("ap-bot"),
+            "rule.propose",
+            json!({
+                "rules": [],
+                "groups": {
+                    "define": [{ "name": "freight" }],
+                    "add": [{ "group": "freight", "vendor_ids": [missing_vid] }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CommandError::NotFound("vendor")),
+            "got {err:?}"
+        );
+    }
+
+    // 4. Adding to a nonexistent group not defined in the proposal is refused.
+    let bad_add_group = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "rules": [],
+            "groups": {
+                "add": [{ "group": "nonexistent", "vendor_ids": [vid] }]
+            }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_add_group, CommandError::Invalid(_)));
+
+    // 5. 50-live limit counting proposed groups at propose AND re-validated at accept.
+    for i in 1..=49 {
+        commit(
+            &db.state,
+            &person("alice"),
+            "vendor_group.define",
+            json!({ "name": format!("g_{i:02}") }),
+        )
+        .await
+        .unwrap();
+    }
+    // 49 live + 2 proposed = 51 -> refused at propose.
+    let over_propose = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "rules": [],
+            "groups": {
+                "define": [{ "name": "g_50" }, { "name": "g_51" }]
+            }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(over_propose, CommandError::Conflict(_)));
+
+    // 49 live + 1 proposed = 50 -> allowed at propose.
+    let fits = commit(
+        &db.state,
+        &agent("ap-bot"),
+        "rule.propose",
+        json!({
+            "rules": [{
+                "name": "g50_flag",
+                "description": "Flag g_50 vendors",
+                "when": "\"g_50\" in vendor.groups",
+                "then": [{ "action": "flag", "reason": "flagged" }]
+            }],
+            "groups": {
+                "define": [{ "name": "g_50" }],
+                "add": [{ "group": "g_50", "vendor_ids": [vid] }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let fits_id = fits["result"]["proposal_id"].as_str().unwrap().to_owned();
+
+    // Someone defines a 50th group directly before accept -> accept re-validates and refuses atomically!
+    commit(
+        &db.state,
+        &person("alice"),
+        "vendor_group.define",
+        json!({ "name": "g_other_50" }),
+    )
+    .await
+    .unwrap();
+    let over_accept = commit(
+        &db.state,
+        &person("alice"),
+        "rule.accept",
+        json!({ "proposal_id": fits_id }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(over_accept, CommandError::Conflict(_)));
+
+    // Nothing was applied: active rule set is still None and g_50 does not exist.
+    let list_after = commit(&db.state, &person("alice"), "rule.list", json!({}))
+        .await
+        .unwrap();
+    assert!(list_after["result"]["active"].is_null());
+    let v_after = commit(
+        &db.state,
+        &person("alice"),
+        "vendor.get",
+        json!({ "vendor_id": vid }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_after["result"]["groups"], json!([]));
+}

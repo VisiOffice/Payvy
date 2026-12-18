@@ -157,6 +157,10 @@ export interface Inbox {
     proposed_by: string;
     proposed_at: string;
     rules: { name: string; description: string }[];
+    groups?: {
+      define: { name: string; description?: string | null }[];
+      add: { group: string; vendor_ids: string[]; vendors: { id: string; name: string }[] }[];
+    } | null;
   }[];
   pay_by_notices?: {
     bill_id: string;

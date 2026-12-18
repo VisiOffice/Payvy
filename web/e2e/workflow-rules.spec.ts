@@ -78,3 +78,51 @@ test('a person defines a group, assigns a vendor, accepts a proposed rule after 
   await expect(page.getByText(/subcontractor_wait/).first()).toBeVisible();
   await expect(page.getByText(/Applied by workflow rule "subcontractor_wait"/)).toBeVisible();
 });
+
+test('an agent proposes a new vendor group and members with a rule, a person accepts on the Rules tab, and the vendor page shows the group', async ({
+  page,
+}) => {
+  const vendorId = await vendor('Alder Rentals');
+
+  // Prior bill from the last 90 days so the 90-day replay evaluates with the proposed group applied.
+  await bill({
+    vendor_id: vendorId,
+    invoice_number: 'AR-PRIOR-1',
+    invoice_date: '2026-12-10',
+    amount_cents: 180_000,
+  });
+
+  // 1. Agent proposes a rule together with a new group ("rental") and member (Alder Rentals).
+  await agent('rule.propose', {
+    reason: 'Hold container rental bills for 5 days',
+    rules: [
+      {
+        name: 'rental_wait',
+        description: 'Rental bills wait 5 days before becoming payable',
+        when: '"rental" in vendor.groups',
+        then: [{ action: 'wait_until', date: 'today + days(5)' }],
+      },
+    ],
+    groups: {
+      define: [{ name: 'rental', description: 'Container rentals' }],
+      add: [{ group: 'rental', vendor_ids: [vendorId] }],
+    },
+  });
+
+  // 2. Person opens Settings › Workflows › Rules, sees proposed group + vendor name + replay, and accepts.
+  await page.goto('/settings/workflows#rules');
+  await expect(page.getByRole('tab', { name: 'Rules', selected: true })).toBeVisible();
+  await expect(page.getByText('Proposed vendor groups')).toBeVisible();
+  await expect(page.getByText('Container rentals')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Alder Rentals', exact: true })).toBeVisible();
+  await expect(page.getByText(/would have waited 1 bill/)).toBeVisible();
+  await expect(page.getByRole('link', { name: /Alder Rentals · AR-PRIOR-1/ })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect(toast(page, /Rule set accepted/)).toBeVisible();
+
+  // 3. The vendor page now shows the newly accepted "rental" group.
+  await page.goto(`/vendors/${vendorId}`);
+  await expect(page.getByRole('heading', { name: 'Groups' })).toBeVisible();
+  await expect(page.getByText('rental', { exact: true }).first()).toBeVisible();
+});

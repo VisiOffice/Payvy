@@ -418,19 +418,33 @@ export function Inbox() {
       {data && (view === 'all' || view === 'changes') && (data.rule_proposals?.length ?? 0) > 0 && (
         <VStack gap={3}>
           <Heading level={2}>Workflow rule proposals</Heading>
-          {data.rule_proposals!.map((rp) => (
+          {data.rule_proposals!.map((rp) => {
+            const defCount = rp.groups?.define.length ?? 0;
+            const addCount = rp.groups?.add.reduce((sum, a) => sum + a.vendors.length, 0) ?? 0;
+            const groupSummary =
+              defCount > 0 || addCount > 0
+                ? [
+                    defCount > 0 ? `${defCount} ${defCount === 1 ? 'group' : 'groups'}` : null,
+                    addCount > 0 ? `${addCount} ${addCount === 1 ? 'vendor addition' : 'vendor additions'}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(', ')
+                : null;
+            return (
             <Card key={rp.id}>
               <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
                 <VStack gap={1}>
                   <Text weight="semibold">
-                    {rp.rules.length} {rp.rules.length === 1 ? 'rule' : 'rules'} proposed by {rp.proposed_by} on {date(rp.proposed_at)}
+                    {rp.rules.length} {rp.rules.length === 1 ? 'rule' : 'rules'}
+                    {groupSummary ? ` + ${groupSummary}` : ''} proposed by {rp.proposed_by} on {date(rp.proposed_at)}
                   </Text>
                   {rp.reason && <Text type="supporting">{rp.reason}</Text>}
                 </VStack>
                 <Button label="Review replay & decide" variant="secondary" href="/settings/workflows?tab=rules" />
               </HStack>
             </Card>
-          ))}
+            );
+          })}
         </VStack>
       )}
 

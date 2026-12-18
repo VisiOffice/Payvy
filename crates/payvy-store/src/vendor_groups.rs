@@ -228,3 +228,22 @@ pub async fn groups_for_vendors(
     }
     Ok(out)
 }
+
+/// Resolves vendor display names for a batch of vendor IDs (under RLS).
+pub async fn vendor_names_by_id(
+    tx: &mut Tx,
+    vendor_ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, String>> {
+    let mut out = HashMap::new();
+    if vendor_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = sqlx::query("SELECT id, name FROM vendors WHERE id = ANY($1)")
+        .bind(vendor_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    for r in rows {
+        out.insert(r.get("id"), r.get("name"));
+    }
+    Ok(out)
+}

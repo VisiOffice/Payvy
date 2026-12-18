@@ -96,28 +96,47 @@ read (`"subcontractor" in vendor.groups`):
 
 - `vendor_group.define` / `vendor_group.retire` — person-only Admin; never deleted,
   never renamed, maximum 50 live groups per company.
-- `vendor.group_add` / `vendor.group_remove` — person-only Prepare; agents may only read.
+- `vendor.group_add` / `vendor.group_remove` — person-only Prepare; direct calls
+  stay person-only.
 - `vendor_group.list`, `vendor.get`, and `vendor.list` show live groups.
+- **Proposing groups with rules:** `rule.propose` accepts an optional
+  `groups: { define: [...], add: [...] }` alongside `rules`. Only additive
+  changes (`define` and `add`) are allowed; removing a vendor from a group and
+  retiring a group stay person-only commands. `rule.propose` validates group
+  slugs, the 50-live limit including proposed groups, that every vendor exists
+  and is visible, and that every group a rule names exists live or is defined in
+  the same proposal. Nothing changes until a person Admin runs `rule.accept`,
+  which re-validates and applies the group definitions, memberships (idempotent
+  for existing members), and rule version in one transaction, emitting the same
+  `vendor_group.defined` and `vendor.group_added` events with the accepting
+  person as actor and `proposal_id`. Declining changes no groups. A proposal may
+  carry group changes with an unchanged rule set; accepting it records the
+  acceptance (`status = "accepted"`) without creating a new rule version.
 
 ## Versioning, replay, and pinning
 
-Rule sets are company-wide and immutable (`proposed → active → superseded` or
-`declined`), managed with `rule.propose` (Prepare, agents and people),
-`rule.accept` / `rule.decline` (person-only Admin), `rule.list`, `rule.get`, and
-`rule.history`:
+Rule sets are company-wide and immutable (`proposed → active → superseded`,
+`proposed → accepted` for group-only proposals, or `proposed → declined`),
+managed with `rule.propose` (Prepare, agents and people), `rule.accept` /
+`rule.decline` (person-only Admin), `rule.list`, `rule.get`, and `rule.history`:
 
 1. **Static check & readings:** `rule.propose` parses and type-checks every CEL
-   expression against the fact schema, checks budgets and named approvers, and
-   returns both the proposer's description and a mechanical plain-English
-   rendering side by side.
+   expression against the fact schema, checks budgets, named approvers, group
+   slugs/limits, vendor visibility, and referenced groups, and returns both the
+   proposer's description and a mechanical plain-English rendering side by side
+   (plus any proposed group changes with vendor names).
 2. **90-day read-only replay:** `rule.propose` and `rule.list` replay the
-   proposed rule set over the company's bills from the last 90 days, comparing
-   each bill's evaluated status with and without the proposal ("would have waited
-   14 bills: …"). Replay never writes to the database.
-3. **Accept & pin:** `rule.accept` re-validates the proposal, assigns the next
-   version number, and supersedes the prior active version. Every bill created
-   afterward pins `bills.rule_set_version_id`, so later rule changes never
-   rewrite bills already in flight. Unpinned bills have no rules.
+   proposed rule set with any proposed groups and memberships applied in memory
+   over the company's bills from the last 90 days, comparing each bill's
+   evaluated status with and without the proposal ("would have waited 14 bills:
+   …"). Replay never writes to the database.
+3. **Accept & pin:** `rule.accept` re-validates the proposal, applies any
+   proposed group definitions and member additions in the same transaction, and
+   — when rules changed — assigns the next version number and supersedes the
+   prior active version (group-only proposals leave the active version in place
+   and create no new version). Every bill created afterward pins
+   `bills.rule_set_version_id`, so later rule changes never rewrite bills
+   already in flight. Unpinned bills have no rules.
 
 ## Examples
 

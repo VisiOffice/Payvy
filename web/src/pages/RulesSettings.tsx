@@ -74,11 +74,32 @@ interface ReplayReport {
   changes: ReplayChange[];
 }
 
+interface ProposedGroupDef {
+  name: string;
+  description?: string | null;
+}
+
+interface ProposedGroupVendor {
+  id: string;
+  name: string;
+}
+
+interface ProposedGroupAdd {
+  group: string;
+  vendor_ids: string[];
+  vendors: ProposedGroupVendor[];
+}
+
+interface ProposedGroups {
+  define: ProposedGroupDef[];
+  add: ProposedGroupAdd[];
+}
+
 interface RuleVersion {
   id: string;
   proposal_id?: string;
   version: number | null;
-  status: 'proposed' | 'active' | 'superseded' | 'declined';
+  status: 'proposed' | 'active' | 'superseded' | 'accepted' | 'declined';
   reason: string | null;
   proposed_by: string;
   proposed_at: string;
@@ -86,6 +107,7 @@ interface RuleVersion {
   decided_at: string | null;
   rules: RuleDef[];
   readings: RuleReading[];
+  groups?: ProposedGroups | null;
   replay?: ReplayReport;
 }
 
@@ -214,10 +236,53 @@ function RuleCards({ rules, readings }: { rules: RuleDef[]; readings: RuleReadin
   );
 }
 
+function ProposedGroupsSection({ groups }: { groups?: ProposedGroups | null }) {
+  if (!groups || (groups.define.length === 0 && groups.add.length === 0)) {
+    return null;
+  }
+  return (
+    <Card>
+      <VStack gap={3}>
+        <Text weight="semibold">Proposed vendor groups</Text>
+        {groups.define.length > 0 && (
+          <VStack gap={2}>
+            <Text type="supporting" weight="semibold">Define groups</Text>
+            {groups.define.map((g) => (
+              <HStack key={g.name} gap={2} vAlign="center" wrap="wrap">
+                <Badge label={g.name} variant="info" />
+                <Text type="supporting">{g.description ?? 'New vendor group'}</Text>
+              </HStack>
+            ))}
+          </VStack>
+        )}
+        {groups.add.length > 0 && (
+          <VStack gap={2}>
+            <Text type="supporting" weight="semibold">Add vendors to groups</Text>
+            {groups.add.map((a) => (
+              <HStack key={a.group} gap={2} vAlign="center" wrap="wrap">
+                <Badge label={a.group} variant="info" />
+                <Text>
+                  {a.vendors.map((v, idx) => (
+                    <span key={v.id}>
+                      {idx > 0 ? ', ' : ''}
+                      <Link href={`/vendors/${v.id}`}>{v.name}</Link>
+                    </span>
+                  ))}
+                </Text>
+              </HStack>
+            ))}
+          </VStack>
+        )}
+      </VStack>
+    </Card>
+  );
+}
+
 const STATUS_BADGE: Record<RuleVersion['status'], { label: string; variant: 'success' | 'warning' | 'neutral' | 'error' }> = {
   active: { label: 'Active', variant: 'success' },
   proposed: { label: 'Proposed', variant: 'warning' },
   superseded: { label: 'Superseded', variant: 'neutral' },
+  accepted: { label: 'Accepted', variant: 'success' },
   declined: { label: 'Declined', variant: 'error' },
 };
 
@@ -261,13 +326,15 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
   }, [load]);
 
 
-  async function decide(proposalId: string, accept: boolean) {
+  async function decide(proposalId: string, accept: boolean, rulesUnchanged = false) {
     setBusyId(proposalId);
     try {
       await run(accept ? 'rule.accept' : 'rule.decline', { proposal_id: proposalId });
       toast({
         body: accept
-          ? 'Rule set accepted. New bills from now on follow this version.'
+          ? rulesUnchanged
+            ? 'Proposal accepted. Vendor group changes applied.'
+            : 'Rule set accepted. New bills from now on follow this version.'
           : 'Rule proposal declined.',
       });
       await load();
@@ -313,7 +380,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
 
   const mcpUrl = `${window.location.origin}/mcp`;
   const mcpPrompt = draftWords.trim()
-    ? `Connect to Payvy MCP (${mcpUrl}), inspect the current rules with rule.list and vendor groups with vendor_group.list, then propose an updated rule set via rule.propose for:\n\n"${draftWords.trim()}"\n\nKeep all existing rules I didn't ask to change, include a clear human description, and show me the 90-day replay so I can review and accept it in Settings › Workflows.`
+    ? `Connect to Payvy MCP (${mcpUrl}), inspect the current rules with rule.list and vendor groups with vendor_group.list, then propose an updated rule set via rule.propose (including any new vendor groups or member additions in groups if needed) for:\n\n"${draftWords.trim()}"\n\nKeep all existing rules I didn't ask to change, include a clear human description, and show me the 90-day replay so I can review and accept it in Settings › Workflows.`
     : '';
 
   const liveGroups = (groups ?? []).filter((g) => !g.retired_at);
@@ -331,6 +398,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
             <Heading level={3}>Proposed changes</Heading>
             {data.proposals.map((p) => {
               const pid = p.proposal_id ?? p.id;
+              const rulesUnchanged = JSON.stringify(p.rules) === JSON.stringify(data.rules);
               return (
                 <Card key={pid}>
                   <VStack gap={4}>
@@ -347,7 +415,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
                             label="Accept"
                             variant="primary"
                             isDisabled={busyId === pid}
-                            clickAction={() => decide(pid, true)}
+                            clickAction={() => decide(pid, true, rulesUnchanged)}
                           />
                         </Allowed>
                         <Allowed command="rule.decline">
@@ -355,7 +423,7 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
                             label="Decline"
                             variant="secondary"
                             isDisabled={busyId === pid}
-                            clickAction={() => decide(pid, false)}
+                            clickAction={() => decide(pid, false, rulesUnchanged)}
                           />
                         </Allowed>
                       </HStack>
@@ -363,7 +431,15 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
 
                     {p.reason && <Text type="supporting">Reason: {p.reason}</Text>}
 
-                    <RuleCards rules={p.rules} readings={p.readings} />
+                    <ProposedGroupsSection groups={p.groups} />
+
+                    {rulesUnchanged ? (
+                      <Text type="supporting">
+                        Rules unchanged — accepting applies these vendor group changes without creating a new rule version.
+                      </Text>
+                    ) : (
+                      <RuleCards rules={p.rules} readings={p.readings} />
+                    )}
 
                     {p.replay && (
                       <VStack gap={2}>
@@ -572,7 +648,11 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
                         <HStack gap={2} vAlign="center" wrap="wrap">
                           <Badge label={sb.label} variant={sb.variant} />
                           <Text weight="semibold">
-                            {v.version ? `Version ${v.version}` : 'Unversioned proposal'}
+                            {v.version
+                              ? `Version ${v.version}`
+                              : v.status === 'accepted'
+                                ? 'Group changes'
+                                : 'Unversioned proposal'}
                           </Text>
                           <Text type="supporting">
                             · {v.rules.length} {v.rules.length === 1 ? 'rule' : 'rules'} · proposed by {v.proposed_by} on {date(v.proposed_at)}
@@ -580,14 +660,19 @@ export function RulesPanel({ section }: { section: 'rules' | 'groups' }) {
                           </Text>
                         </HStack>
                         <Button
-                          label={isExpanded ? 'Hide rules' : 'Show rules'}
+                          label={isExpanded ? 'Hide details' : 'Show details'}
                           variant="ghost"
                           size="sm"
                           clickAction={() => setExpandedVersion(isExpanded ? null : v.id)}
                         />
                       </HStack>
                       {v.reason && <Text type="supporting">{v.reason}</Text>}
-                      {isExpanded && <RuleCards rules={v.rules} readings={v.readings} />}
+                      {isExpanded && (
+                        <VStack gap={3}>
+                          <ProposedGroupsSection groups={v.groups} />
+                          <RuleCards rules={v.rules} readings={v.readings} />
+                        </VStack>
+                      )}
                     </VStack>
                   </Card>
                 );

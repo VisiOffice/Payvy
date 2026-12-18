@@ -1235,6 +1235,174 @@ pub fn uses_vendor_paid_within(set: &RuleSet) -> bool {
     })
 }
 
+/// Returns all vendor group names explicitly referenced against `vendor.groups`
+/// across `set` (in `when`, `wait_until`, and `pay_by` CEL expressions), paired
+/// with the rule name and deduplicated preserving order.
+pub fn referenced_vendor_groups(set: &RuleSet) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for rule in &set.rules {
+        let mut exprs: Vec<&str> = vec![rule.when.as_str()];
+        for action in &rule.then {
+            if let Action::WaitUntil { date } | Action::PayBy { date } = action {
+                exprs.push(date.as_str());
+            }
+        }
+        let mut found = Vec::new();
+        for src in exprs {
+            if let Ok(program) = rule_env().compile(src.trim()) {
+                collect_referenced_groups(
+                    program.expression(),
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    &mut found,
+                );
+            }
+        }
+        for group in found {
+            if seen.insert((rule.name.clone(), group.clone())) {
+                out.push((rule.name.clone(), group));
+            }
+        }
+    }
+    out
+}
+
+fn is_vendor_groups_expr(expr: &IdedExpr) -> bool {
+    match &expr.expr {
+        Expr::Select(sel) => {
+            !sel.test
+                && sel.field == "groups"
+                && matches!(&sel.operand.expr, Expr::Ident(name) if name == "vendor")
+        }
+        Expr::Call(call) if call.target.is_none() && call.func_name == operators::ADD => {
+            call.args.iter().any(is_vendor_groups_expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_group_elem_expr(expr: &IdedExpr, group_elem_vars: &HashSet<String>) -> bool {
+    match &expr.expr {
+        Expr::Ident(name) => group_elem_vars.contains(name),
+        Expr::Call(call) if call.target.is_none() && call.func_name == operators::INDEX => {
+            call.args.first().is_some_and(is_vendor_groups_expr)
+        }
+        _ => false,
+    }
+}
+
+fn extract_string_literals(
+    expr: &IdedExpr,
+    string_list_vars: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    match &expr.expr {
+        Expr::Literal(LiteralValue::String(s)) => vec![s.inner().to_owned()],
+        Expr::Ident(name) => string_list_vars.get(name).cloned().unwrap_or_default(),
+        Expr::List(list) => list
+            .elements
+            .iter()
+            .filter_map(|el| match &el.expr {
+                Expr::Literal(LiteralValue::String(s)) => Some(s.inner().to_owned()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_referenced_groups(
+    expr: &IdedExpr,
+    group_elem_vars: &HashSet<String>,
+    string_list_vars: &HashMap<String, Vec<String>>,
+    out: &mut Vec<String>,
+) {
+    match &expr.expr {
+        Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => {}
+        Expr::Select(sel) => {
+            collect_referenced_groups(&sel.operand, group_elem_vars, string_list_vars, out);
+        }
+        Expr::List(list) => {
+            for el in &list.elements {
+                collect_referenced_groups(el, group_elem_vars, string_list_vars, out);
+            }
+        }
+        Expr::Map(map) => {
+            for entry in &map.entries {
+                if let EntryExpr::MapEntry(e) = &entry.expr {
+                    collect_referenced_groups(&e.key, group_elem_vars, string_list_vars, out);
+                    collect_referenced_groups(&e.value, group_elem_vars, string_list_vars, out);
+                }
+            }
+        }
+        Expr::Struct(st) => {
+            for entry in &st.entries {
+                if let EntryExpr::StructField(f) = &entry.expr {
+                    collect_referenced_groups(&f.value, group_elem_vars, string_list_vars, out);
+                }
+            }
+        }
+        Expr::Call(call) => {
+            if call.target.is_none() {
+                match (call.func_name.as_str(), call.args.as_slice()) {
+                    (operators::IN, [lhs, rhs]) => {
+                        if is_vendor_groups_expr(rhs) {
+                            out.extend(extract_string_literals(lhs, string_list_vars));
+                        }
+                        if is_group_elem_expr(lhs, group_elem_vars) {
+                            out.extend(extract_string_literals(rhs, string_list_vars));
+                        }
+                    }
+                    (operators::EQUALS | operators::NOT_EQUALS, [lhs, rhs]) => {
+                        if is_group_elem_expr(lhs, group_elem_vars) || is_vendor_groups_expr(lhs) {
+                            out.extend(extract_string_literals(rhs, string_list_vars));
+                        }
+                        if is_group_elem_expr(rhs, group_elem_vars) || is_vendor_groups_expr(rhs) {
+                            out.extend(extract_string_literals(lhs, string_list_vars));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(target) = &call.target {
+                collect_referenced_groups(target, group_elem_vars, string_list_vars, out);
+            }
+            for arg in &call.args {
+                collect_referenced_groups(arg, group_elem_vars, string_list_vars, out);
+            }
+        }
+        Expr::Comprehension(c) => {
+            collect_referenced_groups(&c.iter_range, group_elem_vars, string_list_vars, out);
+            collect_referenced_groups(&c.accu_init, group_elem_vars, string_list_vars, out);
+
+            let mut inner_elem_vars = group_elem_vars.clone();
+            let mut inner_list_vars = string_list_vars.clone();
+            inner_elem_vars.remove(&c.iter_var);
+            inner_elem_vars.remove(&c.accu_var);
+            inner_list_vars.remove(&c.iter_var);
+            inner_list_vars.remove(&c.accu_var);
+
+            if is_vendor_groups_expr(&c.iter_range) {
+                inner_elem_vars.insert(c.iter_var.clone());
+            } else if let Expr::List(_) = &c.iter_range.expr {
+                let lits = extract_string_literals(&c.iter_range, string_list_vars);
+                if !lits.is_empty() {
+                    inner_list_vars.insert(c.iter_var.clone(), lits);
+                }
+            }
+
+            collect_referenced_groups(&c.loop_cond, &inner_elem_vars, &inner_list_vars, out);
+            collect_referenced_groups(&c.loop_step, &inner_elem_vars, &inner_list_vars, out);
+
+            let mut res_elem_vars = group_elem_vars.clone();
+            let mut res_list_vars = string_list_vars.clone();
+            res_elem_vars.remove(&c.accu_var);
+            res_list_vars.remove(&c.accu_var);
+            collect_referenced_groups(&c.result, &res_elem_vars, &res_list_vars, out);
+        }
+    }
+}
+
 // ── Evaluation ───────────────────────────────────────────────────────────────
 
 fn build_context<'a>(facts: &'a RuleFacts) -> Context<'a, 'a> {
@@ -2646,5 +2814,62 @@ mod tests {
         ];
         let p2 = eval_with(&two);
         assert_eq!(p2.status, Status::ReadyToPay);
+    }
+
+    #[test]
+    fn extracts_referenced_vendor_groups_across_cel_forms() {
+        let set = RuleSet {
+            rules: vec![
+                Rule {
+                    name: "r1".into(),
+                    description: "in check and negated check".into(),
+                    when: r#""rental" in vendor.groups && !("prepay" in vendor.groups)"#.into(),
+                    then: vec![Action::Flag {
+                        reason: "check".into(),
+                    }],
+                },
+                Rule {
+                    name: "r2".into(),
+                    description: "comprehension over vendor.groups".into(),
+                    when: r#"vendor.groups.exists(g, g == "subcontractor" || g in ["freight", "crane"])"#
+                        .into(),
+                    then: vec![Action::Flag {
+                        reason: "check".into(),
+                    }],
+                },
+                Rule {
+                    name: "r3".into(),
+                    description: "comprehension over list of group names".into(),
+                    when: r#"["utility", "telecom"].exists(g, g in vendor.groups)"#.into(),
+                    then: vec![Action::WaitUntil {
+                        date: r#""priority" in vendor.groups ? today + days(1) : today + days(3)"#
+                            .into(),
+                    }],
+                },
+                Rule {
+                    name: "r4".into(),
+                    description: "non-group string comparison ignored".into(),
+                    when: r#"vendor.name == "Not A Group" && vendor.groups.size() > 0"#.into(),
+                    then: vec![Action::Flag {
+                        reason: "check".into(),
+                    }],
+                },
+            ],
+        };
+        validate_rule_set(&set).unwrap();
+        let refs = referenced_vendor_groups(&set);
+        assert_eq!(
+            refs,
+            vec![
+                ("r1".into(), "rental".into()),
+                ("r1".into(), "prepay".into()),
+                ("r2".into(), "subcontractor".into()),
+                ("r2".into(), "freight".into()),
+                ("r2".into(), "crane".into()),
+                ("r3".into(), "utility".into()),
+                ("r3".into(), "telecom".into()),
+                ("r3".into(), "priority".into()),
+            ]
+        );
     }
 }
