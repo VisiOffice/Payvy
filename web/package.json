@@ -15,8 +15,8 @@
     "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs"
   },
   "dependencies": {
-    "@astryxdesign/core": "0.7.12",
-    "@astryxdesign/theme-neutral": "0.7.12",
+    "@astryxdesign/core": "0.7.33",
+    "@astryxdesign/theme-neutral": "0.7.33",
     "@dnd-kit/core": "6.3.1",
     "@dnd-kit/sortable": "10.0.0",
     "@dnd-kit/utilities": "3.2.2",
@@ -27,7 +27,7 @@
     "react-router": "7.18.5"
   },
   "devDependencies": {
-    "@astryxdesign/cli": "0.7.12",
+    "@astryxdesign/cli": "0.7.33",
     "@playwright/test": "1.64.1",
     "@types/node": "^24.19.2",
     "@types/pg": "8.15.5",
