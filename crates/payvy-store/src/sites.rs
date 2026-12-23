@@ -22,11 +22,22 @@ pub struct Site {
     pub retirement_reason: Option<String>,
 }
 
+/// A site's street key as the current rule reads its address. The column is
+/// written when the site is saved; a row saved under an older rule would
+/// otherwise stop matching the keys computed now.
+fn rekeyed(mut s: Site) -> Site {
+    if let Some(key) = payvy_domain::purchase_orders::street_key(&s.service_address) {
+        s.street_key = key;
+    }
+    s
+}
+
 pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Site>> {
     Ok(sqlx::query_as("SELECT * FROM sites WHERE id=$1")
         .bind(id)
         .fetch_optional(&mut **tx)
-        .await?)
+        .await?
+        .map(rekeyed))
 }
 
 pub async fn live_address_exists(tx: &mut Tx, vendor: Uuid, street: &str) -> anyhow::Result<bool> {
@@ -39,7 +50,10 @@ pub async fn list(tx: &mut Tx, vendor: Uuid) -> anyhow::Result<Vec<Site>> {
     )
     .bind(vendor)
     .fetch_all(&mut **tx)
-    .await?)
+    .await?
+    .into_iter()
+    .map(rekeyed)
+    .collect())
 }
 
 pub async fn save(tx: &mut Tx, org: Uuid, s: &Site) -> Result<(), sqlx::Error> {
@@ -133,11 +147,14 @@ pub async fn by_ids(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Site>> {
     Ok(sqlx::query_as("SELECT * FROM sites WHERE id=ANY($1)")
         .bind(ids)
         .fetch_all(&mut **tx)
-        .await?)
+        .await?
+        .into_iter()
+        .map(rekeyed)
+        .collect())
 }
 
 pub async fn expected(tx: &mut Tx) -> anyhow::Result<Vec<Site>> {
-    Ok(sqlx::query_as("SELECT * FROM sites WHERE expectation IS NOT NULL AND retired_at IS NULL ORDER BY vendor_id,name").fetch_all(&mut **tx).await?)
+    Ok(sqlx::query_as("SELECT * FROM sites WHERE expectation IS NOT NULL AND retired_at IS NULL ORDER BY vendor_id,name").fetch_all(&mut **tx).await?.into_iter().map(rekeyed).collect())
 }
 pub async fn card_id(tx: &mut Tx, site: Uuid) -> anyhow::Result<Option<Uuid>> {
     Ok(

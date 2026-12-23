@@ -6769,13 +6769,11 @@ pub async fn suggestion_accept(
                 "po_reference" => {
                     let k = payvy_domain::purchase_orders::reference_key(&loc.quote);
                     let matches = !k.is_empty()
-                        && (payvy_domain::purchase_orders::reference_key(&po.po_number) == k
+                        && (payvy_domain::purchase_orders::key_names(&k, &po.po_number)
                             || po
                                 .vendor_reference
                                 .as_deref()
-                                .map(payvy_domain::purchase_orders::reference_key)
-                                .as_deref()
-                                == Some(k.as_str()));
+                                .is_some_and(|r| payvy_domain::purchase_orders::key_names(&k, r)));
                     matches.then_some(k)
                 }
                 "vendor_reference" => {

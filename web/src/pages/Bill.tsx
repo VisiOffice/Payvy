@@ -1543,7 +1543,10 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
 
   const primaryQuoteOf = (s: PoSuggestion | null | undefined) => {
     const locs = s?.evidence?.locations ?? [];
-    return locs.find((l) => l.grounded && (l.status === 'verified' || l.status === 'unverified'))
+    // The quote that names the suggested PO, not merely the first one found.
+    const names = (l: (typeof locs)[number]) => l.grounded && (l.status === 'verified' || l.status === 'unverified');
+    return locs.find((l) => names(l) && l.matched_po_number === s?.po_number)
+      ?? locs.find(names)
       ?? locs.find((l) => l.grounded);
   };
   const unverifiedReasonText = (r: string | null) => {
@@ -1560,6 +1563,8 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
         return 'More than one active PO fits this invoice.';
       case 'conflicting_locations':
         return 'Quotes on the invoice point to different POs.';
+      case 'printed_po_differs':
+        return 'The invoice prints a PO number that names a different PO.';
       default:
         return r ? r.replaceAll('_', ' ') : 'Needs a person to confirm.';
     }

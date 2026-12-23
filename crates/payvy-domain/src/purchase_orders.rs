@@ -427,11 +427,11 @@ impl AutoCandidate<'_> {
     /// its vendor reference, or its site's vendor reference. Whole-key
     /// equality only.
     pub fn named_by(&self, key: &str) -> bool {
-        reference_key(self.po_number) == key
+        key_names(key, self.po_number)
             || [self.vendor_reference, self.site_reference]
                 .into_iter()
                 .flatten()
-                .any(|r| reference_key(r) == key)
+                .any(|r| key_names(key, r))
     }
 }
 
@@ -586,6 +586,31 @@ pub fn reference_key(s: &str) -> String {
         .collect()
 }
 
+/// Whether a printed reference, already a `reference_key`, names
+/// `reference`. Invoices often print a label run into the number
+/// ("PO#Q123", "P.O. No. 123"), which keys to "poq123": the printed side may
+/// carry one such label in front, the reference itself never loses one, so
+/// "PO-1" still needs "PO-1" (or "PO# PO-1") and a printed "123" never
+/// names "PO123".
+pub fn key_names(printed_key: &str, reference: &str) -> bool {
+    const LABELS: [&str; 6] = [
+        "purchaseordernumber",
+        "purchaseorderno",
+        "purchaseorder",
+        "ponumber",
+        "pono",
+        "po",
+    ];
+    let target = reference_key(reference);
+    if target.is_empty() {
+        return false;
+    }
+    printed_key == target
+        || LABELS
+            .iter()
+            .any(|l| printed_key.strip_prefix(l) == Some(target.as_str()))
+}
+
 /// The street part of an address as compared: house number and street
 /// name, lowercased, with the street type and punctuation dropped, so
 /// "8932 Beverlywood Street, Los Angeles, CA" and "8932 BEVERLYWOOD ST."
@@ -628,12 +653,21 @@ fn street_part_key(part: &str) -> Option<String> {
         "highway",
         "hwy",
     ];
-    let words: Vec<String> = part
+    let mut words: Vec<String> = part
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| direction(&w.to_lowercase()))
-        .filter(|w| !TYPES.contains(&w.as_str()))
         .collect();
+    // The street ends at its type: what follows on the same line is the city
+    // or a unit ("4410 East Juniper Road Tempe, AZ" is "4410 e juniper").
+    // Only a type after the house number and a name word ends it.
+    if let Some(end) = (2..words.len())
+        .rev()
+        .find(|&i| TYPES.contains(&words[i].as_str()))
+    {
+        words.truncate(end);
+    }
+    words.retain(|w| !TYPES.contains(&w.as_str()));
     let number = words.first()?;
     if !number.chars().next()?.is_ascii_digit() || words.len() < 2 {
         return None;
@@ -1048,6 +1082,9 @@ pub fn check_located_hints(
 ) -> LocatedCheckResult {
     let mut checked = Vec::with_capacity(locations.len());
     let mut discarded_ungrounded = 0usize;
+    let printed_reference = existing_po_reference
+        .map(reference_key)
+        .filter(|k| !k.is_empty());
 
     for loc in locations {
         let field = loc.field.as_str();
@@ -1083,24 +1120,39 @@ pub fn check_located_hints(
             });
             continue;
         }
+        // An address is checked as an address: with the bill's printed PO
+        // number alongside, the plain rule would look only at the number and
+        // the address would be credited with whatever PO that names.
         let (po_ref, addr) = match field {
             "po_reference" | "vendor_reference" => {
                 (Some(loc.quote.as_str()), existing_service_address)
             }
-            "service_address" => (existing_po_reference, Some(loc.quote.as_str())),
+            "service_address" => (None, Some(loc.quote.as_str())),
             _ => unreachable!(),
         };
         if let Some((idx, _)) = auto_match(bill_cents, po_ref, addr, invoice_date, rule, candidates)
         {
+            // The plain rule never falls back to the address when a printed
+            // PO number names some other PO (or none): such an address only
+            // suggests, for a person to decide.
+            let printed_differs = field == "service_address"
+                && printed_reference
+                    .as_deref()
+                    .is_some_and(|k| !candidates[idx].named_by(k));
             checked.push(CheckedLocation {
                 field: loc.field.clone(),
                 quote: loc.quote.clone(),
                 page: loc.page,
                 grounded: true,
-                status: "verified".into(),
+                status: if printed_differs {
+                    "unverified"
+                } else {
+                    "verified"
+                }
+                .into(),
                 matched_po_index: Some(idx),
                 matched_po_number: Some(candidates[idx].po_number.to_owned()),
-                reason: None,
+                reason: printed_differs.then(|| "printed_po_differs".into()),
             });
             continue;
         }
@@ -1524,6 +1576,15 @@ mod tests {
         assert_ne!(
             street_key("8932 Beverlywood St"),
             street_key("8934 Beverlywood St")
+        );
+        // The city printed on the street line, with no comma, is not the street.
+        assert_eq!(
+            street_key("4410 East Juniper Road Tempe, AZ 85281"),
+            street_key("4410 East Juniper Road, Tempe, AZ, 85281")
+        );
+        assert_eq!(
+            street_key("120 Main St Suite 4").as_deref(),
+            Some("120 main")
         );
     }
 
@@ -2025,6 +2086,119 @@ mod tests {
                 rule: "service_address".into(),
             }
         );
+    }
+
+    #[test]
+    fn a_printed_label_run_into_the_number_still_names_the_po() {
+        assert!(key_names(
+            &reference_key("PO#Q2026010112000\n0A100"),
+            "Q20260101120000A100"
+        ));
+        assert!(key_names(&reference_key("P.O. No. 4471"), "4471"));
+        assert!(key_names(&reference_key("Purchase Order: 4471"), "4471"));
+        assert!(key_names(&reference_key("PO-1"), "PO-1"));
+        assert!(key_names(&reference_key("PO# PO-1"), "PO-1"));
+        // The reference itself never loses its label.
+        assert!(!key_names(&reference_key("1"), "PO-1"));
+        assert!(!key_names(&reference_key("PO#4471"), "44"));
+        assert!(!key_names("", "4471"));
+    }
+
+    /// An overweight invoice printed the PO number of an earlier job
+    /// at another address. Its address must not be credited with that PO,
+    /// and an address alone must not override a printed number.
+    #[test]
+    fn a_located_address_is_checked_as_an_address() {
+        use crate::invoice_evidence::SourcePage;
+        let pages = vec![SourcePage {
+            page: 1,
+            method: "native_text".into(),
+            text: Some("PO#Q2026010112000\n0A100\n4410 East Juniper Road Tempe, AZ 85281".into()),
+        }];
+        let old_job = AutoCandidate {
+            po_number: "Q20260101120000A100",
+            vendor_reference: None,
+            site_reference: None,
+            service_address: Some("77 West Alder Drive, Chandler, AZ, 85224"),
+            unbilled_cents: 0,
+            in_period: false,
+            period_start: None,
+            period_end: None,
+        };
+        let this_job = AutoCandidate {
+            po_number: "O20260115090000B200",
+            vendor_reference: None,
+            site_reference: None,
+            service_address: Some("4410 East Juniper Road, Tempe, AZ, 85281"),
+            unbilled_cents: 19_175,
+            in_period: true,
+            period_start: None,
+            period_end: None,
+        };
+        let all = [old_job, this_job];
+        let address = LocatedHint {
+            field: "service_address".into(),
+            quote: "4410 East Juniper Road Tempe, AZ 85281".into(),
+            page: 1,
+        };
+        let r = check_located_hints(
+            19_175,
+            Some("Q20260101120000A100"),
+            None,
+            d(2026, 1, 15),
+            PeriodRule::InvoiceDate,
+            std::slice::from_ref(&address),
+            &all,
+            &pages,
+        );
+        assert_eq!(
+            r.checked[0].matched_po_number.as_deref(),
+            Some("O20260115090000B200"),
+            "{r:?}"
+        );
+        assert_eq!(r.checked[0].reason.as_deref(), Some("printed_po_differs"));
+        assert!(
+            !r.verified,
+            "an address never overrides a printed PO number"
+        );
+        assert_eq!(r.candidate_index, Some(1));
+
+        // With the printed number located too, the two quotes disagree.
+        let number = LocatedHint {
+            field: "po_reference".into(),
+            quote: "PO#Q2026010112000\n0A100".into(),
+            page: 1,
+        };
+        let r = check_located_hints(
+            19_175,
+            Some("Q20260101120000A100"),
+            None,
+            d(2026, 1, 15),
+            PeriodRule::InvoiceDate,
+            &[number, address.clone()],
+            &all,
+            &pages,
+        );
+        assert_eq!(
+            r.checked[0].matched_po_number.as_deref(),
+            Some("Q20260101120000A100")
+        );
+        assert_eq!(r.reason.as_deref(), Some("conflicting_locations"));
+        assert_eq!(r.candidate_index, None);
+
+        // With no printed number the address verifies on its own.
+        let r = check_located_hints(
+            19_175,
+            None,
+            None,
+            d(2026, 1, 15),
+            PeriodRule::InvoiceDate,
+            &[address],
+            &all,
+            &pages,
+        );
+        assert!(r.verified);
+        assert_eq!(r.candidate_index, Some(1));
     }
 
     #[test]
