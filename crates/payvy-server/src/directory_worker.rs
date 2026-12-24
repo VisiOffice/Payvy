@@ -32,9 +32,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::commands::people::{
-    PendingSeatAdd, RemoveOutcome, SuspendOutcome, apply_pending_grant_in_tx,
-    execute_post_commit_seat, remove_person_in_cx, revoke_company_access,
-    suspend_unbound_person_in_cx,
+    EmailBindOutcome, PendingSeatAdd, PriorSeatAttempt, RemoveOutcome, SuspendOutcome,
+    apply_pending_grant_in_tx, bind_person_by_verified_email_in_tx, execute_post_commit_seat,
+    remove_person_in_cx, revoke_company_access, suspend_unbound_person_in_cx,
 };
 use crate::directory::{FetchMembersOutcome, fetch_all_members};
 use crate::{Actor, AppState, commands};
@@ -426,9 +426,20 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
             }
         }
 
+        enum OwnedPriorSeatAttempt {
+            Fresh,
+            Pending {
+                last_error: Option<String>,
+                first_failed_at: Option<chrono::DateTime<chrono::Utc>>,
+            },
+            Refused {
+                reason: String,
+            },
+        }
+
         let mut grants_applied_here = 0usize;
         let mut seats_to_add: Vec<PendingSeatAdd> = Vec::new();
-        let mut seats_to_retry: Vec<(PendingSeatAdd, String)> = Vec::new();
+        let mut seats_to_retry: Vec<(PendingSeatAdd, OwnedPriorSeatAttempt)> = Vec::new();
 
         // Apply live, unexpired pending grants whose email now appears uniquely
         // in the directory member list (and matches exactly one live grant).
@@ -482,11 +493,138 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
             }
         }
 
+        let mut seen_retry_people: HashSet<Uuid> =
+            seats_to_add.iter().map(|s| s.person_id).collect();
+
+        // Collect pending seats (from transient failures, crashes between commit
+        // and `add_seat`, or `person.set_roles` "when they join") eligible for
+        // retry under the same hourly / 24h persistent-reason bounds as refused
+        // seats (never-attempted markers run immediately).
+        let pending_seat_notices =
+            db::list_directory_notices_of_kind(&mut cx.tx, route.org_id, "seat_pending").await?;
+        for notice in pending_seat_notices {
+            let Some(person_id) = notice.person_id else {
+                continue;
+            };
+            if !seen_retry_people.insert(person_id) {
+                continue;
+            }
+            let Some(person) = store::people(&mut cx.tx, route.org_id)
+                .await?
+                .into_iter()
+                .find(|p| p.id == person_id)
+            else {
+                db::clear_directory_notice(
+                    &mut cx.tx,
+                    route.org_id,
+                    "seat_pending",
+                    &notice.subject_key,
+                )
+                .await?;
+                continue;
+            };
+            let roles = store::actor_roles(&mut cx.tx, route.org_id, &person.actor).await?;
+            if !has_company_role(&roles) {
+                db::clear_directory_notice(
+                    &mut cx.tx,
+                    route.org_id,
+                    "seat_pending",
+                    &notice.subject_key,
+                )
+                .await?;
+                continue;
+            }
+            let sub = match db::subject_for_person(
+                &mut cx.tx,
+                route.org_id,
+                &link.issuer,
+                person.id,
+            )
+            .await?
+            {
+                Some(s) => s,
+                None => {
+                    // Unbound person (e.g. `person.set_roles` "when they join"):
+                    // bind only via the exact same verified-email rules as sign-in.
+                    let email_key = person.email.trim().to_ascii_lowercase();
+                    let Some(matched_members) = members_by_email.get(&email_key) else {
+                        continue;
+                    };
+                    if matched_members.len() != 1 {
+                        tracing::warn!(
+                            org = %route.org_id,
+                            person = %person.id,
+                            "reconciliation refusing subject bind for seat_pending: ambiguous directory email"
+                        );
+                        continue;
+                    }
+                    let member = &matched_members[0];
+                    match bind_person_by_verified_email_in_tx(
+                        &mut cx.tx,
+                        route.org_id,
+                        &link.issuer,
+                        &member.email,
+                        true,
+                        &member.sub,
+                        true,
+                        now,
+                    )
+                    .await?
+                    {
+                        EmailBindOutcome::Bound {
+                            person: bound_p, ..
+                        } if bound_p.id == person.id => member.sub.clone(),
+                        _ => continue,
+                    }
+                }
+            };
+            if !live_subs.contains(&sub) {
+                continue;
+            }
+            let last_attempt_at = notice.details["last_attempt_at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            let prior = if let Some(last_at) = last_attempt_at {
+                let same_reason_persisted = notice.details["same_reason_persisted"]
+                    .as_bool()
+                    .unwrap_or(false);
+                if !should_retry_seat(last_at, same_reason_persisted, now) {
+                    continue;
+                }
+                let last_error = notice.details["last_error"].as_str().map(str::to_owned);
+                let first_failed_at = notice.details["first_failed_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                OwnedPriorSeatAttempt::Pending {
+                    last_error,
+                    first_failed_at,
+                }
+            } else {
+                // Never attempted yet (crash between commit and `add_seat`, or
+                // unbound `person.set_roles` that just bound): retry immediately.
+                OwnedPriorSeatAttempt::Fresh
+            };
+            seats_to_retry.push((
+                PendingSeatAdd {
+                    org_id: route.org_id,
+                    directory_organisation_id: link.directory_organisation_id,
+                    person_id: person.id,
+                    actor: person.actor,
+                    name: person.name,
+                    email: person.email,
+                    sub,
+                    recorded_by: "system:directory_reconcile".to_owned(),
+                },
+                prior,
+            ));
+        }
+
         // Collect refused seats eligible for a bounded retry (at most once per
         // person per hour; skipped while the same reason persists < 24 hours).
         let seat_notices =
             db::list_directory_notices_of_kind(&mut cx.tx, route.org_id, "seat_refused").await?;
-        let mut seen_retry_people: HashSet<Uuid> = HashSet::new();
         for notice in seat_notices {
             let Some(person_id) = notice.person_id else {
                 continue;
@@ -539,6 +677,13 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                 continue;
             }
             let prev_reason = notice.details["reason"].as_str().unwrap_or("").to_owned();
+            let prior = if prev_reason.is_empty() {
+                OwnedPriorSeatAttempt::Fresh
+            } else {
+                OwnedPriorSeatAttempt::Refused {
+                    reason: prev_reason,
+                }
+            };
             seats_to_retry.push((
                 PendingSeatAdd {
                     org_id: route.org_id,
@@ -550,7 +695,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                     sub,
                     recorded_by: "system:directory_reconcile".to_owned(),
                 },
-                prev_reason,
+                prior,
             ));
         }
 
@@ -558,7 +703,9 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
 
         // All seat calls run AFTER commit with zero database locks held.
         for seat in seats_to_add {
-            if let Some((val, _)) = execute_post_commit_seat(state, seat, None).await {
+            if let Some((val, _)) =
+                execute_post_commit_seat(state, seat, PriorSeatAttempt::Fresh).await
+            {
                 match val["status"].as_str() {
                     Some("added") => report.seats_added += 1,
                     Some("refused") => report.seats_refused += 1,
@@ -566,9 +713,21 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                 }
             }
         }
-        for (seat, prev_reason) in seats_to_retry {
-            let prev = (!prev_reason.is_empty()).then_some(prev_reason.as_str());
-            if let Some((val, _)) = execute_post_commit_seat(state, seat, prev).await {
+        for (seat, prior) in seats_to_retry {
+            let borrowed = match &prior {
+                OwnedPriorSeatAttempt::Fresh => PriorSeatAttempt::Fresh,
+                OwnedPriorSeatAttempt::Pending {
+                    last_error,
+                    first_failed_at,
+                } => PriorSeatAttempt::Pending {
+                    last_error: last_error.as_deref(),
+                    first_failed_at: *first_failed_at,
+                },
+                OwnedPriorSeatAttempt::Refused { reason } => PriorSeatAttempt::Refused {
+                    reason: reason.as_str(),
+                },
+            };
+            if let Some((val, _)) = execute_post_commit_seat(state, seat, borrowed).await {
                 match val["status"].as_str() {
                     Some("added") => report.seats_added += 1,
                     Some("refused") => report.seats_refused += 1,

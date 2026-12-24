@@ -260,7 +260,9 @@ export function Inbox() {
                         ? 'Last Admin left the organisation'
                         : n.kind === 'seat_refused'
                           ? 'Paid seat needed'
-                          : 'Directory check paused'}
+                          : n.kind === 'seat_pending'
+                            ? 'Paid seat pending'
+                            : 'Directory check paused'}
                     </Text>
                     <Badge
                       label={
@@ -268,7 +270,9 @@ export function Inbox() {
                           ? 'Last Admin'
                           : n.kind === 'seat_refused'
                             ? 'Seat needed'
-                            : 'Safety guard'
+                            : n.kind === 'seat_pending'
+                              ? 'Seat pending'
+                              : 'Safety guard'
                       }
                       variant="warning"
                     />
@@ -279,14 +283,18 @@ export function Inbox() {
                 </VStack>
                 <Button
                   label={
-                    n.kind === 'last_admin_removal_blocked' || n.kind === 'seat_refused'
+                    n.kind === 'last_admin_removal_blocked' ||
+                    n.kind === 'seat_refused' ||
+                    n.kind === 'seat_pending'
                       ? 'Open People'
                       : 'Shared sign-in'
                   }
                   variant="secondary"
                   size="sm"
                   href={
-                    n.kind === 'last_admin_removal_blocked' || n.kind === 'seat_refused'
+                    n.kind === 'last_admin_removal_blocked' ||
+                    n.kind === 'seat_refused' ||
+                    n.kind === 'seat_pending'
                       ? '/settings/people'
                       : '/settings/shared-sign-in'
                   }

@@ -25,6 +25,9 @@ use crate::oidc;
 /// How long a positive membership check is cached (5 minutes).
 pub const MEMBERSHIP_CACHE_TTL_SECS: i64 = 5 * 60;
 const MEMBERSHIP_CACHE_MAX_ENTRIES: usize = 4096;
+/// How long a per-company member list is cached for command previews (60 seconds).
+pub const MEMBER_LIST_CACHE_TTL_SECS: i64 = 60;
+const MEMBER_LIST_CACHE_MAX_ORGS: usize = 512;
 const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub type DirFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DirectoryError>> + Send + 'a>>;
@@ -492,7 +495,27 @@ pub async fn fetch_all_members(
     FetchMembersOutcome::Members(members)
 }
 
-// ── Membership re-check cache (5-minute TTL) ────────────────────────────────
+/// Fetches a company's full directory member list using the 60-second
+/// per-company preview cache. Only preview paths should use this helper;
+/// commit and reconciliation paths must always call [`fetch_all_members`] live.
+pub async fn fetch_all_members_cached(
+    dir: &dyn OrganisationDirectory,
+    cache: &MembershipCache,
+    org_id: Uuid,
+    directory_org_id: Uuid,
+    now: DateTime<Utc>,
+) -> FetchMembersOutcome {
+    if let Some(members) = cache.get_members(org_id, directory_org_id, now) {
+        return FetchMembersOutcome::Members(members);
+    }
+    let outcome = fetch_all_members(dir, directory_org_id).await;
+    if let FetchMembersOutcome::Members(ref members) = outcome {
+        cache.put_members(org_id, directory_org_id, members.clone(), now);
+    }
+    outcome
+}
+
+// ── Membership re-check cache (5-minute TTL) + preview member-list cache (60s) ─
 
 #[derive(Clone)]
 struct CachedMembership {
@@ -500,13 +523,21 @@ struct CachedMembership {
     checked_at: DateTime<Utc>,
 }
 
+#[derive(Clone)]
+struct CachedMemberList {
+    directory_organisation_id: Uuid,
+    members: Vec<DirectoryMember>,
+    fetched_at: DateTime<Utc>,
+}
+
 /// Bounded in-memory cache of positive `(payvy_org_id, sub)` directory
-/// membership checks. Entries expire after 5 minutes (evaluated against the
-/// injected clock) and are invalidated immediately on membership webhooks or
-/// revocations.
+/// membership checks (5-minute TTL) and per-company member lists used by
+/// command previews (60-second TTL). Entries expire against the injected clock
+/// and are invalidated immediately on membership webhooks or revocations.
 #[derive(Clone, Default)]
 pub struct MembershipCache {
     inner: Arc<Mutex<HashMap<(Uuid, String), CachedMembership>>>,
+    member_lists: Arc<Mutex<HashMap<Uuid, CachedMemberList>>>,
 }
 
 impl MembershipCache {
@@ -545,8 +576,51 @@ impl MembershipCache {
         );
     }
 
+    pub fn get_members(
+        &self,
+        org_id: Uuid,
+        directory_organisation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<DirectoryMember>> {
+        let guard = self.member_lists.lock().unwrap();
+        let entry = guard.get(&org_id)?;
+        if entry.directory_organisation_id == directory_organisation_id
+            && (now - entry.fetched_at).num_seconds() < MEMBER_LIST_CACHE_TTL_SECS
+        {
+            Some(entry.members.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn put_members(
+        &self,
+        org_id: Uuid,
+        directory_organisation_id: Uuid,
+        members: Vec<DirectoryMember>,
+        now: DateTime<Utc>,
+    ) {
+        let mut guard = self.member_lists.lock().unwrap();
+        if guard.len() >= MEMBER_LIST_CACHE_MAX_ORGS && !guard.contains_key(&org_id) {
+            guard.clear();
+        }
+        guard.insert(
+            org_id,
+            CachedMemberList {
+                directory_organisation_id,
+                members,
+                fetched_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate_members(&self, org_id: Uuid) {
+        self.member_lists.lock().unwrap().remove(&org_id);
+    }
+
     pub fn invalidate_person(&self, org_id: Uuid, sub: &str) {
         self.inner.lock().unwrap().remove(&(org_id, sub.to_owned()));
+        self.member_lists.lock().unwrap().remove(&org_id);
     }
 
     pub fn invalidate_org(&self, org_id: Uuid) {
@@ -554,6 +628,7 @@ impl MembershipCache {
             .lock()
             .unwrap()
             .retain(|(oid, _), _| *oid != org_id);
+        self.member_lists.lock().unwrap().remove(&org_id);
     }
 }
 
@@ -1001,7 +1076,7 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
                 org.seat_count = used;
             }
             Ok(SeatOutcome {
-                added: true,
+                added,
                 seat_count: org.seat_count.max(used),
                 seats_used: used,
                 max_seats: org.max_seats,

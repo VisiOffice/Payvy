@@ -237,6 +237,12 @@ pub fn seat_refused_notice_message(name: &str, refusal: SeatRefusal) -> String {
     )
 }
 
+/// Waiting-on-you notice wording when a pending paid seat has been failing
+/// transiently for 24 hours.
+pub fn seat_pending_notice_message(name: &str) -> String {
+    format!("Couldn't add a paid seat for {name} yet — retrying")
+}
+
 impl std::fmt::Display for SeatRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

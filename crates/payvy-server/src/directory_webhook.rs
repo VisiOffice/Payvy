@@ -29,8 +29,9 @@ use serde_json::json;
 use sha2::Sha256;
 
 use crate::commands::people::{
-    PendingSeatAdd, apply_pending_grant_in_tx, execute_post_commit_seat, remove_person_in_cx,
-    revoke_company_access, suspend_unbound_person_in_cx,
+    EmailBindOutcome, PendingSeatAdd, PriorSeatAttempt, apply_pending_grant_in_tx,
+    bind_person_by_verified_email_in_tx, execute_post_commit_seat, pending_seat_for_person_in_tx,
+    remove_person_in_cx, revoke_company_access, suspend_unbound_person_in_cx,
 };
 use crate::directory::{FetchMembersOutcome, fetch_all_members};
 use crate::{Actor, AppState, commands};
@@ -222,7 +223,12 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
             return received();
         }
 
-        if let Some(sub) = payload
+        if payload.email_verified == Some(false) {
+            tracing::warn!(
+                org = %route.org_id,
+                "directory member.joined webhook carried email_verified=false; skipping email match"
+            );
+        } else if let Some(sub) = payload
             .sub
             .as_deref()
             .map(str::trim)
@@ -423,7 +429,50 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
                     Ok(Some(applied)) => {
                         pending_seat = applied.pending_seat;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // Reuse the exact same verified-email bind rules as
+                        // sign-in so an unbound person (e.g. `person.set_roles`
+                        // "when they join") binds and receives their paid seat.
+                        match bind_person_by_verified_email_in_tx(
+                            &mut tx,
+                            route.org_id,
+                            &suite.issuer,
+                            &email,
+                            true,
+                            &sub,
+                            true,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(EmailBindOutcome::Bound { person, roles, .. }) => {
+                                match pending_seat_for_person_in_tx(
+                                    &mut tx,
+                                    route.org_id,
+                                    route.directory_organisation_id,
+                                    &person,
+                                    &roles,
+                                    &sub,
+                                    "system:directory",
+                                )
+                                .await
+                                {
+                                    Ok(seat) => pending_seat = seat,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "directory webhook pending seat check: {e:#}"
+                                        );
+                                        return unavailable();
+                                    }
+                                }
+                            }
+                            Ok(EmailBindOutcome::NotFound | EmailBindOutcome::Refused) => {}
+                            Err(e) => {
+                                tracing::error!("directory webhook bind unbound person: {e:#}");
+                                return unavailable();
+                            }
+                        }
+                    }
                     Err(e) => {
                         tracing::error!("directory webhook apply grant: {e:#}");
                         return unavailable();
@@ -450,7 +499,7 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
         return unavailable();
     }
     if let Some(seat) = pending_seat {
-        let _ = execute_post_commit_seat(&state, seat, None).await;
+        let _ = execute_post_commit_seat(&state, seat, PriorSeatAttempt::Fresh).await;
     }
     received()
 }

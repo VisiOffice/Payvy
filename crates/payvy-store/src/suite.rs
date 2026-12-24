@@ -749,6 +749,33 @@ pub async fn list_directory_notices(
         .collect())
 }
 
+pub async fn get_directory_notice(
+    tx: &mut Tx,
+    org_id: Uuid,
+    kind: &str,
+    subject_key: &str,
+) -> anyhow::Result<Option<DirectoryNotice>> {
+    let row = sqlx::query(
+        "SELECT org_id, kind, subject_key, person_id, details, first_seen_at, last_seen_at
+           FROM directory_notices
+          WHERE org_id = $1 AND kind = $2 AND subject_key = $3",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(subject_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|r| DirectoryNotice {
+        org_id: r.get("org_id"),
+        kind: r.get("kind"),
+        subject_key: r.get("subject_key"),
+        person_id: r.get("person_id"),
+        details: r.get("details"),
+        first_seen_at: r.get("first_seen_at"),
+        last_seen_at: r.get("last_seen_at"),
+    }))
+}
+
 pub async fn list_directory_notices_of_kind(
     tx: &mut Tx,
     org_id: Uuid,
@@ -794,6 +821,7 @@ pub struct DirectoryRoleGrant {
     pub granted_at: DateTime<Utc>,
     pub invitation_id: Uuid,
     pub invitation_expires_at: DateTime<Utc>,
+    pub last_invited_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub updated_by: String,
     pub cancelled_at: Option<DateTime<Utc>>,
@@ -820,7 +848,7 @@ pub struct NewDirectoryRoleGrant<'a> {
 macro_rules! grant_cols {
     () => {
         "id, org_id, directory_organisation_id, issuer, email, name, actor, roles, \
-         granted_by, granted_at, invitation_id, invitation_expires_at, \
+         granted_by, granted_at, invitation_id, invitation_expires_at, last_invited_at, \
          updated_at, updated_by, cancelled_at, cancelled_by, applied_at, applied_person_id"
     };
 }
@@ -845,6 +873,7 @@ fn grant_from(r: &sqlx::postgres::PgRow) -> anyhow::Result<DirectoryRoleGrant> {
         granted_at: r.get("granted_at"),
         invitation_id: r.get("invitation_id"),
         invitation_expires_at: r.get("invitation_expires_at"),
+        last_invited_at: r.get("last_invited_at"),
         updated_at: r.get("updated_at"),
         updated_by: r.get("updated_by"),
         cancelled_at: r.get("cancelled_at"),
@@ -862,9 +891,9 @@ pub async fn insert_role_grant(
     let row = sqlx::query(concat!(
         "INSERT INTO directory_role_grants (
             id, org_id, directory_organisation_id, issuer, email, name, actor, roles,
-            granted_by, granted_at, invitation_id, invitation_expires_at,
+            granted_by, granted_at, invitation_id, invitation_expires_at, last_invited_at,
             updated_at, updated_by
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $10, $9)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $10, $10, $9)
          RETURNING ",
         grant_cols!()
     ))
@@ -883,6 +912,24 @@ pub async fn insert_role_grant(
     .fetch_one(&mut **tx)
     .await?;
     grant_from(&row)
+}
+
+pub async fn get_role_grant(
+    tx: &mut Tx,
+    org_id: Uuid,
+    grant_id: Uuid,
+) -> anyhow::Result<Option<DirectoryRoleGrant>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        grant_cols!(),
+        " FROM directory_role_grants
+          WHERE org_id = $1 AND id = $2"
+    ))
+    .bind(org_id)
+    .bind(grant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(grant_from).transpose()
 }
 
 pub async fn get_role_grant_for_update(
@@ -984,6 +1031,7 @@ pub async fn update_role_grant_invitation(
         "UPDATE directory_role_grants
             SET invitation_id = $3,
                 invitation_expires_at = $4,
+                last_invited_at = $6,
                 updated_by = $5,
                 updated_at = $6
           WHERE org_id = $1 AND id = $2

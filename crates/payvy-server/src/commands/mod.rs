@@ -570,7 +570,8 @@ pub async fn run(
     if !preview
         && let Some(pending_seat) = seat_after_commit
         && let Some((seat_val, seat_event)) =
-            people::execute_post_commit_seat(state, pending_seat, None).await
+            people::execute_post_commit_seat(state, pending_seat, people::PriorSeatAttempt::Fresh)
+                .await
     {
         if let Some(obj) = result.as_object_mut() {
             obj.insert("seat".to_owned(), seat_val);

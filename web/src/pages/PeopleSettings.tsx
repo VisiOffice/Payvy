@@ -23,7 +23,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
-import { preview, run } from '../api/client';
+import { ApiError, preview, run } from '../api/client';
 import { date } from '../money';
 import { Page } from '../Page';
 import { useSession } from '../session';
@@ -84,6 +84,21 @@ function access(p: Person): string {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const PREVIEW_UNAVAILABLE_MESSAGE = "Couldn't check the organisation right now";
+const VALID_PREVIEW_EMAIL_RE = /^[^\s@]+@[^\s@.]+\.[^\s@]{2,}$/;
+
+function isDirectoryPreviewUnavailable(e: unknown): boolean {
+  if (e instanceof ApiError) {
+    return (
+      e.code === 'rate_limited' ||
+      e.code === 'directory_error' ||
+      e.status === 429 ||
+      e.status >= 500
+    );
+  }
+  return true;
+}
 
 export function PeopleSettings() {
   const { me } = useSession();
@@ -392,43 +407,60 @@ function AddPersonDialog({
   const [actor, setActor] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [seatNote, setSeatNote] = useState<string | null>(null);
+  const [previewWarning, setPreviewWarning] = useState<string | null>(null);
+  const [emailBlurred, setEmailBlurred] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const emailOk = /^[^\s@]+@[^\s@]+$/.test(email.trim());
+  const trimmedEmail = email.trim();
+  const trimmedActor = actor.trim();
+  const emailOk = /^[^\s@]+@[^\s@]+$/.test(trimmedEmail);
+  const validPreviewEmail = VALID_PREVIEW_EMAIL_RE.test(trimmedEmail);
   const usesDirectory = directoryLinked && !isVendorOwnerOnly(roles);
 
   useEffect(() => {
     if (!usesDirectory) {
       setSeatNote(null);
+      setPreviewWarning(null);
       return;
     }
-    if (!name.trim() || !emailOk || !roles.length) {
+    const readyToPreview = validPreviewEmail || (emailBlurred && emailOk);
+    if (!readyToPreview || !roles.length) {
       setSeatNote('Adds 1 paid seat');
+      setPreviewWarning(null);
       return;
     }
     let cancelled = false;
+    const delayMs = emailBlurred ? 0 : 350;
     const timer = window.setTimeout(() => {
       preview<{ adds_paid_seat?: boolean; seat_note?: string }>('person.add', {
         roles: roles as PersonSetRolesInput['roles'],
-        name: name.trim(),
-        email: email.trim(),
-        ...(actor.trim() ? { actor: actor.trim() } : {}),
+        name: 'Preview',
+        email: trimmedEmail,
+        ...(trimmedActor ? { actor: trimmedActor } : {}),
       })
         .then((p) => {
           if (cancelled) return;
           setSeatNote(p.result.seat_note ?? (p.result.adds_paid_seat ? 'Adds 1 paid seat' : null));
+          setPreviewWarning(null);
           setError(null);
         })
         .catch((e) => {
           if (cancelled) return;
-          setError(message(e));
+          if (isDirectoryPreviewUnavailable(e)) {
+            setSeatNote(null);
+            setPreviewWarning(PREVIEW_UNAVAILABLE_MESSAGE);
+            setError(null);
+          } else {
+            setPreviewWarning(null);
+            setError(message(e));
+          }
         });
-    }, 150);
+    }, delayMs);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [usesDirectory, roles, name, email, emailOk, actor]);
+  }, [usesDirectory, roles, trimmedEmail, emailOk, validPreviewEmail, emailBlurred, trimmedActor]);
 
   async function add() {
     setBusy(true);
@@ -478,7 +510,18 @@ function AddPersonDialog({
             : 'They sign in with a link sent to this email; there are no passwords. Each time, they open Payvy, enter their address and get a link.'}
         </Text>
         <TextInput label="Name" value={name} onChange={setName} isRequired isDisabled={busy} />
-        <TextInput label="Email" type="email" value={email} onChange={setEmail} isRequired isDisabled={busy} />
+        <TextInput
+          label="Email"
+          type="email"
+          value={email}
+          onChange={(v) => {
+            setEmail(v);
+            setEmailBlurred(false);
+          }}
+          onBlur={() => setEmailBlurred(true)}
+          isRequired
+          isDisabled={busy}
+        />
         <TextInput
           label="Recorded as"
           value={actor}
@@ -498,6 +541,7 @@ function AddPersonDialog({
           />
         )}
         {usesDirectory && seatNote && <Banner status="info" title={seatNote} collapsible={false} />}
+        {usesDirectory && previewWarning && <Banner status="warning" title={previewWarning} collapsible={false} />}
         {error && <Banner status="error" title={error} />}
         <HStack gap={2} hAlign="end">
           <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={close} />
@@ -551,11 +595,13 @@ function RolesDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [seatNote, setSeatNote] = useState<string | null>(null);
+  const [previewWarning, setPreviewWarning] = useState<string | null>(null);
   const unchanged = [...roles].sort().join() === [...person.roles].sort().join();
 
   useEffect(() => {
     if (!directoryLinked || unchanged || !roles.length) {
       setSeatNote(null);
+      setPreviewWarning(null);
       return;
     }
     let cancelled = false;
@@ -564,10 +610,15 @@ function RolesDialog({
       roles: roles as PersonSetRolesInput['roles'],
     })
       .then((p) => {
-        if (!cancelled) setSeatNote(p.result.seat_note ?? null);
+        if (!cancelled) {
+          setSeatNote(p.result.seat_note ?? null);
+          setPreviewWarning(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setSeatNote(null);
+      .catch((e) => {
+        if (cancelled) return;
+        setSeatNote(null);
+        setPreviewWarning(isDirectoryPreviewUnavailable(e) ? PREVIEW_UNAVAILABLE_MESSAGE : null);
       });
     return () => {
       cancelled = true;
@@ -584,6 +635,7 @@ function RolesDialog({
           demoted.
         </Text>
         {seatNote && <Banner status="info" title={seatNote} collapsible={false} />}
+        {previewWarning && <Banner status="warning" title={previewWarning} collapsible={false} />}
         {error && <Banner status="error" title={error} />}
         <HStack gap={2} hAlign="end">
           <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={onClose} />

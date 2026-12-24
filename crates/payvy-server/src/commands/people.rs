@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::directory::{FetchMembersOutcome, fetch_all_members};
+use crate::directory::{FetchMembersOutcome, fetch_all_members, fetch_all_members_cached};
 use crate::{Actor, AppState};
 
 use super::{CommandError, Cx, text};
@@ -110,16 +110,220 @@ fn grant_view(g: &suite_db::DirectoryRoleGrant, now: DateTime<Utc>) -> Value {
     })
 }
 
+/// Prior attempt context passed to [`execute_post_commit_seat`] so retries can
+/// update the right durable marker (`seat_pending` vs `seat_refused`) and track
+/// 24-hour persistent-error backoff accurately.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PriorSeatAttempt<'a> {
+    /// Initial post-commit call or first-ever retry of an unattempted `seat_pending`.
+    Fresh,
+    /// Retrying a `seat_pending` marker that previously failed transiently.
+    Pending {
+        last_error: Option<&'a str>,
+        first_failed_at: Option<DateTime<Utc>>,
+    },
+    /// Retrying a `seat_refused` notice that previously failed with `reason`.
+    Refused { reason: &'a str },
+}
+
+fn directory_error_tag(err: &DirectoryError) -> &'static str {
+    match err {
+        DirectoryError::NotMember => "not_member",
+        DirectoryError::AppNotEnabled => "app_not_enabled",
+        DirectoryError::Unauthorized => "unauthorized",
+        DirectoryError::SignInRequired => "signin_required",
+        DirectoryError::Forbidden => "forbidden",
+        DirectoryError::SeatRefused(r) => r.as_str(),
+        DirectoryError::RateLimited => "rate_limited",
+        DirectoryError::Unavailable => "unavailable",
+    }
+}
+
+/// Writes a durable `seat_pending` marker inside the same transaction as any
+/// role change or grant application that calls for `add_seat`. Cleared when
+/// `add_seat` succeeds or is refused (becoming `seat_refused`), and retried by
+/// hourly reconciliation if the post-commit call fails transiently or never
+/// runs (e.g. process crash or unbound `person.set_roles` waiting to join).
+pub(crate) async fn record_seat_pending_in_tx(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    person: &Person,
+    sub: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let details = json!({
+        "person_id": person.id,
+        "actor": person.actor,
+        "name": person.name,
+        "email": person.email,
+        "sub": sub,
+        "last_error": Value::Null,
+        "last_attempt_at": Value::Null,
+        "first_failed_at": Value::Null,
+        "same_reason_persisted": false,
+    });
+    suite_db::upsert_directory_notice(
+        tx,
+        org_id,
+        "seat_pending",
+        &person.id.to_string(),
+        Some(person.id),
+        &details,
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Returns a [`PendingSeatAdd`] when `person` holds a company role and has an
+/// open `seat_pending` marker (e.g. from `person.set_roles` "when they join").
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pending_seat_for_person_in_tx(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    directory_organisation_id: Uuid,
+    person: &Person,
+    roles: &[Role],
+    sub: &str,
+    recorded_by: &str,
+) -> anyhow::Result<Option<PendingSeatAdd>> {
+    if !has_company_role(roles) {
+        return Ok(None);
+    }
+    if suite_db::get_directory_notice(tx, org_id, "seat_pending", &person.id.to_string())
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(PendingSeatAdd {
+        org_id,
+        directory_organisation_id,
+        person_id: person.id,
+        actor: person.actor.clone(),
+        name: person.name.clone(),
+        email: person.email.clone(),
+        sub: sub.to_owned(),
+        recorded_by: recorded_by.to_owned(),
+    }))
+}
+
+/// Outcome of matching a verified email to an active company person and
+/// checking/recording their `(org_id, issuer, person_id) <-> sub` binding.
+pub(crate) enum EmailBindOutcome {
+    Bound {
+        person: Person,
+        roles: Vec<Role>,
+        #[allow(dead_code)]
+        newly_bound: bool,
+    },
+    NotFound,
+    Refused,
+}
+
+/// Single shared implementation of verified-email person lookup and subject
+/// binding used by shared sign-in (`suite_auth.rs`), `member.joined` webhooks
+/// (`directory_webhook.rs`), and hourly reconciliation (`directory_worker.rs`).
+///
+/// Enforces:
+/// - `email_verified` is strictly `true`;
+/// - exact single active person match by normalized email (`match_single_email`);
+/// - non-empty active Payvy roles;
+/// - when `require_unbound` is true, the matched person must have no existing `sub`;
+/// - `sub` is not bound to any other active person (`check_or_bind_subject`).
+///
+/// Logs and returns [`EmailBindOutcome::Refused`] on any violation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn bind_person_by_verified_email_in_tx(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    issuer: &str,
+    email: &str,
+    email_verified: bool,
+    sub: &str,
+    require_unbound: bool,
+    now: DateTime<Utc>,
+) -> anyhow::Result<EmailBindOutcome> {
+    if !email_verified {
+        tracing::warn!(
+            org = %org_id,
+            "refusing directory subject bind: email is not verified"
+        );
+        return Ok(EmailBindOutcome::Refused);
+    }
+    let normalized = email.trim().to_ascii_lowercase();
+    if normalized.is_empty() || sub.trim().is_empty() {
+        tracing::warn!(
+            org = %org_id,
+            "refusing directory subject bind: empty email or sub"
+        );
+        return Ok(EmailBindOutcome::Refused);
+    }
+    let people = store::people_by_email_in_org(tx, org_id, &normalized).await?;
+    let person = match match_single_email(people, &normalized, |p| &p.email) {
+        EmailMatch::Matched(p) => p,
+        EmailMatch::NotFound => return Ok(EmailBindOutcome::NotFound),
+        EmailMatch::Ambiguous => {
+            tracing::warn!(
+                org = %org_id,
+                "refusing directory subject bind: ambiguous email match among active people"
+            );
+            return Ok(EmailBindOutcome::Refused);
+        }
+    };
+    let roles = store::actor_roles(tx, org_id, &person.actor).await?;
+    if roles.is_empty() {
+        tracing::warn!(
+            org = %org_id,
+            person = %person.id,
+            "refusing directory subject bind: matched person has no active roles"
+        );
+        return Ok(EmailBindOutcome::Refused);
+    }
+    if require_unbound
+        && suite_db::subject_for_person(tx, org_id, issuer, person.id)
+            .await?
+            .is_some()
+    {
+        tracing::warn!(
+            org = %org_id,
+            person = %person.id,
+            "refusing directory subject bind: person already has a bound subject"
+        );
+        return Ok(EmailBindOutcome::Refused);
+    }
+    match suite_db::check_or_bind_subject(tx, org_id, issuer, person.id, sub, now).await? {
+        suite_db::SubjectCheck::Matched => Ok(EmailBindOutcome::Bound {
+            person,
+            roles,
+            newly_bound: false,
+        }),
+        suite_db::SubjectCheck::Bound => Ok(EmailBindOutcome::Bound {
+            person,
+            roles,
+            newly_bound: true,
+        }),
+        suite_db::SubjectCheck::Conflict => {
+            tracing::warn!(
+                org = %org_id,
+                person = %person.id,
+                "refusing directory subject bind: subject conflict"
+            );
+            Ok(EmailBindOutcome::Refused)
+        }
+    }
+}
+
 /// Calls `OrganisationDirectory::add_seat` outside any database transaction
 /// (zero locks held) and records `person.seat_added` or `person.seat_refused`
-/// (plus the Waiting-on-you `directory_notices` row on refusal) in a new
-/// transaction.
+/// (clearing `seat_pending` on success or refusal, or updating retry state on
+/// transient failure) in a new transaction.
 ///
 /// Returns `(seat_result_json, optional_emitted_event_kind)`.
 pub(crate) async fn execute_post_commit_seat(
     state: &AppState,
     pending: PendingSeatAdd,
-    prev_refusal_reason: Option<&str>,
+    prior: PriorSeatAttempt<'_>,
 ) -> Option<(Value, Option<String>)> {
     let dir = state.directory.as_deref()?;
     let outcome = dir
@@ -138,6 +342,18 @@ pub(crate) async fn execute_post_commit_seat(
 
     let result = match outcome {
         Ok(seat) => {
+            if let Err(e) = suite_db::clear_directory_notice(
+                &mut tx,
+                pending.org_id,
+                "seat_pending",
+                &subject_key,
+            )
+            .await
+            {
+                tracing::error!(org = %pending.org_id, "clear seat_pending notice failed: {e:#}");
+                let _ = tx.rollback().await;
+                return None;
+            }
             if let Err(e) = suite_db::clear_directory_notice(
                 &mut tx,
                 pending.org_id,
@@ -186,7 +402,20 @@ pub(crate) async fn execute_post_commit_seat(
         }
         Err(DirectoryError::SeatRefused(refusal)) => {
             let reason = refusal.as_str();
-            let same_reason_persisted = prev_refusal_reason == Some(reason);
+            let same_reason_persisted =
+                matches!(prior, PriorSeatAttempt::Refused { reason: prev } if prev == reason);
+            if let Err(e) = suite_db::clear_directory_notice(
+                &mut tx,
+                pending.org_id,
+                "seat_pending",
+                &subject_key,
+            )
+            .await
+            {
+                tracing::error!(org = %pending.org_id, "clear seat_pending on refusal failed: {e:#}");
+                let _ = tx.rollback().await;
+                return None;
+            }
             let notice_details = json!({
                 "person_id": pending.person_id,
                 "actor": pending.actor,
@@ -212,6 +441,10 @@ pub(crate) async fn execute_post_commit_seat(
                 let _ = tx.rollback().await;
                 return None;
             }
+            // Deliberate exception to "every write appends an event": when a
+            // retry gets the exact same refusal reason, we update only the
+            // notice's retry-state (`last_attempt_at` / `same_reason_persisted`)
+            // and emit no event so hourly retries never spam the event log.
             let event = if !same_reason_persisted {
                 let payload = json!({
                     "person_id": pending.person_id,
@@ -252,29 +485,63 @@ pub(crate) async fn execute_post_commit_seat(
                 error = %e,
                 "directory add_seat failed with non-refusal error; role stands"
             );
-            // If this was a retry of an existing seat_refused notice, bump
-            // `last_attempt_at` so reconciliation stays bounded to at most once/hour.
-            if let Some(prev) = prev_refusal_reason {
-                let notice_details = json!({
-                    "person_id": pending.person_id,
-                    "actor": pending.actor,
-                    "name": pending.name,
-                    "email": pending.email,
-                    "sub": pending.sub,
-                    "reason": prev,
-                    "last_attempt_at": now,
-                    "same_reason_persisted": false,
-                });
-                let _ = suite_db::upsert_directory_notice(
-                    &mut tx,
-                    pending.org_id,
-                    "seat_refused",
-                    &subject_key,
-                    Some(pending.person_id),
-                    &notice_details,
-                    now,
-                )
-                .await;
+            // Notice-only retry-state update (deliberately emits no audit event):
+            // records the transient attempt timestamp and backoff state so hourly
+            // reconciliation retries durably without spamming the event log.
+            match prior {
+                PriorSeatAttempt::Refused { reason: prev } => {
+                    let notice_details = json!({
+                        "person_id": pending.person_id,
+                        "actor": pending.actor,
+                        "name": pending.name,
+                        "email": pending.email,
+                        "sub": pending.sub,
+                        "reason": prev,
+                        "last_attempt_at": now,
+                        "same_reason_persisted": false,
+                    });
+                    let _ = suite_db::upsert_directory_notice(
+                        &mut tx,
+                        pending.org_id,
+                        "seat_refused",
+                        &subject_key,
+                        Some(pending.person_id),
+                        &notice_details,
+                        now,
+                    )
+                    .await;
+                }
+                PriorSeatAttempt::Fresh | PriorSeatAttempt::Pending { .. } => {
+                    let err_tag = directory_error_tag(&e);
+                    let (same_reason_persisted, first_failed_at) = match prior {
+                        PriorSeatAttempt::Pending {
+                            last_error,
+                            first_failed_at,
+                        } => (last_error == Some(err_tag), first_failed_at.unwrap_or(now)),
+                        _ => (false, now),
+                    };
+                    let notice_details = json!({
+                        "person_id": pending.person_id,
+                        "actor": pending.actor,
+                        "name": pending.name,
+                        "email": pending.email,
+                        "sub": pending.sub,
+                        "last_error": err_tag,
+                        "last_attempt_at": now,
+                        "first_failed_at": first_failed_at,
+                        "same_reason_persisted": same_reason_persisted,
+                    });
+                    let _ = suite_db::upsert_directory_notice(
+                        &mut tx,
+                        pending.org_id,
+                        "seat_pending",
+                        &subject_key,
+                        Some(pending.person_id),
+                        &notice_details,
+                        now,
+                    )
+                    .await;
+                }
             }
             if let Err(ce) = tx.commit().await {
                 tracing::error!(org = %pending.org_id, "commit transient seat retry timestamp failed: {ce:#}");
@@ -417,16 +684,21 @@ pub(crate) async fn apply_pending_grant_in_tx(
     )
     .await?;
 
-    let pending_seat = has_company_role(&grant.roles).then(|| PendingSeatAdd {
-        org_id,
-        directory_organisation_id,
-        person_id: person.id,
-        actor: person.actor.clone(),
-        name: person.name.clone(),
-        email: person.email.clone(),
-        sub: sub.to_owned(),
-        recorded_by: triggered_by.to_owned(),
-    });
+    let pending_seat = if has_company_role(&grant.roles) {
+        record_seat_pending_in_tx(tx, org_id, &person, Some(sub), now).await?;
+        Some(PendingSeatAdd {
+            org_id,
+            directory_organisation_id,
+            person_id: person.id,
+            actor: person.actor.clone(),
+            name: person.name.clone(),
+            email: person.email.clone(),
+            sub: sub.to_owned(),
+            recorded_by: triggered_by.to_owned(),
+        })
+    } else {
+        None
+    };
 
     Ok(Some(AppliedGrant {
         person,
@@ -509,7 +781,7 @@ pub(crate) async fn preflight(
         "person.set_roles" => {
             let parsed: SetRoles = serde_json::from_value(input.clone())
                 .map_err(|e| CommandError::Invalid(e.to_string()))?;
-            preflight_set_roles(state, dir, &suite.issuer, actor, spec, parsed).await
+            preflight_set_roles(state, dir, &suite.issuer, actor, spec, parsed, preview).await
         }
         _ => Ok(Preflight::None),
     }
@@ -551,7 +823,7 @@ async fn preflight_add(
         let _ = tx.rollback().await;
         return Ok(Preflight::None);
     };
-    if link.issuer != issuer {
+    if link.issuer != issuer || !link.enforced() {
         let _ = tx.rollback().await;
         return Ok(Preflight::None);
     }
@@ -604,8 +876,16 @@ async fn preflight_add(
 
     if preview {
         // Preview never sends an invitation or adds a seat; check directory
-        // membership via the member list to tell whether they're already a member.
-        let members = match fetch_all_members(dir, link.directory_organisation_id).await {
+        // membership via the 60s cached member list to tell whether they're already a member.
+        let members = match fetch_all_members_cached(
+            dir,
+            &state.membership_cache,
+            actor.org_id,
+            link.directory_organisation_id,
+            now,
+        )
+        .await
+        {
             FetchMembersOutcome::Members(m) => m,
             FetchMembersOutcome::AppNotEnabled => {
                 return Err(CommandError::Forbidden(
@@ -683,7 +963,7 @@ async fn preflight_invite(
         let _ = tx.rollback().await;
         return Ok(Preflight::None);
     };
-    if link.issuer != issuer {
+    if link.issuer != issuer || !link.enforced() {
         let _ = tx.rollback().await;
         return Ok(Preflight::None);
     }
@@ -716,7 +996,7 @@ async fn preflight_invite(
 
     // Look up a pending grant by grant_id, email, or actor.
     let target_grant = if let Some(gid) = input.grant_id {
-        suite_db::get_role_grant_for_update(&mut tx, actor.org_id, gid).await?
+        suite_db::get_role_grant(&mut tx, actor.org_id, gid).await?
     } else {
         let open = suite_db::list_open_role_grants(&mut tx, actor.org_id).await?;
         let needle_email = input
@@ -760,6 +1040,11 @@ async fn preflight_invite(
                 "this pending grant has already taken effect".into(),
             ));
         }
+    }
+
+    if let Err(err) = check_grant_invite_throttle(&grant, now) {
+        let _ = tx.rollback().await;
+        return Err(err);
     }
 
     let inviter_sub =
@@ -808,19 +1093,21 @@ async fn preflight_set_roles(
     actor: &Actor,
     spec: &payvy_domain::commands::CommandSpec,
     input: SetRoles,
+    preview: bool,
 ) -> Result<Preflight, CommandError> {
     let target_actor = input.actor.trim().to_lowercase();
     let new_roles = validate_roles(input.roles)?;
     if !has_company_role(&new_roles) {
         return Ok(Preflight::None);
     }
+    let now = (state.clock)();
     let mut tx = state.store.begin(actor.org_id).await?;
     check_admin_preflight(&mut tx, actor, spec).await?;
     let Some(link) = suite_db::get_link(&mut tx).await? else {
         let _ = tx.rollback().await;
         return Ok(Preflight::None);
     };
-    if link.issuer != issuer {
+    if link.issuer != issuer || !link.enforced() {
         let _ = tx.rollback().await;
         return Ok(Preflight::None);
     }
@@ -846,13 +1133,77 @@ async fn preflight_set_roles(
 
     // Unbound person gaining their first company role: check if they're already
     // a member in the directory so we can bind their `sub` and add their seat.
-    if let FetchMembersOutcome::Members(members) =
+    // Previews use the 60s per-company cache and surface rate-limit/outage errors;
+    // commits always re-check live and fall back to durable `seat_pending` on outage.
+    let outcome = if preview {
+        fetch_all_members_cached(
+            dir,
+            &state.membership_cache,
+            actor.org_id,
+            link.directory_organisation_id,
+            now,
+        )
+        .await
+    } else {
         fetch_all_members(dir, link.directory_organisation_id).await
-        && let EmailMatch::Matched(m) = match_single_email(members, &target_email, |m| &m.email)
-    {
-        return Ok(Preflight::SetRolesMatchedSub(m.sub));
+    };
+    match outcome {
+        FetchMembersOutcome::Members(members) => {
+            if let EmailMatch::Matched(m) = match_single_email(members, &target_email, |m| &m.email)
+            {
+                return Ok(Preflight::SetRolesMatchedSub(m.sub));
+            }
+            Ok(Preflight::None)
+        }
+        FetchMembersOutcome::AppNotEnabled if preview => Err(CommandError::Forbidden(
+            "Payvy is not enabled for this directory organisation".into(),
+        )),
+        FetchMembersOutcome::PagingError(_) if preview => Err(CommandError::Directory(
+            "the organisation directory returned an incomplete member list; try again shortly"
+                .into(),
+        )),
+        FetchMembersOutcome::DirectoryError(e) if preview => Err(map_invite_directory_error(e)),
+        _ => Ok(Preflight::None),
     }
-    Ok(Preflight::None)
+}
+
+async fn require_matching_enforced_link(
+    tx: &mut store::Tx,
+    expected_directory_org_id: Uuid,
+    expected_issuer: &str,
+) -> Result<suite_db::SuiteLink, CommandError> {
+    let Some(link) = suite_db::get_link(tx).await? else {
+        return Err(CommandError::Conflict(
+            "this company's directory link changed while this request was in flight; try again"
+                .into(),
+        ));
+    };
+    if !link.enforced() {
+        return Err(CommandError::Conflict(
+            "shared sign-in is disabled for this company; re-enable it or try again".into(),
+        ));
+    }
+    if link.directory_organisation_id != expected_directory_org_id || link.issuer != expected_issuer
+    {
+        return Err(CommandError::Conflict(
+            "this company's directory link changed while this request was in flight; try again"
+                .into(),
+        ));
+    }
+    Ok(link)
+}
+
+fn check_grant_invite_throttle(
+    grant: &suite_db::DirectoryRoleGrant,
+    now: DateTime<Utc>,
+) -> Result<(), CommandError> {
+    if now - grant.last_invited_at < Duration::minutes(INVITE_AGAIN_MINUTES) {
+        return Err(CommandError::Conflict(format!(
+            "{} was invited less than {INVITE_AGAIN_MINUTES} minutes ago; give the email a moment to arrive",
+            grant.name
+        )));
+    }
+    Ok(())
 }
 
 pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
@@ -967,6 +1318,17 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
     match preflight {
         Preflight::AddUpdateGrant => {
             store::lock_people(&mut cx.tx, cx.org).await?;
+            let Some(link) = suite_db::get_link(&mut cx.tx).await? else {
+                return Err(CommandError::Conflict(
+                    "this company's directory link changed while this request was in flight; try again"
+                        .into(),
+                ));
+            };
+            if !link.enforced() {
+                return Err(CommandError::Conflict(
+                    "shared sign-in is disabled for this company; re-enable it or try again".into(),
+                ));
+            }
             let open =
                 suite_db::list_open_role_grants_for_email(&mut cx.tx, cx.org, &email).await?;
             let existing = open
@@ -1050,6 +1412,10 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
             email_sent,
         } => {
             store::lock_people(&mut cx.tx, cx.org).await?;
+            // Re-read the link inside the locked transaction so a concurrent
+            // break-glass disable or link change between preflight and commit
+            // cannot write a grant against a stale link.
+            require_matching_enforced_link(&mut cx.tx, directory_organisation_id, &issuer).await?;
             if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
                 return Err(CommandError::Conflict(format!(
                     "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
@@ -1152,6 +1518,11 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
             let link = suite_db::get_link(&mut cx.tx)
                 .await?
                 .ok_or(CommandError::NotFound("suite link"))?;
+            if !link.enforced() {
+                return Err(CommandError::Conflict(
+                    "shared sign-in is disabled for this company; re-enable it or try again".into(),
+                ));
+            }
             return add_linked_member_in_tx(
                 cx,
                 &email,
@@ -1247,6 +1618,9 @@ async fn add_linked_member_in_tx(
     sub: &str,
 ) -> Result<Value, CommandError> {
     store::lock_people(&mut cx.tx, cx.org).await?;
+    // Re-read the link inside the locked transaction so a concurrent break-glass
+    // disable or link change between preflight and commit is refused.
+    require_matching_enforced_link(&mut cx.tx, directory_organisation_id, issuer).await?;
     if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, actor, cx.now).await? {
         return Err(CommandError::Conflict(format!(
             "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
@@ -1292,6 +1666,7 @@ async fn add_linked_member_in_tx(
     .await?;
 
     if !cx.preview {
+        record_seat_pending_in_tx(&mut cx.tx, cx.org, &person, Some(sub), cx.now).await?;
         cx.seat_after_commit = Some(PendingSeatAdd {
             org_id: cx.org,
             directory_organisation_id,
@@ -1340,6 +1715,7 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
             let grant = suite_db::get_role_grant_for_update(&mut cx.tx, cx.org, grant_id)
                 .await?
                 .ok_or(CommandError::NotFound("pending grant"))?;
+            check_grant_invite_throttle(&grant, cx.now)?;
             return Ok(json!({
                 "grant_id": grant.id,
                 "email": grant.email,
@@ -1354,6 +1730,7 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
             outcome,
         } => {
             store::lock_people(&mut cx.tx, cx.org).await?;
+            require_matching_enforced_link(&mut cx.tx, directory_organisation_id, &issuer).await?;
             let grant = suite_db::get_role_grant_for_update(&mut cx.tx, cx.org, grant_id)
                 .await?
                 .ok_or(CommandError::NotFound("pending grant"))?;
@@ -1368,6 +1745,7 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
                     "this pending grant is no longer active".into(),
                 ));
             }
+            check_grant_invite_throttle(&grant, cx.now)?;
             match outcome {
                 InviteOutcome::AlreadyMember { sub } => {
                     let triggered_by = cx.actor.name.clone();
@@ -2234,7 +2612,7 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
     let has_company = has_company_role(&roles);
     let mut seat_fields: Option<(bool, Option<&'static str>)> = None;
 
-    if let Some(link) = link {
+    if let Some(link) = link.filter(|l| l.enforced()) {
         if !had_company && has_company {
             let existing_sub =
                 suite_db::subject_for_person(&mut cx.tx, cx.org, &link.issuer, person.id).await?;
@@ -2264,6 +2642,8 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
             };
             if let Some(sub) = sub {
                 if !cx.preview {
+                    record_seat_pending_in_tx(&mut cx.tx, cx.org, &person, Some(&sub), cx.now)
+                        .await?;
                     cx.seat_after_commit = Some(PendingSeatAdd {
                         org_id: cx.org,
                         directory_organisation_id: link.directory_organisation_id,
@@ -2277,18 +2657,22 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
                 }
                 seat_fields = Some((true, Some(SEAT_PREVIEW_ADDS_NOW)));
             } else {
+                // Unbound person gaining their first company role: record the
+                // durable `seat_pending` marker now so their seat is added as
+                // soon as they bind via sign-in, `member.joined`, or reconciliation.
+                if !cx.preview {
+                    record_seat_pending_in_tx(&mut cx.tx, cx.org, &person, None, cx.now).await?;
+                }
                 seat_fields = Some((true, Some(SEAT_PREVIEW_ADDS_ON_JOIN)));
             }
         } else if had_company && !has_company {
             // Removing someone's last company role never lowers seats; clear any
-            // open seat_refused notice since they no longer hold a company role.
-            suite_db::clear_directory_notice(
-                &mut cx.tx,
-                cx.org,
-                "seat_refused",
-                &person.id.to_string(),
-            )
-            .await?;
+            // open seat notices since they no longer hold a company role.
+            let subject_key = person.id.to_string();
+            suite_db::clear_directory_notice(&mut cx.tx, cx.org, "seat_refused", &subject_key)
+                .await?;
+            suite_db::clear_directory_notice(&mut cx.tx, cx.org, "seat_pending", &subject_key)
+                .await?;
             seat_fields = Some((false, Some(SEAT_PREVIEW_NOT_REMOVED)));
         } else {
             seat_fields = Some((false, None));

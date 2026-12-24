@@ -18,6 +18,7 @@ CREATE TABLE directory_role_grants (
     granted_at timestamptz NOT NULL,
     invitation_id uuid NOT NULL,
     invitation_expires_at timestamptz NOT NULL,
+    last_invited_at timestamptz NOT NULL,
     updated_at timestamptz NOT NULL,
     updated_by text NOT NULL,
     cancelled_at timestamptz,
@@ -27,6 +28,9 @@ CREATE TABLE directory_role_grants (
     CHECK (NOT (cancelled_at IS NOT NULL AND applied_at IS NOT NULL))
 );
 
+-- Non-unique because expired grants stay uncancelled/unapplied for derived
+-- state and 7-day visibility; `store::lock_roles` serializes grant writes
+-- per company so at most one live (unexpired) grant exists per (org_id, email).
 CREATE INDEX directory_role_grants_org_email
     ON directory_role_grants (org_id, email)
     WHERE cancelled_at IS NULL AND applied_at IS NULL;
@@ -40,7 +44,8 @@ CREATE POLICY org_isolation ON directory_role_grants
     USING (org_id = NULLIF(current_setting('payvy.org_id', true), '')::uuid)
     WITH CHECK (org_id = NULLIF(current_setting('payvy.org_id', true), '')::uuid);
 
--- Reuse `directory_notices` for Waiting-on-you seat-refusal alerts (and retry state).
+-- Reuse `directory_notices` for Waiting-on-you seat-refusal alerts, durable
+-- `seat_pending` markers, and retry state.
 ALTER TABLE directory_notices DROP CONSTRAINT IF EXISTS directory_notices_kind_check;
 ALTER TABLE directory_notices ADD CONSTRAINT directory_notices_kind_check
-    CHECK (kind IN ('last_admin_removal_blocked', 'reconcile_guard_triggered', 'seat_refused'));
+    CHECK (kind IN ('last_admin_removal_blocked', 'reconcile_guard_triggered', 'seat_refused', 'seat_pending'));
