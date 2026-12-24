@@ -113,10 +113,11 @@ for (const override of [false, true]) {
       }
       const invoice = await agent<{bill:{id:string}}>('bill.create', {vendor_id:vendorId, invoice_number:'WS-01',
         invoice_date:'2026-11-01',amount_cents:1200,service_address:'48 Birch Rd.',po_number:override ? wrong : 'unrecognized'});
-      if (override) {
-        const bill = await agent<{purchase_orders:{allocations:{allocation_id:string}[]}}>('bill.get',{bill_id:invoice.bill.id});
-        await agent('po.allocation_reverse', {allocation_id:bill.purchase_orders.allocations[0]!.allocation_id, reason:'Review the different address'});
-      }
+      // A printed number that names no PO, or only a PO at another street, gives way to the
+      // invoice's address, so the bill is already reserved against the PO at 48 Birch Road.
+      const bill = await agent<{purchase_orders:{allocations:{allocation_id:string; po_number:string}[]}}>('bill.get',{bill_id:invoice.bill.id});
+      expect(bill.purchase_orders.allocations.map(a => a.po_number)).toEqual([correct]);
+      await agent('po.allocation_reverse', {allocation_id:bill.purchase_orders.allocations[0]!.allocation_id, reason:'Review the different address'});
       await page.goto(`/bills/${invoice.bill.id}`);
       await page.getByRole('tab',{name:/^Purchase orders/}).click();
       const available = page.getByRole('region',{name:'Available purchase orders'});

@@ -89,11 +89,18 @@ answer is plain (`payvy_domain::purchase_orders::auto_match`):
 
 - the invoice prints a PO number (`bills.po_reference`) that names exactly
   one active PO of the bill's vendor, by its number or the vendor's
-  reference for it (case, spaces, `#` and dashes don't count); or
-- it prints no PO number, and its service address (`bills.service_address`)
-  is that of exactly one active PO of the vendor whose period holds the
-  invoice date. Addresses compare by house number and street name
-  ("8932 Beverlywood Street, Los Angeles" = "8932 BEVERLYWOOD ST."); a
+  reference for it (case, spaces, `#` and dashes don't count, nor a "PO#",
+  "P.O. No." or "Purchase Order" label printed in front); or
+- it prints no PO number, or one that names no PO, or one that names only
+  POs at another street than the invoice prints (a hauler that types PO
+  numbers by hand can print another job's), and its service address
+  (`bills.service_address`) is that of exactly one active PO of the vendor
+  whose period holds the invoice date. When several there are in period,
+  the one whose unbilled amount is exactly the bill is the answer, if
+  exactly one is: a rental and its overweight charge at one site are told
+  apart by what each has left. Addresses compare by house number and street name
+  ("8932 Beverlywood Street, Los Angeles" = "8932 BEVERLYWOOD ST.", and a
+  city printed after the street type on the same line is not the street); a
   block that opens with a name ("Acme LLC, 8932 Beverlywood St") is read
   from its first part that starts with a house number; an address with
   no house number never matches;
@@ -101,9 +108,9 @@ answer is plain (`payvy_domain::purchase_orders::auto_match`):
   never the overage allowance) covers the whole bill, and the bill is open,
   unreleased and has no allocation yet.
 
-A printed PO number that names no PO matches nothing, even at a known
-address. Two candidates, a partial cover or nothing printed is left for a
-person, exactly as before.
+A printed PO number naming a PO at the invoice's own street still decides,
+even when that PO can't take the bill. Two candidates with no exact amount
+between them, a partial cover or nothing printed is left for a person.
 
 ### Which period a bill belongs to: `period_rule`
 

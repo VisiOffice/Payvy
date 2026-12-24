@@ -427,11 +427,11 @@ impl AutoCandidate<'_> {
     /// its vendor reference, or its site's vendor reference. Whole-key
     /// equality only.
     pub fn named_by(&self, key: &str) -> bool {
-        reference_key(self.po_number) == key
+        key_names(key, self.po_number)
             || [self.vendor_reference, self.site_reference]
                 .into_iter()
                 .flatten()
-                .any(|r| reference_key(r) == key)
+                .any(|r| key_names(key, r))
     }
 }
 
@@ -586,6 +586,31 @@ pub fn reference_key(s: &str) -> String {
         .collect()
 }
 
+/// Whether a printed reference, already a `reference_key`, names
+/// `reference`. Invoices often print a label run into the number
+/// ("PO#Q123", "P.O. No. 123"), which keys to "poq123": the printed side may
+/// carry one such label in front, the reference itself never loses one, so
+/// "PO-1" still needs "PO-1" (or "PO# PO-1") and a printed "123" never
+/// names "PO123".
+pub fn key_names(printed_key: &str, reference: &str) -> bool {
+    const LABELS: [&str; 6] = [
+        "purchaseordernumber",
+        "purchaseorderno",
+        "purchaseorder",
+        "ponumber",
+        "pono",
+        "po",
+    ];
+    let target = reference_key(reference);
+    if target.is_empty() {
+        return false;
+    }
+    printed_key == target
+        || LABELS
+            .iter()
+            .any(|l| printed_key.strip_prefix(l) == Some(target.as_str()))
+}
+
 /// The street part of an address as compared: house number and street
 /// name, lowercased, with the street type and punctuation dropped, so
 /// "8932 Beverlywood Street, Los Angeles, CA" and "8932 BEVERLYWOOD ST."
@@ -628,12 +653,21 @@ fn street_part_key(part: &str) -> Option<String> {
         "highway",
         "hwy",
     ];
-    let words: Vec<String> = part
+    let mut words: Vec<String> = part
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| direction(&w.to_lowercase()))
-        .filter(|w| !TYPES.contains(&w.as_str()))
         .collect();
+    // The street ends at its type: what follows on the same line is the city
+    // or a unit ("4410 East Juniper Road Tempe, AZ" is "4410 e juniper").
+    // Only a type after the house number and a name word ends it.
+    if let Some(end) = (2..words.len())
+        .rev()
+        .find(|&i| TYPES.contains(&words[i].as_str()))
+    {
+        words.truncate(end);
+    }
+    words.retain(|w| !TYPES.contains(&w.as_str()));
     let number = words.first()?;
     if !number.chars().next()?.is_ascii_digit() || words.len() < 2 {
         return None;
@@ -659,13 +693,99 @@ fn direction(word: &str) -> String {
     .to_owned()
 }
 
+/// Whether a PO's own address puts it at another street than the invoice
+/// prints. A PO or invoice with no readable street contradicts nothing.
+fn elsewhere(c: &AutoCandidate<'_>, invoice_street: Option<&str>) -> bool {
+    match (invoice_street, c.service_address.and_then(street_key)) {
+        (Some(invoice), Some(po)) => invoice != po,
+        _ => false,
+    }
+}
+
+/// The candidates a printed reference names, less any it names only by PO
+/// number at another street than the invoice prints: a hauler that types
+/// the PO number by hand can print another job's, and the address is the
+/// better witness then. The vendor's own reference, or one a person taught
+/// a site, names its PO wherever the invoice says the work was.
+pub fn named_at_address(
+    printed_key: &str,
+    invoice_street: Option<&str>,
+    candidates: &[AutoCandidate<'_>],
+) -> Vec<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            (key_names(printed_key, c.po_number) && !elsewhere(c, invoice_street))
+                || [c.vendor_reference, c.site_reference]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| key_names(printed_key, r))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// What the identifiers on an invoice narrow the candidates to, and by
+/// which rule: the printed reference when it names a PO at the invoice's
+/// address, otherwise the address. `address_in_period` keeps only address
+/// hits in period, as the invoice-date rule does when choosing.
+fn narrow(
+    reference: Option<&str>,
+    invoice_street: Option<&str>,
+    rule: PeriodRule,
+    address_in_period: bool,
+    candidates: &[AutoCandidate<'_>],
+) -> Option<(Vec<usize>, AutoRule)> {
+    if let Some(r) = reference {
+        let hits = named_at_address(r, invoice_street, candidates);
+        if !hits.is_empty() {
+            return Some((hits, AutoRule::PoNumber));
+        }
+    }
+    let key = invoice_street?;
+    let hits = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            (!address_in_period || rule == PeriodRule::NearestStart || c.in_period)
+                && c.service_address.and_then(street_key).as_deref() == Some(key)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    Some((hits, AutoRule::ServiceAddress))
+}
+
+/// Among several POs in period at the invoice's address (invoice-date rule
+/// only), the one whose unbilled amount is exactly the bill: a rental and its overweight charge at one site are told apart by
+/// what each has left, never by a guess.
+fn exact_amount(
+    narrowed: &[usize],
+    candidates: &[AutoCandidate<'_>],
+    bill_cents: Cents,
+) -> Option<usize> {
+    if bill_cents <= 0 {
+        return None;
+    }
+    let exact: Vec<usize> = narrowed
+        .iter()
+        .copied()
+        .filter(|&i| candidates[i].in_period && candidates[i].unbilled_cents == bill_cents)
+        .collect();
+    match exact[..] {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
 /// The one PO a bill goes against without a person choosing, or None.
-/// Only when exactly one answer is plain: the PO number printed on the
-/// invoice names one candidate, or (with no PO number printed) exactly one
-/// candidate in period has the invoice's service address. That PO must
-/// cover the whole bill from its unbilled amount. A printed PO number that
-/// names no candidate matches nothing rather than falling back to the
-/// address. Anything else is left for a person.
+/// Only when one answer is plain: the PO number printed on the invoice
+/// names one candidate, or exactly one candidate in period has the
+/// invoice's service address. A printed number that names no candidate, or
+/// only candidates at another street than the invoice prints, is set aside
+/// for the address. Several in period are settled only by exactly one
+/// whose unbilled amount is the bill. That PO must cover the whole bill
+/// from its unbilled amount. Anything else is left for a person.
 pub fn auto_match(
     bill_cents: Cents,
     po_reference: Option<&str>,
@@ -675,27 +795,20 @@ pub fn auto_match(
     candidates: &[AutoCandidate<'_>],
 ) -> Option<(usize, AutoRule)> {
     let reference = po_reference.map(reference_key).filter(|r| !r.is_empty());
-    let (narrowed, auto_rule): (Vec<usize>, _) = if let Some(r) = reference {
-        let hits = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.named_by(&r))
-            .map(|(i, _)| i)
-            .collect();
-        (hits, AutoRule::PoNumber)
-    } else {
-        let key = street_key(service_address?)?;
-        let hits = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                (rule == PeriodRule::NearestStart || c.in_period)
-                    && c.service_address.and_then(street_key) == Some(key.clone())
-            })
-            .map(|(i, _)| i)
-            .collect();
-        (hits, AutoRule::ServiceAddress)
-    };
+    let street = service_address.and_then(street_key);
+    let (narrowed, auto_rule) = narrow(
+        reference.as_deref(),
+        street.as_deref(),
+        rule,
+        true,
+        candidates,
+    )?;
+    if rule == PeriodRule::InvoiceDate
+        && auto_rule == AutoRule::ServiceAddress
+        && narrowed.len() > 1
+    {
+        return exact_amount(&narrowed, candidates, bill_cents).map(|one| (one, auto_rule));
+    }
     match pick(&narrowed, candidates, bill_cents, invoice_date, rule) {
         Pick::One(one) => Some((one, auto_rule)),
         _ => None,
@@ -799,35 +912,21 @@ pub fn diagnose_auto_match(
     if reference.is_none() && addr_key.is_none() {
         return nm(NotMatchedReason::NoHints, candidates.len(), None);
     }
-    let (narrowed, auto_rule, named_none) = if let Some(r) = reference {
-        let hits: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.named_by(&r))
-            .map(|(i, _)| i)
-            .collect();
-        (
-            hits,
-            AutoRule::PoNumber,
-            NotMatchedReason::PoNumberNamesNone,
-        )
-    } else {
-        let key = addr_key.expect("checked above");
-        let hits: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                c.service_address.and_then(street_key).as_deref() == Some(key.as_str())
-            })
-            .map(|(i, _)| i)
-            .collect();
-        (
-            hits,
-            AutoRule::ServiceAddress,
-            NotMatchedReason::AddressNamesNone,
-        )
+    let Some((narrowed, auto_rule)) = narrow(
+        reference.as_deref(),
+        addr_key.as_deref(),
+        rule,
+        false,
+        candidates,
+    ) else {
+        return nm(NotMatchedReason::PoNumberNamesNone, 0, None);
     };
     if narrowed.is_empty() {
+        let named_none = if reference.is_some() {
+            NotMatchedReason::PoNumberNamesNone
+        } else {
+            NotMatchedReason::AddressNamesNone
+        };
         return nm(named_none, 0, None);
     }
     if rule == PeriodRule::InvoiceDate {
@@ -869,7 +968,16 @@ pub fn diagnose_auto_match(
                     }
                 }
             }
-            _ => nm(NotMatchedReason::SeveralCandidates, effective.len(), None),
+            _ => match (auto_rule == AutoRule::ServiceAddress)
+                .then(|| exact_amount(&effective, candidates, bill_cents))
+                .flatten()
+            {
+                Some(one) => MatchDiagnosis::Matched {
+                    po_number: candidates[one].po_number.to_owned(),
+                    rule: auto_rule.as_str().to_owned(),
+                },
+                None => nm(NotMatchedReason::SeveralCandidates, effective.len(), None),
+            },
         };
     }
     // nearest_start: share the pick, naming what it found.
@@ -1048,6 +1156,9 @@ pub fn check_located_hints(
 ) -> LocatedCheckResult {
     let mut checked = Vec::with_capacity(locations.len());
     let mut discarded_ungrounded = 0usize;
+    let printed_reference = existing_po_reference
+        .map(reference_key)
+        .filter(|k| !k.is_empty());
 
     for loc in locations {
         let field = loc.field.as_str();
@@ -1083,24 +1194,60 @@ pub fn check_located_hints(
             });
             continue;
         }
+        // Each quote is checked for what it is: a reference alone, an
+        // address alone. Together the plain rule would credit one quote with
+        // the PO the other names.
         let (po_ref, addr) = match field {
-            "po_reference" | "vendor_reference" => {
-                (Some(loc.quote.as_str()), existing_service_address)
-            }
-            "service_address" => (existing_po_reference, Some(loc.quote.as_str())),
+            "po_reference" | "vendor_reference" => (Some(loc.quote.as_str()), None),
+            "service_address" => (None, Some(loc.quote.as_str())),
             _ => unreachable!(),
         };
+        // A located number naming only POs at another street than the bill
+        // prints is set aside, as the plain rule sets aside a printed one.
+        if field != "service_address" {
+            let key = reference_key(&loc.quote);
+            let bill_street = existing_service_address.and_then(street_key);
+            let named = candidates
+                .iter()
+                .any(|c| !key.is_empty() && c.named_by(&key));
+            if named && named_at_address(&key, bill_street.as_deref(), candidates).is_empty() {
+                checked.push(CheckedLocation {
+                    field: loc.field.clone(),
+                    quote: loc.quote.clone(),
+                    page: loc.page,
+                    grounded: true,
+                    status: "no_match".into(),
+                    matched_po_index: None,
+                    matched_po_number: None,
+                    reason: Some("address_differs".into()),
+                });
+                continue;
+            }
+        }
         if let Some((idx, _)) = auto_match(bill_cents, po_ref, addr, invoice_date, rule, candidates)
         {
+            // A printed number naming another PO at this same street still
+            // wins under the plain rule: such an address only suggests, for
+            // a person to decide.
+            let printed_differs = field == "service_address"
+                && printed_reference.as_deref().is_some_and(|k| {
+                    let here = named_at_address(k, street_key(&loc.quote).as_deref(), candidates);
+                    !here.is_empty() && !here.contains(&idx)
+                });
             checked.push(CheckedLocation {
                 field: loc.field.clone(),
                 quote: loc.quote.clone(),
                 page: loc.page,
                 grounded: true,
-                status: "verified".into(),
+                status: if printed_differs {
+                    "unverified"
+                } else {
+                    "verified"
+                }
+                .into(),
                 matched_po_index: Some(idx),
                 matched_po_number: Some(candidates[idx].po_number.to_owned()),
-                reason: None,
+                reason: printed_differs.then(|| "printed_po_differs".into()),
             });
             continue;
         }
@@ -1525,6 +1672,15 @@ mod tests {
             street_key("8932 Beverlywood St"),
             street_key("8934 Beverlywood St")
         );
+        // The city printed on the street line, with no comma, is not the street.
+        assert_eq!(
+            street_key("4410 East Juniper Road Tempe, AZ 85281"),
+            street_key("4410 East Juniper Road, Tempe, AZ, 85281")
+        );
+        assert_eq!(
+            street_key("120 Main St Suite 4").as_deref(),
+            Some("120 main")
+        );
     }
 
     #[test]
@@ -1581,7 +1737,24 @@ mod tests {
             ),
             None
         );
-        // The printed PO number wins, however it's punctuated.
+        // The printed PO number wins, however it's punctuated, when its PO
+        // is at the address printed (or none is).
+        for address in [None, Some("1500 Harwood Street")] {
+            assert_eq!(
+                auto_match(
+                    10_000,
+                    Some("q 2"),
+                    address,
+                    d(2027, 1, 15),
+                    PeriodRule::InvoiceDate,
+                    &pos
+                ),
+                Some((1, AutoRule::PoNumber)),
+                "{address:?}"
+            );
+        }
+        // A printed number naming only a PO at another street than the
+        // invoice prints is another job's: the address decides.
         assert_eq!(
             auto_match(
                 10_000,
@@ -1591,14 +1764,40 @@ mod tests {
                 PeriodRule::InvoiceDate,
                 &pos
             ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+        // The vendor's own reference is not second-guessed by the address.
+        let mut referenced = pos.clone();
+        referenced[1].vendor_reference = Some("LOC-2");
+        assert_eq!(
+            auto_match(
+                10_000,
+                Some("loc 2"),
+                Some("8932 Beverlywood St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &referenced
+            ),
             Some((1, AutoRule::PoNumber))
         );
-        // A printed number that names no PO never falls back to the address.
+        // So does a printed number that names no PO; with no address to
+        // fall back to, nothing.
         assert_eq!(
             auto_match(
                 10_000,
                 Some("Q-9"),
                 Some("8932 Beverlywood St"),
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                &pos
+            ),
+            Some((0, AutoRule::ServiceAddress))
+        );
+        assert_eq!(
+            auto_match(
+                10_000,
+                Some("Q-9"),
+                None,
                 d(2027, 1, 15),
                 PeriodRule::InvoiceDate,
                 &pos
@@ -1928,6 +2127,22 @@ mod tests {
                 PeriodRule::InvoiceDate,
                 std::slice::from_ref(&c1)
             ),
+            MatchDiagnosis::Matched {
+                po_number: "PO-1".into(),
+                rule: "service_address".into(),
+            },
+            "a number naming no PO is set aside for the address"
+        );
+        assert_eq!(
+            diagnose_auto_match(
+                true,
+                50_000,
+                Some("PO-999"),
+                None,
+                d(2027, 1, 15),
+                PeriodRule::InvoiceDate,
+                std::slice::from_ref(&c1)
+            ),
             MatchDiagnosis::NotMatched {
                 reason: NotMatchedReason::PoNumberNamesNone,
                 candidate_count: 0,
@@ -2025,6 +2240,180 @@ mod tests {
                 rule: "service_address".into(),
             }
         );
+    }
+
+    #[test]
+    fn a_printed_label_run_into_the_number_still_names_the_po() {
+        assert!(key_names(
+            &reference_key("PO#Q2026010112000\n0A100"),
+            "Q20260101120000A100"
+        ));
+        assert!(key_names(&reference_key("P.O. No. 4471"), "4471"));
+        assert!(key_names(&reference_key("Purchase Order: 4471"), "4471"));
+        assert!(key_names(&reference_key("PO-1"), "PO-1"));
+        assert!(key_names(&reference_key("PO# PO-1"), "PO-1"));
+        // The reference itself never loses its label.
+        assert!(!key_names(&reference_key("1"), "PO-1"));
+        assert!(!key_names(&reference_key("PO#4471"), "44"));
+        assert!(!key_names("", "4471"));
+    }
+
+    /// A hauler typed another customer's PO number on an overweight invoice
+    /// for a site that also has an open rental PO. The number is another
+    /// street's, so the address decides, and of the two POs there in period
+    /// the one with exactly the bill left is the overweight charge's.
+    #[test]
+    fn another_jobs_printed_number_gives_way_to_the_address() {
+        use crate::invoice_evidence::SourcePage;
+        let pages = vec![SourcePage {
+            page: 1,
+            method: "native_text".into(),
+            text: Some("PO#Q2026010112000\n0A100\n4410 East Juniper Road Tempe, AZ 85281".into()),
+        }];
+        let at = |po_number, address, unbilled_cents, in_period| AutoCandidate {
+            po_number,
+            vendor_reference: None,
+            site_reference: None,
+            service_address: Some(address),
+            unbilled_cents,
+            in_period,
+            period_start: None,
+            period_end: None,
+        };
+        let juniper = "4410 East Juniper Road, Tempe, AZ, 85281";
+        let all = [
+            at(
+                "Q20260101120000A100",
+                "77 West Alder Drive, Chandler, AZ, 85224",
+                0,
+                false,
+            ),
+            at("O-RENTAL", juniper, 52_500, true),
+            at("O-OVERWEIGHT", juniper, 19_175, true),
+            at("Q-RENTAL-DONE", juniper, 0, true),
+        ];
+        let printed = Some("Q20260101120000A100");
+        let address = Some("4410 East Juniper Road Tempe, AZ 85281");
+
+        // The plain rule, from the bill's own fields.
+        assert_eq!(
+            auto_match(
+                19_175,
+                printed,
+                address,
+                d(2026, 1, 15),
+                PeriodRule::InvoiceDate,
+                &all
+            ),
+            Some((2, AutoRule::ServiceAddress))
+        );
+        // The rental invoice at the same site, with its number cut short.
+        assert_eq!(
+            auto_match(
+                52_500,
+                Some("Q2026113010530"),
+                address,
+                d(2026, 1, 15),
+                PeriodRule::InvoiceDate,
+                &all
+            ),
+            Some((1, AutoRule::ServiceAddress))
+        );
+        // An amount neither has exactly left is for a person.
+        assert_eq!(
+            auto_match(
+                10_000,
+                printed,
+                address,
+                d(2026, 1, 15),
+                PeriodRule::InvoiceDate,
+                &all
+            ),
+            None
+        );
+
+        // The model-located quotes say the same, each for what it is.
+        let r = check_located_hints(
+            19_175,
+            printed,
+            address,
+            d(2026, 1, 15),
+            PeriodRule::InvoiceDate,
+            &[
+                LocatedHint {
+                    field: "po_reference".into(),
+                    quote: "PO#Q2026010112000\n0A100".into(),
+                    page: 1,
+                },
+                LocatedHint {
+                    field: "service_address".into(),
+                    quote: "4410 East Juniper Road Tempe, AZ 85281".into(),
+                    page: 1,
+                },
+            ],
+            &all,
+            &pages,
+        );
+        assert_eq!(r.checked[0].status, "no_match", "{r:?}");
+        assert_eq!(r.checked[0].reason.as_deref(), Some("address_differs"));
+        assert_eq!(
+            r.checked[1].matched_po_number.as_deref(),
+            Some("O-OVERWEIGHT")
+        );
+        assert!(r.verified, "{r:?}");
+        assert_eq!(r.candidate_index, Some(2));
+    }
+
+    /// A printed number naming a PO at the invoice's own street still wins:
+    /// an address pointing elsewhere at that street only suggests.
+    #[test]
+    fn a_printed_number_at_the_same_street_still_wins() {
+        use crate::invoice_evidence::SourcePage;
+        let pages = vec![SourcePage {
+            page: 1,
+            method: "native_text".into(),
+            text: Some("PO Q-OLD\n4410 East Juniper Road".into()),
+        }];
+        let at = |po_number, unbilled_cents, in_period| AutoCandidate {
+            po_number,
+            vendor_reference: None,
+            site_reference: None,
+            service_address: Some("4410 East Juniper Road, Tempe, AZ"),
+            unbilled_cents,
+            in_period,
+            period_start: None,
+            period_end: None,
+        };
+        let all = [at("Q-OLD", 50_000, false), at("O-NEW", 50_000, true)];
+        assert_eq!(
+            auto_match(
+                50_000,
+                Some("Q-OLD"),
+                Some("4410 East Juniper Road"),
+                d(2026, 1, 15),
+                PeriodRule::InvoiceDate,
+                &all
+            ),
+            None,
+            "the number names a PO at this street, out of period: a person decides"
+        );
+        let r = check_located_hints(
+            50_000,
+            Some("Q-OLD"),
+            None,
+            d(2026, 1, 15),
+            PeriodRule::InvoiceDate,
+            &[LocatedHint {
+                field: "service_address".into(),
+                quote: "4410 East Juniper Road".into(),
+                page: 1,
+            }],
+            &all,
+            &pages,
+        );
+        assert_eq!(r.checked[0].matched_po_number.as_deref(), Some("O-NEW"));
+        assert_eq!(r.checked[0].reason.as_deref(), Some("printed_po_differs"));
+        assert!(!r.verified);
     }
 
     #[test]
@@ -2564,8 +2953,8 @@ mod nearest_tests {
             ),
             None
         );
-        // A reference naming no PO matches nothing and never falls back
-        // to the address, under either rule.
+        // A reference naming no PO is set aside for the address, under
+        // either rule; with no address, nothing.
         for rule in [PeriodRule::InvoiceDate, PeriodRule::NearestStart] {
             assert_eq!(
                 auto_match(
@@ -2576,6 +2965,11 @@ mod nearest_tests {
                     rule,
                     &all
                 ),
+                auto_match(9_900, None, Some("1 Site Rd"), d(2026, 11, 25), rule, &all),
+                "{rule:?}"
+            );
+            assert_eq!(
+                auto_match(9_900, Some("CONTRACT-9"), None, d(2026, 11, 25), rule, &all),
                 None,
                 "{rule:?}"
             );

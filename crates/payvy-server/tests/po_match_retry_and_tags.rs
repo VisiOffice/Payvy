@@ -205,8 +205,9 @@ async fn match_retry_fills_missing_hints_from_reading_without_overwriting() {
     )
     .await
     .unwrap();
-    assert_eq!(r2["result"]["diagnosis"]["outcome"], "not_matched");
-    assert_eq!(r2["result"]["diagnosis"]["reason"], "po_number_names_none");
+    // "WRONG-PO" names no PO, so it is set aside for the filled address.
+    assert_eq!(r2["result"]["diagnosis"]["outcome"], "matched", "{r2}");
+    assert_eq!(r2["result"]["matched"]["rule"], "service_address", "{r2}");
     let d2 = get_bill(&db, &b2).await;
     assert_eq!(d2["bill"]["po_reference"], "WRONG-PO");
     // Missing service_address was still filled without overwriting po_reference.

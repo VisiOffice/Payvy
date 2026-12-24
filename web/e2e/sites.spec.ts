@@ -193,7 +193,8 @@ test('a filed invoice offers its grounded location and creates a site that match
     await expect(
       page
         .getByRole('region', { name: 'Notifications' })
-        .getByText('Created Harbor depot. 1 purchase order joined. 1 waiting bill matched.'),
+        // The printed "PO LOC-104" names no PO, so the bill already matched H-501 by address.
+        .getByText('Created Harbor depot. 1 purchase order joined. 0 waiting bills matched.'),
     ).toBeVisible();
     await expect(action).toHaveCount(0);
     const link = page.getByRole('link', { name: 'Harbor depot' });

@@ -530,6 +530,12 @@ async fn creating_from_an_invoice_records_its_source_and_uses_normal_matching() 
     let po=call(&db,"po.create",json!({"vendor_id":v,"po_number":"P1","owner":"manager","authorized_cents":50000,"service_address":"12 Main Street"})).await;
     call(&db, "po.activate", json!({"po_id":po["id"]})).await;
     let b = addressed_bill(&db, &v, "G1", "12 Main St.").await;
+    // "LOC-19" names no PO, so the address matches P1 straight away.
+    let placed = call(&db, "bill.get", json!({"bill_id":b})).await;
+    assert_eq!(
+        placed["purchase_orders"]["allocations"][0]["po_number"], "P1",
+        "{placed}"
+    );
     common::reading::attach_reading(
         &db,
         b.as_str().unwrap(),
@@ -558,7 +564,13 @@ async fn creating_from_an_invoice_records_its_source_and_uses_normal_matching() 
         .unwrap();
     let site = &receipt["result"]["site"]["id"];
     assert_eq!(receipt["result"]["joined_po_count"], 1);
-    assert_eq!(receipt["result"]["matched"][0]["bill_id"], b);
+    // Already placed by its address, so the site has nothing left to match.
+    assert!(
+        receipt["result"]["matched"]
+            .as_array()
+            .is_none_or(|m| m.is_empty()),
+        "{receipt}"
+    );
     let mut tx = db
         .state
         .store
@@ -745,7 +757,15 @@ async fn consecutive_orders_count_invoices_in_their_allocated_period() {
     let before = bill_b().await;
     assert_eq!(before["progress"]["status"], "ready_to_pay");
     assert_eq!(before["purchase_orders"]["exceptions"], json!([]));
-    let third = invoice("C", "2026-11-29", "unknown").await;
+    // More than P2 has left, so no PO takes it whatever is printed.
+    let third = call(
+        &db,
+        "bill.create",
+        json!({"vendor_id":v,"invoice_number":"C","invoice_date":"2026-11-29",
+        "amount_cents":20000,"po_number":"unknown","service_address":"42 Birch Rd."}),
+    )
+    .await["bill"]["id"]
+        .clone();
     let unallocated = call(&db, "bill.get", json!({"bill_id":third})).await;
     assert_eq!(unallocated["purchase_orders"]["allocations"], json!([]));
     assert_eq!(periods().await, rows);

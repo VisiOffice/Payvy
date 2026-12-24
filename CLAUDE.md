@@ -351,7 +351,11 @@ Conventions follow Visirent (`~/Code/visirent`).
 - **Automatic PO matching takes only a plain answer** (`purchase_orders::auto_match`,
   `auto_match_bill`). A bill's printed PO number, else its service address in
   period, must name exactly one active PO of its vendor whose unbilled amount
-  (never the allowance) covers the whole bill. Under the pinned `period_rule`
+  (never the allowance) covers the whole bill. A printed PO number naming no
+  PO, or only POs at another street than the invoice prints, is set aside for
+  the address (a vendor's or site's own reference never is); several POs in
+  period at the address are settled only by exactly one whose unbilled amount
+  is the bill. Under the pinned `period_rule`
   policy `nearest_start` (never the default, never a guess), the identifier
   narrows to the PO whose period starts nearest the invoice date among those
   that can take it (14 days' lead), with no tie-break and no fall-through. It runs on `bill.create` and when
