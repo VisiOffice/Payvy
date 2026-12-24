@@ -258,10 +258,18 @@ export function Inbox() {
                     <Text weight="semibold">
                       {n.kind === 'last_admin_removal_blocked'
                         ? 'Last Admin left the organisation'
-                        : 'Directory check paused'}
+                        : n.kind === 'seat_refused'
+                          ? 'Paid seat needed'
+                          : 'Directory check paused'}
                     </Text>
                     <Badge
-                      label={n.kind === 'last_admin_removal_blocked' ? 'Last Admin' : 'Safety guard'}
+                      label={
+                        n.kind === 'last_admin_removal_blocked'
+                          ? 'Last Admin'
+                          : n.kind === 'seat_refused'
+                            ? 'Seat needed'
+                            : 'Safety guard'
+                      }
                       variant="warning"
                     />
                   </HStack>
@@ -270,10 +278,18 @@ export function Inbox() {
                   </Text>
                 </VStack>
                 <Button
-                  label={n.kind === 'last_admin_removal_blocked' ? 'Open People' : 'Shared sign-in'}
+                  label={
+                    n.kind === 'last_admin_removal_blocked' || n.kind === 'seat_refused'
+                      ? 'Open People'
+                      : 'Shared sign-in'
+                  }
                   variant="secondary"
                   size="sm"
-                  href={n.kind === 'last_admin_removal_blocked' ? '/settings/people' : '/settings/shared-sign-in'}
+                  href={
+                    n.kind === 'last_admin_removal_blocked' || n.kind === 'seat_refused'
+                      ? '/settings/people'
+                      : '/settings/shared-sign-in'
+                  }
                 />
               </HStack>
             </Card>

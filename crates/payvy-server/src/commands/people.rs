@@ -1,16 +1,859 @@
 //! Who can sign in to the web app. A person signs in with a link sent to
 //! their email and acts as the actor of the same name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use chrono::Duration;
-use payvy_domain::directory::is_vendor_owner_only;
+use chrono::{DateTime, Duration, Utc};
+use payvy_domain::directory::{
+    DirectoryError, EmailMatch, GrantState, InviteOutcome, SEAT_PREVIEW_ADDS_NOW,
+    SEAT_PREVIEW_ADDS_ON_JOIN, SEAT_PREVIEW_NOT_REMOVED, derive_grant_state, grant_expires_at,
+    has_company_role, is_expired_grant_visible, is_vendor_owner_only, match_single_email,
+};
 use payvy_store::{self as store, ActorKind, NewPerson, Person, Role, suite as suite_db};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::directory::{FetchMembersOutcome, fetch_all_members};
+use crate::{Actor, AppState};
+
 use super::{CommandError, Cx, text};
+
+/// Queued post-commit directory seat addition (always executed after `tx.commit()`
+/// so no database lock is held across outbound HTTP).
+#[derive(Debug, Clone)]
+pub(crate) struct PendingSeatAdd {
+    pub org_id: Uuid,
+    pub directory_organisation_id: Uuid,
+    pub person_id: Uuid,
+    pub actor: String,
+    pub name: String,
+    pub email: String,
+    pub sub: String,
+    pub recorded_by: String,
+}
+
+/// Outbound directory pre-flight data gathered before opening a locked
+/// transaction in `commands::run` (ensuring zero DB locks across outbound HTTP).
+#[derive(Debug)]
+pub(crate) enum Preflight {
+    None,
+    AddUpdateGrant,
+    AddPreviewMember {
+        sub: String,
+    },
+    AddPreviewGrant,
+    AddAlreadyMember {
+        directory_organisation_id: Uuid,
+        issuer: String,
+        sub: String,
+    },
+    AddInvited {
+        directory_organisation_id: Uuid,
+        issuer: String,
+        invitation_id: Uuid,
+        invitation_expires_at: DateTime<Utc>,
+        email_sent: bool,
+    },
+    InvitePreviewGrant {
+        grant_id: Uuid,
+    },
+    InviteGrantRechecked {
+        grant_id: Uuid,
+        directory_organisation_id: Uuid,
+        issuer: String,
+        outcome: InviteOutcome,
+    },
+    SetRolesMatchedSub(String),
+}
+
+fn map_invite_directory_error(err: DirectoryError) -> CommandError {
+    match err {
+        DirectoryError::Forbidden | DirectoryError::SignInRequired => CommandError::Forbidden(
+            "only an organisation owner or admin can invite people to this company; sign in as an organisation owner or admin and try again".into(),
+        ),
+        DirectoryError::RateLimited => CommandError::RateLimited(
+            "the organisation directory rate-limited invitations; wait a moment and try again".into(),
+        ),
+        DirectoryError::AppNotEnabled => {
+            CommandError::Forbidden("Payvy is not enabled for this directory organisation".into())
+        }
+        DirectoryError::NotMember => CommandError::Forbidden(
+            "only an organisation owner or admin can invite people to this company".into(),
+        ),
+        DirectoryError::Unauthorized => CommandError::Directory(
+            "the organisation directory rejected this server's credentials".into(),
+        ),
+        DirectoryError::SeatRefused(_) => CommandError::Directory(
+            "the organisation directory could not update seats for this organisation".into(),
+        ),
+        DirectoryError::Unavailable => {
+            CommandError::Directory("the organisation directory is currently unavailable".into())
+        }
+    }
+}
+
+fn grant_view(g: &suite_db::DirectoryRoleGrant, now: DateTime<Utc>) -> Value {
+    let state = derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, now);
+    json!({
+        "id": g.id,
+        "email": g.email,
+        "name": g.name,
+        "actor": g.actor,
+        "roles": g.roles,
+        "granted_by": g.granted_by,
+        "granted_at": g.granted_at,
+        "expires_at": grant_expires_at(g.granted_at),
+        "invitation_id": g.invitation_id,
+        "invitation_expires_at": g.invitation_expires_at,
+        "state": state,
+    })
+}
+
+/// Calls `OrganisationDirectory::add_seat` outside any database transaction
+/// (zero locks held) and records `person.seat_added` or `person.seat_refused`
+/// (plus the Waiting-on-you `directory_notices` row on refusal) in a new
+/// transaction.
+///
+/// Returns `(seat_result_json, optional_emitted_event_kind)`.
+pub(crate) async fn execute_post_commit_seat(
+    state: &AppState,
+    pending: PendingSeatAdd,
+    prev_refusal_reason: Option<&str>,
+) -> Option<(Value, Option<String>)> {
+    let dir = state.directory.as_deref()?;
+    let outcome = dir
+        .add_seat(pending.directory_organisation_id, &pending.sub)
+        .await;
+    let now = (state.clock)();
+    let subject_key = pending.person_id.to_string();
+
+    let mut tx = match state.store.begin(pending.org_id).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(org = %pending.org_id, person = %pending.person_id, "seat record tx begin failed: {e:#}");
+            return None;
+        }
+    };
+
+    let result = match outcome {
+        Ok(seat) => {
+            if let Err(e) = suite_db::clear_directory_notice(
+                &mut tx,
+                pending.org_id,
+                "seat_refused",
+                &subject_key,
+            )
+            .await
+            {
+                tracing::error!(org = %pending.org_id, "clear seat_refused notice failed: {e:#}");
+                let _ = tx.rollback().await;
+                return None;
+            }
+            let payload = json!({
+                "person_id": pending.person_id,
+                "actor": pending.actor,
+                "added": seat.added,
+                "seat_count": seat.seat_count,
+                "seats_used": seat.seats_used,
+                "max_seats": seat.max_seats,
+            });
+            if let Err(e) = store::append_event(
+                &mut tx,
+                pending.org_id,
+                "person.seat_added",
+                Some(pending.person_id),
+                &pending.recorded_by,
+                &payload,
+                now,
+            )
+            .await
+            {
+                tracing::error!(org = %pending.org_id, "append person.seat_added failed: {e:#}");
+                let _ = tx.rollback().await;
+                return None;
+            }
+            (
+                json!({
+                    "status": "added",
+                    "added": seat.added,
+                    "seat_count": seat.seat_count,
+                    "seats_used": seat.seats_used,
+                    "max_seats": seat.max_seats,
+                }),
+                Some("person.seat_added".to_owned()),
+            )
+        }
+        Err(DirectoryError::SeatRefused(refusal)) => {
+            let reason = refusal.as_str();
+            let same_reason_persisted = prev_refusal_reason == Some(reason);
+            let notice_details = json!({
+                "person_id": pending.person_id,
+                "actor": pending.actor,
+                "name": pending.name,
+                "email": pending.email,
+                "sub": pending.sub,
+                "reason": reason,
+                "last_attempt_at": now,
+                "same_reason_persisted": same_reason_persisted,
+            });
+            if let Err(e) = suite_db::upsert_directory_notice(
+                &mut tx,
+                pending.org_id,
+                "seat_refused",
+                &subject_key,
+                Some(pending.person_id),
+                &notice_details,
+                now,
+            )
+            .await
+            {
+                tracing::error!(org = %pending.org_id, "upsert seat_refused notice failed: {e:#}");
+                let _ = tx.rollback().await;
+                return None;
+            }
+            let event = if !same_reason_persisted {
+                let payload = json!({
+                    "person_id": pending.person_id,
+                    "actor": pending.actor,
+                    "reason": reason,
+                });
+                if let Err(e) = store::append_event(
+                    &mut tx,
+                    pending.org_id,
+                    "person.seat_refused",
+                    Some(pending.person_id),
+                    &pending.recorded_by,
+                    &payload,
+                    now,
+                )
+                .await
+                {
+                    tracing::error!(org = %pending.org_id, "append person.seat_refused failed: {e:#}");
+                    let _ = tx.rollback().await;
+                    return None;
+                }
+                Some("person.seat_refused".to_owned())
+            } else {
+                None
+            };
+            (
+                json!({
+                    "status": "refused",
+                    "reason": reason,
+                }),
+                event,
+            )
+        }
+        Err(e) => {
+            tracing::warn!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                error = %e,
+                "directory add_seat failed with non-refusal error; role stands"
+            );
+            // If this was a retry of an existing seat_refused notice, bump
+            // `last_attempt_at` so reconciliation stays bounded to at most once/hour.
+            if let Some(prev) = prev_refusal_reason {
+                let notice_details = json!({
+                    "person_id": pending.person_id,
+                    "actor": pending.actor,
+                    "name": pending.name,
+                    "email": pending.email,
+                    "sub": pending.sub,
+                    "reason": prev,
+                    "last_attempt_at": now,
+                    "same_reason_persisted": false,
+                });
+                let _ = suite_db::upsert_directory_notice(
+                    &mut tx,
+                    pending.org_id,
+                    "seat_refused",
+                    &subject_key,
+                    Some(pending.person_id),
+                    &notice_details,
+                    now,
+                )
+                .await;
+            }
+            if let Err(ce) = tx.commit().await {
+                tracing::error!(org = %pending.org_id, "commit transient seat retry timestamp failed: {ce:#}");
+            }
+            return None;
+        }
+    };
+
+    if let Err(e) = tx.commit().await {
+        tracing::error!(org = %pending.org_id, "commit seat record failed: {e:#}");
+        return None;
+    }
+    Some(result)
+}
+
+/// Outcome of applying a live pending grant inside an RLS-scoped transaction.
+pub(crate) struct AppliedGrant {
+    pub person: Person,
+    pub roles: Vec<Role>,
+    pub grant_id: Uuid,
+    pub pending_seat: Option<PendingSeatAdd>,
+}
+
+/// Applies the unique live, unexpired pending grant for `(org_id, email)`
+/// inside `tx`, turning it into an active person with its roles, binding
+/// `(org_id, issuer, person.id) <-> sub`, marking the grant applied, and
+/// recording `person.added` with `via: "directory_grant"` and `grant_id`.
+///
+/// Idempotent: returns `Ok(None)` when no single live grant matches or when
+/// the person / grant has already taken effect. Caller must hold `lock_roles`
+/// and `lock_people` (or be inside a transaction that acquires them).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_pending_grant_in_tx(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    directory_organisation_id: Uuid,
+    issuer: &str,
+    email: &str,
+    sub: &str,
+    fallback_name: Option<&str>,
+    triggered_by: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<AppliedGrant>> {
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return Ok(None);
+    }
+
+    let open = suite_db::list_open_role_grants_for_email(tx, org_id, &email).await?;
+    let mut live: Vec<suite_db::DirectoryRoleGrant> = open
+        .into_iter()
+        .filter(|g| {
+            g.directory_organisation_id == directory_organisation_id
+                && g.issuer == issuer
+                && derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, now)
+                    == GrantState::Pending
+        })
+        .collect();
+    if live.len() != 1 {
+        return Ok(None);
+    }
+    let grant = live.pop().unwrap();
+
+    // Idempotency: if this subject or email already belongs to an active person
+    // in this company, do not duplicate them.
+    if suite_db::active_person_by_subject(tx, org_id, issuer, sub)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    if !store::people_by_email_in_org(tx, org_id, &email)
+        .await?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+
+    let actor = pick_available_actor(tx, org_id, &grant.actor, now).await?;
+    let name = if !grant.name.trim().is_empty() {
+        grant.name.clone()
+    } else {
+        fallback_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&actor)
+            .to_owned()
+    };
+
+    let Some(person) = store::insert_person(
+        tx,
+        &NewPerson {
+            org_id,
+            actor: &actor,
+            email: &email,
+            name: &name,
+            created_at: now,
+            created_by: &grant.granted_by,
+        },
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    store::set_actor_roles(tx, org_id, &person.actor, &grant.roles).await?;
+    if grant.roles.contains(&Role::Admin) && store::sign_in_admins(tx, org_id).await?.len() > 1 {
+        suite_db::clear_directory_notices_of_kind(tx, org_id, "last_admin_removal_blocked").await?;
+    }
+
+    match suite_db::check_or_bind_subject(tx, org_id, issuer, person.id, sub, now).await? {
+        suite_db::SubjectCheck::Matched | suite_db::SubjectCheck::Bound => {}
+        suite_db::SubjectCheck::Conflict => {
+            anyhow::bail!("subject conflict while applying directory role grant");
+        }
+    }
+
+    if !suite_db::mark_role_grant_applied(tx, org_id, grant.id, person.id, triggered_by, now)
+        .await?
+    {
+        return Ok(None);
+    }
+
+    store::append_event(
+        tx,
+        org_id,
+        "person.added",
+        Some(person.id),
+        triggered_by,
+        &json!({
+            "actor": person.actor,
+            "email": person.email,
+            "name": person.name,
+            "roles": grant.roles,
+            "via": "directory_grant",
+            "grant_id": grant.id,
+            "granted_by": grant.granted_by,
+        }),
+        now,
+    )
+    .await?;
+
+    let pending_seat = has_company_role(&grant.roles).then(|| PendingSeatAdd {
+        org_id,
+        directory_organisation_id,
+        person_id: person.id,
+        actor: person.actor.clone(),
+        name: person.name.clone(),
+        email: person.email.clone(),
+        sub: sub.to_owned(),
+        recorded_by: triggered_by.to_owned(),
+    });
+
+    Ok(Some(AppliedGrant {
+        person,
+        roles: grant.roles,
+        grant_id: grant.id,
+        pending_seat,
+    }))
+}
+
+async fn pick_available_actor(
+    tx: &mut store::Tx,
+    org_id: Uuid,
+    preferred: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
+    let base = if valid_actor(preferred) {
+        preferred.to_owned()
+    } else {
+        "member".to_owned()
+    };
+    for suffix in 0..1000u32 {
+        let candidate = if suffix == 0 {
+            base.clone()
+        } else {
+            let tail = format!("-{}", suffix + 1);
+            let max_prefix = 64usize.saturating_sub(tail.len());
+            let prefix: String = base.chars().take(max_prefix).collect();
+            format!("{prefix}{tail}")
+        };
+        if store::person_by_actor_in_org(tx, org_id, &candidate)
+            .await?
+            .is_none()
+            && !store::has_live_agent_connection_actor(tx, org_id, &candidate, now).await?
+        {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("could not allocate unique actor name for pending grant")
+}
+
+/// Runs outbound directory calls BEFORE `commands::run` opens its locked
+/// transaction, so no database advisory lock is ever held across outbound HTTP.
+pub(crate) async fn preflight(
+    state: &AppState,
+    actor: &Actor,
+    command_name: &str,
+    input: &Value,
+    preview: bool,
+) -> Result<Preflight, CommandError> {
+    if !matches!(
+        command_name,
+        "person.add" | "person.invite" | "person.set_roles"
+    ) {
+        return Ok(Preflight::None);
+    }
+    let (Some(suite), Some(dir)) = (state.suite.as_deref(), state.directory.as_deref()) else {
+        return Ok(Preflight::None);
+    };
+    let Some(route) = state.store.suite_route_for_org(actor.org_id).await? else {
+        return Ok(Preflight::None);
+    };
+    if route.issuer != suite.issuer {
+        return Ok(Preflight::None);
+    }
+    let Some(spec) = payvy_domain::commands::find(command_name) else {
+        return Ok(Preflight::None);
+    };
+
+    match command_name {
+        "person.add" => {
+            let parsed: Add = serde_json::from_value(input.clone())
+                .map_err(|e| CommandError::Invalid(e.to_string()))?;
+            preflight_add(state, dir, &suite.issuer, actor, spec, parsed, preview).await
+        }
+        "person.invite" => {
+            let parsed: Invite = serde_json::from_value(input.clone())
+                .map_err(|e| CommandError::Invalid(e.to_string()))?;
+            preflight_invite(state, dir, &suite.issuer, actor, spec, parsed, preview).await
+        }
+        "person.set_roles" => {
+            let parsed: SetRoles = serde_json::from_value(input.clone())
+                .map_err(|e| CommandError::Invalid(e.to_string()))?;
+            preflight_set_roles(state, dir, &suite.issuer, actor, spec, parsed).await
+        }
+        _ => Ok(Preflight::None),
+    }
+}
+
+async fn check_admin_preflight(
+    tx: &mut store::Tx,
+    actor: &Actor,
+    spec: &payvy_domain::commands::CommandSpec,
+) -> Result<(), CommandError> {
+    let roles = crate::permissions::roles(tx, actor).await?;
+    if !crate::permissions::allowed(actor, &roles, spec) {
+        return Err(CommandError::Forbidden(format!(
+            "{} requires the {} role",
+            spec.name,
+            spec.permission.label()
+        )));
+    }
+    Ok(())
+}
+
+async fn preflight_add(
+    state: &AppState,
+    dir: &dyn crate::directory::OrganisationDirectory,
+    issuer: &str,
+    actor: &Actor,
+    spec: &payvy_domain::commands::CommandSpec,
+    input: Add,
+    preview: bool,
+) -> Result<Preflight, CommandError> {
+    let (email, _name, target_actor, roles) = parse_add_fields(&input)?;
+    if !has_company_role(&roles) {
+        return Ok(Preflight::None);
+    }
+    let now = (state.clock)();
+    let mut tx = state.store.begin(actor.org_id).await?;
+    check_admin_preflight(&mut tx, actor, spec).await?;
+    let Some(link) = suite_db::get_link(&mut tx).await? else {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    };
+    if link.issuer != issuer {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    }
+    if store::has_live_agent_connection_actor(&mut tx, actor.org_id, &target_actor, now).await? {
+        let _ = tx.rollback().await;
+        return Err(CommandError::Conflict(format!(
+            "{target_actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
+        )));
+    }
+    if store::person_by_actor_in_org(&mut tx, actor.org_id, &target_actor)
+        .await?
+        .is_some()
+        || !store::people_by_email_in_org(&mut tx, actor.org_id, &email)
+            .await?
+            .is_empty()
+    {
+        let _ = tx.rollback().await;
+        return Err(CommandError::Conflict(format!(
+            "someone here already signs in as {target_actor} or with {email}; pass a different actor, or person.remove them first"
+        )));
+    }
+    let open_grants =
+        suite_db::list_open_role_grants_for_email(&mut tx, actor.org_id, &email).await?;
+    if let Some(existing) = open_grants.into_iter().find(|g| {
+        derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, now) == GrantState::Pending
+    }) {
+        let _ = tx.rollback().await;
+        if existing.roles == roles {
+            return Err(CommandError::Conflict(
+                "already invited with these roles".into(),
+            ));
+        }
+        return Ok(Preflight::AddUpdateGrant);
+    }
+
+    // Inviting requires a bound Payvy Admin (`suite_subjects`) in this company
+    // who is an organisation owner or admin.
+    let inviter_sub =
+        match store::person_by_actor_in_org(&mut tx, actor.org_id, &actor.name).await? {
+            Some(p) => suite_db::subject_for_person(&mut tx, actor.org_id, issuer, p.id).await?,
+            None => None,
+        };
+    let _ = tx.rollback().await;
+
+    let Some(inviter_sub) = inviter_sub else {
+        return Err(CommandError::Forbidden(
+            "only an organisation owner or admin signed in through shared sign-in can invite people to this company".into(),
+        ));
+    };
+
+    if preview {
+        // Preview never sends an invitation or adds a seat; check directory
+        // membership via the member list to tell whether they're already a member.
+        let members = match fetch_all_members(dir, link.directory_organisation_id).await {
+            FetchMembersOutcome::Members(m) => m,
+            FetchMembersOutcome::AppNotEnabled => {
+                return Err(CommandError::Forbidden(
+                    "Payvy is not enabled for this directory organisation".into(),
+                ));
+            }
+            FetchMembersOutcome::PagingError(_) => {
+                return Err(CommandError::Directory(
+                    "the organisation directory returned an incomplete member list; try again shortly".into(),
+                ));
+            }
+            FetchMembersOutcome::DirectoryError(e) => return Err(map_invite_directory_error(e)),
+        };
+        let inviter_allowed = members
+            .iter()
+            .find(|m| m.sub == inviter_sub)
+            .is_some_and(|m| m.role.can_invite());
+        if !inviter_allowed {
+            return Err(CommandError::Forbidden(
+                "only an organisation owner or admin can invite people to this company; sign in as an organisation owner or admin and try again".into(),
+            ));
+        }
+        return match match_single_email(members, &email, |m| &m.email) {
+            EmailMatch::Matched(m) => Ok(Preflight::AddPreviewMember { sub: m.sub }),
+            EmailMatch::NotFound | EmailMatch::Ambiguous => Ok(Preflight::AddPreviewGrant),
+        };
+    }
+
+    let open_url = state
+        .auth
+        .as_ref()
+        .map(|a| format!("{}/sign-in", a.public_url));
+    match dir
+        .invite_member(
+            link.directory_organisation_id,
+            &inviter_sub,
+            &email,
+            open_url.as_deref(),
+        )
+        .await
+    {
+        Ok(InviteOutcome::AlreadyMember { sub }) => Ok(Preflight::AddAlreadyMember {
+            directory_organisation_id: link.directory_organisation_id,
+            issuer: link.issuer,
+            sub,
+        }),
+        Ok(InviteOutcome::Invited {
+            invitation_id,
+            expires_at,
+            email_sent,
+        }) => Ok(Preflight::AddInvited {
+            directory_organisation_id: link.directory_organisation_id,
+            issuer: link.issuer,
+            invitation_id,
+            invitation_expires_at: expires_at,
+            email_sent,
+        }),
+        Err(e) => Err(map_invite_directory_error(e)),
+    }
+}
+
+async fn preflight_invite(
+    state: &AppState,
+    dir: &dyn crate::directory::OrganisationDirectory,
+    issuer: &str,
+    actor: &Actor,
+    spec: &payvy_domain::commands::CommandSpec,
+    input: Invite,
+    preview: bool,
+) -> Result<Preflight, CommandError> {
+    let now = (state.clock)();
+    let mut tx = state.store.begin(actor.org_id).await?;
+    check_admin_preflight(&mut tx, actor, spec).await?;
+    let Some(link) = suite_db::get_link(&mut tx).await? else {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    };
+    if link.issuer != issuer {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    }
+
+    // Check if the input names an existing active person first.
+    if input.grant_id.is_none() {
+        let existing_person = if let Some(raw_actor) = input.actor.as_deref() {
+            let a = raw_actor.trim().to_lowercase();
+            store::person_by_actor_in_org(&mut tx, actor.org_id, &a).await?
+        } else if let Some(raw_email) = input.email.as_deref() {
+            let e = raw_email.trim().to_ascii_lowercase();
+            store::people_by_email_in_org(&mut tx, actor.org_id, &e)
+                .await?
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        if let Some(p) = existing_person {
+            let roles = store::actor_roles(&mut tx, actor.org_id, &p.actor).await?;
+            let _ = tx.rollback().await;
+            if is_vendor_owner_only(&roles) {
+                return Ok(Preflight::None);
+            }
+            return Err(CommandError::Conflict(
+                "this company uses shared sign-in; emailed sign-in links are off for company members".into(),
+            ));
+        }
+    }
+
+    // Look up a pending grant by grant_id, email, or actor.
+    let target_grant = if let Some(gid) = input.grant_id {
+        suite_db::get_role_grant_for_update(&mut tx, actor.org_id, gid).await?
+    } else {
+        let open = suite_db::list_open_role_grants(&mut tx, actor.org_id).await?;
+        let needle_email = input
+            .email
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let needle_actor = input
+            .actor
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        open.into_iter().find(|g| {
+            needle_email.as_deref().is_some_and(|e| g.email == e)
+                || needle_actor
+                    .as_deref()
+                    .is_some_and(|a| g.actor == a || g.email == a)
+        })
+    };
+
+    let Some(grant) = target_grant else {
+        let _ = tx.rollback().await;
+        return Err(CommandError::NotFound("person or pending grant"));
+    };
+    match derive_grant_state(grant.granted_at, grant.cancelled_at, grant.applied_at, now) {
+        GrantState::Pending => {}
+        GrantState::Expired => {
+            let _ = tx.rollback().await;
+            return Err(CommandError::Conflict(
+                "this pending grant has expired; add the person again to send a new invitation"
+                    .into(),
+            ));
+        }
+        GrantState::Cancelled => {
+            let _ = tx.rollback().await;
+            return Err(CommandError::Conflict(
+                "this pending grant was cancelled".into(),
+            ));
+        }
+        GrantState::Applied => {
+            let _ = tx.rollback().await;
+            return Err(CommandError::Conflict(
+                "this pending grant has already taken effect".into(),
+            ));
+        }
+    }
+
+    let inviter_sub =
+        match store::person_by_actor_in_org(&mut tx, actor.org_id, &actor.name).await? {
+            Some(p) => suite_db::subject_for_person(&mut tx, actor.org_id, issuer, p.id).await?,
+            None => None,
+        };
+    let _ = tx.rollback().await;
+
+    let Some(inviter_sub) = inviter_sub else {
+        return Err(CommandError::Forbidden(
+            "only an organisation owner or admin signed in through shared sign-in can check organisation invitations".into(),
+        ));
+    };
+
+    if preview {
+        return Ok(Preflight::InvitePreviewGrant { grant_id: grant.id });
+    }
+
+    let open_url = state
+        .auth
+        .as_ref()
+        .map(|a| format!("{}/sign-in", a.public_url));
+    let outcome = dir
+        .invite_member(
+            link.directory_organisation_id,
+            &inviter_sub,
+            &grant.email,
+            open_url.as_deref(),
+        )
+        .await
+        .map_err(map_invite_directory_error)?;
+
+    Ok(Preflight::InviteGrantRechecked {
+        grant_id: grant.id,
+        directory_organisation_id: link.directory_organisation_id,
+        issuer: link.issuer,
+        outcome,
+    })
+}
+
+async fn preflight_set_roles(
+    state: &AppState,
+    dir: &dyn crate::directory::OrganisationDirectory,
+    issuer: &str,
+    actor: &Actor,
+    spec: &payvy_domain::commands::CommandSpec,
+    input: SetRoles,
+) -> Result<Preflight, CommandError> {
+    let target_actor = input.actor.trim().to_lowercase();
+    let new_roles = validate_roles(input.roles)?;
+    if !has_company_role(&new_roles) {
+        return Ok(Preflight::None);
+    }
+    let mut tx = state.store.begin(actor.org_id).await?;
+    check_admin_preflight(&mut tx, actor, spec).await?;
+    let Some(link) = suite_db::get_link(&mut tx).await? else {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    };
+    if link.issuer != issuer {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    }
+    let Some(person) = store::person_by_actor_in_org(&mut tx, actor.org_id, &target_actor).await?
+    else {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    };
+    let before = store::actor_roles(&mut tx, actor.org_id, &person.actor).await?;
+    if has_company_role(&before) {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    }
+    if suite_db::subject_for_person(&mut tx, actor.org_id, issuer, person.id)
+        .await?
+        .is_some()
+    {
+        let _ = tx.rollback().await;
+        return Ok(Preflight::None);
+    }
+    let target_email = person.email.clone();
+    let _ = tx.rollback().await;
+
+    // Unbound person gaining their first company role: check if they're already
+    // a member in the directory so we can bind their `sub` and add their seat.
+    if let FetchMembersOutcome::Members(members) =
+        fetch_all_members(dir, link.directory_organisation_id).await
+        && let EmailMatch::Matched(m) = match_single_email(members, &target_email, |m| &m.email)
+    {
+        return Ok(Preflight::SetRolesMatchedSub(m.sub));
+    }
+    Ok(Preflight::None)
+}
 
 pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let mut people = Vec::new();
@@ -36,7 +879,40 @@ pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         }
         people.push(row);
     }
-    Ok(json!({ "people": people }))
+    let linked = suite_db::get_link(&mut cx.tx).await?.is_some();
+    if !linked {
+        return Ok(json!({ "people": people }));
+    }
+    let open_grants = suite_db::list_open_role_grants(&mut cx.tx, cx.org).await?;
+    let live_emails: HashSet<String> = open_grants
+        .iter()
+        .filter(|g| {
+            derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, cx.now)
+                == GrantState::Pending
+        })
+        .map(|g| g.email.clone())
+        .collect();
+    let mut pending_grants = Vec::new();
+    let mut seen_expired_emails = HashSet::new();
+    for g in &open_grants {
+        match derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, cx.now) {
+            GrantState::Pending => pending_grants.push(grant_view(g, cx.now)),
+            GrantState::Expired => {
+                if is_expired_grant_visible(g.granted_at, cx.now)
+                    && !live_emails.contains(&g.email)
+                    && seen_expired_emails.insert(g.email.clone())
+                {
+                    pending_grants.push(grant_view(g, cx.now));
+                }
+            }
+            GrantState::Cancelled | GrantState::Applied => {}
+        }
+    }
+    Ok(json!({
+        "people": people,
+        "pending_grants": pending_grants,
+        "directory_linked": true,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -50,6 +926,31 @@ pub struct Add {
     send_invitation: bool,
 }
 
+fn parse_add_fields(input: &Add) -> Result<(String, String, String, Vec<Role>), CommandError> {
+    let roles = validate_roles(input.roles.clone().unwrap_or_else(|| vec![Role::ApClerk]))?;
+    let email = input.email.trim().to_lowercase();
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err(CommandError::Invalid("email needs an @".into()));
+    };
+    if local.is_empty() || domain.is_empty() || email.contains(char::is_whitespace) {
+        return Err(CommandError::Invalid(format!(
+            "{email} isn't an email address"
+        )));
+    }
+    let name = text(Some(input.name.clone()))
+        .ok_or_else(|| CommandError::Invalid("name can't be empty".into()))?;
+    let actor = match text(input.actor.clone()) {
+        Some(a) => a.to_lowercase(),
+        None => local.split('+').next().unwrap_or(local).to_owned(),
+    };
+    if !valid_actor(&actor) {
+        return Err(CommandError::Invalid(format!(
+            "actor {actor:?} must be a-z 0-9 . _ - (up to 64), starting with a letter or digit; pass actor to choose one"
+        )));
+    }
+    Ok((email, name, actor, roles))
+}
+
 pub(crate) fn valid_actor(a: &str) -> bool {
     let mut chars = a.chars();
     a.len() <= 64
@@ -60,27 +961,230 @@ pub(crate) fn valid_actor(a: &str) -> bool {
 }
 
 pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
-    let roles = validate_roles(input.roles.unwrap_or_else(|| vec![Role::ApClerk]))?;
-    let email = input.email.trim().to_lowercase();
-    let Some((local, domain)) = email.split_once('@') else {
-        return Err(CommandError::Invalid("email needs an @".into()));
-    };
-    if local.is_empty() || domain.is_empty() || email.contains(char::is_whitespace) {
-        return Err(CommandError::Invalid(format!(
-            "{email} isn't an email address"
-        )));
+    let (email, name, actor, roles) = parse_add_fields(&input)?;
+    let preflight = std::mem::replace(&mut cx.people_preflight, Preflight::None);
+
+    match preflight {
+        Preflight::AddUpdateGrant => {
+            store::lock_people(&mut cx.tx, cx.org).await?;
+            let open =
+                suite_db::list_open_role_grants_for_email(&mut cx.tx, cx.org, &email).await?;
+            let existing = open
+                .into_iter()
+                .find(|g| {
+                    derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, cx.now)
+                        == GrantState::Pending
+                })
+                .ok_or(CommandError::NotFound("pending grant"))?;
+            if existing.roles == roles {
+                return Err(CommandError::Conflict(
+                    "already invited with these roles".into(),
+                ));
+            }
+            let updated = suite_db::update_role_grant_roles(
+                &mut cx.tx,
+                cx.org,
+                existing.id,
+                &roles,
+                &cx.actor.name,
+                cx.now,
+            )
+            .await?;
+            cx.emit(
+                "person.grant_updated",
+                updated.id,
+                json!({
+                    "grant_id": updated.id,
+                    "email": updated.email,
+                    "from": existing.roles,
+                    "to": updated.roles,
+                }),
+            )
+            .await?;
+            return Ok(json!({
+                "pending_grant": grant_view(&updated, cx.now),
+                "updated": true,
+                "adds_paid_seat": true,
+                "seat_note": SEAT_PREVIEW_ADDS_ON_JOIN,
+                "next": "invited through your organisation; takes effect when they join",
+            }));
+        }
+        Preflight::AddPreviewGrant => {
+            if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
+                return Err(CommandError::Conflict(format!(
+                    "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
+                )));
+            }
+            if store::person_by_actor_in_org(&mut cx.tx, cx.org, &actor)
+                .await?
+                .is_some()
+                || !store::people_by_email_in_org(&mut cx.tx, cx.org, &email)
+                    .await?
+                    .is_empty()
+            {
+                return Err(CommandError::Conflict(format!(
+                    "someone here already signs in as {actor} or with {email}; pass a different actor, or person.remove them first"
+                )));
+            }
+            return Ok(json!({
+                "pending_grant": {
+                    "email": email,
+                    "name": name,
+                    "actor": actor,
+                    "roles": roles,
+                    "granted_by": cx.actor.name,
+                    "granted_at": cx.now,
+                    "expires_at": grant_expires_at(cx.now),
+                    "state": GrantState::Pending,
+                },
+                "adds_paid_seat": true,
+                "seat_note": SEAT_PREVIEW_ADDS_ON_JOIN,
+                "next": "invited through your organisation; takes effect when they join",
+            }));
+        }
+        Preflight::AddInvited {
+            directory_organisation_id,
+            issuer,
+            invitation_id,
+            invitation_expires_at,
+            email_sent,
+        } => {
+            store::lock_people(&mut cx.tx, cx.org).await?;
+            if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
+                return Err(CommandError::Conflict(format!(
+                    "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
+                )));
+            }
+            if store::person_by_actor_in_org(&mut cx.tx, cx.org, &actor)
+                .await?
+                .is_some()
+                || !store::people_by_email_in_org(&mut cx.tx, cx.org, &email)
+                    .await?
+                    .is_empty()
+            {
+                return Err(CommandError::Conflict(format!(
+                    "someone here already signs in as {actor} or with {email}; pass a different actor, or person.remove them first"
+                )));
+            }
+            let open =
+                suite_db::list_open_role_grants_for_email(&mut cx.tx, cx.org, &email).await?;
+            if let Some(existing) = open.into_iter().find(|g| {
+                derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, cx.now)
+                    == GrantState::Pending
+            }) {
+                if existing.roles == roles {
+                    return Err(CommandError::Conflict(
+                        "already invited with these roles".into(),
+                    ));
+                }
+                let updated = suite_db::update_role_grant_roles(
+                    &mut cx.tx,
+                    cx.org,
+                    existing.id,
+                    &roles,
+                    &cx.actor.name,
+                    cx.now,
+                )
+                .await?;
+                cx.emit(
+                    "person.grant_updated",
+                    updated.id,
+                    json!({
+                        "grant_id": updated.id,
+                        "email": updated.email,
+                        "from": existing.roles,
+                        "to": updated.roles,
+                    }),
+                )
+                .await?;
+                return Ok(json!({
+                    "pending_grant": grant_view(&updated, cx.now),
+                    "updated": true,
+                    "adds_paid_seat": true,
+                    "seat_note": SEAT_PREVIEW_ADDS_ON_JOIN,
+                    "next": "invited through your organisation; takes effect when they join",
+                }));
+            }
+            let grant = suite_db::insert_role_grant(
+                &mut cx.tx,
+                &suite_db::NewDirectoryRoleGrant {
+                    id: Uuid::new_v4(),
+                    org_id: cx.org,
+                    directory_organisation_id,
+                    issuer: &issuer,
+                    email: &email,
+                    name: &name,
+                    actor: &actor,
+                    roles: &roles,
+                    granted_by: &cx.actor.name,
+                    granted_at: cx.now,
+                    invitation_id,
+                    invitation_expires_at,
+                },
+            )
+            .await?;
+            cx.emit(
+                "person.grant_created",
+                grant.id,
+                json!({
+                    "grant_id": grant.id,
+                    "email": grant.email,
+                    "name": grant.name,
+                    "actor": grant.actor,
+                    "roles": grant.roles,
+                    "directory_organisation_id": grant.directory_organisation_id,
+                    "invitation_id": grant.invitation_id,
+                    "invitation_expires_at": grant.invitation_expires_at,
+                    "expires_at": grant_expires_at(grant.granted_at),
+                    "email_sent": email_sent,
+                }),
+            )
+            .await?;
+            return Ok(json!({
+                "pending_grant": grant_view(&grant, cx.now),
+                "email_sent": email_sent,
+                "adds_paid_seat": true,
+                "seat_note": SEAT_PREVIEW_ADDS_ON_JOIN,
+                "next": "invited through your organisation; takes effect when they join",
+            }));
+        }
+        Preflight::AddPreviewMember { sub } => {
+            let link = suite_db::get_link(&mut cx.tx)
+                .await?
+                .ok_or(CommandError::NotFound("suite link"))?;
+            return add_linked_member_in_tx(
+                cx,
+                &email,
+                &name,
+                &actor,
+                &roles,
+                link.directory_organisation_id,
+                &link.issuer,
+                &sub,
+            )
+            .await;
+        }
+        Preflight::AddAlreadyMember {
+            directory_organisation_id,
+            issuer,
+            sub,
+        } => {
+            return add_linked_member_in_tx(
+                cx,
+                &email,
+                &name,
+                &actor,
+                &roles,
+                directory_organisation_id,
+                &issuer,
+                &sub,
+            )
+            .await;
+        }
+        _ => {}
     }
-    let name = text(Some(input.name))
-        .ok_or_else(|| CommandError::Invalid("name can't be empty".into()))?;
-    let actor = match text(input.actor) {
-        Some(a) => a.to_lowercase(),
-        None => local.split('+').next().unwrap_or(local).to_owned(),
-    };
-    if !valid_actor(&actor) {
-        return Err(CommandError::Invalid(format!(
-            "actor {actor:?} must be a-z 0-9 . _ - (up to 64), starting with a letter or digit; pass actor to choose one"
-        )));
-    }
+
+    // Unlinked company or Vendor owner-only: exact existing behaviour (no directory calls).
     if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, &actor, cx.now).await? {
         return Err(CommandError::Conflict(format!(
             "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
@@ -131,22 +1235,239 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn add_linked_member_in_tx(
+    cx: &mut Cx<'_>,
+    email: &str,
+    name: &str,
+    actor: &str,
+    roles: &[Role],
+    directory_organisation_id: Uuid,
+    issuer: &str,
+    sub: &str,
+) -> Result<Value, CommandError> {
+    store::lock_people(&mut cx.tx, cx.org).await?;
+    if store::has_live_agent_connection_actor(&mut cx.tx, cx.org, actor, cx.now).await? {
+        return Err(CommandError::Conflict(format!(
+            "{actor} is already used by an active agent connection; revoke it in Settings > Agents or pass a different actor"
+        )));
+    }
+    let person = store::insert_person(
+        &mut cx.tx,
+        &NewPerson {
+            org_id: cx.org,
+            actor,
+            email,
+            name,
+            created_at: cx.now,
+            created_by: &cx.actor.name,
+        },
+    )
+    .await?
+    .ok_or_else(|| {
+        CommandError::Conflict(format!(
+            "someone here already signs in as {actor} or with {email}; pass a different actor, or person.remove them first"
+        ))
+    })?;
+    store::set_actor_roles(&mut cx.tx, cx.org, actor, roles).await?;
+    if roles.contains(&Role::Admin) && store::sign_in_admins(&mut cx.tx, cx.org).await?.len() > 1 {
+        suite_db::clear_directory_notices_of_kind(&mut cx.tx, cx.org, "last_admin_removal_blocked")
+            .await?;
+    }
+    match suite_db::check_or_bind_subject(&mut cx.tx, cx.org, issuer, person.id, sub, cx.now)
+        .await?
+    {
+        suite_db::SubjectCheck::Matched | suite_db::SubjectCheck::Bound => {}
+        suite_db::SubjectCheck::Conflict => {
+            return Err(CommandError::Conflict(
+                "that directory account is already bound to another person in this company".into(),
+            ));
+        }
+    }
+    cx.emit(
+        "person.added",
+        person.id,
+        json!({ "actor": person.actor, "email": person.email, "name": person.name, "roles": roles }),
+    )
+    .await?;
+
+    if !cx.preview {
+        cx.seat_after_commit = Some(PendingSeatAdd {
+            org_id: cx.org,
+            directory_organisation_id,
+            person_id: person.id,
+            actor: person.actor.clone(),
+            name: person.name.clone(),
+            email: person.email.clone(),
+            sub: sub.to_owned(),
+            recorded_by: cx.actor.name.clone(),
+        });
+    }
+
+    let mut person_json = json!(person);
+    person_json["roles"] = json!(roles);
+    Ok(json!({
+        "person": person_json,
+        "invitation": null,
+        "adds_paid_seat": true,
+        "seat_note": SEAT_PREVIEW_ADDS_NOW,
+        "next": "they sign in through your organisation's shared sign-in",
+    }))
+}
+
 /// How long before the same person can be invited again.
 const INVITE_AGAIN_MINUTES: i64 = 5;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Invite {
-    actor: String,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    grant_id: Option<Uuid>,
 }
 
 /// Emails someone who can already sign in how to do it. It carries no
 /// sign-in link: they ask for one with their address, as anyone does.
+/// In a linked company, re-checks a pending directory grant and never sends
+/// Payvy's own link email for company members.
 pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandError> {
-    let actor = input.actor.trim().to_lowercase();
+    let preflight = std::mem::replace(&mut cx.people_preflight, Preflight::None);
+    match preflight {
+        Preflight::InvitePreviewGrant { grant_id } => {
+            let grant = suite_db::get_role_grant_for_update(&mut cx.tx, cx.org, grant_id)
+                .await?
+                .ok_or(CommandError::NotFound("pending grant"))?;
+            return Ok(json!({
+                "grant_id": grant.id,
+                "email": grant.email,
+                "pending_grant": grant_view(&grant, cx.now),
+                "message": "will re-check whether they have joined your organisation",
+            }));
+        }
+        Preflight::InviteGrantRechecked {
+            grant_id,
+            directory_organisation_id,
+            issuer,
+            outcome,
+        } => {
+            store::lock_people(&mut cx.tx, cx.org).await?;
+            let grant = suite_db::get_role_grant_for_update(&mut cx.tx, cx.org, grant_id)
+                .await?
+                .ok_or(CommandError::NotFound("pending grant"))?;
+            if derive_grant_state(
+                grant.granted_at,
+                grant.cancelled_at,
+                grant.applied_at,
+                cx.now,
+            ) != GrantState::Pending
+            {
+                return Err(CommandError::Conflict(
+                    "this pending grant is no longer active".into(),
+                ));
+            }
+            match outcome {
+                InviteOutcome::AlreadyMember { sub } => {
+                    let triggered_by = cx.actor.name.clone();
+                    let applied = apply_pending_grant_in_tx(
+                        &mut cx.tx,
+                        cx.org,
+                        directory_organisation_id,
+                        &issuer,
+                        &grant.email,
+                        &sub,
+                        Some(&grant.name),
+                        &triggered_by,
+                        cx.now,
+                    )
+                    .await?;
+                    if let Some(applied) = applied {
+                        cx.events.push("person.added".to_owned());
+                        if !cx.preview {
+                            cx.seat_after_commit = applied.pending_seat;
+                        }
+                        let mut person_json = json!(applied.person);
+                        person_json["roles"] = json!(applied.roles);
+                        return Ok(json!({
+                            "joined": true,
+                            "grant_id": applied.grant_id,
+                            "email": grant.email,
+                            "person": person_json,
+                            "adds_paid_seat": has_company_role(&applied.roles),
+                        }));
+                    }
+                    return Ok(json!({
+                        "joined": true,
+                        "grant_id": grant.id,
+                        "email": grant.email,
+                    }));
+                }
+                InviteOutcome::Invited {
+                    invitation_id,
+                    expires_at,
+                    email_sent,
+                } => {
+                    let updated = suite_db::update_role_grant_invitation(
+                        &mut cx.tx,
+                        cx.org,
+                        grant.id,
+                        invitation_id,
+                        expires_at,
+                        &cx.actor.name,
+                        cx.now,
+                    )
+                    .await?;
+                    cx.emit(
+                        "person.grant_checked",
+                        updated.id,
+                        json!({
+                            "grant_id": updated.id,
+                            "email": updated.email,
+                            "joined": false,
+                            "email_sent": email_sent,
+                            "invitation_id": invitation_id,
+                            "invitation_expires_at": expires_at,
+                        }),
+                    )
+                    .await?;
+                    return Ok(json!({
+                        "joined": false,
+                        "grant_id": updated.id,
+                        "email": updated.email,
+                        "email_sent": email_sent,
+                        "invitation_id": invitation_id,
+                        "invitation_expires_at": expires_at,
+                        "pending_grant": grant_view(&updated, cx.now),
+                        "message": if email_sent {
+                            "they haven't joined yet; a fresh organisation invitation was sent"
+                        } else {
+                            "they haven't joined yet; their organisation invitation is still pending"
+                        },
+                    }));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let actor = input
+        .actor
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CommandError::Invalid("actor is required".into()))?;
     let (person, invited_at) = store::person_for_invitation(&mut cx.tx, cx.org, &actor)
         .await?
         .ok_or(CommandError::NotFound("person"))?;
+    let roles = store::actor_roles(&mut cx.tx, cx.org, &person.actor).await?;
+    if suite_db::get_link(&mut cx.tx).await?.is_some() && !is_vendor_owner_only(&roles) {
+        return Err(CommandError::Conflict(
+            "this company uses shared sign-in; emailed sign-in links are off for company members"
+                .into(),
+        ));
+    }
     if cx.auth.is_none() {
         return Err(CommandError::Conflict(
             "this server sends no email (PAYVY_PUBLIC_URL is not set); tell them to open the web app and enter their address".into(),
@@ -160,13 +1481,67 @@ pub async fn invite(cx: &mut Cx<'_>, input: Invite) -> Result<Value, CommandErro
             person.name
         )));
     }
-    let roles = store::actor_roles(&mut cx.tx, cx.org, &person.actor).await?;
     let invitation = send_invitation(cx, &person, &roles).await?;
     Ok(json!({
         "invited": person.actor,
         "email": person.email,
         "invitation": invitation,
         "invited_at": cx.now,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantCancel {
+    grant_id: Uuid,
+}
+
+/// Cancels a live pending directory role grant in a linked company.
+/// Does not withdraw the upstream directory invitation.
+pub async fn grant_cancel(cx: &mut Cx<'_>, input: GrantCancel) -> Result<Value, CommandError> {
+    let grant = suite_db::get_role_grant_for_update(&mut cx.tx, cx.org, input.grant_id)
+        .await?
+        .ok_or(CommandError::NotFound("pending grant"))?;
+    match derive_grant_state(
+        grant.granted_at,
+        grant.cancelled_at,
+        grant.applied_at,
+        cx.now,
+    ) {
+        GrantState::Pending => {}
+        GrantState::Cancelled => {
+            return Err(CommandError::Conflict(
+                "this pending grant is already cancelled".into(),
+            ));
+        }
+        GrantState::Expired => {
+            return Err(CommandError::Conflict(
+                "this pending grant has already expired".into(),
+            ));
+        }
+        GrantState::Applied => {
+            return Err(CommandError::Conflict(
+                "this pending grant has already taken effect".into(),
+            ));
+        }
+    }
+    suite_db::cancel_role_grant(&mut cx.tx, cx.org, grant.id, &cx.actor.name, cx.now).await?;
+    cx.emit(
+        "person.grant_cancelled",
+        grant.id,
+        json!({
+            "grant_id": grant.id,
+            "email": grant.email,
+            "actor": grant.actor,
+            "roles": grant.roles,
+        }),
+    )
+    .await?;
+    Ok(json!({
+        "cancelled": true,
+        "grant_id": grant.id,
+        "email": grant.email,
+        "note": "Pending grant cancelled. Their organisation invitation was not withdrawn; manage organisation invitations in your directory.",
     }))
 }
 
@@ -601,6 +1976,8 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
         )));
     }
     protect_last_admin(cx, &actor).await?;
+    let roles_before = store::actor_roles(&mut cx.tx, cx.org, &actor).await?;
+    let linked = suite_db::get_link(&mut cx.tx).await?.is_some();
     let removed_by = cx.actor.name.clone();
     let RemoveOutcome::Removed {
         events: emitted, ..
@@ -609,9 +1986,14 @@ pub async fn remove(cx: &mut Cx<'_>, input: Remove) -> Result<Value, CommandErro
         return Err(CommandError::NotFound("person"));
     };
     cx.events.extend(emitted);
-    Ok(
-        json!({ "removed": actor, "note": "signed out everywhere; their past actions stay on the record" }),
-    )
+    let mut out = json!({
+        "removed": actor,
+        "note": "signed out everywhere; their past actions stay on the record",
+    });
+    if linked && has_company_role(&roles_before) {
+        out["seat_note"] = json!(SEAT_PREVIEW_NOT_REMOVED);
+    }
+    Ok(out)
 }
 
 fn validate_roles(mut roles: Vec<Role>) -> Result<Vec<Role>, CommandError> {
@@ -802,6 +2184,7 @@ pub struct SetRoles {
     roles: Vec<Role>,
 }
 pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, CommandError> {
+    let preflight = std::mem::replace(&mut cx.people_preflight, Preflight::None);
     let actor = input.actor.trim().to_lowercase();
     let roles = validate_roles(input.roles)?;
     let person = store::people(&mut cx.tx, cx.org)
@@ -845,6 +2228,73 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
             .await?;
         }
     }
+
+    let link = suite_db::get_link(&mut cx.tx).await?;
+    let had_company = has_company_role(&before);
+    let has_company = has_company_role(&roles);
+    let mut seat_fields: Option<(bool, Option<&'static str>)> = None;
+
+    if let Some(link) = link {
+        if !had_company && has_company {
+            let existing_sub =
+                suite_db::subject_for_person(&mut cx.tx, cx.org, &link.issuer, person.id).await?;
+            let sub = match existing_sub {
+                Some(s) => Some(s),
+                None => {
+                    if let Preflight::SetRolesMatchedSub(matched_sub) = preflight {
+                        match suite_db::check_or_bind_subject(
+                            &mut cx.tx,
+                            cx.org,
+                            &link.issuer,
+                            person.id,
+                            &matched_sub,
+                            cx.now,
+                        )
+                        .await?
+                        {
+                            suite_db::SubjectCheck::Matched | suite_db::SubjectCheck::Bound => {
+                                Some(matched_sub)
+                            }
+                            suite_db::SubjectCheck::Conflict => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(sub) = sub {
+                if !cx.preview {
+                    cx.seat_after_commit = Some(PendingSeatAdd {
+                        org_id: cx.org,
+                        directory_organisation_id: link.directory_organisation_id,
+                        person_id: person.id,
+                        actor: person.actor.clone(),
+                        name: person.name.clone(),
+                        email: person.email.clone(),
+                        sub,
+                        recorded_by: cx.actor.name.clone(),
+                    });
+                }
+                seat_fields = Some((true, Some(SEAT_PREVIEW_ADDS_NOW)));
+            } else {
+                seat_fields = Some((true, Some(SEAT_PREVIEW_ADDS_ON_JOIN)));
+            }
+        } else if had_company && !has_company {
+            // Removing someone's last company role never lowers seats; clear any
+            // open seat_refused notice since they no longer hold a company role.
+            suite_db::clear_directory_notice(
+                &mut cx.tx,
+                cx.org,
+                "seat_refused",
+                &person.id.to_string(),
+            )
+            .await?;
+            seat_fields = Some((false, Some(SEAT_PREVIEW_NOT_REMOVED)));
+        } else {
+            seat_fields = Some((false, None));
+        }
+    }
+
     cx.emit(
         "person.roles_changed",
         person.id,
@@ -853,7 +2303,14 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
     .await?;
     let mut person = json!(person);
     person["roles"] = json!(roles);
-    Ok(json!({ "person": person }))
+    let mut out = json!({ "person": person });
+    if let Some((adds_paid_seat, note)) = seat_fields {
+        out["adds_paid_seat"] = json!(adds_paid_seat);
+        if let Some(note) = note {
+            out["seat_note"] = json!(note);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

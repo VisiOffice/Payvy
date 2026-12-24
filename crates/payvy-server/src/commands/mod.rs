@@ -235,6 +235,8 @@ pub(crate) async fn system_cx<'a>(
         card_updates: Default::default(),
         mail_after_commit: Vec::new(),
         ledger_oauth_revokes_after_commit: Vec::new(),
+        people_preflight: people::Preflight::None,
+        seat_after_commit: None,
         extraction_claim: None,
         bill_inputs: None,
         auto_pay_holds: None,
@@ -359,12 +361,22 @@ pub async fn run(
         return Err(CommandError::PersonOnly(spec.name));
     }
     let preview = matches!(mode, Mode::Preview);
+    // Outbound directory calls for linked-company people commands run before
+    // opening the locked transaction so no advisory lock is ever held across HTTP.
+    let people_preflight = people::preflight(state, actor, spec.name, &input, preview).await?;
     let mut tx = if matches!(name, "bill.list" | "inbox.get") {
         state.store.begin_list(actor.org_id).await?
     } else {
         state.store.begin(actor.org_id).await?
     };
-    if matches!(name, "person.add" | "person.remove" | "person.set_roles") {
+    if matches!(
+        name,
+        "person.add"
+            | "person.remove"
+            | "person.set_roles"
+            | "person.grant_cancel"
+            | "person.invite"
+    ) {
         store::lock_roles(&mut tx, actor.org_id).await?;
     }
     let roles = crate::permissions::roles(&mut tx, actor).await?;
@@ -434,6 +446,8 @@ pub async fn run(
         card_updates: Default::default(),
         mail_after_commit: Vec::new(),
         ledger_oauth_revokes_after_commit: Vec::new(),
+        people_preflight,
+        seat_after_commit: None,
         extraction_claim: None,
         bill_inputs: None,
         auto_pay_holds: None,
@@ -494,13 +508,14 @@ pub async fn run(
     };
     let Cx {
         tx,
-        events,
+        mut events,
         extraction_claim,
         mail_after_commit,
         ledger_oauth_revokes_after_commit,
+        seat_after_commit,
         ..
     } = cx;
-    let result = match result {
+    let mut result = match result {
         Ok(value) => value,
         Err(error) => {
             // A ledger refusal is the sync log: the link row and its event
@@ -549,6 +564,20 @@ pub async fn run(
             ledger_oauth_revokes_after_commit,
         )
         .await;
+    }
+    // Add a directory paid seat only after the role change has committed and
+    // all database locks are released; record the outcome in a new transaction.
+    if !preview
+        && let Some(pending_seat) = seat_after_commit
+        && let Some((seat_val, seat_event)) =
+            people::execute_post_commit_seat(state, pending_seat, None).await
+    {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("seat".to_owned(), seat_val);
+        }
+        if let Some(ev) = seat_event {
+            events.push(ev);
+        }
     }
     // A new batch: wake the worker rather than wait for its next pass.
     if !preview && spec.name == "document.create_bills" {
@@ -736,6 +765,7 @@ where
         "person.list" => Box::pin(people::list(cx)),
         "person.add" => Box::pin(people::add(cx, parse(input)?)),
         "person.invite" => Box::pin(people::invite(cx, parse(input)?)),
+        "person.grant_cancel" => Box::pin(people::grant_cancel(cx, parse(input)?)),
         "person.set_roles" => Box::pin(people::set_roles(cx, parse(input)?)),
         "person.remove" => Box::pin(people::remove(cx, parse(input)?)),
         "org.get" => Box::pin(org::get(cx)),
@@ -1010,6 +1040,10 @@ pub(crate) struct Cx<'a> {
     mail_after_commit: Vec<crate::mailer::Mail>,
     /// OAuth ledger revocations run after commit with no DB lock held.
     ledger_oauth_revokes_after_commit: Vec<ledger_oauth::PendingRevoke>,
+    /// Pre-fetched directory answer for people commands (gathered with no lock held).
+    people_preflight: people::Preflight,
+    /// Directory paid seat addition to run after commit with no DB lock held.
+    seat_after_commit: Option<people::PendingSeatAdd>,
     /// Rolled back at the end. Commands with effects outside the database
     /// (writing to storage) skip them in preview.
     pub preview: bool,

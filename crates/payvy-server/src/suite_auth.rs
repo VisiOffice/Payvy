@@ -27,8 +27,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
 use payvy_domain::calendar::Tz;
 use payvy_domain::directory::{
-    DirectoryError, DirectoryOrganisation, DirectoryRole, EmailMatch, app_enabled_in_claim,
-    match_single_email,
+    DirectoryError, DirectoryOrganisation, DirectoryRole, EmailMatch, GrantState,
+    app_enabled_in_claim, derive_grant_state, match_single_email,
 };
 use payvy_store::{self as store, SignedIn, suite as db};
 use serde::Deserialize;
@@ -36,7 +36,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::commands::people::{remove_person_in_cx, suspend_unbound_person_in_cx};
+use crate::commands::people::{
+    PendingSeatAdd, apply_pending_grant_in_tx, execute_post_commit_seat, remove_person_in_cx,
+    suspend_unbound_person_in_cx,
+};
 use crate::commands::{self, CommandError};
 use crate::secrets::Sealer;
 use crate::{Actor, AppState, auth, hash_key, oidc, permissions};
@@ -457,11 +460,41 @@ async fn preview_company_entry(
     sub: &str,
     email: &str,
 ) -> anyhow::Result<EntryCheck> {
+    let now = (state.clock)();
     let mut tx = state.store.begin(org_id).await?;
     let people = store::people_by_email_in_org(&mut tx, org_id, email).await?;
     let person = match match_single_email(people, email, |p| &p.email) {
         EmailMatch::Matched(p) => p,
-        EmailMatch::NotFound | EmailMatch::Ambiguous => {
+        EmailMatch::NotFound => {
+            // Check whether a single live, unexpired pending grant covers this
+            // verified email in this linked company.
+            let link = db::get_link(&mut tx).await?;
+            let allowed = if let Some(link) = link.filter(|l| l.issuer == issuer) {
+                let open = db::list_open_role_grants_for_email(&mut tx, org_id, email).await?;
+                let live_count = open
+                    .into_iter()
+                    .filter(|g| {
+                        g.directory_organisation_id == link.directory_organisation_id
+                            && g.issuer == issuer
+                            && derive_grant_state(g.granted_at, g.cancelled_at, g.applied_at, now)
+                                == GrantState::Pending
+                    })
+                    .count();
+                live_count == 1
+                    && db::active_person_by_subject(&mut tx, org_id, issuer, sub)
+                        .await?
+                        .is_none()
+            } else {
+                false
+            };
+            tx.rollback().await?;
+            return Ok(if allowed {
+                EntryCheck::Allowed
+            } else {
+                EntryCheck::NotEligible
+            });
+        }
+        EmailMatch::Ambiguous => {
             tx.rollback().await?;
             return Ok(EntryCheck::NotEligible);
         }
@@ -480,9 +513,11 @@ async fn preview_company_entry(
 }
 
 /// Finalizes shared sign-in into `org_id` in one RLS-scoped transaction:
-/// verifies exact single-email match, active Payvy role, binds `(org_id, issuer,
+/// verifies exact single-email match (or applies a single live pending grant
+/// for the verified email), active Payvy role, binds `(org_id, issuer,
 /// person_id) <-> sub`, inserts the `suite` session + logout routing row, and
-/// emits `suite.signed_in`.
+/// emits `suite.signed_in`. Any paid seat addition runs after commit with zero
+/// database locks held.
 #[allow(clippy::too_many_arguments)]
 async fn complete_company_sign_in(
     state: &AppState,
@@ -491,6 +526,7 @@ async fn complete_company_sign_in(
     sub: &str,
     sid: Option<&str>,
     email: &str,
+    display_name: Option<&str>,
     session_token: &str,
 ) -> anyhow::Result<Result<SignedIn, &'static str>> {
     let now = (state.clock)();
@@ -504,15 +540,48 @@ async fn complete_company_sign_in(
         tx.rollback().await?;
         return Ok(Err("account"));
     };
+    let mut pending_seat: Option<PendingSeatAdd> = None;
     let people = store::people_by_email_in_org(&mut tx, org_id, email).await?;
-    let person = match match_single_email(people, email, |p| &p.email) {
-        EmailMatch::Matched(p) => p,
-        EmailMatch::NotFound | EmailMatch::Ambiguous => {
+    let (person, roles) = match match_single_email(people, email, |p| &p.email) {
+        EmailMatch::Matched(p) => {
+            let roles = store::actor_roles(&mut tx, org_id, &p.actor).await?;
+            (p, roles)
+        }
+        EmailMatch::NotFound => {
+            store::lock_roles(&mut tx, org_id).await?;
+            store::lock_people(&mut tx, org_id).await?;
+            let Some(link) = db::get_link(&mut tx).await?.filter(|l| l.issuer == issuer) else {
+                tx.rollback().await?;
+                return Ok(Err("account"));
+            };
+            match apply_pending_grant_in_tx(
+                &mut tx,
+                org_id,
+                link.directory_organisation_id,
+                issuer,
+                email,
+                sub,
+                display_name,
+                "system:directory",
+                now,
+            )
+            .await?
+            {
+                Some(applied) => {
+                    pending_seat = applied.pending_seat;
+                    (applied.person, applied.roles)
+                }
+                None => {
+                    tx.rollback().await?;
+                    return Ok(Err("account"));
+                }
+            }
+        }
+        EmailMatch::Ambiguous => {
             tx.rollback().await?;
             return Ok(Err("account"));
         }
     };
-    let roles = store::actor_roles(&mut tx, org_id, &person.actor).await?;
     if roles.is_empty() {
         tx.rollback().await?;
         return Ok(Err("account"));
@@ -547,6 +616,9 @@ async fn complete_company_sign_in(
     )
     .await?;
     tx.commit().await?;
+    if let Some(seat) = pending_seat {
+        let _ = execute_post_commit_seat(state, seat, None).await;
+    }
     Ok(Ok(SignedIn {
         person,
         org_name: org.name,
@@ -601,6 +673,7 @@ pub async fn switch_suite_company(
         sub,
         current.suite_sid.as_deref(),
         &current.person.email,
+        Some(&current.person.name),
         new_session_token,
     )
     .await?
@@ -1154,6 +1227,7 @@ async fn callback(
             &claims.sub,
             claims.sid.as_deref(),
             &claims.email,
+            claims.name.as_deref(),
             &session_token,
         )
         .await
@@ -1486,6 +1560,7 @@ async fn choose(State(state): State<AppState>, Json(body): Json<SuiteChooseReque
         &ticket.sub,
         ticket.sid.as_deref(),
         &ticket.email,
+        ticket.name.as_deref(),
         &session_token,
     )
     .await
@@ -1641,6 +1716,7 @@ async fn create_company_route(
         &ticket.sub,
         ticket.sid.as_deref(),
         &ticket.email,
+        ticket.name.as_deref(),
         &session_token,
     )
     .await

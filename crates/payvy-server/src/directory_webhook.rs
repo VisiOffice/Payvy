@@ -21,15 +21,18 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, Mac};
 use payvy_domain::directory::{
-    MembershipEventKind, MembershipWebhookPayload, WEBHOOK_TOLERANCE_SECS, check_webhook_timestamp,
+    EmailMatch, MembershipEventKind, MembershipWebhookPayload, WEBHOOK_TOLERANCE_SECS,
+    check_webhook_timestamp, match_single_email,
 };
 use payvy_store::{self as store, suite as db};
 use serde_json::json;
 use sha2::Sha256;
 
 use crate::commands::people::{
-    remove_person_in_cx, revoke_company_access, suspend_unbound_person_in_cx,
+    PendingSeatAdd, apply_pending_grant_in_tx, execute_post_commit_seat, remove_person_in_cx,
+    revoke_company_access, suspend_unbound_person_in_cx,
 };
+use crate::directory::{FetchMembersOutcome, fetch_all_members};
 use crate::{Actor, AppState, commands};
 
 pub const DEFAULT_HEADER_PREFIX: &str = "X-Webhook";
@@ -193,6 +196,61 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
         }
     };
 
+    // For `member.joined`, short-circuit already-seen event IDs first, then look
+    // up the member's verified email from the directory OUTSIDE any database
+    // transaction so no DB lock is ever held across outbound HTTP.
+    let mut joined_member: Option<(String, String, String)> = None;
+    if payload.kind() == MembershipEventKind::MemberJoined {
+        let already_seen = match state.store.begin(route.org_id).await {
+            Ok(mut check_tx) => {
+                let seen = db::has_webhook_event(&mut check_tx, route.org_id, event_id).await;
+                let _ = check_tx.rollback().await;
+                match seen {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!("directory webhook dedupe check: {e:#}");
+                        return unavailable();
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("directory webhook check tx begin: {e:#}");
+                return unavailable();
+            }
+        };
+        if already_seen {
+            return received();
+        }
+
+        if let Some(sub) = payload
+            .sub
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(dir) = state.directory.as_deref()
+        {
+            match fetch_all_members(dir, route.directory_organisation_id).await {
+                FetchMembersOutcome::Members(members) => {
+                    if let Some(member) = members.iter().find(|m| m.sub == sub) {
+                        let email = member.email.trim().to_ascii_lowercase();
+                        if !email.is_empty()
+                            && matches!(
+                                match_single_email(members.clone(), &email, |m| &m.email),
+                                EmailMatch::Matched(_)
+                            )
+                        {
+                            joined_member = Some((sub.to_owned(), email, member.name.clone()));
+                        }
+                    }
+                }
+                FetchMembersOutcome::AppNotEnabled => {}
+                FetchMembersOutcome::PagingError(_) | FetchMembersOutcome::DirectoryError(_) => {
+                    return unavailable();
+                }
+            }
+        }
+    }
+
     let mut tx = match state.store.begin(route.org_id).await {
         Ok(tx) => tx,
         Err(e) => {
@@ -215,6 +273,8 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
         let _ = tx.rollback().await;
         return received();
     }
+
+    let mut pending_seat: Option<PendingSeatAdd> = None;
 
     match payload.kind() {
         MembershipEventKind::MemberLeft => {
@@ -338,8 +398,38 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
             state.membership_cache.invalidate_org(route.org_id);
         }
         MembershipEventKind::MemberJoined => {
-            // PR 2 seam: claim any matching pending role grants and add a paid
-            // seat through `OrganisationDirectory::add_seat`.
+            if let Some((sub, email, name)) = joined_member {
+                if let Err(e) = store::lock_roles(&mut tx, route.org_id).await {
+                    tracing::error!("directory webhook lock roles: {e:#}");
+                    return unavailable();
+                }
+                if let Err(e) = store::lock_people(&mut tx, route.org_id).await {
+                    tracing::error!("directory webhook lock people: {e:#}");
+                    return unavailable();
+                }
+                match apply_pending_grant_in_tx(
+                    &mut tx,
+                    route.org_id,
+                    route.directory_organisation_id,
+                    &suite.issuer,
+                    &email,
+                    &sub,
+                    Some(&name),
+                    "system:directory",
+                    now,
+                )
+                .await
+                {
+                    Ok(Some(applied)) => {
+                        pending_seat = applied.pending_seat;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!("directory webhook apply grant: {e:#}");
+                        return unavailable();
+                    }
+                }
+            }
             if let Some(sub) = payload.sub.as_deref() {
                 state.membership_cache.invalidate_person(route.org_id, sub);
             }
@@ -358,6 +448,9 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
     if let Err(e) = tx.commit().await {
         tracing::error!("directory webhook commit: {e:#}");
         return unavailable();
+    }
+    if let Some(seat) = pending_seat {
+        let _ = execute_post_commit_seat(&state, seat, None).await;
     }
     received()
 }

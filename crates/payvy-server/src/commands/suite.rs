@@ -792,6 +792,23 @@ pub(crate) async fn directory_notices_for_inbox(
                     )
                 }
             },
+            "seat_refused" => {
+                let name = n.details["name"]
+                    .as_str()
+                    .or_else(|| n.details["actor"].as_str())
+                    .unwrap_or(&n.subject_key);
+                match n.details["reason"]
+                    .as_str()
+                    .and_then(payvy_domain::directory::SeatRefusal::parse)
+                {
+                    Some(refusal) => {
+                        payvy_domain::directory::seat_refused_notice_message(name, refusal)
+                    }
+                    None => format!(
+                        "{name} has a role but no paid seat. An organisation owner can add a seat in the organisation's billing."
+                    ),
+                }
+            }
             _ => "A directory check needs an Admin's attention.".to_owned(),
         };
         out.push(json!({

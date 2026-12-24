@@ -1531,11 +1531,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "person.invite",
-        summary: "Email someone who can already sign in that they were added to this company and how to sign in: open the web app and enter their address. The mail carries no sign-in link. At most once every five minutes per person. Refused when this server sends no email.",
+        summary: "Email someone who can already sign in that they were added to this company and how to sign in: open the web app and enter their address. The mail carries no sign-in link. At most once every five minutes per person. In a linked company, re-checks a pending directory grant and reports whether they have joined (never sends Payvy's own link email for company members).",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"actor":{"type":"string"},"email":{"type":"string","format":"email"},"grant_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "person.grant_cancel",
+        summary: "Cancel a live pending directory role grant in a linked company. Does not withdraw the upstream organisation invitation.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["grant_id"],"properties":{"grant_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
         name: "person.set_roles",

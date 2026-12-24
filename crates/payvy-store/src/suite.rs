@@ -749,6 +749,325 @@ pub async fn list_directory_notices(
         .collect())
 }
 
+pub async fn list_directory_notices_of_kind(
+    tx: &mut Tx,
+    org_id: Uuid,
+    kind: &str,
+) -> anyhow::Result<Vec<DirectoryNotice>> {
+    let rows = sqlx::query(
+        "SELECT org_id, kind, subject_key, person_id, details, first_seen_at, last_seen_at
+           FROM directory_notices
+          WHERE org_id = $1 AND kind = $2
+          ORDER BY first_seen_at ASC, subject_key ASC",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| DirectoryNotice {
+            org_id: r.get("org_id"),
+            kind: r.get("kind"),
+            subject_key: r.get("subject_key"),
+            person_id: r.get("person_id"),
+            details: r.get("details"),
+            first_seen_at: r.get("first_seen_at"),
+            last_seen_at: r.get("last_seen_at"),
+        })
+        .collect())
+}
+
+// ── Pending directory role grants ───────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryRoleGrant {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub directory_organisation_id: Uuid,
+    pub issuer: String,
+    pub email: String,
+    pub name: String,
+    pub actor: String,
+    pub roles: Vec<Role>,
+    pub granted_by: String,
+    pub granted_at: DateTime<Utc>,
+    pub invitation_id: Uuid,
+    pub invitation_expires_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub updated_by: String,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub cancelled_by: Option<String>,
+    pub applied_at: Option<DateTime<Utc>>,
+    pub applied_person_id: Option<Uuid>,
+}
+
+pub struct NewDirectoryRoleGrant<'a> {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub directory_organisation_id: Uuid,
+    pub issuer: &'a str,
+    pub email: &'a str,
+    pub name: &'a str,
+    pub actor: &'a str,
+    pub roles: &'a [Role],
+    pub granted_by: &'a str,
+    pub granted_at: DateTime<Utc>,
+    pub invitation_id: Uuid,
+    pub invitation_expires_at: DateTime<Utc>,
+}
+
+macro_rules! grant_cols {
+    () => {
+        "id, org_id, directory_organisation_id, issuer, email, name, actor, roles, \
+         granted_by, granted_at, invitation_id, invitation_expires_at, \
+         updated_at, updated_by, cancelled_at, cancelled_by, applied_at, applied_person_id"
+    };
+}
+
+fn grant_from(r: &sqlx::postgres::PgRow) -> anyhow::Result<DirectoryRoleGrant> {
+    let raw_roles: Vec<String> = r.get("roles");
+    let mut roles = Vec::with_capacity(raw_roles.len());
+    for s in raw_roles {
+        roles.push(serde_json::from_value(serde_json::Value::String(s))?);
+    }
+    roles.sort();
+    Ok(DirectoryRoleGrant {
+        id: r.get("id"),
+        org_id: r.get("org_id"),
+        directory_organisation_id: r.get("directory_organisation_id"),
+        issuer: r.get("issuer"),
+        email: r.get("email"),
+        name: r.get("name"),
+        actor: r.get("actor"),
+        roles,
+        granted_by: r.get("granted_by"),
+        granted_at: r.get("granted_at"),
+        invitation_id: r.get("invitation_id"),
+        invitation_expires_at: r.get("invitation_expires_at"),
+        updated_at: r.get("updated_at"),
+        updated_by: r.get("updated_by"),
+        cancelled_at: r.get("cancelled_at"),
+        cancelled_by: r.get("cancelled_by"),
+        applied_at: r.get("applied_at"),
+        applied_person_id: r.get("applied_person_id"),
+    })
+}
+
+pub async fn insert_role_grant(
+    tx: &mut Tx,
+    g: &NewDirectoryRoleGrant<'_>,
+) -> anyhow::Result<DirectoryRoleGrant> {
+    let role_strs: Vec<&str> = g.roles.iter().map(|r| r.as_str()).collect();
+    let row = sqlx::query(concat!(
+        "INSERT INTO directory_role_grants (
+            id, org_id, directory_organisation_id, issuer, email, name, actor, roles,
+            granted_by, granted_at, invitation_id, invitation_expires_at,
+            updated_at, updated_by
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $10, $9)
+         RETURNING ",
+        grant_cols!()
+    ))
+    .bind(g.id)
+    .bind(g.org_id)
+    .bind(g.directory_organisation_id)
+    .bind(g.issuer)
+    .bind(g.email)
+    .bind(g.name)
+    .bind(g.actor)
+    .bind(&role_strs)
+    .bind(g.granted_by)
+    .bind(g.granted_at)
+    .bind(g.invitation_id)
+    .bind(g.invitation_expires_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    grant_from(&row)
+}
+
+pub async fn get_role_grant_for_update(
+    tx: &mut Tx,
+    org_id: Uuid,
+    grant_id: Uuid,
+) -> anyhow::Result<Option<DirectoryRoleGrant>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        grant_cols!(),
+        " FROM directory_role_grants
+          WHERE org_id = $1 AND id = $2
+          FOR UPDATE"
+    ))
+    .bind(org_id)
+    .bind(grant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(grant_from).transpose()
+}
+
+pub async fn list_open_role_grants(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> anyhow::Result<Vec<DirectoryRoleGrant>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        grant_cols!(),
+        " FROM directory_role_grants
+          WHERE org_id = $1 AND cancelled_at IS NULL AND applied_at IS NULL
+          ORDER BY granted_at DESC, id DESC"
+    ))
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(grant_from).collect()
+}
+
+pub async fn list_open_role_grants_for_email(
+    tx: &mut Tx,
+    org_id: Uuid,
+    email: &str,
+) -> anyhow::Result<Vec<DirectoryRoleGrant>> {
+    let email = email.trim().to_ascii_lowercase();
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        grant_cols!(),
+        " FROM directory_role_grants
+          WHERE org_id = $1 AND email = $2
+            AND cancelled_at IS NULL AND applied_at IS NULL
+          ORDER BY granted_at DESC, id DESC"
+    ))
+    .bind(org_id)
+    .bind(&email)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(grant_from).collect()
+}
+
+pub async fn update_role_grant_roles(
+    tx: &mut Tx,
+    org_id: Uuid,
+    grant_id: Uuid,
+    roles: &[Role],
+    updated_by: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<DirectoryRoleGrant> {
+    let role_strs: Vec<&str> = roles.iter().map(|r| r.as_str()).collect();
+    let row = sqlx::query(concat!(
+        "UPDATE directory_role_grants
+            SET roles = $3,
+                updated_by = $4,
+                updated_at = $5
+          WHERE org_id = $1 AND id = $2
+            AND cancelled_at IS NULL AND applied_at IS NULL
+          RETURNING ",
+        grant_cols!()
+    ))
+    .bind(org_id)
+    .bind(grant_id)
+    .bind(&role_strs)
+    .bind(updated_by)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    grant_from(&row)
+}
+
+pub async fn update_role_grant_invitation(
+    tx: &mut Tx,
+    org_id: Uuid,
+    grant_id: Uuid,
+    invitation_id: Uuid,
+    invitation_expires_at: DateTime<Utc>,
+    updated_by: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<DirectoryRoleGrant> {
+    let row = sqlx::query(concat!(
+        "UPDATE directory_role_grants
+            SET invitation_id = $3,
+                invitation_expires_at = $4,
+                updated_by = $5,
+                updated_at = $6
+          WHERE org_id = $1 AND id = $2
+            AND cancelled_at IS NULL AND applied_at IS NULL
+          RETURNING ",
+        grant_cols!()
+    ))
+    .bind(org_id)
+    .bind(grant_id)
+    .bind(invitation_id)
+    .bind(invitation_expires_at)
+    .bind(updated_by)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    grant_from(&row)
+}
+
+pub async fn cancel_role_grant(
+    tx: &mut Tx,
+    org_id: Uuid,
+    grant_id: Uuid,
+    cancelled_by: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE directory_role_grants
+            SET cancelled_at = $3,
+                cancelled_by = $4,
+                updated_at = $3,
+                updated_by = $4
+          WHERE org_id = $1 AND id = $2
+            AND cancelled_at IS NULL AND applied_at IS NULL",
+    )
+    .bind(org_id)
+    .bind(grant_id)
+    .bind(now)
+    .bind(cancelled_by)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn mark_role_grant_applied(
+    tx: &mut Tx,
+    org_id: Uuid,
+    grant_id: Uuid,
+    person_id: Uuid,
+    applied_by: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE directory_role_grants
+            SET applied_at = $4,
+                applied_person_id = $3,
+                updated_at = $4,
+                updated_by = $5
+          WHERE org_id = $1 AND id = $2
+            AND cancelled_at IS NULL AND applied_at IS NULL",
+    )
+    .bind(org_id)
+    .bind(grant_id)
+    .bind(person_id)
+    .bind(now)
+    .bind(applied_by)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn has_webhook_event(tx: &mut Tx, org_id: Uuid, event_id: &str) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM directory_webhook_events
+              WHERE org_id = $1 AND event_id = $2
+         )",
+    )
+    .bind(org_id)
+    .bind(event_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
 // ── Webhook event deduplication ─────────────────────────────────────────────
 
 /// Records a verified directory webhook event id inside an RLS-scoped transaction.

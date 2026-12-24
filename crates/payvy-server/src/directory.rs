@@ -559,11 +559,33 @@ impl MembershipCache {
 
 // ── In-memory fake directory for tests ──────────────────────────────────────
 
+/// Recorded call to [`OrganisationDirectory::invite_member`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedInviteCall {
+    pub organisation_id: Uuid,
+    pub inviter_sub: String,
+    pub email: String,
+    pub open_url: Option<String>,
+}
+
+/// Recorded call to [`OrganisationDirectory::add_seat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedSeatCall {
+    pub organisation_id: Uuid,
+    pub sub: String,
+}
+
+type BeforeHttpHook =
+    Arc<dyn Fn(&'static str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 #[derive(Clone)]
 struct FakeOrg {
     name: String,
     app_enabled: bool,
     members: Vec<DirectoryMember>,
+    pending_invitations: HashMap<String, (Uuid, DateTime<Utc>)>,
+    seat_count: i64,
+    max_seats: Option<i64>,
 }
 
 #[derive(Default)]
@@ -577,8 +599,20 @@ struct FakeDirectoryState {
     truncate_after_pages: Option<(usize, bool)>,
     /// Optional fault injection: fail with `Unavailable` on page `n + 1`.
     fail_after_pages: Option<usize>,
+    /// Optional fault injection for `invite_member`.
+    invite_error: Option<DirectoryError>,
+    /// Optional fault injection for `add_seat`.
+    seat_error: Option<DirectoryError>,
+    /// When true, `add_seat` answers `added: false` (seat count already covers members).
+    seat_already_covered: bool,
+    /// Optional hook invoked right before executing a fake HTTP call (e.g. to
+    /// assert no Postgres advisory lock is held across outbound HTTP).
+    before_http_hook: Option<BeforeHttpHook>,
     check_calls: usize,
     list_members_calls: usize,
+    invite_calls: Vec<RecordedInviteCall>,
+    seat_calls: Vec<RecordedSeatCall>,
+    call_log: Vec<&'static str>,
 }
 
 /// In-memory fake [`OrganisationDirectory`] for unit and integration tests.
@@ -600,6 +634,9 @@ impl FakeOrganisationDirectory {
                 name: name.to_owned(),
                 app_enabled,
                 members: Vec::new(),
+                pending_invitations: HashMap::new(),
+                seat_count: 1,
+                max_seats: None,
             },
         );
     }
@@ -634,11 +671,13 @@ impl FakeOrganisationDirectory {
             .orgs
             .get_mut(&org_id)
             .expect("add_org before add_member");
+        let normalized_email = email.trim().to_ascii_lowercase();
+        org.pending_invitations.remove(&normalized_email);
         org.members.retain(|m| m.sub != sub);
         org.members.push(DirectoryMember {
             sub: sub.to_owned(),
             name: name.to_owned(),
-            email: email.trim().to_ascii_lowercase(),
+            email: normalized_email,
             role,
             joined_at,
         });
@@ -670,12 +709,50 @@ impl FakeOrganisationDirectory {
         self.state.lock().unwrap().fail_after_pages = pages;
     }
 
+    /// Fault injection for tests: return `err` on subsequent `invite_member` calls.
+    pub fn set_invite_error(&self, err: Option<DirectoryError>) {
+        self.state.lock().unwrap().invite_error = err;
+    }
+
+    /// Fault injection for tests: return `err` on subsequent `add_seat` calls.
+    pub fn set_seat_error(&self, err: Option<DirectoryError>) {
+        self.state.lock().unwrap().seat_error = err;
+    }
+
+    /// Configures whether `add_seat` reports `added: false` (seat count already
+    /// covers every member) or `added: true`.
+    pub fn set_seat_already_covered(&self, covered: bool) {
+        self.state.lock().unwrap().seat_already_covered = covered;
+    }
+
+    pub fn set_max_seats(&self, org_id: Uuid, max_seats: Option<i64>) {
+        if let Some(o) = self.state.lock().unwrap().orgs.get_mut(&org_id) {
+            o.max_seats = max_seats;
+        }
+    }
+
+    pub fn set_before_http_hook(&self, hook: Option<BeforeHttpHook>) {
+        self.state.lock().unwrap().before_http_hook = hook;
+    }
+
     pub fn check_calls(&self) -> usize {
         self.state.lock().unwrap().check_calls
     }
 
     pub fn list_members_calls(&self) -> usize {
         self.state.lock().unwrap().list_members_calls
+    }
+
+    pub fn invite_calls(&self) -> Vec<RecordedInviteCall> {
+        self.state.lock().unwrap().invite_calls.clone()
+    }
+
+    pub fn seat_calls(&self) -> Vec<RecordedSeatCall> {
+        self.state.lock().unwrap().seat_calls.clone()
+    }
+
+    pub fn call_log(&self) -> Vec<&'static str> {
+        self.state.lock().unwrap().call_log.clone()
     }
 }
 
@@ -684,7 +761,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let sub = sub.to_owned();
         Box::pin(async move {
-            let guard = state.lock().unwrap();
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("list_organisations").await;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.call_log.push("list_organisations");
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
             }
@@ -717,7 +799,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let sub = sub.to_owned();
         Box::pin(async move {
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("check_membership").await;
+            }
             let mut guard = state.lock().unwrap();
+            guard.call_log.push("check_membership");
             guard.check_calls += 1;
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
@@ -751,7 +838,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let cursor = cursor.map(str::to_owned);
         Box::pin(async move {
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("list_members").await;
+            }
             let mut guard = state.lock().unwrap();
+            guard.call_log.push("list_members");
             guard.list_members_calls += 1;
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
@@ -806,29 +898,61 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
     fn invite_member<'a>(
         &'a self,
         organisation_id: Uuid,
-        _inviter_sub: &'a str,
+        inviter_sub: &'a str,
         email: &'a str,
-        _open_url: Option<&'a str>,
+        open_url: Option<&'a str>,
     ) -> DirFuture<'a, InviteOutcome> {
         let state = self.state.clone();
+        let inviter_sub = inviter_sub.to_owned();
         let email = email.trim().to_ascii_lowercase();
+        let open_url = open_url.map(str::to_owned);
         Box::pin(async move {
-            let guard = state.lock().unwrap();
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("invite_member").await;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.call_log.push("invite_member");
+            guard.invite_calls.push(RecordedInviteCall {
+                organisation_id,
+                inviter_sub: inviter_sub.clone(),
+                email: email.clone(),
+                open_url,
+            });
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
             }
-            let Some(org) = guard.orgs.get(&organisation_id) else {
+            if let Some(ref err) = guard.invite_error {
+                return Err(err.clone());
+            }
+            let Some(org) = guard.orgs.get_mut(&organisation_id) else {
                 return Err(DirectoryError::Unavailable);
             };
             if !org.app_enabled {
                 return Err(DirectoryError::AppNotEnabled);
             }
+            match org.members.iter().find(|m| m.sub == inviter_sub) {
+                Some(inviter) if inviter.role.can_invite() => {}
+                Some(_) => return Err(DirectoryError::Forbidden),
+                None => return Err(DirectoryError::SignInRequired),
+            }
             if let Some(m) = org.members.iter().find(|m| m.email == email) {
                 return Ok(InviteOutcome::AlreadyMember { sub: m.sub.clone() });
             }
+            if let Some(&(invitation_id, expires_at)) = org.pending_invitations.get(&email) {
+                return Ok(InviteOutcome::Invited {
+                    invitation_id,
+                    expires_at,
+                    email_sent: false,
+                });
+            }
+            let invitation_id = Uuid::new_v4();
+            let expires_at = Utc::now() + chrono::Duration::days(7);
+            org.pending_invitations
+                .insert(email, (invitation_id, expires_at));
             Ok(InviteOutcome::Invited {
-                invitation_id: Uuid::new_v4(),
-                expires_at: Utc::now() + chrono::Duration::days(7),
+                invitation_id,
+                expires_at,
                 email_sent: true,
             })
         })
@@ -838,22 +962,49 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let sub = sub.to_owned();
         Box::pin(async move {
-            let guard = state.lock().unwrap();
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("add_seat").await;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.call_log.push("add_seat");
+            guard.seat_calls.push(RecordedSeatCall {
+                organisation_id,
+                sub: sub.clone(),
+            });
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
             }
-            let Some(org) = guard.orgs.get(&organisation_id) else {
+            if let Some(ref err) = guard.seat_error {
+                return Err(err.clone());
+            }
+            let already_covered = guard.seat_already_covered;
+            let Some(org) = guard.orgs.get_mut(&organisation_id) else {
                 return Err(DirectoryError::NotMember);
             };
             if !org.members.iter().any(|m| m.sub == sub) {
                 return Err(DirectoryError::NotMember);
             }
             let used = org.members.len() as i64;
+            if already_covered {
+                let seat_count = org.seat_count.max(used);
+                org.seat_count = seat_count;
+                return Ok(SeatOutcome {
+                    added: false,
+                    seat_count,
+                    seats_used: used,
+                    max_seats: org.max_seats,
+                });
+            }
+            let added = used > org.seat_count || org.seat_count == 0;
+            if added {
+                org.seat_count = used;
+            }
             Ok(SeatOutcome {
                 added: true,
-                seat_count: used,
+                seat_count: org.seat_count.max(used),
                 seats_used: used,
-                max_seats: None,
+                max_seats: org.max_seats,
             })
         })
     }
