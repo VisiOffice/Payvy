@@ -1106,8 +1106,8 @@ async fn a_bill_goes_against_the_one_po_it_plainly_belongs_to_whichever_arrives_
     .await;
     assert!(over.get("auto_matched").is_none(), "{over}");
 
-    // A printed PO number decides, and one that names no PO matches
-    // nothing, even at a known address.
+    // A printed PO number decides; one that names no PO is set aside for
+    // the address.
     let mut numbered = body(&v, "Q-ELM", "order-2700", 30_000);
     numbered["service_address"] = json!("9 Elm St");
     numbered["vendor_reference"] = Value::Null;
@@ -1122,9 +1122,24 @@ async fn a_bill_goes_against_the_one_po_it_plainly_belongs_to_whichever_arrives_
         json!({ "po_number": "Q-NOPE", "service_address": "9 Elm St" }),
     )
     .await;
-    assert!(unknown.get("auto_matched").is_none(), "{unknown}");
+    assert_eq!(unknown["auto_matched"]["po_number"], "Q-ELM", "{unknown}");
+    assert_eq!(
+        unknown["auto_matched"]["rule"], "service_address",
+        "{unknown}"
+    );
     let named = bill_at(&db, &v, "ELM-2", 10_000, json!({ "po_number": "q elm" })).await;
     assert_eq!(named["auto_matched"]["rule"], "po_number", "{named}");
+    // Another job's number, at another street than the invoice prints, is
+    // set aside the same way.
+    let elsewhere = bill_at(
+        &db,
+        &v,
+        "HAR-3",
+        1_000,
+        json!({ "po_number": "q elm", "service_address": "1500 Harwood Street" }),
+    )
+    .await;
+    assert!(elsewhere.get("auto_matched").is_none(), "{elsewhere}");
 
     // Two open POs at one address: nobody guesses.
     let mut twin = body(&v, "Q-ELM-2", "order-2701", 30_000);
@@ -1140,6 +1155,17 @@ async fn a_bill_goes_against_the_one_po_it_plainly_belongs_to_whichever_arrives_
     )
     .await;
     assert!(twice.get("auto_matched").is_none(), "{twice}");
+    // Unless exactly one has the bill's amount left: Q-ELM has $100 of its
+    // $300 after ELM-1 and ELM-2, Q-ELM-2 all $300.
+    let exact = bill_at(
+        &db,
+        &v,
+        "ELM-4",
+        10_000,
+        json!({ "service_address": "9 Elm St" }),
+    )
+    .await;
+    assert_eq!(exact["auto_matched"]["po_number"], "Q-ELM", "{exact}");
 
     // A bill with nothing printed to go on is never matched.
     let bare = bill_at(&db, &v, "BARE-1", 5_000, json!({})).await;

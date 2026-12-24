@@ -1565,6 +1565,8 @@ function PoPanel({ billId, po, invoiceText, copiedText, onClearCopied, onRegiste
         return 'Quotes on the invoice point to different POs.';
       case 'printed_po_differs':
         return 'The invoice prints a PO number that names a different PO.';
+      case 'address_differs':
+        return "The PO number printed is for another job's address.";
       default:
         return r ? r.replaceAll('_', ' ') : 'Needs a person to confirm.';
     }
