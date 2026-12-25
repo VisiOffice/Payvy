@@ -3278,7 +3278,13 @@ export interface PersonAddInput {
 }
 
 export interface PersonInviteInput {
-  actor: string;
+  actor?: string;
+  email?: string;
+  grant_id?: string;
+}
+
+export interface PersonGrantCancelInput {
+  grant_id: string;
 }
 
 export interface PersonSetRolesInput {
@@ -5469,6 +5475,7 @@ export interface CommandInputs {
   "person.list": PersonListInput;
   "person.add": PersonAddInput;
   "person.invite": PersonInviteInput;
+  "person.grant_cancel": PersonGrantCancelInput;
   "person.set_roles": PersonSetRolesInput;
   "person.remove": PersonRemoveInput;
   "reader_key.get": ReaderKeyGetInput;
@@ -5807,7 +5814,8 @@ export const COMMANDS: Record<CommandName, { tier: Tier; personOnly: boolean; su
   "approval_rules.set": { tier: "routine", personOnly: true, summary: "Turn submitter_cannot_approve on or off for the whole company. It applies to approvals from now on, including bills already waiting." },
   "person.list": { tier: "read", personOnly: false, summary: "Everyone who can sign in to the web app, with the actor name their actions are recorded under." },
   "person.add": { tier: "routine", personOnly: true, summary: "Let someone sign in to the web app with a link sent to their email. They act as the person named by actor, with every right a person has: approving, releasing payments, accepting payees and workflows. With send_invitation, emails them how to sign in; otherwise sends nothing." },
-  "person.invite": { tier: "routine", personOnly: true, summary: "Email someone who can already sign in that they were added to this company and how to sign in: open the web app and enter their address. The mail carries no sign-in link. At most once every five minutes per person. Refused when this server sends no email." },
+  "person.invite": { tier: "routine", personOnly: true, summary: "Email someone who can already sign in that they were added to this company and how to sign in: open the web app and enter their address. The mail carries no sign-in link. At most once every five minutes per person. In a linked company, re-checks a pending directory grant and reports whether they have joined (never sends Payvy's own link email for company members)." },
+  "person.grant_cancel": { tier: "routine", personOnly: true, summary: "Cancel a live pending directory role grant in a linked company. Does not withdraw the upstream organisation invitation." },
   "person.set_roles": { tier: "routine", personOnly: true, summary: "Set a person's company roles. Admin only; roles combine. Cannot remove the last sign-in admin. Changes take effect on their next command, including an existing session or person API key. Audit records old and new roles." },
   "person.remove": { tier: "routine", personOnly: true, summary: "Stop someone signing in, and sign them out everywhere. Their past actions stay on the record. Refused for yourself (someone else removes you) and for the last person who can sign in." },
   "reader_key.get": { tier: "read", personOnly: false, summary: "Whether this company reads invoices with its own model key: the provider, model, the key's last four characters, and who set it when. Never the key." },

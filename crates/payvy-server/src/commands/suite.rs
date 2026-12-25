@@ -792,6 +792,48 @@ pub(crate) async fn directory_notices_for_inbox(
                     )
                 }
             },
+            "seat_refused" => {
+                let name = n.details["name"]
+                    .as_str()
+                    .or_else(|| n.details["actor"].as_str())
+                    .unwrap_or(&n.subject_key);
+                match n.details["reason"]
+                    .as_str()
+                    .and_then(payvy_domain::directory::SeatRefusal::parse)
+                {
+                    Some(refusal) => {
+                        payvy_domain::directory::seat_refused_notice_message(name, refusal)
+                    }
+                    None => format!(
+                        "{name} has a role but no paid seat. An organisation owner can add a seat in the organisation's billing."
+                    ),
+                }
+            }
+            "seat_pending" => {
+                // Hidden while retrying transiently; surface after 24 hours of
+                // transient failures so an Admin isn't left unaware.
+                let failed_since = n.details["first_failed_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .or_else(|| {
+                        n.details["sub"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|_| n.first_seen_at)
+                    });
+                let Some(since) = failed_since else {
+                    continue;
+                };
+                if cx.now - since < chrono::Duration::hours(24) {
+                    continue;
+                }
+                let name = n.details["name"]
+                    .as_str()
+                    .or_else(|| n.details["actor"].as_str())
+                    .unwrap_or(&n.subject_key);
+                payvy_domain::directory::seat_pending_notice_message(name)
+            }
             _ => "A directory check needs an Admin's attention.".to_owned(),
         };
         out.push(json!({

@@ -25,6 +25,10 @@ use crate::oidc;
 /// How long a positive membership check is cached (5 minutes).
 pub const MEMBERSHIP_CACHE_TTL_SECS: i64 = 5 * 60;
 const MEMBERSHIP_CACHE_MAX_ENTRIES: usize = 4096;
+/// How long a per-company member list is cached for command previews (60 seconds).
+pub const MEMBER_LIST_CACHE_TTL_SECS: i64 = 60;
+const MEMBER_LIST_CACHE_MAX_ORGS: usize = 512;
+pub const MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG: usize = 2_000;
 const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub type DirFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DirectoryError>> + Send + 'a>>;
@@ -492,7 +496,27 @@ pub async fn fetch_all_members(
     FetchMembersOutcome::Members(members)
 }
 
-// ── Membership re-check cache (5-minute TTL) ────────────────────────────────
+/// Fetches a company's full directory member list using the 60-second
+/// per-company preview cache. Only preview paths should use this helper;
+/// commit and reconciliation paths must always call [`fetch_all_members`] live.
+pub async fn fetch_all_members_cached(
+    dir: &dyn OrganisationDirectory,
+    cache: &MembershipCache,
+    org_id: Uuid,
+    directory_org_id: Uuid,
+    now: DateTime<Utc>,
+) -> FetchMembersOutcome {
+    if let Some(members) = cache.get_members(org_id, directory_org_id, now) {
+        return FetchMembersOutcome::Members(members);
+    }
+    let outcome = fetch_all_members(dir, directory_org_id).await;
+    if let FetchMembersOutcome::Members(ref members) = outcome {
+        cache.put_members(org_id, directory_org_id, members.clone(), now);
+    }
+    outcome
+}
+
+// ── Membership re-check cache (5-minute TTL) + preview member-list cache (60s) ─
 
 #[derive(Clone)]
 struct CachedMembership {
@@ -500,13 +524,21 @@ struct CachedMembership {
     checked_at: DateTime<Utc>,
 }
 
+#[derive(Clone)]
+struct CachedMemberList {
+    directory_organisation_id: Uuid,
+    members: Vec<DirectoryMember>,
+    fetched_at: DateTime<Utc>,
+}
+
 /// Bounded in-memory cache of positive `(payvy_org_id, sub)` directory
-/// membership checks. Entries expire after 5 minutes (evaluated against the
-/// injected clock) and are invalidated immediately on membership webhooks or
-/// revocations.
+/// membership checks (5-minute TTL) and per-company member lists used by
+/// command previews (60-second TTL). Entries expire against the injected clock
+/// and are invalidated immediately on membership webhooks or revocations.
 #[derive(Clone, Default)]
 pub struct MembershipCache {
     inner: Arc<Mutex<HashMap<(Uuid, String), CachedMembership>>>,
+    member_lists: Arc<Mutex<HashMap<Uuid, CachedMemberList>>>,
 }
 
 impl MembershipCache {
@@ -545,8 +577,54 @@ impl MembershipCache {
         );
     }
 
+    pub fn get_members(
+        &self,
+        org_id: Uuid,
+        directory_organisation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<DirectoryMember>> {
+        let guard = self.member_lists.lock().unwrap();
+        let entry = guard.get(&org_id)?;
+        if entry.directory_organisation_id == directory_organisation_id
+            && (now - entry.fetched_at).num_seconds() < MEMBER_LIST_CACHE_TTL_SECS
+        {
+            Some(entry.members.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn put_members(
+        &self,
+        org_id: Uuid,
+        directory_organisation_id: Uuid,
+        members: Vec<DirectoryMember>,
+        now: DateTime<Utc>,
+    ) {
+        if members.len() > MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG {
+            return;
+        }
+        let mut guard = self.member_lists.lock().unwrap();
+        if guard.len() >= MEMBER_LIST_CACHE_MAX_ORGS && !guard.contains_key(&org_id) {
+            guard.clear();
+        }
+        guard.insert(
+            org_id,
+            CachedMemberList {
+                directory_organisation_id,
+                members,
+                fetched_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate_members(&self, org_id: Uuid) {
+        self.member_lists.lock().unwrap().remove(&org_id);
+    }
+
     pub fn invalidate_person(&self, org_id: Uuid, sub: &str) {
         self.inner.lock().unwrap().remove(&(org_id, sub.to_owned()));
+        self.member_lists.lock().unwrap().remove(&org_id);
     }
 
     pub fn invalidate_org(&self, org_id: Uuid) {
@@ -554,16 +632,39 @@ impl MembershipCache {
             .lock()
             .unwrap()
             .retain(|(oid, _), _| *oid != org_id);
+        self.member_lists.lock().unwrap().remove(&org_id);
     }
 }
 
 // ── In-memory fake directory for tests ──────────────────────────────────────
+
+/// Recorded call to [`OrganisationDirectory::invite_member`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedInviteCall {
+    pub organisation_id: Uuid,
+    pub inviter_sub: String,
+    pub email: String,
+    pub open_url: Option<String>,
+}
+
+/// Recorded call to [`OrganisationDirectory::add_seat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedSeatCall {
+    pub organisation_id: Uuid,
+    pub sub: String,
+}
+
+type BeforeHttpHook =
+    Arc<dyn Fn(&'static str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 struct FakeOrg {
     name: String,
     app_enabled: bool,
     members: Vec<DirectoryMember>,
+    pending_invitations: HashMap<String, (Uuid, DateTime<Utc>)>,
+    seat_count: i64,
+    max_seats: Option<i64>,
 }
 
 #[derive(Default)]
@@ -577,8 +678,20 @@ struct FakeDirectoryState {
     truncate_after_pages: Option<(usize, bool)>,
     /// Optional fault injection: fail with `Unavailable` on page `n + 1`.
     fail_after_pages: Option<usize>,
+    /// Optional fault injection for `invite_member`.
+    invite_error: Option<DirectoryError>,
+    /// Optional fault injection for `add_seat`.
+    seat_error: Option<DirectoryError>,
+    /// When true, `add_seat` answers `added: false` (seat count already covers members).
+    seat_already_covered: bool,
+    /// Optional hook invoked right before executing a fake HTTP call (e.g. to
+    /// assert no Postgres advisory lock is held across outbound HTTP).
+    before_http_hook: Option<BeforeHttpHook>,
     check_calls: usize,
     list_members_calls: usize,
+    invite_calls: Vec<RecordedInviteCall>,
+    seat_calls: Vec<RecordedSeatCall>,
+    call_log: Vec<&'static str>,
 }
 
 /// In-memory fake [`OrganisationDirectory`] for unit and integration tests.
@@ -600,6 +713,9 @@ impl FakeOrganisationDirectory {
                 name: name.to_owned(),
                 app_enabled,
                 members: Vec::new(),
+                pending_invitations: HashMap::new(),
+                seat_count: 1,
+                max_seats: None,
             },
         );
     }
@@ -634,11 +750,13 @@ impl FakeOrganisationDirectory {
             .orgs
             .get_mut(&org_id)
             .expect("add_org before add_member");
+        let normalized_email = email.trim().to_ascii_lowercase();
+        org.pending_invitations.remove(&normalized_email);
         org.members.retain(|m| m.sub != sub);
         org.members.push(DirectoryMember {
             sub: sub.to_owned(),
             name: name.to_owned(),
-            email: email.trim().to_ascii_lowercase(),
+            email: normalized_email,
             role,
             joined_at,
         });
@@ -670,12 +788,50 @@ impl FakeOrganisationDirectory {
         self.state.lock().unwrap().fail_after_pages = pages;
     }
 
+    /// Fault injection for tests: return `err` on subsequent `invite_member` calls.
+    pub fn set_invite_error(&self, err: Option<DirectoryError>) {
+        self.state.lock().unwrap().invite_error = err;
+    }
+
+    /// Fault injection for tests: return `err` on subsequent `add_seat` calls.
+    pub fn set_seat_error(&self, err: Option<DirectoryError>) {
+        self.state.lock().unwrap().seat_error = err;
+    }
+
+    /// Configures whether `add_seat` reports `added: false` (seat count already
+    /// covers every member) or `added: true`.
+    pub fn set_seat_already_covered(&self, covered: bool) {
+        self.state.lock().unwrap().seat_already_covered = covered;
+    }
+
+    pub fn set_max_seats(&self, org_id: Uuid, max_seats: Option<i64>) {
+        if let Some(o) = self.state.lock().unwrap().orgs.get_mut(&org_id) {
+            o.max_seats = max_seats;
+        }
+    }
+
+    pub fn set_before_http_hook(&self, hook: Option<BeforeHttpHook>) {
+        self.state.lock().unwrap().before_http_hook = hook;
+    }
+
     pub fn check_calls(&self) -> usize {
         self.state.lock().unwrap().check_calls
     }
 
     pub fn list_members_calls(&self) -> usize {
         self.state.lock().unwrap().list_members_calls
+    }
+
+    pub fn invite_calls(&self) -> Vec<RecordedInviteCall> {
+        self.state.lock().unwrap().invite_calls.clone()
+    }
+
+    pub fn seat_calls(&self) -> Vec<RecordedSeatCall> {
+        self.state.lock().unwrap().seat_calls.clone()
+    }
+
+    pub fn call_log(&self) -> Vec<&'static str> {
+        self.state.lock().unwrap().call_log.clone()
     }
 }
 
@@ -684,7 +840,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let sub = sub.to_owned();
         Box::pin(async move {
-            let guard = state.lock().unwrap();
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("list_organisations").await;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.call_log.push("list_organisations");
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
             }
@@ -717,7 +878,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let sub = sub.to_owned();
         Box::pin(async move {
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("check_membership").await;
+            }
             let mut guard = state.lock().unwrap();
+            guard.call_log.push("check_membership");
             guard.check_calls += 1;
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
@@ -751,7 +917,12 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let cursor = cursor.map(str::to_owned);
         Box::pin(async move {
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("list_members").await;
+            }
             let mut guard = state.lock().unwrap();
+            guard.call_log.push("list_members");
             guard.list_members_calls += 1;
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
@@ -806,29 +977,61 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
     fn invite_member<'a>(
         &'a self,
         organisation_id: Uuid,
-        _inviter_sub: &'a str,
+        inviter_sub: &'a str,
         email: &'a str,
-        _open_url: Option<&'a str>,
+        open_url: Option<&'a str>,
     ) -> DirFuture<'a, InviteOutcome> {
         let state = self.state.clone();
+        let inviter_sub = inviter_sub.to_owned();
         let email = email.trim().to_ascii_lowercase();
+        let open_url = open_url.map(str::to_owned);
         Box::pin(async move {
-            let guard = state.lock().unwrap();
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("invite_member").await;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.call_log.push("invite_member");
+            guard.invite_calls.push(RecordedInviteCall {
+                organisation_id,
+                inviter_sub: inviter_sub.clone(),
+                email: email.clone(),
+                open_url,
+            });
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
             }
-            let Some(org) = guard.orgs.get(&organisation_id) else {
+            if let Some(ref err) = guard.invite_error {
+                return Err(err.clone());
+            }
+            let Some(org) = guard.orgs.get_mut(&organisation_id) else {
                 return Err(DirectoryError::Unavailable);
             };
             if !org.app_enabled {
                 return Err(DirectoryError::AppNotEnabled);
             }
+            match org.members.iter().find(|m| m.sub == inviter_sub) {
+                Some(inviter) if inviter.role.can_invite() => {}
+                Some(_) => return Err(DirectoryError::Forbidden),
+                None => return Err(DirectoryError::SignInRequired),
+            }
             if let Some(m) = org.members.iter().find(|m| m.email == email) {
                 return Ok(InviteOutcome::AlreadyMember { sub: m.sub.clone() });
             }
+            if let Some(&(invitation_id, expires_at)) = org.pending_invitations.get(&email) {
+                return Ok(InviteOutcome::Invited {
+                    invitation_id,
+                    expires_at,
+                    email_sent: false,
+                });
+            }
+            let invitation_id = Uuid::new_v4();
+            let expires_at = Utc::now() + chrono::Duration::days(7);
+            org.pending_invitations
+                .insert(email, (invitation_id, expires_at));
             Ok(InviteOutcome::Invited {
-                invitation_id: Uuid::new_v4(),
-                expires_at: Utc::now() + chrono::Duration::days(7),
+                invitation_id,
+                expires_at,
                 email_sent: true,
             })
         })
@@ -838,23 +1041,92 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
         let state = self.state.clone();
         let sub = sub.to_owned();
         Box::pin(async move {
-            let guard = state.lock().unwrap();
+            let hook = state.lock().unwrap().before_http_hook.clone();
+            if let Some(h) = hook {
+                h("add_seat").await;
+            }
+            let mut guard = state.lock().unwrap();
+            guard.call_log.push("add_seat");
+            guard.seat_calls.push(RecordedSeatCall {
+                organisation_id,
+                sub: sub.clone(),
+            });
             if guard.outage {
                 return Err(DirectoryError::Unavailable);
             }
-            let Some(org) = guard.orgs.get(&organisation_id) else {
+            if let Some(ref err) = guard.seat_error {
+                return Err(err.clone());
+            }
+            let already_covered = guard.seat_already_covered;
+            let Some(org) = guard.orgs.get_mut(&organisation_id) else {
                 return Err(DirectoryError::NotMember);
             };
             if !org.members.iter().any(|m| m.sub == sub) {
                 return Err(DirectoryError::NotMember);
             }
             let used = org.members.len() as i64;
+            if already_covered {
+                let seat_count = org.seat_count.max(used);
+                org.seat_count = seat_count;
+                return Ok(SeatOutcome {
+                    added: false,
+                    seat_count,
+                    seats_used: used,
+                    max_seats: org.max_seats,
+                });
+            }
+            let added = used > org.seat_count || org.seat_count == 0;
+            if added {
+                org.seat_count = used;
+            }
             Ok(SeatOutcome {
-                added: true,
-                seat_count: used,
+                added,
+                seat_count: org.seat_count.max(used),
                 seats_used: used,
-                max_seats: None,
+                max_seats: org.max_seats,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod cache_cap_tests {
+    use super::*;
+    use payvy_domain::directory::DirectoryRole;
+
+    fn sample_members(count: usize, now: DateTime<Utc>) -> Vec<DirectoryMember> {
+        (0..count)
+            .map(|i| DirectoryMember {
+                sub: format!("sub-{i}"),
+                name: format!("Member {i}"),
+                email: format!("member-{i}@example.test"),
+                role: DirectoryRole::Member,
+                joined_at: now,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn membership_cache_skips_lists_over_max_members_per_org() {
+        let cache = MembershipCache::default();
+        let org_ok = Uuid::new_v4();
+        let dir_ok = Uuid::new_v4();
+        let org_big = Uuid::new_v4();
+        let dir_big = Uuid::new_v4();
+        let now = Utc::now();
+
+        let at_limit = sample_members(MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG, now);
+        cache.put_members(org_ok, dir_ok, at_limit, now);
+        assert_eq!(
+            cache.get_members(org_ok, dir_ok, now).map(|m| m.len()),
+            Some(MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG)
+        );
+
+        let over_limit = sample_members(MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG + 1, now);
+        cache.put_members(org_big, dir_big, over_limit, now);
+        assert!(
+            cache.get_members(org_big, dir_big, now).is_none(),
+            "member lists larger than MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG must not be cached"
+        );
     }
 }

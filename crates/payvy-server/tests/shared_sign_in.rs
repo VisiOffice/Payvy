@@ -1456,15 +1456,19 @@ async fn webhook_security_and_member_left_revokes_sessions_keys_and_mcp_connecti
     assert_eq!(count_conn_revoked, 1);
 
     // 5. Re-add Bob (to prove a repeated webhook id changes NOTHING!), then replay the SAME event id.
-    add_person(
+    commit(
         &state,
-        org,
-        "bob@northwind.example",
-        "Bob",
-        "bob",
-        &["admin"],
+        &Actor::person(org, "alice"),
+        "person.add",
+        json!({
+            "email": "bob@northwind.example",
+            "name": "Bob",
+            "actor": "bob",
+            "roles": ["admin"]
+        }),
     )
-    .await;
+    .await
+    .unwrap();
     let replay = send_webhook(
         &app,
         WEBHOOK_SECRET.as_bytes(),
@@ -3060,15 +3064,19 @@ async fn leave_readd_and_sign_in_succeeds() {
         DirectoryRole::Member,
         now,
     );
-    add_person(
+    commit(
         &state,
-        org,
-        "bob@northwind.example",
-        "Bob",
-        "bob",
-        &["approver"],
+        &Actor::person(org, "alice"),
+        "person.add",
+        json!({
+            "email": "bob@northwind.example",
+            "name": "Bob",
+            "actor": "bob",
+            "roles": ["approver"]
+        }),
     )
-    .await;
+    .await
+    .unwrap();
 
     // 4. Bob signs in again through the real OIDC callback -> succeeds!
     idp.set_user(NextUser {
