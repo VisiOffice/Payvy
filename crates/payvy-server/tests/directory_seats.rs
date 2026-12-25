@@ -2114,7 +2114,20 @@ async fn seat_pending_recovers_after_simulated_crash_before_add_seat() {
 
     assert!(dir.seat_calls().is_empty());
 
-    // Reconciliation immediately recovers the never-attempted seat (no 1h wait needed).
+    // While the never-attempted marker is younger than 5 minutes, reconciliation
+    // skips it so it does not duplicate an in-flight post-commit call.
+    let early = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(early.seats_added, 0);
+    assert!(dir.seat_calls().is_empty());
+
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(4);
+    let still_early = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(still_early.seats_added, 0);
+    assert!(dir.seat_calls().is_empty());
+
+    // Once the marker is at least 5 minutes old, reconciliation treats it as a
+    // crash leftover and recovers the seat.
+    *db.clock.lock().unwrap() += chrono::Duration::minutes(1);
     let report = directory_worker::tick(&state).await.unwrap();
     assert_eq!(report.seats_added, 1);
     assert_eq!(dir.seat_calls().len(), 1);
@@ -2276,6 +2289,7 @@ async fn set_roles_when_they_join_adds_seat_on_signin_webhook_and_reconciliation
                 "type": "member.joined",
                 "organisation_id": dir_org_id,
                 "sub": "sub-join-webhook",
+                "email_verified": true,
                 "role": "member"
             })
         )
@@ -2334,11 +2348,20 @@ async fn set_roles_when_they_join_adds_seat_on_signin_webhook_and_reconciliation
     .await
     .unwrap();
     // Same `sub-join-signin` already bound to `join-signin` appears with conflictbind's email,
-    // plus another member shares the email (ambiguous): neither webhook nor reconciliation binds.
+    // AND a second directory member shares the exact same email (ambiguous):
+    // neither webhook nor reconciliation binds.
     dir.add_member(
         dir_org_id,
         "sub-join-signin",
         "Conflict One",
+        "conflict-bind@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-ambig-conflict-2",
+        "Conflict Two",
         "conflict-bind@northwind.example",
         DirectoryRole::Member,
         now,
@@ -2352,6 +2375,23 @@ async fn set_roles_when_they_join_adds_seat_on_signin_webhook_and_reconciliation
                 "type": "member.joined",
                 "organisation_id": dir_org_id,
                 "sub": "sub-join-signin",
+                "email_verified": true,
+                "role": "member"
+            })
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_webhook(
+            &app,
+            now,
+            &json!({
+                "id": "evt-setroles-conflict-2",
+                "type": "member.joined",
+                "organisation_id": dir_org_id,
+                "sub": "sub-ambig-conflict-2",
+                "email_verified": true,
                 "role": "member"
             })
         )
@@ -2898,6 +2938,783 @@ async fn hourly_reconciliation_applies_live_grants_and_skips_ambiguous_members()
     let grants = listed["result"]["pending_grants"].as_array().unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0]["email"], "ambig@northwind.example");
+
+    db.drop().await;
+}
+
+// ── Test 20: Pre-HTTP seat re-check skips add_seat when role changes in between ─
+
+#[tokio::test]
+async fn worker_skips_add_seat_if_person_loses_company_role_before_http_call() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _idp, dir, _sent, org, dir_org_id, alice) = setup_linked_company(&db).await;
+    let now = (state.clock)();
+
+    // Set up person A (`grantperson`) as a pending grant so the worker puts
+    // them in `seats_to_add` (executed first after commit), and person B
+    // (`demoted`) with a `seat_pending` marker ready for retry in
+    // `seats_to_retry` (executed second after commit).
+    commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "grant-first@northwind.example",
+            "name": "Grant First",
+            "actor": "grantperson",
+            "roles": ["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+
+    dir.add_member(
+        dir_org_id,
+        "sub-demoted-20",
+        "Demoted Person",
+        "demoted@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.set_seat_error(Some(DirectoryError::Unavailable));
+    commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "demoted@northwind.example",
+            "name": "Demoted Person",
+            "actor": "demoted",
+            "roles": ["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dir.seat_calls().len(), 1);
+    dir.set_seat_error(None);
+
+    // Advance past the 1-hour retry window and make `grantperson` join the directory.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(2);
+    dir.add_member(
+        dir_org_id,
+        "sub-grant-first-20",
+        "Grant First",
+        "grant-first@northwind.example",
+        DirectoryRole::Member,
+        (state.clock)(),
+    );
+
+    // Hook runs when `grantperson`'s `add_seat` fires (after the worker has
+    // already committed its transaction and queued `demoted` in `seats_to_retry`,
+    // and strictly before `demoted`'s `execute_post_commit_seat` runs): an Admin
+    // demotes `demoted` to `vendor_owner`.
+    let state_clone = state.clone();
+    let alice_clone = alice.clone();
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_clone = triggered.clone();
+    dir.set_before_http_hook(Some(Arc::new(move |op: &'static str| {
+        let state = state_clone.clone();
+        let alice = alice_clone.clone();
+        let triggered = triggered_clone.clone();
+        Box::pin(async move {
+            if op == "add_seat" && !triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                commit(
+                    &state,
+                    &alice,
+                    "person.set_roles",
+                    json!({ "actor": "demoted", "roles": ["vendor_owner"] }),
+                )
+                .await
+                .unwrap();
+            }
+        })
+    })));
+
+    let report = directory_worker::tick(&state).await.unwrap();
+    dir.set_before_http_hook(None);
+
+    assert!(triggered.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(report.grants_applied, 1);
+    assert_eq!(
+        report.seats_added, 1,
+        "only grantperson should receive a seat; demoted must be skipped before HTTP"
+    );
+
+    let seat_calls = dir.seat_calls();
+    assert_eq!(seat_calls.len(), 2);
+    assert_eq!(seat_calls[0].sub, "sub-demoted-20"); // initial failed attempt before demotion
+    assert_eq!(seat_calls[1].sub, "sub-grant-first-20");
+
+    let events = list_events(&state, org).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["kind"] == "person.seat_added" && e["payload"]["actor"] == "demoted"),
+        "demoted person must not get a person.seat_added event"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "person.seat_added" && e["payload"]["actor"] == "grantperson")
+    );
+
+    db.drop().await;
+}
+
+// ── Test 21: Operator break-glass disable serialises against commit paths ───
+
+#[tokio::test]
+async fn operator_disable_suite_after_preflight_refuses_add_update_grant_commit() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _idp, _dir, _sent, org, _dir_org_id, alice) = setup_linked_company(&db).await;
+
+    // Create an initial pending grant for `upd@northwind.example` with role `ap_clerk`.
+    commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "upd@northwind.example",
+            "name": "Update Target",
+            "actor": "upd",
+            "roles": ["ap_clerk"]
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Simulate an operator break-glass `disable_suite` transaction holding
+    // `lock_suite` while `person.add` runs preflight (MVCC snapshot still sees
+    // `enforced == true`) and enters its commit transaction. Because commit
+    // serialises on `lock_suite`, it waits for the disable to commit and then
+    // refuses instead of slipping past.
+    let mut op_tx = state.store.begin(org).await.unwrap();
+    payvy_store::suite::lock_suite(&mut op_tx, org)
+        .await
+        .unwrap();
+
+    let state_task = state.clone();
+    let alice_task = alice.clone();
+    let add_handle = tokio::spawn(async move {
+        commit(
+            &state_task,
+            &alice_task,
+            "person.add",
+            json!({
+                "email": "upd@northwind.example",
+                "name": "Update Target",
+                "roles": ["approver"]
+            }),
+        )
+        .await
+    });
+
+    // Give `person.add` time to pass preflight and block on `lock_suite` in its commit tx.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !add_handle.is_finished(),
+        "commit tx must block on lock_suite while operator disable_suite holds it"
+    );
+
+    payvy_store::suite::set_disabled(
+        &mut op_tx,
+        org,
+        Some("break-glass before commit"),
+        "operator",
+        (state.clock)(),
+    )
+    .await
+    .unwrap();
+    op_tx.commit().await.unwrap();
+
+    let err = add_handle.await.unwrap().unwrap_err();
+    assert!(matches!(err, CommandError::Conflict(_)));
+
+    // Grant roles must remain unchanged (`ap_clerk`), and no active person was written.
+    let listed = commit(&state, &alice, "person.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["result"]["people"].as_array().unwrap().len(), 1);
+    let grants = listed["result"]["pending_grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["roles"], json!(["ap_clerk"]));
+
+    db.drop().await;
+}
+
+// ── Test 22: Daily sign-in does not reset seat backoff or 24h notice ────────
+
+#[tokio::test]
+async fn daily_sign_in_does_not_reset_seat_backoff_or_24h_notice() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, idp, dir, _sent, org, dir_org_id, alice) = setup_linked_company(&db).await;
+    let app = payvy_server::router(state.clone());
+    let now = (state.clock)();
+
+    dir.add_member(
+        dir_org_id,
+        "sub-diana-22",
+        "Diana Daily",
+        "diana@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.set_seat_error(Some(DirectoryError::Unavailable));
+    let added = commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "diana@northwind.example",
+            "name": "Diana Daily",
+            "actor": "diana",
+            "roles": ["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+    let person_id = Uuid::parse_str(added["result"]["person"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(dir.seat_calls().len(), 1);
+
+    // Record the initial `first_failed_at`.
+    let first_failed_before = {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let notice = payvy_store::suite::get_directory_notice(
+            &mut tx,
+            org,
+            "seat_pending",
+            &person_id.to_string(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.rollback().await.unwrap();
+        notice.details["first_failed_at"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // After 12 hours, Diana signs in via shared sign-in. Sign-in must NOT call
+    // `add_seat` or reset `first_failed_at`.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(12);
+    idp.set_user(NextUser {
+        sub: "sub-diana-22".into(),
+        email: "diana@northwind.example".into(),
+        name: Some("Diana Daily".into()),
+        email_verified: Some(true),
+        sid: Some("sid-diana-1".into()),
+        apps: Some(vec!["payvy".into()]),
+    });
+    let (status, loc, cookie) = drive_suite_sign_in(&app).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(loc, "/");
+    assert!(cookie.is_some());
+    assert_eq!(
+        dir.seat_calls().len(),
+        1,
+        "sign-in must not wait on or re-attempt an already-failing seat"
+    );
+
+    let first_failed_after_signin = {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let notice = payvy_store::suite::get_directory_notice(
+            &mut tx,
+            org,
+            "seat_pending",
+            &person_id.to_string(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.rollback().await.unwrap();
+        notice.details["first_failed_at"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(first_failed_after_signin, first_failed_before);
+
+    // Advance another 13 hours (25 hours total since initial failure): Waiting on
+    // you MUST surface the `seat_pending` notice.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(13);
+    let inbox = commit(&state, &alice, "inbox.get", json!({}))
+        .await
+        .unwrap();
+    let notices = inbox["result"]["directory_notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["kind"], "seat_pending");
+    assert_eq!(
+        notices[0]["message"],
+        "Couldn't add a paid seat for Diana Daily yet — retrying"
+    );
+
+    db.drop().await;
+}
+
+// ── Test 23: member.joined narrow binding, verified email, and events ───────
+
+#[tokio::test]
+async fn member_joined_binding_requires_verified_email_and_seat_pending_and_emits_events() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _idp, dir, _sent, org, dir_org_id, alice) = setup_linked_company(&db).await;
+    let app = payvy_server::router(state.clone());
+    let now = (state.clock)();
+    let suite_issuer = state.suite.as_ref().unwrap().issuer.clone();
+
+    // Person A: unbound with `seat_pending` (from `person.set_roles` promotion)
+    // AND currently suspended in `directory_suspensions`.
+    let added_a = commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "pending-join@northwind.example",
+            "name": "Pending Join",
+            "actor": "pendingjoin",
+            "roles": ["vendor_owner"]
+        }),
+    )
+    .await
+    .unwrap();
+    let person_a_id = Uuid::parse_str(added_a["result"]["person"]["id"].as_str().unwrap()).unwrap();
+    commit(
+        &state,
+        &alice,
+        "person.set_roles",
+        json!({ "actor": "pendingjoin", "roles": ["approver"] }),
+    )
+    .await
+    .unwrap();
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        payvy_store::suite::record_directory_suspension(
+            &mut tx,
+            org,
+            person_a_id,
+            "directory_reconciled",
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Person B: unbound WITHOUT `seat_pending` (e.g. a vendor_owner-only person
+    // or legacy unbound person without a pending seat).
+    let added_b = commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "no-pending@northwind.example",
+            "name": "No Pending",
+            "actor": "nopending",
+            "roles": ["vendor_owner"]
+        }),
+    )
+    .await
+    .unwrap();
+    let person_b_id = Uuid::parse_str(added_b["result"]["person"]["id"].as_str().unwrap()).unwrap();
+
+    dir.add_member(
+        dir_org_id,
+        "sub-pending-a",
+        "Pending Join",
+        "pending-join@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-no-pending-b",
+        "No Pending",
+        "no-pending@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    // Case 1: `member.joined` with MISSING `email_verified` must NOT bind Person A.
+    assert_eq!(
+        send_webhook(
+            &app,
+            now,
+            &json!({
+                "id": "evt-unverified-a",
+                "type": "member.joined",
+                "organisation_id": dir_org_id,
+                "sub": "sub-pending-a",
+                "role": "member"
+            })
+        )
+        .await,
+        StatusCode::OK
+    );
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let sub_a =
+            payvy_store::suite::subject_for_person(&mut tx, org, &suite_issuer, person_a_id)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        assert!(
+            sub_a.is_none(),
+            "missing email_verified must be treated as unverified and not bind"
+        );
+    }
+    assert!(dir.seat_calls().is_empty());
+
+    // Case 2: `member.joined` with `email_verified: true` must NOT bind Person B
+    // because Person B has no `seat_pending` marker.
+    assert_eq!(
+        send_webhook(
+            &app,
+            now,
+            &json!({
+                "id": "evt-no-pending-b",
+                "type": "member.joined",
+                "organisation_id": dir_org_id,
+                "sub": "sub-no-pending-b",
+                "email_verified": true,
+                "role": "member"
+            })
+        )
+        .await,
+        StatusCode::OK
+    );
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let sub_b =
+            payvy_store::suite::subject_for_person(&mut tx, org, &suite_issuer, person_b_id)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        assert!(
+            sub_b.is_none(),
+            "member.joined must not bind an unbound person without a seat_pending marker"
+        );
+    }
+    assert!(dir.seat_calls().is_empty());
+
+    // Case 3: `member.joined` with `email_verified: true` binds Person A,
+    // clears their suspension, adds their seat, and emits BOTH
+    // `person.directory_bound` and `person.directory_restored`.
+    assert_eq!(
+        send_webhook(
+            &app,
+            now,
+            &json!({
+                "id": "evt-verified-a",
+                "type": "member.joined",
+                "organisation_id": dir_org_id,
+                "sub": "sub-pending-a",
+                "email_verified": true,
+                "role": "member"
+            })
+        )
+        .await,
+        StatusCode::OK
+    );
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        let sub_a =
+            payvy_store::suite::subject_for_person(&mut tx, org, &suite_issuer, person_a_id)
+                .await
+                .unwrap();
+        let suspended = payvy_store::suite::list_suspended_people(&mut tx, org)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(sub_a.as_deref(), Some("sub-pending-a"));
+        assert!(suspended.is_empty());
+    }
+    assert_eq!(dir.seat_calls().len(), 1);
+    assert_eq!(dir.seat_calls()[0].sub, "sub-pending-a");
+
+    let events = list_events(&state, org).await;
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "person.directory_bound"
+                && e["payload"]["actor"] == "pendingjoin"
+                && e["payload"]["via"] == "directory_webhook"
+        }),
+        "expected person.directory_bound event from member.joined"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "person.directory_restored"
+                && e["payload"]["actor"] == "pendingjoin"),
+        "expected person.directory_restored event when member.joined cleared suspension"
+    );
+
+    db.drop().await;
+}
+
+// ── Test 24: Break-glass suite.disable stops worker & member.joined ─────────
+
+#[tokio::test]
+async fn disabled_link_skipped_by_reconciliation_and_member_joined() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _idp, dir, _sent, org, dir_org_id, alice) = setup_linked_company(&db).await;
+    let app = payvy_server::router(state.clone());
+    let now = (state.clock)();
+    let suite_issuer = state.suite.as_ref().unwrap().issuer.clone();
+
+    // Create a pending grant and an unbound `seat_pending` person before disable.
+    commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "disabled-grant@northwind.example",
+            "name": "Disabled Grant",
+            "actor": "disabledgrant",
+            "roles": ["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+    let added_vo = commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "disabled-pending@northwind.example",
+            "name": "Disabled Pending",
+            "actor": "disabledpending",
+            "roles": ["vendor_owner"]
+        }),
+    )
+    .await
+    .unwrap();
+    let pending_id = Uuid::parse_str(added_vo["result"]["person"]["id"].as_str().unwrap()).unwrap();
+    commit(
+        &state,
+        &alice,
+        "person.set_roles",
+        json!({ "actor": "disabledpending", "roles": ["approver"] }),
+    )
+    .await
+    .unwrap();
+
+    // Operator break-glass disables enforcement on the company link.
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        payvy_store::suite::lock_suite(&mut tx, org).await.unwrap();
+        payvy_store::suite::set_disabled(&mut tx, org, Some("break-glass outage"), "operator", now)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Both people appear in the directory.
+    dir.add_member(
+        dir_org_id,
+        "sub-dis-grant",
+        "Disabled Grant",
+        "disabled-grant@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-dis-pending",
+        "Disabled Pending",
+        "disabled-pending@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    // `member.joined` webhooks must skip both (no grant apply, no bind, no seat).
+    for (id, sub) in [
+        ("evt-dis-1", "sub-dis-grant"),
+        ("evt-dis-2", "sub-dis-pending"),
+    ] {
+        assert_eq!(
+            send_webhook(
+                &app,
+                now,
+                &json!({
+                    "id": id,
+                    "type": "member.joined",
+                    "organisation_id": dir_org_id,
+                    "sub": sub,
+                    "email_verified": true,
+                    "role": "member"
+                })
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    // Hourly reconciliation must skip the disabled company completely.
+    *db.clock.lock().unwrap() += chrono::Duration::hours(2);
+    let rep = directory_worker::tick(&state).await.unwrap();
+    assert_eq!(rep.companies_checked, 0);
+    assert_eq!(rep.grants_applied, 0);
+    assert_eq!(rep.seats_added, 0);
+    assert!(dir.seat_calls().is_empty());
+
+    let mut tx = state.store.begin(org).await.unwrap();
+    let sub = payvy_store::suite::subject_for_person(&mut tx, org, &suite_issuer, pending_id)
+        .await
+        .unwrap();
+    let open_grants = payvy_store::suite::list_open_role_grants(&mut tx, org)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(sub.is_none());
+    assert_eq!(open_grants.len(), 1);
+
+    db.drop().await;
+}
+
+// ── Test 25: person.remove clears seat_pending and seat_refused in same tx ──
+
+#[tokio::test]
+async fn person_remove_clears_seat_pending_and_seat_refused_in_same_tx() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (state, _idp, dir, _sent, org, dir_org_id, alice) = setup_linked_company(&db).await;
+    let now = (state.clock)();
+
+    dir.add_member(
+        dir_org_id,
+        "sub-rem-pending",
+        "Remove Pending",
+        "rem-pending@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+    dir.add_member(
+        dir_org_id,
+        "sub-rem-refused",
+        "Remove Refused",
+        "rem-refused@northwind.example",
+        DirectoryRole::Member,
+        now,
+    );
+
+    dir.set_seat_error(Some(DirectoryError::Unavailable));
+    let p1 = commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "rem-pending@northwind.example",
+            "name": "Remove Pending",
+            "actor": "rempending",
+            "roles": ["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+    let p1_id = Uuid::parse_str(p1["result"]["person"]["id"].as_str().unwrap()).unwrap();
+
+    dir.set_seat_error(Some(DirectoryError::SeatRefused(
+        SeatRefusal::SeatLimitReached,
+    )));
+    let p2 = commit(
+        &state,
+        &alice,
+        "person.add",
+        json!({
+            "email": "rem-refused@northwind.example",
+            "name": "Remove Refused",
+            "actor": "remrefused",
+            "roles": ["approver"]
+        }),
+    )
+    .await
+    .unwrap();
+    let p2_id = Uuid::parse_str(p2["result"]["person"]["id"].as_str().unwrap()).unwrap();
+    dir.set_seat_error(None);
+
+    // Confirm both notices exist before removal.
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert!(
+            payvy_store::suite::get_directory_notice(
+                &mut tx,
+                org,
+                "seat_pending",
+                &p1_id.to_string()
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            payvy_store::suite::get_directory_notice(
+                &mut tx,
+                org,
+                "seat_refused",
+                &p2_id.to_string()
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    commit(
+        &state,
+        &alice,
+        "person.remove",
+        json!({ "actor": "rempending" }),
+    )
+    .await
+    .unwrap();
+    commit(
+        &state,
+        &alice,
+        "person.remove",
+        json!({ "actor": "remrefused" }),
+    )
+    .await
+    .unwrap();
+
+    // Confirm both notices are immediately cleared after removal.
+    {
+        let mut tx = state.store.begin(org).await.unwrap();
+        assert!(
+            payvy_store::suite::get_directory_notice(
+                &mut tx,
+                org,
+                "seat_pending",
+                &p1_id.to_string()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            payvy_store::suite::get_directory_notice(
+                &mut tx,
+                org,
+                "seat_refused",
+                &p2_id.to_string()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        tx.rollback().await.unwrap();
+    }
 
     db.drop().await;
 }

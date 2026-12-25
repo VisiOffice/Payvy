@@ -176,7 +176,10 @@ pub(crate) async fn record_seat_pending_in_tx(
 }
 
 /// Returns a [`PendingSeatAdd`] when `person` holds a company role and has an
-/// open `seat_pending` marker (e.g. from `person.set_roles` "when they join").
+/// open, never-attempted `seat_pending` marker (e.g. from `person.set_roles`
+/// "when they join"). Already-attempted markers are left for the hourly
+/// reconciliation worker so sign-in never blocks on a failing seat or resets
+/// its backoff / 24-hour notice timer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pending_seat_for_person_in_tx(
     tx: &mut store::Tx,
@@ -190,10 +193,12 @@ pub(crate) async fn pending_seat_for_person_in_tx(
     if !has_company_role(roles) {
         return Ok(None);
     }
-    if suite_db::get_directory_notice(tx, org_id, "seat_pending", &person.id.to_string())
-        .await?
-        .is_none()
-    {
+    let Some(notice) =
+        suite_db::get_directory_notice(tx, org_id, "seat_pending", &person.id.to_string()).await?
+    else {
+        return Ok(None);
+    };
+    if !notice.details["last_attempt_at"].is_null() {
         return Ok(None);
     }
     Ok(Some(PendingSeatAdd {
@@ -214,8 +219,8 @@ pub(crate) enum EmailBindOutcome {
     Bound {
         person: Person,
         roles: Vec<Role>,
-        #[allow(dead_code)]
         newly_bound: bool,
+        restored_suspension: bool,
     },
     NotFound,
     Refused,
@@ -230,7 +235,9 @@ pub(crate) enum EmailBindOutcome {
 /// - exact single active person match by normalized email (`match_single_email`);
 /// - non-empty active Payvy roles;
 /// - when `require_unbound` is true, the matched person must have no existing `sub`;
-/// - `sub` is not bound to any other active person (`check_or_bind_subject`).
+/// - when `require_seat_pending` is true, the matched person must have an open
+///   `seat_pending` marker;
+/// - `sub` is not bound to any other active person (`check_or_bind_subject_with_restore`).
 ///
 /// Logs and returns [`EmailBindOutcome::Refused`] on any violation.
 #[allow(clippy::too_many_arguments)]
@@ -242,6 +249,7 @@ pub(crate) async fn bind_person_by_verified_email_in_tx(
     email_verified: bool,
     sub: &str,
     require_unbound: bool,
+    require_seat_pending: bool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<EmailBindOutcome> {
     if !email_verified {
@@ -292,24 +300,140 @@ pub(crate) async fn bind_person_by_verified_email_in_tx(
         );
         return Ok(EmailBindOutcome::Refused);
     }
-    match suite_db::check_or_bind_subject(tx, org_id, issuer, person.id, sub, now).await? {
-        suite_db::SubjectCheck::Matched => Ok(EmailBindOutcome::Bound {
+    if require_seat_pending
+        && suite_db::get_directory_notice(tx, org_id, "seat_pending", &person.id.to_string())
+            .await?
+            .is_none()
+    {
+        return Ok(EmailBindOutcome::NotFound);
+    }
+    match suite_db::check_or_bind_subject_with_restore(tx, org_id, issuer, person.id, sub, now)
+        .await?
+    {
+        (suite_db::SubjectCheck::Matched, restored_suspension) => Ok(EmailBindOutcome::Bound {
             person,
             roles,
             newly_bound: false,
+            restored_suspension,
         }),
-        suite_db::SubjectCheck::Bound => Ok(EmailBindOutcome::Bound {
+        (suite_db::SubjectCheck::Bound, restored_suspension) => Ok(EmailBindOutcome::Bound {
             person,
             roles,
             newly_bound: true,
+            restored_suspension,
         }),
-        suite_db::SubjectCheck::Conflict => {
+        (suite_db::SubjectCheck::Conflict, _) => {
             tracing::warn!(
                 org = %org_id,
                 person = %person.id,
                 "refusing directory subject bind: subject conflict"
             );
             Ok(EmailBindOutcome::Refused)
+        }
+    }
+}
+
+/// Re-checks in a short read transaction (always rolled back before HTTP) that
+/// a paid seat is still owed for `pending`: the enforced link still matches,
+/// the expected marker (`seat_pending` or `seat_refused`) still exists, the
+/// person is still active with a company role, and their bound `sub` matches.
+async fn seat_still_owed_before_http(
+    state: &AppState,
+    pending: &PendingSeatAdd,
+    prior: PriorSeatAttempt<'_>,
+) -> bool {
+    let mut tx = match state.store.begin(pending.org_id).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "pre-HTTP seat re-check tx begin failed: {e:#}"
+            );
+            return false;
+        }
+    };
+    let expected_kind = match prior {
+        PriorSeatAttempt::Refused { .. } => "seat_refused",
+        PriorSeatAttempt::Fresh | PriorSeatAttempt::Pending { .. } => "seat_pending",
+    };
+    let subject_key = pending.person_id.to_string();
+
+    let owed = async {
+        let Some(link) = suite_db::get_link(&mut tx).await? else {
+            tracing::debug!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "skipping add_seat: directory link removed before HTTP call"
+            );
+            return Ok::<bool, anyhow::Error>(false);
+        };
+        if !link.enforced() || link.directory_organisation_id != pending.directory_organisation_id {
+            tracing::debug!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "skipping add_seat: directory link disabled or changed before HTTP call"
+            );
+            return Ok(false);
+        }
+        if suite_db::get_directory_notice(&mut tx, pending.org_id, expected_kind, &subject_key)
+            .await?
+            .is_none()
+        {
+            tracing::debug!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                marker = expected_kind,
+                "skipping add_seat: seat marker cleared before HTTP call"
+            );
+            return Ok(false);
+        }
+        let Some(person) = store::people(&mut tx, pending.org_id)
+            .await?
+            .into_iter()
+            .find(|p| p.id == pending.person_id)
+        else {
+            tracing::debug!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "skipping add_seat: person removed before HTTP call"
+            );
+            return Ok(false);
+        };
+        let roles = store::actor_roles(&mut tx, pending.org_id, &person.actor).await?;
+        if !has_company_role(&roles) {
+            tracing::debug!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "skipping add_seat: person no longer holds a company role before HTTP call"
+            );
+            return Ok(false);
+        }
+        let current_sub =
+            suite_db::subject_for_person(&mut tx, pending.org_id, &link.issuer, pending.person_id)
+                .await?;
+        if current_sub.as_deref() != Some(pending.sub.as_str()) {
+            tracing::debug!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "skipping add_seat: person subject binding changed before HTTP call"
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    .await;
+
+    let _ = tx.rollback().await;
+    match owed {
+        Ok(ok) => ok,
+        Err(e) => {
+            tracing::error!(
+                org = %pending.org_id,
+                person = %pending.person_id,
+                "pre-HTTP seat re-check failed: {e:#}"
+            );
+            false
         }
     }
 }
@@ -326,6 +450,9 @@ pub(crate) async fn execute_post_commit_seat(
     prior: PriorSeatAttempt<'_>,
 ) -> Option<(Value, Option<String>)> {
     let dir = state.directory.as_deref()?;
+    if !seat_still_owed_before_http(state, &pending, prior).await {
+        return None;
+    }
     let outcome = dir
         .add_seat(pending.directory_organisation_id, &pending.sub)
         .await;
@@ -1172,7 +1299,7 @@ async fn require_matching_enforced_link(
     expected_directory_org_id: Uuid,
     expected_issuer: &str,
 ) -> Result<suite_db::SuiteLink, CommandError> {
-    let Some(link) = suite_db::get_link(tx).await? else {
+    let Some(link) = suite_db::get_link_for_update(tx).await? else {
         return Err(CommandError::Conflict(
             "this company's directory link changed while this request was in flight; try again"
                 .into(),
@@ -1318,7 +1445,7 @@ pub async fn add(cx: &mut Cx<'_>, input: Add) -> Result<Value, CommandError> {
     match preflight {
         Preflight::AddUpdateGrant => {
             store::lock_people(&mut cx.tx, cx.org).await?;
-            let Some(link) = suite_db::get_link(&mut cx.tx).await? else {
+            let Some(link) = suite_db::get_link_for_update(&mut cx.tx).await? else {
                 return Err(CommandError::Conflict(
                     "this company's directory link changed while this request was in flight; try again"
                         .into(),
@@ -2128,6 +2255,9 @@ pub(crate) async fn remove_person_in_cx(
     else {
         return Ok(RemoveOutcome::NotFound);
     };
+    let subject_key = id.to_string();
+    suite_db::clear_directory_notice(&mut cx.tx, cx.org, "seat_pending", &subject_key).await?;
+    suite_db::clear_directory_notice(&mut cx.tx, cx.org, "seat_refused", &subject_key).await?;
     let conn_by = match reason {
         Some(r) => format!("system:{r}"),
         None => "system:approver_removed".to_owned(),
@@ -2607,7 +2737,7 @@ pub async fn set_roles(cx: &mut Cx<'_>, input: SetRoles) -> Result<Value, Comman
         }
     }
 
-    let link = suite_db::get_link(&mut cx.tx).await?;
+    let link = suite_db::get_link_for_update(&mut cx.tx).await?;
     let had_company = has_company_role(&before);
     let has_company = has_company_role(&roles);
     let mut seat_fields: Option<(bool, Option<&'static str>)> = None;

@@ -378,19 +378,16 @@ pub async fn preview_subject_check(
     Ok(SubjectCheck::Bound)
 }
 
-/// Checks or records the `(org_id, issuer, person_id) <-> sub` binding.
-/// First sign-in binds `person_id` to `sub` (if `sub` isn't already bound to
-/// another active person in this company); later sign-ins require an exact
-/// match. Any stale bindings belonging to removed people are cleared first so
-/// leaving and rejoining never locks someone out.
-pub async fn check_or_bind_subject(
+/// Checks or records the `(org_id, issuer, person_id) <-> sub` binding and
+/// reports whether a `directory_suspensions` row was cleared as part of the bind.
+pub async fn check_or_bind_subject_with_restore(
     tx: &mut Tx,
     org_id: Uuid,
     issuer: &str,
     person_id: Uuid,
     sub: &str,
     now: DateTime<Utc>,
-) -> anyhow::Result<SubjectCheck> {
+) -> anyhow::Result<(SubjectCheck, bool)> {
     sqlx::query(
         "DELETE FROM suite_subjects ss
           USING people p
@@ -420,14 +417,16 @@ pub async fn check_or_bind_subject(
 
     if let Some(existing) = existing_for_person {
         if existing == sub {
-            sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
-                .bind(org_id)
-                .bind(person_id)
-                .execute(&mut **tx)
-                .await?;
-            return Ok(SubjectCheck::Matched);
+            let res = sqlx::query(
+                "DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2",
+            )
+            .bind(org_id)
+            .bind(person_id)
+            .execute(&mut **tx)
+            .await?;
+            return Ok((SubjectCheck::Matched, res.rows_affected() > 0));
         }
-        return Ok(SubjectCheck::Conflict);
+        return Ok((SubjectCheck::Conflict, false));
     }
 
     let existing_for_sub: Option<Uuid> = sqlx::query_scalar(
@@ -441,7 +440,7 @@ pub async fn check_or_bind_subject(
     .fetch_optional(&mut **tx)
     .await?;
     if existing_for_sub.is_some() {
-        return Ok(SubjectCheck::Conflict);
+        return Ok((SubjectCheck::Conflict, false));
     }
 
     sqlx::query(
@@ -456,12 +455,30 @@ pub async fn check_or_bind_subject(
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
+    let res = sqlx::query("DELETE FROM directory_suspensions WHERE org_id = $1 AND person_id = $2")
         .bind(org_id)
         .bind(person_id)
         .execute(&mut **tx)
         .await?;
-    Ok(SubjectCheck::Bound)
+    Ok((SubjectCheck::Bound, res.rows_affected() > 0))
+}
+
+/// Checks or records the `(org_id, issuer, person_id) <-> sub` binding.
+/// First sign-in binds `person_id` to `sub` (if `sub` isn't already bound to
+/// another active person in this company); later sign-ins require an exact
+/// match. Any stale bindings belonging to removed people are cleared first so
+/// leaving and rejoining never locks someone out.
+pub async fn check_or_bind_subject(
+    tx: &mut Tx,
+    org_id: Uuid,
+    issuer: &str,
+    person_id: Uuid,
+    sub: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<SubjectCheck> {
+    let (check, _) =
+        check_or_bind_subject_with_restore(tx, org_id, issuer, person_id, sub, now).await?;
+    Ok(check)
 }
 
 pub async fn reset_person_subject(

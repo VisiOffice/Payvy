@@ -197,19 +197,26 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
         }
     };
 
-    // For `member.joined`, short-circuit already-seen event IDs first, then look
-    // up the member's verified email from the directory OUTSIDE any database
-    // transaction so no DB lock is ever held across outbound HTTP.
+    // For `member.joined`, short-circuit already-seen event IDs and disabled
+    // links first, then look up the member's email from the directory OUTSIDE
+    // any database transaction so no DB lock is ever held across outbound HTTP.
     let mut joined_member: Option<(String, String, String)> = None;
     if payload.kind() == MembershipEventKind::MemberJoined {
-        let already_seen = match state.store.begin(route.org_id).await {
+        let (already_seen, link_enforced) = match state.store.begin(route.org_id).await {
             Ok(mut check_tx) => {
                 let seen = db::has_webhook_event(&mut check_tx, route.org_id, event_id).await;
+                let enforced = db::get_link(&mut check_tx).await.map(|link| {
+                    link.is_some_and(|l| {
+                        l.directory_organisation_id == route.directory_organisation_id
+                            && l.issuer == suite.issuer
+                            && l.enforced()
+                    })
+                });
                 let _ = check_tx.rollback().await;
-                match seen {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::error!("directory webhook dedupe check: {e:#}");
+                match (seen, enforced) {
+                    (Ok(s), Ok(e)) => (s, e),
+                    (Err(e), _) | (_, Err(e)) => {
+                        tracing::error!("directory webhook pre-check: {e:#}");
                         return unavailable();
                     }
                 }
@@ -223,7 +230,12 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
             return received();
         }
 
-        if payload.email_verified == Some(false) {
+        if !link_enforced {
+            tracing::debug!(
+                org = %route.org_id,
+                "directory member.joined webhook skipped: company link is not enforced"
+            );
+        } else if payload.email_verified == Some(false) {
             tracing::warn!(
                 org = %route.org_id,
                 "directory member.joined webhook carried email_verified=false; skipping email match"
@@ -405,77 +417,147 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: By
         }
         MembershipEventKind::MemberJoined => {
             if let Some((sub, email, name)) = joined_member {
-                if let Err(e) = store::lock_roles(&mut tx, route.org_id).await {
-                    tracing::error!("directory webhook lock roles: {e:#}");
+                if let Err(e) = db::lock_suite(&mut tx, route.org_id).await {
+                    tracing::error!("directory webhook lock suite: {e:#}");
                     return unavailable();
                 }
-                if let Err(e) = store::lock_people(&mut tx, route.org_id).await {
-                    tracing::error!("directory webhook lock people: {e:#}");
-                    return unavailable();
-                }
-                match apply_pending_grant_in_tx(
-                    &mut tx,
-                    route.org_id,
-                    route.directory_organisation_id,
-                    &suite.issuer,
-                    &email,
-                    &sub,
-                    Some(&name),
-                    "system:directory",
-                    now,
-                )
-                .await
-                {
-                    Ok(Some(applied)) => {
-                        pending_seat = applied.pending_seat;
+                let link_enforced = match db::get_link_for_update(&mut tx).await {
+                    Ok(Some(l)) => {
+                        l.directory_organisation_id == route.directory_organisation_id
+                            && l.issuer == suite.issuer
+                            && l.enforced()
                     }
-                    Ok(None) => {
-                        // Reuse the exact same verified-email bind rules as
-                        // sign-in so an unbound person (e.g. `person.set_roles`
-                        // "when they join") binds and receives their paid seat.
-                        match bind_person_by_verified_email_in_tx(
-                            &mut tx,
-                            route.org_id,
-                            &suite.issuer,
-                            &email,
-                            true,
-                            &sub,
-                            true,
-                            now,
-                        )
-                        .await
-                        {
-                            Ok(EmailBindOutcome::Bound { person, roles, .. }) => {
-                                match pending_seat_for_person_in_tx(
-                                    &mut tx,
-                                    route.org_id,
-                                    route.directory_organisation_id,
-                                    &person,
-                                    &roles,
-                                    &sub,
-                                    "system:directory",
-                                )
-                                .await
-                                {
-                                    Ok(seat) => pending_seat = seat,
-                                    Err(e) => {
+                    Ok(None) => false,
+                    Err(e) => {
+                        tracing::error!("directory webhook get link: {e:#}");
+                        return unavailable();
+                    }
+                };
+                if link_enforced {
+                    if let Err(e) = store::lock_roles(&mut tx, route.org_id).await {
+                        tracing::error!("directory webhook lock roles: {e:#}");
+                        return unavailable();
+                    }
+                    if let Err(e) = store::lock_people(&mut tx, route.org_id).await {
+                        tracing::error!("directory webhook lock people: {e:#}");
+                        return unavailable();
+                    }
+                    match apply_pending_grant_in_tx(
+                        &mut tx,
+                        route.org_id,
+                        route.directory_organisation_id,
+                        &suite.issuer,
+                        &email,
+                        &sub,
+                        Some(&name),
+                        "system:directory",
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(Some(applied)) => {
+                            pending_seat = applied.pending_seat;
+                        }
+                        Ok(None) => {
+                            // Bind an unbound person only when they have an open
+                            // `seat_pending` marker and the webhook explicitly
+                            // attests `email_verified == Some(true)` (missing
+                            // value means unverified, matching `member.left`).
+                            match bind_person_by_verified_email_in_tx(
+                                &mut tx,
+                                route.org_id,
+                                &suite.issuer,
+                                &email,
+                                payload.email_verified == Some(true),
+                                &sub,
+                                true,
+                                true,
+                                now,
+                            )
+                            .await
+                            {
+                                Ok(EmailBindOutcome::Bound {
+                                    person,
+                                    roles,
+                                    newly_bound,
+                                    restored_suspension,
+                                }) => {
+                                    if newly_bound
+                                        && let Err(e) = store::append_event(
+                                            &mut tx,
+                                            route.org_id,
+                                            "person.directory_bound",
+                                            Some(person.id),
+                                            "system:directory",
+                                            &json!({
+                                                "actor": person.actor,
+                                                "person_id": person.id,
+                                                "issuer": suite.issuer,
+                                                "via": "directory_webhook",
+                                            }),
+                                            now,
+                                        )
+                                        .await
+                                    {
                                         tracing::error!(
-                                            "directory webhook pending seat check: {e:#}"
+                                            "directory webhook append person.directory_bound: {e:#}"
                                         );
                                         return unavailable();
                                     }
+                                    if restored_suspension
+                                        && let Err(e) = store::append_event(
+                                            &mut tx,
+                                            route.org_id,
+                                            "person.directory_restored",
+                                            Some(person.id),
+                                            "system:directory",
+                                            &json!({
+                                                "actor": person.actor,
+                                                "person_id": person.id,
+                                                "email": person.email,
+                                            }),
+                                            now,
+                                        )
+                                        .await
+                                    {
+                                        tracing::error!(
+                                            "directory webhook append person.directory_restored: {e:#}"
+                                        );
+                                        return unavailable();
+                                    }
+                                    if newly_bound {
+                                        match pending_seat_for_person_in_tx(
+                                            &mut tx,
+                                            route.org_id,
+                                            route.directory_organisation_id,
+                                            &person,
+                                            &roles,
+                                            &sub,
+                                            "system:directory",
+                                        )
+                                        .await
+                                        {
+                                            Ok(seat) => pending_seat = seat,
+                                            Err(e) => {
+                                                tracing::error!(
+                                                    "directory webhook pending seat check: {e:#}"
+                                                );
+                                                return unavailable();
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(EmailBindOutcome::NotFound | EmailBindOutcome::Refused) => {}
+                                Err(e) => {
+                                    tracing::error!("directory webhook bind unbound person: {e:#}");
+                                    return unavailable();
                                 }
                             }
-                            Ok(EmailBindOutcome::NotFound | EmailBindOutcome::Refused) => {}
-                            Err(e) => {
-                                tracing::error!("directory webhook bind unbound person: {e:#}");
-                                return unavailable();
-                            }
                         }
-                    }
-                    Err(e) => {
-                        tracing::error!("directory webhook apply grant: {e:#}");
-                        return unavailable();
+                        Err(e) => {
+                            tracing::error!("directory webhook apply grant: {e:#}");
+                            return unavailable();
+                        }
                     }
                 }
             }

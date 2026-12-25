@@ -28,6 +28,7 @@ const MEMBERSHIP_CACHE_MAX_ENTRIES: usize = 4096;
 /// How long a per-company member list is cached for command previews (60 seconds).
 pub const MEMBER_LIST_CACHE_TTL_SECS: i64 = 60;
 const MEMBER_LIST_CACHE_MAX_ORGS: usize = 512;
+pub const MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG: usize = 2_000;
 const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub type DirFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DirectoryError>> + Send + 'a>>;
@@ -600,6 +601,9 @@ impl MembershipCache {
         members: Vec<DirectoryMember>,
         now: DateTime<Utc>,
     ) {
+        if members.len() > MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG {
+            return;
+        }
         let mut guard = self.member_lists.lock().unwrap();
         if guard.len() >= MEMBER_LIST_CACHE_MAX_ORGS && !guard.contains_key(&org_id) {
             guard.clear();
@@ -1082,5 +1086,47 @@ impl OrganisationDirectory for FakeOrganisationDirectory {
                 max_seats: org.max_seats,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod cache_cap_tests {
+    use super::*;
+    use payvy_domain::directory::DirectoryRole;
+
+    fn sample_members(count: usize, now: DateTime<Utc>) -> Vec<DirectoryMember> {
+        (0..count)
+            .map(|i| DirectoryMember {
+                sub: format!("sub-{i}"),
+                name: format!("Member {i}"),
+                email: format!("member-{i}@example.test"),
+                role: DirectoryRole::Member,
+                joined_at: now,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn membership_cache_skips_lists_over_max_members_per_org() {
+        let cache = MembershipCache::default();
+        let org_ok = Uuid::new_v4();
+        let dir_ok = Uuid::new_v4();
+        let org_big = Uuid::new_v4();
+        let dir_big = Uuid::new_v4();
+        let now = Utc::now();
+
+        let at_limit = sample_members(MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG, now);
+        cache.put_members(org_ok, dir_ok, at_limit, now);
+        assert_eq!(
+            cache.get_members(org_ok, dir_ok, now).map(|m| m.len()),
+            Some(MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG)
+        );
+
+        let over_limit = sample_members(MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG + 1, now);
+        cache.put_members(org_big, dir_big, over_limit, now);
+        assert!(
+            cache.get_members(org_big, dir_big, now).is_none(),
+            "member lists larger than MEMBER_LIST_CACHE_MAX_MEMBERS_PER_ORG must not be cached"
+        );
     }
 }

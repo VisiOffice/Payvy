@@ -40,6 +40,7 @@ use crate::directory::{FetchMembersOutcome, fetch_all_members};
 use crate::{Actor, AppState, commands};
 
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
+const SEAT_PENDING_CRASH_GRACE_MINUTES: i64 = 5;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -140,15 +141,31 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
 
     for route in routes {
+        let enforced_before_fetch = {
+            let mut check_tx = state.store.begin(route.org_id).await?;
+            let ok = db::get_link(&mut check_tx).await?.is_some_and(|l| {
+                l.directory_organisation_id == route.directory_organisation_id
+                    && l.issuer == suite.issuer
+                    && l.enforced()
+            });
+            check_tx.rollback().await?;
+            ok
+        };
+        if !enforced_before_fetch {
+            continue;
+        }
+
         let members = match fetch_all_members(dir, route.directory_organisation_id).await {
             FetchMembersOutcome::Members(m) => m,
             FetchMembersOutcome::AppNotEnabled => {
                 let now = (state.clock)();
                 let mut tx = state.store.begin(route.org_id).await?;
-                if db::get_link(&mut tx)
-                    .await?
-                    .is_some_and(|l| l.directory_organisation_id == route.directory_organisation_id)
-                {
+                db::lock_suite(&mut tx, route.org_id).await?;
+                if db::get_link_for_update(&mut tx).await?.is_some_and(|l| {
+                    l.directory_organisation_id == route.directory_organisation_id
+                        && l.issuer == suite.issuer
+                        && l.enforced()
+                }) {
                     revoke_company_access(
                         &mut tx,
                         route.org_id,
@@ -202,12 +219,14 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
 
         let now = (state.clock)();
         let mut tx = state.store.begin(route.org_id).await?;
-        let Some(link) = db::get_link(&mut tx).await? else {
+        db::lock_suite(&mut tx, route.org_id).await?;
+        let Some(link) = db::get_link_for_update(&mut tx).await? else {
             tx.rollback().await?;
             continue;
         };
         if link.directory_organisation_id != route.directory_organisation_id
             || link.issuer != suite.issuer
+            || !link.enforced()
         {
             tx.rollback().await?;
             continue;
@@ -534,6 +553,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                 .await?;
                 continue;
             }
+            let mut just_bound = false;
             let sub = match db::subject_for_person(
                 &mut cx.tx,
                 route.org_id,
@@ -545,7 +565,8 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                 Some(s) => s,
                 None => {
                     // Unbound person (e.g. `person.set_roles` "when they join"):
-                    // bind only via the exact same verified-email rules as sign-in.
+                    // directory `list_members` emails are trusted as verified the
+                    // same way pending grant application trusts them.
                     let email_key = person.email.trim().to_ascii_lowercase();
                     let Some(matched_members) = members_by_email.get(&email_key) else {
                         continue;
@@ -567,13 +588,53 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                         true,
                         &member.sub,
                         true,
+                        false,
                         now,
                     )
                     .await?
                     {
                         EmailBindOutcome::Bound {
-                            person: bound_p, ..
-                        } if bound_p.id == person.id => member.sub.clone(),
+                            person: bound_p,
+                            newly_bound,
+                            restored_suspension,
+                            ..
+                        } if bound_p.id == person.id => {
+                            if newly_bound {
+                                store::append_event(
+                                    &mut cx.tx,
+                                    route.org_id,
+                                    "person.directory_bound",
+                                    Some(bound_p.id),
+                                    "system:directory_reconcile",
+                                    &json!({
+                                        "actor": bound_p.actor,
+                                        "person_id": bound_p.id,
+                                        "issuer": link.issuer,
+                                        "via": "directory_reconcile",
+                                    }),
+                                    now,
+                                )
+                                .await?;
+                                just_bound = true;
+                            }
+                            if restored_suspension {
+                                store::append_event(
+                                    &mut cx.tx,
+                                    route.org_id,
+                                    "person.directory_restored",
+                                    Some(bound_p.id),
+                                    "system:directory_reconcile",
+                                    &json!({
+                                        "actor": bound_p.actor,
+                                        "person_id": bound_p.id,
+                                        "email": bound_p.email,
+                                    }),
+                                    now,
+                                )
+                                .await?;
+                            }
+                            member.sub.clone()
+                        }
                         _ => continue,
                     }
                 }
@@ -602,8 +663,16 @@ pub async fn tick(state: &AppState) -> anyhow::Result<ReconcileReport> {
                     first_failed_at,
                 }
             } else {
-                // Never attempted yet (crash between commit and `add_seat`, or
-                // unbound `person.set_roles` that just bound): retry immediately.
+                // Never attempted yet: if the person was just bound in this
+                // pass, add the seat now; otherwise wait at least 5 minutes
+                // before treating it as a crash leftover so we do not race an
+                // in-flight post-commit call from a command or webhook.
+                if !just_bound
+                    && now - notice.last_seen_at
+                        < chrono::Duration::minutes(SEAT_PENDING_CRASH_GRACE_MINUTES)
+                {
+                    continue;
+                }
                 OwnedPriorSeatAttempt::Fresh
             };
             seats_to_retry.push((

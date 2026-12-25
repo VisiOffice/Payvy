@@ -546,14 +546,36 @@ async fn complete_company_sign_in(
     };
     let mut pending_seat: Option<PendingSeatAdd> = None;
     let person = match bind_person_by_verified_email_in_tx(
-        &mut tx, org_id, issuer, email, true, sub, false, now,
+        &mut tx, org_id, issuer, email, true, sub, false, false, now,
     )
     .await?
     {
-        EmailBindOutcome::Bound { person, roles, .. } => {
-            if let Some(link) = db::get_link(&mut tx)
-                .await?
-                .filter(|l| l.issuer == issuer && l.enforced())
+        EmailBindOutcome::Bound {
+            person,
+            roles,
+            newly_bound,
+            restored_suspension,
+        } => {
+            if restored_suspension {
+                store::append_event(
+                    &mut tx,
+                    org_id,
+                    "person.directory_restored",
+                    Some(person.id),
+                    "system:directory",
+                    &json!({
+                        "actor": person.actor,
+                        "person_id": person.id,
+                        "email": person.email,
+                    }),
+                    now,
+                )
+                .await?;
+            }
+            if newly_bound
+                && let Some(link) = db::get_link(&mut tx)
+                    .await?
+                    .filter(|l| l.issuer == issuer && l.enforced())
             {
                 pending_seat = pending_seat_for_person_in_tx(
                     &mut tx,
@@ -573,9 +595,10 @@ async fn complete_company_sign_in(
                 tx.rollback().await?;
                 return Ok(Err("account"));
             }
+            db::lock_suite(&mut tx, org_id).await?;
             store::lock_roles(&mut tx, org_id).await?;
             store::lock_people(&mut tx, org_id).await?;
-            let Some(link) = db::get_link(&mut tx)
+            let Some(link) = db::get_link_for_update(&mut tx)
                 .await?
                 .filter(|l| l.issuer == issuer && l.enforced())
             else {
@@ -1139,7 +1162,7 @@ async fn callback(
         };
         let is_linked = link.is_some();
         let subj = if is_linked {
-            db::check_or_bind_subject(
+            db::check_or_bind_subject_with_restore(
                 &mut tx,
                 target_org,
                 &suite.issuer,
@@ -1151,11 +1174,35 @@ async fn callback(
         } else {
             db::preview_subject_check(&mut tx, target_org, &suite.issuer, matched.id, &claims.sub)
                 .await
+                .map(|c| (c, false))
         };
         let mut pending_seat = None;
         match subj {
-            Ok(db::SubjectCheck::Matched | db::SubjectCheck::Bound) => {
-                if let Some(link) = link.filter(|l| l.issuer == suite.issuer && l.enforced()) {
+            Ok((check @ (db::SubjectCheck::Matched | db::SubjectCheck::Bound), restored)) => {
+                if is_linked
+                    && restored
+                    && store::append_event(
+                        &mut tx,
+                        target_org,
+                        "person.directory_restored",
+                        Some(matched.id),
+                        "system:directory",
+                        &json!({
+                            "actor": matched.actor,
+                            "person_id": matched.id,
+                            "email": matched.email,
+                        }),
+                        now,
+                    )
+                    .await
+                    .is_err()
+                {
+                    let _ = tx.rollback().await;
+                    return failure_redirect("provider", secure);
+                }
+                if check == db::SubjectCheck::Bound
+                    && let Some(link) = link.filter(|l| l.issuer == suite.issuer && l.enforced())
+                {
                     pending_seat = pending_seat_for_person_in_tx(
                         &mut tx,
                         target_org,
@@ -1177,7 +1224,7 @@ async fn callback(
                     let _ = tx.rollback().await;
                 }
             }
-            Ok(db::SubjectCheck::Conflict) => {
+            Ok((db::SubjectCheck::Conflict, _)) => {
                 let _ = tx.rollback().await;
                 return failure_redirect("account", secure);
             }

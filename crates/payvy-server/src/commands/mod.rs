@@ -377,6 +377,9 @@ pub async fn run(
             | "person.grant_cancel"
             | "person.invite"
     ) {
+        // Lock suite before roles/people to match `commands::suite::link` and
+        // serialize person/grant commits against break-glass `operator::disable_suite`.
+        store::suite::lock_suite(&mut tx, actor.org_id).await?;
         store::lock_roles(&mut tx, actor.org_id).await?;
     }
     let roles = crate::permissions::roles(&mut tx, actor).await?;
