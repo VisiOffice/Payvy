@@ -8,7 +8,7 @@ import path from 'node:path';
 import pg from 'pg';
 import { startFakeBank } from './fake-bank';
 import { startFakeModel } from './fake-model';
-import { startFakeOidc } from './fake-oidc';
+import { OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, startFakeOidc } from './fake-oidc';
 import { linkAfter, logMark } from './mail';
 import {
   ADMIN_URL,
@@ -184,6 +184,11 @@ export default async function globalSetup() {
     PAYVY_AIRWALLEX_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/airwallex`,
     PAYVY_RHO_SANDBOX_URL: `http://127.0.0.1:${BANK_PORT}/rho`,
     PAYVY_SSO_TEST_DNS_URL: oidcUrl,
+    PAYVY_SUITE_ISSUER: oidcUrl,
+    PAYVY_SUITE_CLIENT_ID: OIDC_CLIENT_ID,
+    PAYVY_SUITE_CLIENT_SECRET: OIDC_CLIENT_SECRET,
+    PAYVY_DIRECTORY_URL: oidcUrl,
+    PAYVY_MEMBERSHIP_WEBHOOK_SECRET: 'e2e-membership-webhook-secret-0123456789',
     // A documentation address (RFC 5737): Settings > Bank shows it for Mercury's allowlist.
     PAYVY_OUTBOUND_IP: '203.0.113.7',
     PAYVY_RAMP_CLIENT_ID: 'fake-client',

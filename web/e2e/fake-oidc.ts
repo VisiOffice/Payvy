@@ -16,6 +16,22 @@ interface IssuedCode {
   sub: string;
 }
 
+interface FakeDirectoryMember {
+  sub: string;
+  name: string;
+  email: string;
+  role: 'owner' | 'admin' | 'member';
+  joined_at: string;
+}
+
+interface FakeDirectoryOrg {
+  organisation_id: string;
+  name: string;
+  app_enabled: boolean;
+  members: FakeDirectoryMember[];
+  invitations: Map<string, { invitation_id: string; expires_at: string }>;
+}
+
 function b64url(buf: Buffer | string): string {
   return Buffer.from(buf)
     .toString('base64')
@@ -46,6 +62,7 @@ export async function startFakeOidc(port: number): Promise<http.Server> {
 
   const codes = new Map<string, IssuedCode>();
   const dnsTxt = new Map<string, string[]>();
+  const dirOrgs = new Map<string, FakeDirectoryOrg>();
   let defaultUser = { email: 'sso-admin@sso-corp.test', sub: 'oidc-sub-sso-admin' };
 
   function signIdToken(payload: Record<string, unknown>): string {
@@ -148,6 +165,7 @@ export async function startFakeOidc(port: number): Promise<http.Server> {
         nonce: issued.nonce,
         email: issued.email,
         email_verified: true,
+        apps: ['payvy'],
       });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ id_token: idToken, token_type: 'Bearer' }));
@@ -174,6 +192,141 @@ export async function startFakeOidc(port: number): Promise<http.Server> {
       defaultUser = body;
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    // ── Fake organisation directory endpoints (for shared sign-in / seats e2e) ──
+    if (req.method === 'POST' && url.pathname === '/_test/directory/org') {
+      const body = JSON.parse(await readBody(req)) as {
+        organisation_id: string;
+        name: string;
+        app_enabled?: boolean;
+        members?: FakeDirectoryMember[];
+      };
+      dirOrgs.set(body.organisation_id, {
+        organisation_id: body.organisation_id,
+        name: body.name,
+        app_enabled: body.app_enabled ?? true,
+        members: (body.members ?? []).map((m) => ({
+          ...m,
+          email: m.email.trim().toLowerCase(),
+          joined_at: m.joined_at ?? new Date().toISOString(),
+        })),
+        invitations: new Map(),
+      });
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/organisations') {
+      const sub = url.searchParams.get('sub') ?? '';
+      const orgFilter = url.searchParams.get('organisation_id');
+      const matched = [...dirOrgs.values()]
+        .filter((o) => (!orgFilter || o.organisation_id === orgFilter) && o.members.some((m) => m.sub === sub))
+        .map((o) => {
+          const m = o.members.find((x) => x.sub === sub)!;
+          return {
+            organisation_id: o.organisation_id,
+            name: o.name,
+            role: m.role,
+            app_enabled: o.app_enabled,
+          };
+        });
+      if (orgFilter && matched.length === 0) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_a_member' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ organisations: matched }));
+      return;
+    }
+
+    const membersMatch = /^\/organisations\/([^/]+)\/members$/.exec(url.pathname);
+    if (req.method === 'GET' && membersMatch) {
+      const org = dirOrgs.get(membersMatch[1]!);
+      if (!org) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_found' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          organisation_id: org.organisation_id,
+          members: org.members,
+          next_cursor: null,
+          has_more: false,
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/invitations') {
+      const body = JSON.parse(await readBody(req)) as {
+        organisation_id: string;
+        inviter_sub: string;
+        email: string;
+      };
+      const org = dirOrgs.get(body.organisation_id);
+      if (!org) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_found' }));
+        return;
+      }
+      const inviter = org.members.find((m) => m.sub === body.inviter_sub);
+      if (!inviter || (inviter.role !== 'owner' && inviter.role !== 'admin')) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'forbidden' }));
+        return;
+      }
+      const email = body.email.trim().toLowerCase();
+      const existing = org.members.find((m) => m.email === email);
+      if (existing) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'already_member', sub: existing.sub }));
+        return;
+      }
+      const prev = org.invitations.get(email);
+      if (prev) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'invited',
+            invitation_id: prev.invitation_id,
+            expires_at: prev.expires_at,
+            email_sent: false,
+          }),
+        );
+        return;
+      }
+      const invitation_id = crypto.randomUUID();
+      const expires_at = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
+      org.invitations.set(email, { invitation_id, expires_at });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: 'invited',
+          invitation_id,
+          expires_at,
+          email_sent: true,
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/seats') {
+      const body = JSON.parse(await readBody(req)) as { organisation_id: string; sub: string };
+      const org = dirOrgs.get(body.organisation_id);
+      if (!org || !org.members.some((m) => m.sub === body.sub)) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_a_member' }));
+        return;
+      }
+      const used = org.members.length;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ added: true, seat_count: used, seats_used: used, max_seats: null }));
       return;
     }
 

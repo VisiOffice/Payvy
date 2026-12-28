@@ -27,6 +27,10 @@ impl DirectoryRole {
         matches!(self, Self::Owner)
     }
 
+    pub fn can_invite(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
@@ -71,6 +75,89 @@ pub fn is_vendor_owner_only(roles: &[Role]) -> bool {
     !roles.is_empty() && roles.iter().all(|r| *r == Role::VendorOwner)
 }
 
+/// Returns `true` when `roles` contains at least one company role
+/// (Admin, AP clerk, Approver, or Payment releaser) as opposed to empty or
+/// Vendor owner-only.
+pub fn has_company_role(roles: &[Role]) -> bool {
+    !roles.is_empty() && !is_vendor_owner_only(roles)
+}
+
+/// A pending directory role grant expires 14 days after it is created,
+/// regardless of the directory invitation's own expiry.
+pub const GRANT_LIFETIME_DAYS: i64 = 14;
+
+/// Expired pending grants stay visible (greyed) for 7 days after expiry,
+/// then are hidden.
+pub const EXPIRED_GRANT_VISIBLE_DAYS: i64 = 7;
+
+/// Derived state of a pending directory role grant (never stored).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantState {
+    Pending,
+    Expired,
+    Cancelled,
+    Applied,
+}
+
+/// Returns the instant a pending grant expires (14 days after `granted_at`).
+pub fn grant_expires_at(granted_at: DateTime<Utc>) -> DateTime<Utc> {
+    granted_at + chrono::Duration::days(GRANT_LIFETIME_DAYS)
+}
+
+/// Derives a pending grant's state from its timestamps and `now`.
+pub fn derive_grant_state(
+    granted_at: DateTime<Utc>,
+    cancelled_at: Option<DateTime<Utc>>,
+    applied_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> GrantState {
+    if applied_at.is_some() {
+        GrantState::Applied
+    } else if cancelled_at.is_some() {
+        GrantState::Cancelled
+    } else if now >= grant_expires_at(granted_at) {
+        GrantState::Expired
+    } else {
+        GrantState::Pending
+    }
+}
+
+/// Returns `true` when an uncancelled, unapplied expired grant is still within
+/// the 7-day post-expiry visibility window in Settings → People.
+pub fn is_expired_grant_visible(granted_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let expires_at = grant_expires_at(granted_at);
+    now >= expires_at && now < expires_at + chrono::Duration::days(EXPIRED_GRANT_VISIBLE_DAYS)
+}
+
+/// Minimum time between seat retry attempts for a single person (1 hour).
+pub const SEAT_RETRY_MIN_INTERVAL_SECS: i64 = 60 * 60;
+
+/// Backoff interval once the same seat refusal reason persists across a retry (24 hours).
+pub const SEAT_RETRY_PERSISTENT_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// Returns `true` when hourly reconciliation may retry adding a refused seat.
+/// Bounded to at most once per person per hour, and skipped while the same
+/// refusal reason persists for less than 24 hours.
+pub fn should_retry_seat(
+    last_attempt_at: DateTime<Utc>,
+    same_reason_persisted: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    let elapsed = (now - last_attempt_at).num_seconds();
+    let required = if same_reason_persisted {
+        SEAT_RETRY_PERSISTENT_INTERVAL_SECS
+    } else {
+        SEAT_RETRY_MIN_INTERVAL_SECS
+    };
+    elapsed >= required
+}
+
+pub const SEAT_PREVIEW_ADDS_NOW: &str = "Adds 1 paid seat";
+pub const SEAT_PREVIEW_ADDS_ON_JOIN: &str = "Adds 1 paid seat when they join";
+pub const SEAT_PREVIEW_NOT_REMOVED: &str =
+    "Their organisation seat isn't removed; an organisation owner manages seats.";
+
 /// Maximum number of people reconciliation may remove or newly suspend in one
 /// company in one pass before the proportional safety guard aborts the pass:
 /// `max(2, 20% of covered_people)`.
@@ -109,13 +196,51 @@ pub struct SeatOutcome {
 }
 
 /// Fixed reasons the organisation directory can refuse adding a seat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SeatRefusal {
     SeatsNotAllowed,
     SeatLimitReached,
     NoPaymentMethod,
     NoSubscription,
     SubscriptionPastDue,
+}
+
+impl SeatRefusal {
+    /// Fixed variant name recorded in events and notices (never an upstream body).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SeatsNotAllowed => "seats_not_allowed",
+            Self::SeatLimitReached => "seat_limit_reached",
+            Self::NoPaymentMethod => "no_payment_method",
+            Self::NoSubscription => "no_subscription",
+            Self::SubscriptionPastDue => "subscription_past_due",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "seats_not_allowed" => Some(Self::SeatsNotAllowed),
+            "seat_limit_reached" => Some(Self::SeatLimitReached),
+            "no_payment_method" => Some(Self::NoPaymentMethod),
+            "no_subscription" => Some(Self::NoSubscription),
+            "subscription_past_due" => Some(Self::SubscriptionPastDue),
+            _ => None,
+        }
+    }
+}
+
+/// Waiting-on-you notice wording for a refused seat.
+pub fn seat_refused_notice_message(name: &str, refusal: SeatRefusal) -> String {
+    format!(
+        "{name} has a role but no paid seat: {refusal}. An organisation owner can add a seat in the organisation's billing."
+    )
+}
+
+/// Waiting-on-you notice wording when a pending paid seat has been failing
+/// transiently for 24 hours.
+pub fn seat_pending_notice_message(name: &str) -> String {
+    format!("Couldn't add a paid seat for {name} yet — retrying")
 }
 
 impl std::fmt::Display for SeatRefusal {
@@ -388,5 +513,84 @@ mod tests {
         );
         assert_eq!(base(r#","email_verified":true"#).verified_email(), None);
         assert_eq!(base("").verified_email(), None);
+    }
+
+    #[test]
+    fn grant_state_and_visibility_are_derived_from_timestamps() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let day14 = t0 + chrono::Duration::days(14);
+        assert_eq!(grant_expires_at(t0), day14);
+        assert_eq!(
+            derive_grant_state(t0, None, None, day14 - chrono::Duration::seconds(1)),
+            GrantState::Pending
+        );
+        assert_eq!(
+            derive_grant_state(t0, None, None, day14),
+            GrantState::Expired
+        );
+        assert_eq!(
+            derive_grant_state(t0, Some(t0 + chrono::Duration::hours(1)), None, t0),
+            GrantState::Cancelled
+        );
+        assert_eq!(
+            derive_grant_state(t0, None, Some(t0 + chrono::Duration::hours(1)), day14),
+            GrantState::Applied
+        );
+        assert!(!is_expired_grant_visible(
+            t0,
+            day14 - chrono::Duration::seconds(1)
+        ));
+        assert!(is_expired_grant_visible(t0, day14));
+        assert!(is_expired_grant_visible(
+            t0,
+            day14 + chrono::Duration::days(7) - chrono::Duration::seconds(1)
+        ));
+        assert!(!is_expired_grant_visible(
+            t0,
+            day14 + chrono::Duration::days(7)
+        ));
+    }
+
+    #[test]
+    fn seat_retry_respects_hourly_and_24h_persistent_backoff() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!should_retry_seat(
+            t0,
+            false,
+            t0 + chrono::Duration::minutes(59)
+        ));
+        assert!(should_retry_seat(
+            t0,
+            false,
+            t0 + chrono::Duration::hours(1)
+        ));
+        assert!(!should_retry_seat(
+            t0,
+            true,
+            t0 + chrono::Duration::hours(23)
+        ));
+        assert!(should_retry_seat(
+            t0,
+            true,
+            t0 + chrono::Duration::hours(24)
+        ));
+    }
+
+    #[test]
+    fn seat_refusal_roundtrips_fixed_names() {
+        for r in [
+            SeatRefusal::SeatsNotAllowed,
+            SeatRefusal::SeatLimitReached,
+            SeatRefusal::NoPaymentMethod,
+            SeatRefusal::NoSubscription,
+            SeatRefusal::SubscriptionPastDue,
+        ] {
+            assert_eq!(SeatRefusal::parse(r.as_str()), Some(r));
+        }
+        assert_eq!(SeatRefusal::parse("arbitrary_upstream_body"), None);
     }
 }

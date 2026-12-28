@@ -89,7 +89,13 @@ Conventions follow Visirent (`~/Code/visirent`).
   removes no one on outage). Directory paths and upstream RP-Initiated Logout (`post_logout_redirect_uri`,
   `client_id`) / apps admin URLs are configurable with no private defaults in core. Break-glass
   recovery is operator `suite.disable` / `payvy suite disable --org <uuid> --reason …`; switching
-  back is confirmed Admin `suite.enable`. See `docs/shared-sign-in.md`.
+  back is confirmed Admin `suite.enable`. Adding company-role people in a linked company goes
+  through the directory (`directory_role_grants`, migration 0099; 14-day derived expiry, no stored
+  status, `person.grant_cancel`, applied on `member.joined`, verified first shared sign-in, or
+  reconciliation), and granting a first company role calls `add_seat` after commit with no locks
+  held (`person.seat_added` / `person.seat_refused` + `directory_notices`, bounded hourly/24h
+  retry; never lowers seats; Vendor owner-only stays link-based with no invite or seat). See
+  `docs/shared-sign-in.md`.
 - **Confirmed tier** (release, mark paid, void): preview → single-use token bound to the input →
   commit. A preview runs the real command and rolls back.
 - **A supporting document sits beside a bill, never inside what was approved.** Attach and detach

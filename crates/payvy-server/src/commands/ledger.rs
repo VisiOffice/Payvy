@@ -2483,6 +2483,8 @@ pub async fn execute_job(
         card_updates: Default::default(),
         mail_after_commit: Vec::new(),
         ledger_oauth_revokes_after_commit: Vec::new(),
+        people_preflight: super::people::Preflight::None,
+        seat_after_commit: None,
         tx,
         roles,
         store: &state.store,

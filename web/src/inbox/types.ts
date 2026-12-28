@@ -137,7 +137,7 @@ export interface LedgerNotice {
 }
 
 export interface DirectoryNotice {
-  kind: 'last_admin_removal_blocked' | 'reconcile_guard_triggered';
+  kind: 'last_admin_removal_blocked' | 'reconcile_guard_triggered' | 'seat_refused' | 'seat_pending';
   subject_key: string;
   person_id: string | null;
   details: Record<string, unknown>;
