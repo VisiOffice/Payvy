@@ -91,11 +91,31 @@ test('approve an agent connection, use it on /mcp, and revoke it in Settings > A
   expect(names).toContain('vendor_list');
   expect(names).not.toContain('vendor_create');
 
-  // Open Settings > Agents > Connected agents, see the connection, and revoke it.
+  // Open Settings > Agents > Connected agents, see the connection, narrow its toolsets, and revoke it.
   await page.goto(`${origin}/settings/agents`);
   await page.getByRole('tab', { name: 'Connected agents' }).click();
   await expect(page.getByText('E2E AI Client')).toBeVisible();
   await expect(page.getByText('Read only')).toBeVisible();
+
+  await page.getByRole('button', { name: /Edit toolsets for e2e-ai-client/i }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('checkbox', { name: /Limit listed toolsets/i }).check();
+  await dialog.getByRole('checkbox', { name: /Documents & email/i }).uncheck();
+  await dialog.getByRole('checkbox', { name: /Vendors & sites/i }).uncheck();
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByText('Toolsets for e2e-ai-client updated').first()).toBeVisible();
+
+  // Narrowed connection now lists only read tools in the `bills` toolset.
+  const narrowedRes = await request.post(`${origin}/mcp`, {
+    headers: { Authorization: `Bearer ${tok.access_token}` },
+    data: { jsonrpc: '2.0', id: 10, method: 'tools/list' },
+  });
+  expect(narrowedRes.status()).toBe(200);
+  const narrowedBody = (await narrowedRes.json()) as { result: { tools: Array<{ name: string }> } };
+  const narrowedNames = narrowedBody.result.tools.map((t) => t.name);
+  expect(narrowedNames).toContain('bill_list');
+  expect(narrowedNames).not.toContain('vendor_list');
+  expect(narrowedNames).not.toContain('bill_create');
 
   await page.getByRole('button', { name: /Revoke connection for e2e-ai-client/i }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke', exact: true }).click();

@@ -48,6 +48,7 @@ pub struct AgentConnection {
     pub redirect_host: String,
     pub actor: String,
     pub scopes: Vec<String>,
+    pub toolsets: Option<Vec<String>>,
     pub approved_by: String,
     pub approved_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -65,6 +66,7 @@ fn connection_from(r: &PgRow) -> AgentConnection {
         redirect_host: r.get("redirect_host"),
         actor: r.get("actor"),
         scopes: r.get("scopes"),
+        toolsets: r.get("toolsets"),
         approved_by: r.get("approved_by"),
         approved_at: r.get("approved_at"),
         expires_at: r.get("expires_at"),
@@ -82,6 +84,7 @@ pub struct NewAgentConnection<'a> {
     pub redirect_host: &'a str,
     pub actor: &'a str,
     pub scopes: &'a [String],
+    pub toolsets: Option<&'a [String]>,
     pub approved_by: &'a str,
     pub approved_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -107,6 +110,7 @@ pub struct OAuthActor {
     pub connection_id: Uuid,
     pub actor: String,
     pub scopes: Vec<String>,
+    pub toolsets: Option<Vec<String>>,
 }
 
 pub enum CodeExchangeResult {
@@ -216,7 +220,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         let row = sqlx::query(
-            "SELECT t.connection_id, t.scopes, c.actor \
+            "SELECT t.connection_id, t.scopes, c.actor, c.toolsets \
              FROM oauth_tokens t \
              JOIN agent_connections c ON c.id = t.connection_id AND c.org_id = t.org_id \
              JOIN organizations o ON o.id = c.org_id \
@@ -245,6 +249,7 @@ impl Store {
         let connection_id: Uuid = row.get("connection_id");
         let scopes: Vec<String> = row.get("scopes");
         let actor: String = row.get("actor");
+        let toolsets: Option<Vec<String>> = row.get("toolsets");
         sqlx::query("UPDATE agent_connections SET last_used_at = $2 WHERE id = $1")
             .bind(connection_id)
             .bind(now)
@@ -256,6 +261,7 @@ impl Store {
             connection_id,
             actor,
             scopes,
+            toolsets,
         }))
     }
 
@@ -683,10 +689,10 @@ pub async fn insert_agent_connection(
 ) -> anyhow::Result<Option<AgentConnection>> {
     let row = sqlx::query(
         "INSERT INTO agent_connections \
-         (id, org_id, client_id, client_name, redirect_host, actor, scopes, approved_by, approved_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         (id, org_id, client_id, client_name, redirect_host, actor, scopes, toolsets, approved_by, approved_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
          ON CONFLICT (org_id, actor) WHERE revoked_at IS NULL DO NOTHING \
-         RETURNING id, org_id, client_id, client_name, redirect_host, actor, scopes, \
+         RETURNING id, org_id, client_id, client_name, redirect_host, actor, scopes, toolsets, \
                    approved_by, approved_at, expires_at, last_used_at, revoked_at, revoked_by",
     )
     .bind(c.id)
@@ -696,6 +702,7 @@ pub async fn insert_agent_connection(
     .bind(c.redirect_host)
     .bind(c.actor)
     .bind(c.scopes)
+    .bind(c.toolsets)
     .bind(c.approved_by)
     .bind(c.approved_at)
     .bind(c.expires_at)
@@ -828,7 +835,7 @@ pub async fn insert_oauth_code(tx: &mut Tx, c: &NewOAuthCode<'_>) -> anyhow::Res
 /// This organization's agent connections, active first, newest first.
 pub async fn agent_connections(tx: &mut Tx, org: Uuid) -> anyhow::Result<Vec<AgentConnection>> {
     let rows = sqlx::query(
-        "SELECT id, org_id, client_id, client_name, redirect_host, actor, scopes, \
+        "SELECT id, org_id, client_id, client_name, redirect_host, actor, scopes, toolsets, \
                 approved_by, approved_at, expires_at, last_used_at, revoked_at, revoked_by \
          FROM agent_connections \
          WHERE org_id = $1 \
@@ -838,6 +845,52 @@ pub async fn agent_connections(tx: &mut Tx, org: Uuid) -> anyhow::Result<Vec<Age
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(connection_from).collect())
+}
+
+pub enum SetToolsetsResult {
+    NotFound,
+    Revoked(AgentConnection),
+    Unchanged(AgentConnection),
+    Updated(AgentConnection),
+}
+
+/// Updates the MCP toolset filter for one active agent connection.
+pub async fn set_agent_connection_toolsets(
+    tx: &mut Tx,
+    org: Uuid,
+    id: Uuid,
+    toolsets: Option<&[String]>,
+) -> anyhow::Result<SetToolsetsResult> {
+    let row = sqlx::query(
+        "SELECT id, org_id, client_id, client_name, redirect_host, actor, scopes, toolsets, \
+                approved_by, approved_at, expires_at, last_used_at, revoked_at, revoked_by \
+         FROM agent_connections WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(org)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(SetToolsetsResult::NotFound);
+    };
+    let mut conn = connection_from(&row);
+    if conn.revoked_at.is_some() {
+        return Ok(SetToolsetsResult::Revoked(conn));
+    }
+    if conn.toolsets.as_deref() == toolsets {
+        return Ok(SetToolsetsResult::Unchanged(conn));
+    }
+    sqlx::query(
+        "UPDATE agent_connections SET toolsets = $3 \
+         WHERE id = $1 AND org_id = $2",
+    )
+    .bind(id)
+    .bind(org)
+    .bind(toolsets)
+    .execute(&mut **tx)
+    .await?;
+    conn.toolsets = toolsets.map(|s| s.to_vec());
+    Ok(SetToolsetsResult::Updated(conn))
 }
 
 /// Revokes one of this organization's agent connections and all of its tokens.
@@ -850,7 +903,7 @@ pub async fn revoke_agent_connection(
     at: DateTime<Utc>,
 ) -> anyhow::Result<Option<(AgentConnection, bool)>> {
     let row = sqlx::query(
-        "SELECT id, org_id, client_id, client_name, redirect_host, actor, scopes, \
+        "SELECT id, org_id, client_id, client_name, redirect_host, actor, scopes, toolsets, \
                 approved_by, approved_at, expires_at, last_used_at, revoked_at, revoked_by \
          FROM agent_connections WHERE id = $1 AND org_id = $2 FOR UPDATE",
     )

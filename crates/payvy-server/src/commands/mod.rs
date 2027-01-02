@@ -765,6 +765,7 @@ where
         "agent_key.revoke" => Box::pin(agents::revoke(cx, parse(input)?)),
         "connection.list" => Box::pin(connections::list(cx)),
         "connection.approve" => Box::pin(connections::approve(cx, parse(input)?)),
+        "connection.set_toolsets" => Box::pin(connections::set_toolsets(cx, parse(input)?)),
         "connection.revoke" => Box::pin(connections::revoke(cx, parse(input)?)),
         "person.list" => Box::pin(people::list(cx)),
         "person.add" => Box::pin(people::add(cx, parse(input)?)),

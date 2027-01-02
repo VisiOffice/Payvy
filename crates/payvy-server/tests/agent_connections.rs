@@ -120,9 +120,19 @@ async fn mcp_call(
     origin: Option<&str>,
     body: Value,
 ) -> (StatusCode, HeaderMap, Value) {
+    mcp_call_uri(state, "/mcp", bearer, origin, body).await
+}
+
+async fn mcp_call_uri(
+    state: &payvy_server::AppState,
+    uri: &str,
+    bearer: Option<&str>,
+    origin: Option<&str>,
+    body: Value,
+) -> (StatusCode, HeaderMap, Value) {
     let mut b = Request::builder()
         .method("POST")
-        .uri("/mcp")
+        .uri(uri)
         .header("content-type", "application/json")
         .header("mcp-protocol-version", "2025-11-25");
     if let Some(tok) = bearer {
@@ -1333,6 +1343,7 @@ async fn actor_name_uniqueness_bidirectional_and_dead_connections_do_not_hold_na
                 redirect_host: "client.example.com",
                 actor: "shared-bot",
                 scopes: &["read".to_owned()],
+                toolsets: None,
                 approved_by: "robert",
                 approved_at: now,
                 expires_at: now + chrono::Duration::days(90),
@@ -1429,6 +1440,387 @@ async fn actor_name_uniqueness_bidirectional_and_dead_connections_do_not_hold_na
                 && e.payload["reason"] == "expired"
         }));
     }
+
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn mcp_toolsets_filter_listing_without_changing_defaults_or_permissions() {
+    let Some(mut db) = TestDb::new().await else {
+        return;
+    };
+    with_oauth(&mut db);
+    let admin = person("alice");
+
+    // Register OAuth client and confirm available_toolsets is exposed for consent UI.
+    let (status, _, reg) = register_client(&db.state, "Toolset Client", &[REDIRECT_URI]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+
+    let (status, _, info) = send(
+        &db.state,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/oauth/client/{client_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        info["available_toolsets"].as_array().unwrap().len(),
+        payvy_domain::toolsets::TOOLSETS.len()
+    );
+
+    // 1. Existing default unchanged: approving without `toolsets` stores null and lists every
+    // allowed tool for a read+prepare connection.
+    let (v_all, c_all) = pkce_pair("ts-all");
+    let app_all = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c_all,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read", "prepare"],
+            "name": "all-tools-bot",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(app_all["result"]["connection"]["toolsets"].is_null());
+    let all_conn_id = app_all["result"]["connection"]["id"].as_str().unwrap();
+    let code_all = extract_code(app_all["result"]["redirect_url"].as_str().unwrap());
+    let (status, _, tok_all) = exchange_token(
+        &db.state,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code_all),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", &v_all),
+            ("client_id", &client_id),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let access_all = tok_all["access_token"].as_str().unwrap();
+
+    let (status, _, list_all) = mcp_call(
+        &db.state,
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_names: Vec<&str> = list_all["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(all_names.contains(&"bill_list"));
+    assert!(all_names.contains(&"vendor_list"));
+    assert!(all_names.contains(&"po_list"));
+    assert!(all_names.contains(&"document_submit_reading"));
+    assert!(!all_names.contains(&"bill_approve"));
+    assert!(!all_names.contains(&"connection_set_toolsets"));
+
+    // 2. Query parameter narrows listing for the same connection (and rejects invalid values).
+    let (status, _, list_bills_q) = mcp_call_uri(
+        &db.state,
+        "/mcp?toolsets=bills,vendors",
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bills_vendors_names: Vec<&str> = list_bills_q["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(bills_vendors_names.contains(&"bill_list"));
+    assert!(bills_vendors_names.contains(&"bill_create"));
+    assert!(bills_vendors_names.contains(&"vendor_list"));
+    assert!(!bills_vendors_names.contains(&"po_list"));
+    assert!(!bills_vendors_names.contains(&"document_submit_reading"));
+    assert!(bills_vendors_names.len() < all_names.len());
+
+    let (status, _, bad_q) = mcp_call_uri(
+        &db.state,
+        "/mcp?toolsets=not_a_toolset",
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bad_q["error"]["code"], -32602);
+    assert!(
+        bad_q["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown toolset")
+    );
+
+    // 3. `connection.set_toolsets` narrows the connection setting, rejects no-op/non-admin/agent,
+    // and can reset back to null (all tools).
+    let err = commit(
+        &db.state,
+        &agent("some-agent"),
+        "connection.set_toolsets",
+        json!({"id": all_conn_id, "toolsets": ["bills"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CommandError::PersonOnly(_)));
+
+    let updated = commit(
+        &db.state,
+        &admin,
+        "connection.set_toolsets",
+        json!({"id": all_conn_id, "toolsets": ["vendors", "bills"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        updated["result"]["connection"]["toolsets"],
+        json!(["bills", "vendors"])
+    );
+
+    // No-op update is rejected with Conflict.
+    let noop = commit(
+        &db.state,
+        &admin,
+        "connection.set_toolsets",
+        json!({"id": all_conn_id, "toolsets": ["bills", "vendors"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(noop, CommandError::Conflict(_)));
+
+    // Listing without query now uses the connection's toolsets (bills + vendors).
+    let (_, _, list_conn) = mcp_call(
+        &db.state,
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    )
+    .await;
+    let conn_names: Vec<&str> = list_conn["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(conn_names, bills_vendors_names);
+
+    // Query parameter intersects with connection toolsets — it can narrow further, never widen.
+    let (_, _, list_intersect) = mcp_call_uri(
+        &db.state,
+        "/mcp?toolsets=bills,po",
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+    )
+    .await;
+    let intersect_names: Vec<&str> = list_intersect["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(intersect_names.contains(&"bill_list"));
+    assert!(!intersect_names.contains(&"vendor_list"));
+    assert!(!intersect_names.contains(&"po_list"));
+
+    // Disjoint query parameter narrows to an empty list (never falls back to all).
+    let (_, _, list_empty) = mcp_call_uri(
+        &db.state,
+        "/mcp?toolsets=po",
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(list_empty["result"]["tools"].as_array().unwrap().len(), 0);
+
+    // Resetting toolsets back to null restores the full listing.
+    let reset = commit(
+        &db.state,
+        &admin,
+        "connection.set_toolsets",
+        json!({"id": all_conn_id, "toolsets": null}),
+    )
+    .await
+    .unwrap();
+    assert!(reset["result"]["connection"]["toolsets"].is_null());
+    let (_, _, list_restored) = mcp_call(
+        &db.state,
+        Some(access_all),
+        None,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(
+        list_restored["result"]["tools"].as_array().unwrap().len(),
+        all_names.len()
+    );
+
+    // 4. Permission invariant: a read-only connection configured with `["admin", "bills", "reading"]`
+    // NEVER lists any write or person-only tool, and tools/call still obeys permissions (not toolsets).
+    let (v_ro, c_ro) = pkce_pair("ts-ro");
+    let app_ro = commit(
+        &db.state,
+        &admin,
+        "connection.approve",
+        json!({
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": c_ro,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE,
+            "scopes": ["read"],
+            "toolsets": ["admin", "bills", "reading"],
+            "name": "ro-toolset-bot",
+        }),
+    )
+    .await
+    .unwrap();
+    let code_ro = extract_code(app_ro["result"]["redirect_url"].as_str().unwrap());
+    let (status, _, tok_ro) = exchange_token(
+        &db.state,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code_ro),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", &v_ro),
+            ("client_id", &client_id),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let access_ro = tok_ro["access_token"].as_str().unwrap();
+
+    let (_, _, list_ro) = mcp_call(
+        &db.state,
+        Some(access_ro),
+        None,
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list"}),
+    )
+    .await;
+    let ro_tools = list_ro["result"]["tools"].as_array().unwrap();
+    let ro_names: Vec<&str> = ro_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    // Every listed tool must be read-only (never a write or person_only tool).
+    for t in ro_tools {
+        assert_eq!(
+            t["annotations"]["readOnlyHint"], true,
+            "read-only connection listed non-read tool {}",
+            t["name"]
+        );
+    }
+    assert!(ro_names.contains(&"bill_list"));
+    assert!(ro_names.contains(&"org_get"));
+    assert!(ro_names.contains(&"document_review_preview"));
+    assert!(!ro_names.contains(&"bill_create"));
+    assert!(!ro_names.contains(&"document_submit_reading"));
+    assert!(!ro_names.contains(&"connection_approve"));
+    assert!(!ro_names.contains(&"bill_approve"));
+    assert!(!ro_names.contains(&"vendor_list"));
+
+    // Calling an allowed read tool outside the listed toolset still succeeds (toolsets are listing-only).
+    let (_, _, call_vendor) = mcp_call(
+        &db.state,
+        Some(access_ro),
+        None,
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "vendor_list", "arguments": {}}}),
+    )
+    .await;
+    assert_ne!(call_vendor["result"]["isError"], true);
+
+    // Calling a disallowed write tool inside the listed toolset is still refused.
+    let (_, _, call_write) = mcp_call(
+        &db.state,
+        Some(access_ro),
+        None,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bill_create", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(call_write["result"]["isError"], true);
+
+    // 5. Agent API key with `?toolsets=admin,bills` also never lists person_only tools.
+    let key_res = commit(
+        &db.state,
+        &admin,
+        "agent_key.create",
+        json!({"name": "key-ts-bot"}),
+    )
+    .await
+    .unwrap();
+    let api_key = key_res["result"]["key"].as_str().unwrap();
+
+    let (_, _, key_all) = mcp_call(
+        &db.state,
+        Some(api_key),
+        None,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(
+        key_all["result"]["tools"].as_array().unwrap().len(),
+        all_names.len()
+    );
+
+    let (_, _, key_narrow) = mcp_call_uri(
+        &db.state,
+        "/mcp?toolsets=admin,bills",
+        Some(api_key),
+        None,
+        json!({"jsonrpc": "2.0", "id": 12, "method": "tools/list"}),
+    )
+    .await;
+    let key_narrow_names: Vec<&str> = key_narrow["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(key_narrow_names.contains(&"bill_create"));
+    assert!(key_narrow_names.contains(&"org_get"));
+    assert!(!key_narrow_names.contains(&"po_list"));
+    assert!(!key_narrow_names.contains(&"person_remove"));
+    assert!(!key_narrow_names.contains(&"connection_approve"));
+    assert!(!key_narrow_names.contains(&"bill_approve"));
+
+    // 6. Revoked connection refuses connection.set_toolsets.
+    commit(
+        &db.state,
+        &admin,
+        "connection.revoke",
+        json!({"id": all_conn_id}),
+    )
+    .await
+    .unwrap();
+    let rev_err = commit(
+        &db.state,
+        &admin,
+        "connection.set_toolsets",
+        json!({"id": all_conn_id, "toolsets": ["bills"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rev_err, CommandError::Conflict(_)));
 
     db.drop().await;
 }

@@ -25,6 +25,7 @@ pub mod portal_upload;
 pub mod purchase_orders;
 pub mod quantity;
 pub mod requests;
+pub mod toolsets;
 pub mod vendor_documents;
 pub mod vendor_groups;
 pub mod vendor_markers;

@@ -74,6 +74,9 @@ pub struct Actor {
     pub connection_id: Option<Uuid>,
     /// Granted OAuth scopes when `connection_id` is `Some`.
     pub scopes: Option<Vec<String>>,
+    /// Optional MCP toolsets configured on an OAuth agent connection.
+    /// Narrowing only: filters `tools/list` and never changes permissions.
+    pub toolsets: Option<Vec<String>>,
     /// Set when this caller's current browser session came from an SSO connection.
     pub sso_connection_id: Option<Uuid>,
     /// Set when this caller has verified their identity via shared OIDC sign-in.
@@ -108,6 +111,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            toolsets: None,
             sso_connection_id: None,
             suite_sub: None,
             portal: None,
@@ -125,6 +129,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            toolsets: None,
             sso_connection_id: None,
             suite_sub: None,
             portal: None,
@@ -142,6 +147,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            toolsets: None,
             sso_connection_id: None,
             suite_sub: None,
             portal: None,
@@ -165,6 +171,7 @@ impl Actor {
             key_id: None,
             connection_id: Some(connection_id),
             scopes: Some(scopes),
+            toolsets: None,
             sso_connection_id: None,
             suite_sub: None,
             portal: None,
@@ -185,6 +192,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            toolsets: None,
             sso_connection_id: None,
             suite_sub: None,
             portal: Some(PortalAccess {
@@ -208,6 +216,7 @@ impl Actor {
             key_id: None,
             connection_id: None,
             scopes: None,
+            toolsets: None,
             sso_connection_id: None,
             suite_sub: None,
             portal: Some(PortalAccess {
@@ -242,6 +251,12 @@ impl Actor {
     /// The `api_keys` row this caller authenticated as.
     pub fn with_key(mut self, key_id: Uuid) -> Self {
         self.key_id = Some(key_id);
+        self
+    }
+
+    /// Sets the optional MCP toolset filter carried by an OAuth connection.
+    pub fn with_toolsets(mut self, toolsets: Option<Vec<String>>) -> Self {
+        self.toolsets = toolsets;
         self
     }
 
@@ -949,6 +964,7 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
                 key_id: Some(key_id),
                 connection_id: None,
                 scopes: None,
+                toolsets: None,
                 sso_connection_id: None,
                 suite_sub: None,
                 portal: None,
@@ -958,12 +974,10 @@ async fn authenticate_mcp(State(state): State<AppState>, mut req: Request, next:
             Ok(None) if state.auth.is_some() => {
                 let now = (state.clock)();
                 match state.store.actor_for_access_token_hash(&hash, now).await {
-                    Ok(Some(oa)) => Some(Actor::connection(
-                        oa.org_id,
-                        oa.connection_id,
-                        oa.actor,
-                        oa.scopes,
-                    )),
+                    Ok(Some(oa)) => Some(
+                        Actor::connection(oa.org_id, oa.connection_id, oa.actor, oa.scopes)
+                            .with_toolsets(oa.toolsets),
+                    ),
                     Ok(None) => None,
                     Err(e) => {
                         tracing::error!("oauth token lookup: {e:#}");
@@ -1045,6 +1059,7 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
                 key_id: Some(key_id),
                 connection_id: None,
                 scopes: None,
+                toolsets: None,
                 sso_connection_id: None,
                 suite_sub: None,
                 portal: None,

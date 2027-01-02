@@ -379,6 +379,7 @@ async fn client_info(State(state): State<AppState>, Path(id): Path<Uuid>) -> Res
             "redirect_hosts": redirect_hosts,
             "suggested_name": slug_agent_name(&client.client_name),
             "resource": format!("{}/mcp", auth.public_url),
+            "available_toolsets": payvy_domain::toolsets::TOOLSETS,
         }),
     )
 }

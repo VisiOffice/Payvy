@@ -4,7 +4,7 @@
 //! and commit when called with the token that preview returned. An agent's
 //! key doesn't list person-only tools.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -16,6 +16,12 @@ use crate::commands::{self, Mode};
 use crate::{Actor, AppState};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+
+#[derive(Default, Deserialize)]
+pub struct McpQuery {
+    #[serde(default)]
+    pub toolsets: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub struct Request {
@@ -56,6 +62,7 @@ fn tool(spec: &CommandSpec) -> Value {
 pub async fn handle(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
+    Query(query): Query<McpQuery>,
     Json(req): Json<Request>,
 ) -> Response {
     // Notifications carry no id and get no response body.
@@ -77,10 +84,38 @@ pub async fn handle(
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => match crate::permissions::visible(&state, &actor).await {
-            Ok(specs) => Ok(json!({ "tools": specs.into_iter().map(tool).collect::<Vec<_>>() })),
-            Err(_) => Err(json!({ "code": -32603, "message": "Could not load permissions" })),
-        },
+        "tools/list" => {
+            let query_toolsets = match query
+                .toolsets
+                .as_deref()
+                .map(payvy_domain::toolsets::parse_query)
+                .transpose()
+            {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": message },
+                    }))
+                    .into_response();
+                }
+            };
+            let active = payvy_domain::toolsets::effective(
+                actor.toolsets.as_deref(),
+                query_toolsets.as_deref(),
+            );
+            match crate::permissions::visible(&state, &actor).await {
+                Ok(specs) => Ok(json!({
+                    "tools": specs
+                        .into_iter()
+                        .filter(|spec| payvy_domain::toolsets::includes(active.as_deref(), spec.name))
+                        .map(tool)
+                        .collect::<Vec<_>>()
+                })),
+                Err(_) => Err(json!({ "code": -32603, "message": "Could not load permissions" })),
+            }
+        }
         "tools/call" => Ok(call(&state, &actor, &req.params).await),
         other => Err(json!({ "code": -32601, "message": format!("method not found: {other}") })),
     };
@@ -128,4 +163,84 @@ async fn call(state: &AppState, actor: &Actor, params: &Value) -> Value {
 
 fn tool_error(message: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use payvy_domain::commands::COMMANDS;
+    use payvy_domain::toolsets;
+    use uuid::Uuid;
+
+    fn listed_names(
+        actor: &Actor,
+        roles: &[payvy_domain::permissions::Role],
+        query: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let query_toolsets = query.map(toolsets::parse_query).transpose()?;
+        let active = toolsets::effective(actor.toolsets.as_deref(), query_toolsets.as_deref());
+        Ok(COMMANDS
+            .iter()
+            .filter(|spec| crate::permissions::allowed(actor, roles, spec))
+            .filter(|spec| toolsets::includes(active.as_deref(), spec.name))
+            .map(tool_name)
+            .collect())
+    }
+
+    #[test]
+    fn defaults_unchanged_and_toolsets_never_list_disallowed_tools() {
+        let org = Uuid::new_v4();
+        let ro_all = Actor::connection(org, Uuid::new_v4(), "ro-bot", vec!["read".into()]);
+        let rw_all = Actor::connection(
+            org,
+            Uuid::new_v4(),
+            "rw-bot",
+            vec!["read".into(), "prepare".into()],
+        );
+        let vkey = Actor::vendor_key(org, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        // Existing defaults unchanged when no toolsets are configured or queried.
+        let ro_default = listed_names(&ro_all, &[], None).unwrap();
+        let rw_default = listed_names(&rw_all, &[], None).unwrap();
+        let vk_default = listed_names(&vkey, &[], None).unwrap();
+        assert_eq!(ro_default.len(), 76);
+        assert_eq!(rw_default.len(), 144);
+        assert_eq!(vk_default.len(), 6);
+        assert!(!rw_default.contains(&"connection_set_toolsets".to_owned()));
+
+        // Read-only connection with `admin,bills,reading` never lists writes or person_only tools.
+        let ro_narrow =
+            ro_all.with_toolsets(Some(vec!["bills".into(), "reading".into(), "admin".into()]));
+        let ro_names = listed_names(&ro_narrow, &[], None).unwrap();
+        assert!(ro_names.contains(&"bill_list".to_owned()));
+        assert!(ro_names.contains(&"org_get".to_owned()));
+        assert!(ro_names.contains(&"document_review_preview".to_owned()));
+        assert!(!ro_names.contains(&"bill_create".to_owned()));
+        assert!(!ro_names.contains(&"document_submit_reading".to_owned()));
+        assert!(!ro_names.contains(&"connection_approve".to_owned()));
+        assert!(!ro_names.contains(&"bill_approve".to_owned()));
+        assert!(!ro_names.contains(&"vendor_list".to_owned()));
+        for name in &ro_names {
+            let spec = COMMANDS.iter().find(|c| tool_name(c) == *name).unwrap();
+            assert_eq!(spec.tier, RiskTier::Read);
+            assert!(!spec.person_only);
+        }
+
+        // Write connection narrowed via connection setting + query intersects and never widens.
+        let rw_narrow = rw_all.with_toolsets(Some(vec!["bills".into(), "vendors".into()]));
+        let intersected = listed_names(&rw_narrow, &[], Some("bills,po")).unwrap();
+        assert!(intersected.contains(&"bill_create".to_owned()));
+        assert!(!intersected.contains(&"vendor_list".to_owned()));
+        assert!(!intersected.contains(&"po_list".to_owned()));
+
+        let disjoint = listed_names(&rw_narrow, &[], Some("po")).unwrap();
+        assert!(disjoint.is_empty());
+
+        // Vendor API key requesting company toolsets never lists company tools.
+        let vk_narrow = listed_names(&vkey, &[], Some("bills")).unwrap();
+        assert!(vk_narrow.is_empty());
+
+        // Invalid query toolset returns clear error.
+        assert!(listed_names(&rw_narrow, &[], Some("bogus")).is_err());
+    }
 }
