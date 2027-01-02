@@ -13,9 +13,11 @@ Conventions follow Visirent (`~/Code/visirent`).
   MCP tools are generated from the registry, so a bypass is invisible to agents.
 - **People sign off, agents prepare.** `person_only` commands (approve, reject, release, void,
   accept/decline a workflow) refuse agent keys and OAuth agent connections, and agents don't see
-  them in `tools/list`. An OAuth agent connection (`oauth.rs`, `connection.approve`/`.list`/`.revoke`)
+  them in `tools/list`. An OAuth agent connection (`oauth.rs`, `connection.approve`/`.list`/`.set_toolsets`/`.revoke`)
   is always an agent: `read` allows only `RiskTier::Read` commands (enforced in the shared
-  dispatcher `permissions::allowed`), `prepare` starts unchecked on `/connect/authorize`, OAuth
+  dispatcher `permissions::allowed`), `prepare` starts unchecked on `/connect/authorize`, optional
+  MCP toolsets (`payvy_domain::toolsets`, migration 0100, and `?toolsets=...` on `/mcp`) narrow
+  only `tools/list` and never widen permissions, OAuth
   tokens authenticate only `/mcp` (never `/api/commands`), and removing an approver or their Admin
   role revokes their connections in the same transaction. See `docs/agent-connections.md`.
   Don't clear `person_only` to make an agent flow easier.

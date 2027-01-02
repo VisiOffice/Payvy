@@ -13,6 +13,8 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { List, ListItem } from '@astryxdesign/core/List';
@@ -22,6 +24,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { VStack } from '@astryxdesign/core/VStack';
 import { run } from '../api/client';
+import type { ConnectionSetToolsetsInput } from '../api/commands.gen';
 import { date } from '../money';
 import { Page } from '../Page';
 import { useSession } from '../session';
@@ -33,6 +36,15 @@ interface AgentKey {
   revoked_at: string | null;
 }
 
+type ToolsetList = NonNullable<ConnectionSetToolsetsInput['toolsets']>;
+type ToolsetId = ToolsetList[number];
+
+interface ToolsetInfo {
+  id: ToolsetId;
+  label: string;
+  description: string;
+}
+
 interface AgentConnection {
   id: string;
   client_id: string;
@@ -40,12 +52,23 @@ interface AgentConnection {
   redirect_host: string;
   actor: string;
   scopes: string[];
+  toolsets: ToolsetId[] | null;
   approved_by: string;
   approved_at: string;
   expires_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
   revoked_by: string | null;
+}
+
+const DEFAULT_LIMITED_TOOLSETS: ToolsetId[] = ['bills', 'documents', 'vendors'];
+
+function sameToolsets(a: string[] | null, b: string[] | null): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  return sa.every((v, i) => v === sb[i]);
 }
 
 interface Made extends AgentKey {
@@ -58,22 +81,27 @@ function McpTab() {
   const toast = useToast();
   const [keys, setKeys] = useState<AgentKey[] | null>(null);
   const [connections, setConnections] = useState<AgentConnection[] | null>(null);
+  const [availableToolsets, setAvailableToolsets] = useState<ToolsetInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [made, setMade] = useState<Made | null>(null);
   const [revoking, setRevoking] = useState<AgentKey | null>(null);
   const [revokingConn, setRevokingConn] = useState<AgentConnection | null>(null);
+  const [editingToolsets, setEditingToolsets] = useState<AgentConnection | null>(null);
+  const [limitToolsets, setLimitToolsets] = useState(false);
+  const [selectedToolsets, setSelectedToolsets] = useState<ToolsetId[]>(DEFAULT_LIMITED_TOOLSETS);
   const mcp = `${window.location.origin}/mcp`;
 
   const load = useCallback(async () => {
     try {
       const [kRes, cRes] = await Promise.all([
         run<{ keys: AgentKey[] }>('agent_key.list', {}),
-        run<{ connections: AgentConnection[] }>('connection.list', {}),
+        run<{ connections: AgentConnection[]; available_toolsets?: ToolsetInfo[] }>('connection.list', {}),
       ]);
       setKeys(kRes.result.keys);
       setConnections(cRes.result.connections);
+      setAvailableToolsets(cRes.result.available_toolsets ?? []);
       setError(null);
     } catch (e) {
       setError(message(e));
@@ -120,6 +148,33 @@ function McpTab() {
     } finally { setBusy(false); }
   }
 
+  function openToolsets(c: AgentConnection) {
+    setEditingToolsets(c);
+    if (c.toolsets && c.toolsets.length > 0) {
+      setLimitToolsets(true);
+      setSelectedToolsets(c.toolsets);
+    } else {
+      setLimitToolsets(false);
+      setSelectedToolsets(DEFAULT_LIMITED_TOOLSETS);
+    }
+  }
+
+  async function saveToolsets() {
+    if (!editingToolsets) return;
+    setBusy(true);
+    try {
+      const [first, ...rest] = selectedToolsets;
+      const next: ConnectionSetToolsetsInput['toolsets'] =
+        limitToolsets && first !== undefined ? [first, ...rest] : null;
+      await run('connection.set_toolsets', { id: editingToolsets.id, toolsets: next });
+      toast({ body: `Toolsets for ${editingToolsets.actor} updated` });
+      setEditingToolsets(null);
+      await load();
+    } catch (e) {
+      toast({ body: message(e), type: 'error' });
+    } finally { setBusy(false); }
+  }
+
   async function copy(text: string, what: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -155,11 +210,17 @@ function McpTab() {
                     <Text weight="semibold">{c.client_name}</Text>
                     <Text type="supporting">({c.actor})</Text>
                     <Badge label={c.scopes.includes('prepare') ? 'Read + Prepare' : 'Read only'} variant={c.scopes.includes('prepare') ? 'info' : 'neutral'} />
+                    {c.toolsets && <Badge label={`${c.toolsets.length} toolset${c.toolsets.length === 1 ? '' : 's'}`} variant="neutral" />}
                     {c.revoked_at && <Badge label="Revoked" variant="neutral" />}
                   </HStack>
                 }
-                description={`${c.redirect_host} · approved by ${c.approved_by} on ${date(c.approved_at)} · last used ${c.last_used_at ? date(c.last_used_at) : 'never'}${c.revoked_at ? ` · revoked ${date(c.revoked_at)}` : ''}`}
-                endContent={!c.revoked_at && <Button label="Revoke" aria-label={`Revoke connection for ${c.actor}`} size="sm" variant="ghost" onClick={() => setRevokingConn(c)} />}
+                description={`${c.redirect_host} · toolsets: ${c.toolsets ? c.toolsets.join(', ') : 'all'} · approved by ${c.approved_by} on ${date(c.approved_at)} · last used ${c.last_used_at ? date(c.last_used_at) : 'never'}${c.revoked_at ? ` · revoked ${date(c.revoked_at)}` : ''}`}
+                endContent={!c.revoked_at && (
+                  <HStack gap={1}>
+                    <Button label="Toolsets" aria-label={`Edit toolsets for ${c.actor}`} size="sm" variant="ghost" onClick={() => openToolsets(c)} />
+                    <Button label="Revoke" aria-label={`Revoke connection for ${c.actor}`} size="sm" variant="ghost" onClick={() => setRevokingConn(c)} />
+                  </HStack>
+                )}
               />
             ))}
           </List>
@@ -189,7 +250,7 @@ function McpTab() {
               </div>
               <Button label="Copy address" aria-label="Copy address for this key" variant="secondary" onClick={() => copy(mcp, 'Address')} />
             </HStack>
-            <Text type="supporting">Send the key as a header: Authorization: Bearer &lt;key&gt;.</Text>
+            <Text type="supporting">Send the key as a header: Authorization: Bearer &lt;key&gt;. Append ?toolsets=bills,documents,vendors to the server address to list a smaller set of tools.</Text>
             <Button label="I've saved it" variant="ghost" onClick={() => setMade(null)} />
           </VStack>
         </Card>
@@ -238,6 +299,62 @@ function McpTab() {
         isActionLoading={busy}
         onAction={revokeConnection}
       />
+      {editingToolsets && (
+        <Dialog isOpen onOpenChange={(open) => !open && !busy && setEditingToolsets(null)} width={520} purpose="form">
+          <DialogHeader
+            title={`Toolsets for ${editingToolsets.actor}`}
+            subtitle={editingToolsets.client_name}
+            onOpenChange={(open) => !open && !busy && setEditingToolsets(null)}
+          />
+          <VStack gap={4} padding={4}>
+            <Text type="supporting">
+              Toolsets only narrow which tools MCP tools/list returns. Permissions stay controlled by this connection's scopes ({editingToolsets.scopes.join(', ')}).
+            </Text>
+            <CheckboxInput
+              label="Limit listed toolsets"
+              description="Leave unchecked to list all allowed tools."
+              value={limitToolsets}
+              onChange={setLimitToolsets}
+              isDisabled={busy}
+            />
+            {limitToolsets && (
+              <div style={{ paddingLeft: 24 }}>
+                <VStack gap={2}>
+                  {availableToolsets.map((t) => (
+                    <CheckboxInput
+                      key={t.id}
+                      label={t.label}
+                      description={t.description}
+                      value={selectedToolsets.includes(t.id)}
+                      onChange={(checked) =>
+                        setSelectedToolsets((prev) =>
+                          checked
+                            ? (prev.includes(t.id) ? prev : [...prev, t.id])
+                            : prev.filter((id) => id !== t.id),
+                        )
+                      }
+                      isDisabled={busy}
+                    />
+                  ))}
+                </VStack>
+              </div>
+            )}
+            <HStack gap={2} hAlign="end">
+              <Button label="Cancel" variant="ghost" onClick={() => setEditingToolsets(null)} isDisabled={busy} />
+              <Button
+                label="Save"
+                variant="primary"
+                clickAction={saveToolsets}
+                isDisabled={
+                  busy ||
+                  (limitToolsets && selectedToolsets.length === 0) ||
+                  sameToolsets(editingToolsets.toolsets, limitToolsets ? selectedToolsets : null)
+                }
+              />
+            </HStack>
+          </VStack>
+        </Dialog>
+      )}
     </VStack>
   );
 }

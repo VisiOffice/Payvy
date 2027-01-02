@@ -1620,7 +1620,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "connection.list",
-        summary: "This company's OAuth agent connections: client, agent name, scopes, who approved it, last used, and whether it is revoked. Never any token or code.",
+        summary: "This company's OAuth agent connections: client, agent name, scopes, toolsets, who approved it, last used, and whether it is revoked. Never any token or code.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Admin,
@@ -1628,11 +1628,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "connection.approve",
-        summary: "Approve an OAuth agent connection for this company and issue a one-minute, single-use authorization code. The connection is always an agent: with read it can only call read commands; with prepare it can do what an agent key can do, and never approves, releases, marks paid, voids or accepts anything. Admin.",
+        summary: "Approve an OAuth agent connection for this company and issue a one-minute, single-use authorization code. The connection is always an agent: with read it can only call read commands; with prepare it can do what an agent key can do, and never approves, releases, marks paid, voids or accepts anything. Optional toolsets narrow which tools MCP tools/list returns without changing permissions. Admin.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["client_id","redirect_uri","code_challenge","code_challenge_method","resource","scopes"],"properties":{"client_id":{"type":"string","format":"uuid"},"redirect_uri":{"type":"string"},"code_challenge":{"type":"string"},"code_challenge_method":{"type":"string","enum":["S256"]},"resource":{"type":"string"},"scopes":{"type":"array","items":{"type":"string","enum":["read","prepare"]}},"state":{"type":"string"},"name":{"type":"string","description":"Agent name recorded on events (defaults to slugged client name)"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["client_id","redirect_uri","code_challenge","code_challenge_method","resource","scopes"],"properties":{"client_id":{"type":"string","format":"uuid"},"redirect_uri":{"type":"string"},"code_challenge":{"type":"string"},"code_challenge_method":{"type":"string","enum":["S256"]},"resource":{"type":"string"},"scopes":{"type":"array","items":{"type":"string","enum":["read","prepare"]}},"toolsets":{"anyOf":[{"type":"array","minItems":1,"items":{"type":"string","enum":["bills","documents","vendors","po","banking","ledger","requests","rules","reading","admin"]}},{"type":"null"}],"description":"Optional MCP toolsets to list on tools/list; omit or null to list all allowed tools."},"state":{"type":"string"},"name":{"type":"string","description":"Agent name recorded on events (defaults to slugged client name)"}}}"#,
+    },
+    CommandSpec {
+        name: "connection.set_toolsets",
+        summary: "Set which MCP toolsets an active OAuth agent connection lists on tools/list, or pass null to list all allowed tools. Toolsets only filter tools/list and never widen permissions. Admin.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","toolsets"],"properties":{"id":{"type":"string","format":"uuid"},"toolsets":{"anyOf":[{"type":"array","minItems":1,"items":{"type":"string","enum":["bills","documents","vendors","po","banking","ledger","requests","rules","reading","admin"]}},{"type":"null"}],"description":"MCP toolsets to list on tools/list, or null for all allowed tools."}}}"#,
     },
     CommandSpec {
         name: "connection.revoke",

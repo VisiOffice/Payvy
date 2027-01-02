@@ -5,7 +5,7 @@
 //! accepts anything.
 
 use chrono::Duration;
-use payvy_store::{self as store, NewAgentConnection, NewOAuthCode};
+use payvy_store::{self as store, NewAgentConnection, NewOAuthCode, SetToolsetsResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,7 +19,10 @@ pub const CODE_MINUTES: i64 = 1;
 
 pub async fn list(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let connections = store::agent_connections(&mut cx.tx, cx.org).await?;
-    Ok(json!({ "connections": connections }))
+    Ok(json!({
+        "connections": connections,
+        "available_toolsets": payvy_domain::toolsets::TOOLSETS,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -31,6 +34,7 @@ pub struct Approve {
     code_challenge_method: String,
     resource: String,
     scopes: Vec<String>,
+    toolsets: Option<Vec<String>>,
     state: Option<String>,
     name: Option<String>,
 }
@@ -123,6 +127,11 @@ pub async fn approve(cx: &mut Cx<'_>, input: Approve) -> Result<Value, CommandEr
         )));
     }
     let scopes = normalize_scopes(&input.scopes)?;
+    let toolsets = input
+        .toolsets
+        .as_deref()
+        .map(|raw| payvy_domain::toolsets::normalize(raw).map_err(CommandError::Invalid))
+        .transpose()?;
 
     let client = cx
         .store
@@ -218,6 +227,7 @@ pub async fn approve(cx: &mut Cx<'_>, input: Approve) -> Result<Value, CommandEr
             redirect_host: &host,
             actor: &actor,
             scopes: &scopes,
+            toolsets: toolsets.as_deref(),
             approved_by: &cx.actor.name,
             approved_at: cx.now,
             expires_at: cx.now + Duration::days(CONNECTION_DAYS),
@@ -269,6 +279,7 @@ pub async fn approve(cx: &mut Cx<'_>, input: Approve) -> Result<Value, CommandEr
             "redirect_host": host,
             "agent": actor,
             "scopes": scopes,
+            "toolsets": toolsets,
         }),
     )
     .await?;
@@ -277,6 +288,48 @@ pub async fn approve(cx: &mut Cx<'_>, input: Approve) -> Result<Value, CommandEr
         "connection": conn,
         "redirect_url": redirect_url.as_str(),
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetToolsets {
+    id: Uuid,
+    toolsets: Option<Vec<String>>,
+}
+
+pub async fn set_toolsets(cx: &mut Cx<'_>, input: SetToolsets) -> Result<Value, CommandError> {
+    let toolsets = input
+        .toolsets
+        .as_deref()
+        .map(|raw| payvy_domain::toolsets::normalize(raw).map_err(CommandError::Invalid))
+        .transpose()?;
+    match store::set_agent_connection_toolsets(&mut cx.tx, cx.org, input.id, toolsets.as_deref())
+        .await?
+    {
+        SetToolsetsResult::NotFound => Err(CommandError::NotFound("agent connection")),
+        SetToolsetsResult::Revoked(conn) => Err(CommandError::Conflict(format!(
+            "this connection for {} was revoked",
+            conn.actor
+        ))),
+        SetToolsetsResult::Unchanged(conn) => Err(CommandError::Conflict(format!(
+            "toolsets for {} are already set to that",
+            conn.actor
+        ))),
+        SetToolsetsResult::Updated(conn) => {
+            cx.emit(
+                "connection.toolsets_updated",
+                conn.id,
+                json!({
+                    "connection_id": conn.id,
+                    "client_name": conn.client_name,
+                    "agent": conn.actor,
+                    "toolsets": conn.toolsets,
+                }),
+            )
+            .await?;
+            Ok(json!({ "connection": conn }))
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -30,6 +30,21 @@ When `PAYVY_PUBLIC_URL` is unset, all OAuth and discovery endpoints return JSON
     omitted from `tools/list` and refused by the shared command dispatcher.
   - `prepare` (optional, **unchecked by default** on the consent page even if
     requested by the client): everything an agent API key can do.
+- **Optional MCP toolsets (listing filter only):**
+  - Connections default to `toolsets = null` (all allowed tools listed).
+  - An Admin can optionally narrow which toolsets appear in `tools/list` at
+    consent (`/connect/authorize`) or later in **Settings → Agents**
+    (`connection.set_toolsets`).
+  - Any `/mcp` caller (including API keys) may also append
+    `?toolsets=bills,documents,vendors` to `POST /mcp` to narrow `tools/list`.
+    When both a connection setting and `?toolsets=` are present, Payvy takes
+    their intersection so a query parameter can never widen a connection's
+    listing.
+  - **Toolsets never change permissions.** They filter `tools/list` only;
+    `permissions::allowed` and `commands::run` remain unchanged, and a toolset
+    can never list a tool the connection isn't already allowed to see.
+  - Valid toolsets: `bills`, `documents`, `vendors`, `po`, `banking`, `ledger`,
+    `requests`, `rules`, `reading`, `admin`.
 - **Endpoint isolation:** OAuth access tokens authenticate **only** `POST /mcp`
   (refused on `/api/commands` and `/api/documents`). Browser session cookies
   cannot authenticate `/mcp`.
@@ -60,9 +75,13 @@ When `PAYVY_PUBLIC_URL` is unset, all OAuth and discovery endpoints return JSON
 
 - `connection.approve` (`Routine`, `person_only`, `Admin`): creates the
   connection and authorization code and emits `connection.approved`.
-- `connection.list` (`Read`, `Admin`): lists the company's connections.
+- `connection.list` (`Read`, `Admin`): lists the company's connections (with
+  their scopes, toolsets, and `available_toolsets`).
+- `connection.set_toolsets` (`Routine`, `person_only`, `Admin`): narrows which
+  MCP toolsets an active connection lists on `tools/list`, or resets to `null`
+  (all allowed tools), and emits `connection.toolsets_updated`.
 - `connection.revoke` (`Routine`, `person_only`, `Admin`): revokes a connection
   and its tokens and emits `connection.revoked`.
-- **Settings → Agents** lists connections (client, agent name, scopes, approver,
-  last used) with a **Revoke** button. Events written by a connection record its
-  agent name and carry `connection_id`.
+- **Settings → Agents** lists connections (client, agent name, scopes, toolsets,
+  approver, last used) with **Toolsets** and **Revoke** buttons. Events written
+  by a connection record its agent name and carry `connection_id`.

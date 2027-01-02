@@ -20,9 +20,19 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { VStack } from '@astryxdesign/core/VStack';
 import { ApiError, run } from '../api/client';
+import type { ConnectionApproveInput } from '../api/commands.gen';
 import { useCan } from '../permissions';
 import { useSession } from '../session';
 import { usePageTitle } from '../title';
+
+type ToolsetList = NonNullable<ConnectionApproveInput['toolsets']>;
+type ToolsetId = ToolsetList[number];
+
+interface ToolsetInfo {
+  id: ToolsetId;
+  label: string;
+  description: string;
+}
 
 interface ClientInfo {
   client_id: string;
@@ -30,7 +40,10 @@ interface ClientInfo {
   redirect_uris: string[];
   suggested_name: string;
   resource: string;
+  available_toolsets?: ToolsetInfo[];
 }
+
+const DEFAULT_LIMITED_TOOLSETS: ToolsetId[] = ['bills', 'documents', 'vendors'];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -55,6 +68,9 @@ export function ConnectAuthorize() {
   const [name, setName] = useState('');
   // `prepare` is always unchecked by default, even when requested by the client.
   const [prepare, setPrepare] = useState(false);
+  // Toolsets default to all allowed tools unless the Admin chooses to narrow them.
+  const [limitToolsets, setLimitToolsets] = useState(false);
+  const [selectedToolsets, setSelectedToolsets] = useState<ToolsetId[]>(DEFAULT_LIMITED_TOOLSETS);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -122,17 +138,21 @@ export function ConnectAuthorize() {
     setBusy(true);
     setSubmitError(null);
     try {
-      const scopes = prepare ? ['read', 'prepare'] : ['read'];
-      const payload: Record<string, unknown> = {
+      const scopes: ConnectionApproveInput['scopes'] = prepare ? ['read', 'prepare'] : ['read'];
+      const payload: ConnectionApproveInput = {
         client_id: client.client_id,
         redirect_uri: redirectUri,
         code_challenge: codeChallenge,
-        code_challenge_method: codeChallengeMethod,
+        code_challenge_method: codeChallengeMethod as 'S256',
         resource,
         scopes,
       };
       if (state) payload.state = state;
       if (name.trim()) payload.name = name.trim();
+      const [first, ...rest] = selectedToolsets;
+      if (limitToolsets && first !== undefined) {
+        payload.toolsets = [first, ...rest];
+      }
       const res = await run<{ redirect_url: string }>('connection.approve', payload);
       window.location.assign(res.result.redirect_url);
     } catch (e) {
@@ -211,6 +231,41 @@ export function ConnectAuthorize() {
                   />
                 </VStack>
 
+                {client.available_toolsets && client.available_toolsets.length > 0 && (
+                  <VStack gap={2}>
+                    <Text weight="semibold">Tools</Text>
+                    <CheckboxInput
+                      label="Limit listed toolsets"
+                      description="Narrow which tools appear in MCP tools/list to keep agent context small. Permissions still follow Read and Prepare above."
+                      value={limitToolsets}
+                      onChange={setLimitToolsets}
+                      isDisabled={!canApprove || busy}
+                    />
+                    {limitToolsets && (
+                      <div style={{ paddingLeft: 24 }}>
+                        <VStack gap={2}>
+                          {client.available_toolsets.map((t) => (
+                            <CheckboxInput
+                              key={t.id}
+                              label={t.label}
+                              description={t.description}
+                              value={selectedToolsets.includes(t.id)}
+                              onChange={(checked) =>
+                                setSelectedToolsets((prev) =>
+                                  checked
+                                    ? (prev.includes(t.id) ? prev : [...prev, t.id])
+                                    : prev.filter((id) => id !== t.id),
+                                )
+                              }
+                              isDisabled={!canApprove || busy}
+                            />
+                          ))}
+                        </VStack>
+                      </div>
+                    )}
+                  </VStack>
+                )}
+
                 <TextInput
                   label="Agent name"
                   value={name}
@@ -224,7 +279,7 @@ export function ConnectAuthorize() {
                     label="Approve"
                     variant="primary"
                     clickAction={approve}
-                    isDisabled={!canApprove || busy || !name.trim()}
+                    isDisabled={!canApprove || busy || !name.trim() || (limitToolsets && selectedToolsets.length === 0)}
                   />
                   <Button
                     label="Deny"
